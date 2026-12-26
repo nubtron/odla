@@ -48,7 +48,7 @@ fn request(messages: Vec<Message>) -> Request {
     Request {
         system: "be brief".into(),
         messages: messages.into_iter().map(Arc::new).collect(),
-        tools: tools::builtin().iter().map(|t| t.spec()).collect(),
+        tools: tools::builtin(false).iter().map(|t| t.spec()).collect(),
         effort: Effort::High,
         session_id: "session-1".into(),
     }

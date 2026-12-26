@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 pub use agents::restart_others;
-pub use host::{Host, RoleModel, woken};
+pub use host::{Host, JOBS, RoleModel, woken};
 pub(crate) use host::State;
 
 use crate::agent::Event;

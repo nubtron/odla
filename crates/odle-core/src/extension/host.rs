@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{WeakUnboundedSender, UnboundedSender};
 use tokio_util::sync::CancellationToken;
@@ -12,6 +13,7 @@ use crate::config::{Config, ModelConfig};
 use crate::decision::DecisionModel;
 use crate::model::{Effort, ModelClient, Usage};
 use crate::provider::{ModelInfo, RigClient};
+use crate::tools::ToolOutput;
 
 /// How an extension acts on the session that is open, from anywhere and at any
 /// time. A front end makes one and gives it to each agent it starts, so what
@@ -29,7 +31,30 @@ struct Shared {
     /// Those of [`Host::spawn_idle`].
     idle: TaskTracker,
     info: InfoSource,
+    jobs: Mutex<Jobs>,
 }
+
+/// The calls that go on in the background.
+#[derive(Default)]
+struct Jobs {
+    /// The number of the last one.
+    last: u32,
+    running: Vec<Job>,
+}
+
+struct Job {
+    number: u32,
+    about: String,
+    since: Instant,
+    stop: CancellationToken,
+    /// The session it is of.
+    left: CancellationToken,
+    /// A restart would lose it.
+    _busy: TaskTrackerToken,
+}
+
+/// Who a message about a job is from, as [`woken`] tells.
+pub const JOBS: &str = "jobs";
 
 /// Where a front end gets what is known about a model. May block.
 pub type InfoSource = fn(&ModelConfig) -> Option<ModelInfo>;
@@ -74,7 +99,7 @@ pub struct RoleModel {
 
 impl Host {
     pub fn new(info: InfoSource) -> Self {
-        Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), info }) }
+        Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), info, jobs: Mutex::default() }) }
     }
 
     pub(super) fn named(&self, name: &'static str) -> Self {
@@ -168,13 +193,86 @@ impl Host {
     }
 
     /// Cancelled when the session that is open now is left.
-    pub(super) fn left(&self) -> CancellationToken {
+    pub(crate) fn left(&self) -> CancellationToken {
         self.shared.link.lock().unwrap().cancel.clone()
     }
 
     /// This is busy until the result is dropped.
     pub(super) fn busy(&self) -> TaskTrackerToken {
         self.shared.tasks.token()
+    }
+
+    /// A call goes on in the background from now on. Gives its number.
+    pub(crate) fn add_job(&self, about: String, since: Instant, stop: CancellationToken) -> u32 {
+        let (left, busy) = (self.left(), self.busy());
+        let number = {
+            let mut jobs = self.shared.jobs.lock().unwrap();
+            jobs.last += 1;
+            let number = jobs.last;
+            jobs.running.push(Job { number, about, since, stop, left, _busy: busy });
+            number
+        };
+        self.show_jobs();
+        number
+    }
+
+    /// It ended before it was one.
+    pub(crate) fn drop_job(&self, number: u32) {
+        self.shared.jobs.lock().unwrap().running.retain(|job| job.number != number);
+        self.show_jobs();
+    }
+
+    /// Tell the agent there is now, which may be another one than made the call.
+    pub(crate) fn end_job(&self, number: u32, output: ToolOutput) {
+        let job = {
+            let mut jobs = self.shared.jobs.lock().unwrap();
+            let Some(at) = jobs.running.iter().position(|job| job.number == number) else { return };
+            jobs.running.remove(at)
+        };
+        self.show_jobs();
+        if job.left.is_cancelled() {
+            return;
+        }
+        let how = if output.is_error { "failed" } else { "ended" };
+        let text = format!("Job {number} ({}) {how} after {}. Its result:\n\n{}", job.about, lasted(job.since.elapsed()), output.text);
+        self.command(Command::JobEnded { text: from(JOBS, &text), images: output.images });
+    }
+
+    /// What still runs in the background, a line for each.
+    pub fn list_jobs(&self) -> String {
+        let jobs = self.shared.jobs.lock().unwrap();
+        if jobs.running.is_empty() {
+            return "No jobs are running.".into();
+        }
+        let line = |job: &Job| format!("Job {} ({}) for {}", job.number, job.about, lasted(job.since.elapsed()));
+        jobs.running.iter().map(line).collect::<Vec<_>>().join("\n")
+    }
+
+    pub fn has_jobs(&self) -> bool {
+        !self.shared.jobs.lock().unwrap().running.is_empty()
+    }
+
+    /// `false` if there is none with this number. The agent is told once it stopped.
+    pub fn stop_job(&self, number: u32) -> bool {
+        let jobs = self.shared.jobs.lock().unwrap();
+        let job = jobs.running.iter().find(|job| job.number == number);
+        job.inspect(|job| job.stop.cancel()).is_some()
+    }
+
+    fn show_jobs(&self) {
+        let text = match self.shared.jobs.lock().unwrap().running.len() {
+            0 => None,
+            1 => Some("1 job".into()),
+            count => Some(format!("{count} jobs")),
+        };
+        self.emit(Event::Status { extension: JOBS, text });
+    }
+
+    fn command(&self, command: Command) {
+        let commands = self.shared.link.lock().unwrap().agent.as_ref().and_then(|(commands, _)| commands.upgrade());
+        if let Some(commands) = commands {
+            let _ = commands.send(command);
+        }
     }
 
     /// Whether an extension does something in the background that a restart
@@ -188,14 +286,10 @@ impl Host {
         self.emit(Event::Restart(binary));
     }
 
-    /// Give the agent something to work on. It starts when there is no other
-    /// work, and is told that this is not from the user.
+    /// Give the agent something to work on. It starts at once, or gets this along
+    /// with other work, and is told that it is not from the user.
     pub fn wake(&self, text: &str) {
-        let text = format!("<from extension=\"{}\">\n{}\n</from>", self.name, text.trim());
-        let commands = self.shared.link.lock().unwrap().agent.as_ref().and_then(|(commands, _)| commands.upgrade());
-        if let Some(commands) = commands {
-            let _ = commands.send(Command::Wake(text));
-        }
+        self.command(Command::Wake(from(self.name, text)));
     }
 
     /// Show a few words for as long as they hold. Each extension has one place.
@@ -242,6 +336,18 @@ fn role_model(config: &Config, role: &str, info: InfoSource) -> anyhow::Result<R
     let model = config.model(role)?;
     let effort = config.default_effort(&model);
     Ok(RoleModel { client: Arc::new(RigClient::from_config(&model, info(&model))?), effort })
+}
+
+fn from(name: &str, text: &str) -> String {
+    format!("<from extension=\"{name}\">\n{}\n</from>", text.trim())
+}
+
+fn lasted(time: Duration) -> String {
+    match time.as_secs() {
+        seconds @ ..120 => format!("{seconds} s"),
+        seconds @ ..7200 => format!("{} min", seconds / 60),
+        seconds => format!("{} h {} min", seconds / 3600, seconds % 3600 / 60),
+    }
 }
 
 /// The extension that a message comes from, if [`Host::wake`] made it, and what

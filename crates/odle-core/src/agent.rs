@@ -2,12 +2,13 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures::future::{BoxFuture, FutureExt, join_all};
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -23,8 +24,9 @@ use crate::session::{Session, TreeNode, Used, ran_message};
 use crate::skills;
 use crate::tools::{Bash, Tool, ToolCtx, ToolMode, ToolOutput, ToolSpec, lua};
 
-/// Seconds, a year, for a command that the user watches and can stop.
-const NO_TIMEOUT: u64 = 31_536_000;
+/// How much longer a call gets once something came in. Most end within that, and
+/// need not become jobs.
+const GRACE: Duration = Duration::from_secs(1);
 
 /// From this identical call in a row on, the model is told that it repeats itself.
 const REPEATED: u32 = 3;
@@ -48,6 +50,8 @@ pub enum Command {
     CancelSteering,
     /// Like `Queue`, but from an extension; see [`Host::wake`].
     Wake(String),
+    /// A call that went on in the background has this result, in the same form.
+    JobEnded { text: String, images: Vec<String> },
     /// Run an extension's command, one of [`Agent::commands`], at once.
     Run { name: String, arguments: String },
     /// Run a command for the user, at once, also during other work. With `tell`,
@@ -63,7 +67,8 @@ pub enum Command {
     /// Sum up what the conversation has and `TreeNode` has not, to go there with
     /// [`Event::Left`]. Ignored during other work.
     Leave(TreeNode),
-    /// Stop the work in progress and drop prompts still waiting.
+    /// Stop the work in progress and drop prompts still waiting. What runs in the
+    /// background goes on.
     Abort,
 }
 
@@ -71,7 +76,7 @@ pub enum Command {
 pub enum PromptKind {
     Steering,
     FollowUp,
-    /// From an extension, with a mark that [`crate::extension::woken`] reads.
+    /// From an extension or a job, with a mark that [`crate::extension::woken`] reads.
     Wake,
 }
 
@@ -155,6 +160,9 @@ pub struct Config {
     pub host: Host,
     pub effort: Effort,
     pub cwd: PathBuf,
+    /// How long the model waits for a call, which then goes on in the background.
+    /// `None` is until it ends, for when nobody would be there to get the result.
+    pub patience: Option<Duration>,
     /// Whether the skills of the project in `cwd` can be used.
     pub trusted: bool,
     pub system: String,
@@ -179,13 +187,19 @@ impl Agent {
         tools.extend(hooks.tools());
         let names: Vec<ToolSpec> = tools.iter().map(|tool| tool.spec()).collect();
         let worker = Worker {
-            lua: lua::Runtime::default(),
             specs: match config.tool_mode {
                 ToolMode::Separate => names.clone(),
                 ToolMode::Lua => vec![lua::spec(&names)],
             },
-            names: names.into_iter().map(|spec| spec.name).collect(),
-            tools,
+            caller: Arc::new(Caller {
+                lua: lua::Runtime::default(),
+                names: names.into_iter().map(|spec| spec.name).collect(),
+                tools,
+                mode: config.tool_mode,
+                cwd: config.cwd.clone(),
+                hooks: hooks.clone(),
+            }),
+            news: Arc::default(),
             inbox: Arc::new(Mutex::new(Inbox { prompts: VecDeque::new(), ran: Vec::new(), effort: config.effort })),
             log: Log { path: config.compaction_log.clone(), session: session.id.clone() },
             pending: None,
@@ -221,11 +235,10 @@ impl Agent {
 }
 
 struct Worker {
-    lua: lua::Runtime,
     config: Config,
-    tools: Vec<Arc<dyn Tool>>,
-    /// The name of each tool.
-    names: Vec<String>,
+    caller: Arc<Caller>,
+    /// Something was put into the inbox.
+    news: Arc<Notify>,
     /// What the model is told it can call.
     specs: Vec<ToolSpec>,
     session: Session,
@@ -250,8 +263,32 @@ struct Worker {
     idled: bool,
 }
 
+/// Something for the model to read.
+struct Waiting {
+    kind: PromptKind,
+    text: String,
+    /// The names of those that a job shows.
+    images: Vec<String>,
+    /// The result of a job, which the model has to get in any case.
+    is_result: bool,
+}
+
+impl Waiting {
+    fn new(kind: PromptKind, text: String) -> Self {
+        Self { kind, text, images: Vec::new(), is_result: false }
+    }
+
+    fn message(text: String, images: &[String]) -> Message {
+        let mut message = Message::user(text);
+        if let Message::User { content } = &mut message {
+            content.extend(images.iter().map(|name| images::part(name)));
+        }
+        message
+    }
+}
+
 struct Inbox {
-    prompts: VecDeque<(PromptKind, String)>,
+    prompts: VecDeque<Waiting>,
     /// Commands the user ran, to add to the conversation where that can be done.
     ran: Vec<Message>,
     effort: Effort,
@@ -260,9 +297,12 @@ struct Inbox {
 impl Inbox {
     fn receive(&mut self, command: Command, hooks: &Hooks) {
         match command {
-            Command::Prompt(text) => self.prompts.push_back((PromptKind::Steering, text)),
-            Command::Queue(text) => self.prompts.push_back((PromptKind::FollowUp, text)),
-            Command::Wake(text) => self.prompts.push_back((PromptKind::Wake, text)),
+            Command::Prompt(text) => self.prompts.push_back(Waiting::new(PromptKind::Steering, text)),
+            Command::Queue(text) => self.prompts.push_back(Waiting::new(PromptKind::FollowUp, text)),
+            Command::Wake(text) => self.prompts.push_back(Waiting::new(PromptKind::Wake, text)),
+            Command::JobEnded { text, images } => {
+                self.prompts.push_back(Waiting { kind: PromptKind::Wake, text, images, is_result: true });
+            }
             Command::Run { name, arguments } => hooks.command(name, arguments),
             Command::CancelSteering => self.cancel(false, hooks),
             Command::SetEffort(effort) => self.effort = effort,
@@ -281,9 +321,13 @@ impl Inbox {
 
     fn cancel(&mut self, all: bool, hooks: &Hooks) {
         let mut removed = Vec::new();
-        self.prompts.retain_mut(|(kind, text)| {
-            if all || *kind == PromptKind::Steering {
-                removed.push((*kind, std::mem::take(text)));
+        self.prompts.retain_mut(|waiting| {
+            if all && waiting.is_result {
+                // The model reads it with the next prompt, but does not start for it.
+                self.ran.push(Waiting::message(std::mem::take(&mut waiting.text), &waiting.images));
+                false
+            } else if all || waiting.kind == PromptKind::Steering {
+                removed.push((waiting.kind, std::mem::take(&mut waiting.text)));
                 false
             } else {
                 true
@@ -294,13 +338,15 @@ impl Inbox {
         }
     }
 
-    fn take(&mut self, starting: bool) -> Option<(PromptKind, String)> {
-        if starting {
-            self.prompts.pop_front()
-        } else {
-            let at = self.prompts.iter().position(|(kind, _)| *kind == PromptKind::Steering)?;
-            self.prompts.remove(at)
-        }
+    /// The next for a new turn, or for the one there is.
+    fn take(&mut self, starting: bool) -> Option<Waiting> {
+        let at = if starting { 0 } else { self.news()? };
+        self.prompts.remove(at)
+    }
+
+    /// Where the first is that does not wait for the end of the turn.
+    fn news(&self) -> Option<usize> {
+        self.prompts.iter().position(|waiting| waiting.kind != PromptKind::FollowUp)
     }
 }
 
@@ -328,7 +374,7 @@ impl Shell {
                 let ctx = ToolCtx { cwd: self.cwd.clone(), cancel: self.stop.clone(), whole: false };
                 let (command, tell) = (command.clone(), *tell);
                 self.running.spawn(async move {
-                    let output = Bash.run(json!({"command": command, "timeout": NO_TIMEOUT}), &ctx).await;
+                    let output = Bash { patient: true }.run(json!({"command": command}), &ctx).await;
                     (command, tell, output)
                 });
             }
@@ -412,6 +458,7 @@ impl Worker {
             let cancel = self.cancel.clone();
             let inbox = Arc::clone(&self.inbox);
             let hooks = self.hooks.clone();
+            let news = Arc::clone(&self.news);
             let mut connected = true;
             let (turns, leaves) = (matches!(task, Task::Turns), matches!(task, Task::Leave(_)));
             let outcome = {
@@ -428,6 +475,7 @@ impl Worker {
                                 }
                                 shell.receive(&command, &hooks);
                                 inbox.lock().unwrap().receive(command, &hooks);
+                                news.notify_one();
                             }
                             None => {
                                 connected = false;
@@ -523,7 +571,7 @@ impl Worker {
             };
             summary = Some(written?.0);
         }
-        let waiting = self.inbox.lock().unwrap().prompts.drain(..).map(|(_, text)| text).collect();
+        let waiting = self.inbox.lock().unwrap().prompts.drain(..).map(|waiting| waiting.text).collect();
         self.emit(Event::Left { summary, waiting });
         Ok(Outcome::Done)
     }
@@ -838,13 +886,13 @@ impl Worker {
             if prompt.is_none() && !needs_reply {
                 return Ok(Outcome::Done);
             }
-            while let Some((kind, text)) = prompt {
+            while let Some(Waiting { kind, text, images, .. }) = prompt {
                 times = 0;
                 let expanded = skills::expand(&self.config.cwd, self.config.trusted, &text).unwrap_or_else(|error| {
                     self.emit(Event::Warning(format!("Could not use the skill: {error:#}")));
                     None
                 });
-                if let Err(error) = self.push(Message::user(expanded.unwrap_or_else(|| text.clone()))) {
+                if let Err(error) = self.push(Waiting::message(expanded.unwrap_or_else(|| text.clone()), &images)) {
                     self.emit(Event::PromptsCancelled(vec![(kind, text)]));
                     return Err(error);
                 }
@@ -972,44 +1020,137 @@ impl Worker {
     /// Results in the order of `calls`. Calls run together when all of them
     /// only read, else one after another.
     async fn run_tools(&self, calls: &[ToolCall], truncated: bool) -> Vec<ToolOutput> {
-        let read_only = calls.iter().all(|call| self.tool(call).is_some_and(|tool| tool.read_only()));
+        let read_only = calls.iter().all(|call| self.caller.tool(call).is_some_and(|tool| tool.read_only()));
         if read_only {
-            return join_all(calls.iter().map(|call| self.run_tool(call, truncated, false))).await;
+            return join_all(calls.iter().map(|call| async { self.run_call(call, truncated).await.0 })).await;
         }
         let mut results = Vec::with_capacity(calls.len());
+        let mut goes_on = false;
         for call in calls {
-            results.push(self.run_tool(call, truncated, false).await);
+            // It may need what the one before does.
+            results.push(if goes_on {
+                ToolOutput::error("[Not run, as the call before it still runs. Make this call again if it does not depend on that one]")
+            } else {
+                let (output, left) = self.run_call(call, truncated).await;
+                goes_on = left;
+                output
+            });
         }
         results
     }
 
+    /// Run a call of the model, for as long as it is worth waiting. Says whether
+    /// it goes on in the background, as a job of [`Host`].
+    async fn run_call(&self, call: &ToolCall, truncated: bool) -> (ToolOutput, bool) {
+        let host = &self.config.host;
+        let started = Instant::now();
+        let stop = host.left().child_token();
+        // Until it is a job, it ends with the agent.
+        let guard = stop.clone().drop_guard();
+        let number = Arc::new(OnceLock::new());
+        let (tx, mut result) = oneshot::channel();
+        tokio::spawn({
+            let (caller, call, stop, number, host) = (Arc::clone(&self.caller), call.clone(), stop.clone(), Arc::clone(&number), host.clone());
+            async move {
+                let output = AssertUnwindSafe(caller.run_tool(&call, truncated, false, &stop)).catch_unwind().await;
+                let output = output.unwrap_or_else(|_| ToolOutput::error("[The call crashed]"));
+                if let Err(output) = tx.send(output) && let Some(number) = number.get() {
+                    host.end_job(*number, output);
+                }
+            }
+        });
+        let crashed = |_| ToolOutput::error("[The call crashed]");
+        let came = tokio::select! {
+            biased;
+            output = &mut result => return (output.unwrap_or_else(crashed), false),
+            () = self.cancel.cancelled() => {
+                stop.cancel();
+                return (result.await.unwrap_or_else(crashed), false);
+            }
+            came = self.called_away() => came,
+        };
+        let about = lua::label(&(call.function.name.to_string(), call.function.arguments_value()));
+        let job = host.add_job(about, started, stop);
+        let _ = number.set(job);
+        result.close();
+        // It may have ended just now.
+        if let Ok(output) = result.try_recv() {
+            host.drop_job(job);
+            return (output, false);
+        }
+        guard.disarm();
+        let why = if came { "as a message came in, which follows".into() } else { format!("after {} s", started.elapsed().as_secs()) };
+        let output = ToolOutput::ok(format!(
+            "[Not done yet: this goes on in the background as job {job}, {why}. You get its result by itself when it ends, \
+             however long that takes, so do not wait, sleep or look for it, or do the same again. It may still change files. \
+             Do what does not depend on it, or end your turn. jobs with stop={job} stops it.]"
+        ));
+        self.emit(Event::ToolEnd { call: call.clone(), output: output.clone() });
+        (output, true)
+    }
+
+    /// Wait until there is something better to do than to wait for a call. `true`
+    /// if a message is there.
+    async fn called_away(&self) -> bool {
+        let Some(patience) = self.config.patience else { return std::future::pending().await };
+        let news = async {
+            loop {
+                while self.inbox.lock().unwrap().news().is_none() {
+                    self.news.notified().await;
+                }
+                tokio::time::sleep(GRACE).await;
+                // The user may have taken it back.
+                if self.inbox.lock().unwrap().news().is_some() {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            () = news => true,
+            () = tokio::time::sleep(patience) => false,
+        }
+    }
+}
+
+/// Runs calls, also after the turn or the agent that they are from.
+struct Caller {
+    lua: lua::Runtime,
+    tools: Vec<Arc<dyn Tool>>,
+    /// The name of each tool.
+    names: Vec<String>,
+    mode: ToolMode,
+    cwd: PathBuf,
+    hooks: Hooks,
+}
+
+impl Caller {
     fn tool(&self, call: &ToolCall) -> Option<&Arc<dyn Tool>> {
         let index = self.names.iter().position(|name| name == call.function.name.as_str())?;
         self.tools.get(index)
     }
 
     /// `in_script`: a script made this call, not the model.
-    async fn run_tool(&self, call: &ToolCall, truncated: bool, in_script: bool) -> ToolOutput {
-        self.emit(Event::ToolStart(call.clone()));
-        let mut output = self.tool_output(call, truncated, in_script).await;
+    async fn run_tool(&self, call: &ToolCall, truncated: bool, in_script: bool, stop: &CancellationToken) -> ToolOutput {
+        self.hooks.emit(Event::ToolStart(call.clone()));
+        let mut output = self.tool_output(call, truncated, in_script, stop).await;
         tokio::select! {
             biased;
             () = self.hooks.tool_result(call, &mut output) => {}
-            () = self.cancel.cancelled() => {}
+            () = stop.cancelled() => {}
         }
-        self.emit(Event::ToolEnd { call: call.clone(), output: output.clone() });
+        self.hooks.emit(Event::ToolEnd { call: call.clone(), output: output.clone() });
         output
     }
 
-    async fn tool_output(&self, call: &ToolCall, truncated: bool, in_script: bool) -> ToolOutput {
-        if self.cancel.is_cancelled() {
+    async fn tool_output(&self, call: &ToolCall, truncated: bool, in_script: bool, stop: &CancellationToken) -> ToolOutput {
+        if stop.is_cancelled() {
             return ToolOutput::error("[Cancelled before it ran]");
         }
         if truncated {
             // The arguments may be cut short yet still parse.
             return ToolOutput::error("Not run: the reply hit the output limit. Send a smaller call.");
         }
-        let script = self.config.tool_mode == ToolMode::Lua && !in_script;
+        let script = self.mode == ToolMode::Lua && !in_script;
         let is_script = script && call.function.name.as_str() == lua::NAME;
         let tool = if script { None } else { self.tool(call) };
         if tool.is_none() && !is_script {
@@ -1020,7 +1161,7 @@ impl Worker {
         }
         let changed = tokio::select! {
             biased;
-            () = self.cancel.cancelled() => return ToolOutput::error("[Cancelled before it ran]"),
+            () = stop.cancelled() => return ToolOutput::error("[Cancelled before it ran]"),
             changed = self.hooks.tool_call(call) => changed,
         };
         let changed = match changed {
@@ -1028,15 +1169,15 @@ impl Worker {
             Err(reason) => return ToolOutput::error(reason),
         };
         let call = changed.as_deref().unwrap_or(call);
-        let Some(tool) = tool else { return self.run_script(call).await };
-        let ctx = ToolCtx { cwd: self.config.cwd.clone(), cancel: self.cancel.clone(), whole: in_script };
+        let Some(tool) = tool else { return self.run_script(call, stop).await };
+        let ctx = ToolCtx { cwd: self.cwd.clone(), cancel: stop.clone(), whole: in_script };
         tool.run(call.function.arguments_value(), &ctx).await
     }
 
     /// Run a script. Its calls are shown, and pass the extensions, like others.
-    fn run_script<'a>(&'a self, script: &'a ToolCall) -> BoxFuture<'a, ToolOutput> {
+    fn run_script<'a>(&'a self, script: &'a ToolCall, stop: &'a CancellationToken) -> BoxFuture<'a, ToolOutput> {
         let mut count = 0;
-        lua::run(script.function.arguments_value(), &self.tools, &self.config.cwd, &self.lua, &self.cancel, move |calls| {
+        lua::run(script.function.arguments_value(), &self.tools, &self.cwd, &self.lua, stop, move |calls| {
             let calls: Vec<ToolCall> = calls
                 .into_iter()
                 .map(|(name, arguments)| {
@@ -1045,7 +1186,7 @@ impl Worker {
                     ToolCall::from_wire(format!("{}/{count}", script.id), ToolFunction::new(name, arguments))
                 })
                 .collect();
-            async move { join_all(calls.iter().map(|call| self.run_tool(call, false, true))).await }
+            async move { join_all(calls.iter().map(|call| self.run_tool(call, false, true, stop))).await }
         })
         .boxed()
     }

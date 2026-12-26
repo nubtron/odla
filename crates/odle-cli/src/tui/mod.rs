@@ -38,7 +38,7 @@ use odle_core::mcp::Server;
 use odle_core::model::{Delta, Effort};
 use odle_core::config::{Config, ModelConfig};
 use odle_core::context;
-use odle_core::extension::{restart_others, woken};
+use odle_core::extension::{JOBS, restart_others, woken};
 use odle_core::session::{Session, TreeNode, branch_message, branch_summary, is_summary, ran};
 use odle_core::skills;
 use odle_core::tools::ToolOutput;
@@ -732,9 +732,9 @@ impl App {
                                 // What follows in it is quoted for the model.
                                 break;
                             }
-                            if let Some((_, text)) = woken(&text.text) {
+                            if let Some(woken) = woken(&text.text) {
                                 if at >= skipped {
-                                    self.note(text, dim());
+                                    self.note(told(woken), dim());
                                 }
                                 continue;
                             }
@@ -914,7 +914,7 @@ impl App {
         match event {
             Event::Prompt { kind: PromptKind::Wake, text } => {
                 self.start_working();
-                self.note(woken(&text).map_or(text.as_str(), |(_, text)| text), dim());
+                self.note(woken(&text).map_or(text.as_str(), told), dim());
             }
             Event::Prompt { kind, text } => {
                 self.remove_pending(kind, &text);
@@ -1033,7 +1033,10 @@ impl App {
                     self.note("Reload request cancelled.", dim());
                 }
                 let result = match outcome {
-                    Outcome::Done => Some(format!("done {}", self.session.display())),
+                    Outcome::Done => {
+                        // With jobs, there will be another reply.
+                        (!self.setup.shared.host.has_jobs()).then(|| format!("done {}", self.session.display()))
+                    },
                     Outcome::Aborted => {
                         self.note("Stopped.", Style::new().fg(Color::Yellow));
                         // The user takes over; there will be a result later.
@@ -1387,6 +1390,14 @@ impl App {
                     self.note("There is no reply to answer yet.", dim());
                 }
             }
+            "jobs" => match argument.strip_prefix("stop").map(|number| number.trim().parse()) {
+                Some(Ok(number)) => {
+                    anyhow::ensure!(self.setup.shared.host.stop_job(number), "There is no job {number}.");
+                    self.note(&format!("Stopping job {number}."), dim());
+                }
+                None if argument.is_empty() => self.note(&self.setup.shared.host.list_jobs(), dim()),
+                _ => anyhow::bail!("Use /jobs or /jobs stop <number>."),
+            },
             "diff" => self.pane.diff(&self.setup.cwd)?,
             "log" => self.pane.log(&self.setup.cwd, &self.session)?,
             "compact" => {
@@ -1554,6 +1565,12 @@ impl App {
         self.unstash();
         self.try_reload(false);
     }
+}
+
+/// What to show of a message that [`woken`] took apart. The result of a job is
+/// shown with its call.
+fn told<'a>((name, text): (&'a str, &'a str)) -> &'a str {
+    if name == JOBS { text.lines().next().unwrap_or_default().trim_end_matches(" Its result:") } else { text }
 }
 
 /// The first row of `line`, marked when there is more.

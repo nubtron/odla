@@ -5,8 +5,8 @@
 # side by side, each with its own tmux, home and mock server.
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1") || exit 1; shift
 mode=; [ "$1" != separate ] || { mode=separate; shift; }
-sections=${*:-basics shell images stash reply models compaction reload reload-tool reload-late tree}
-for s in $sections; do case $s in basics|shell|images|stash|reply|models|compaction|reload|reload-tool|reload-late|tree) ;; *) echo "FAIL no section $s"; exit 1;; esac; done
+sections=${*:-basics shell jobs images stash reply models compaction reload reload-tool reload-late tree}
+for s in $sections; do case $s in basics|shell|jobs|images|stash|reply|models|compaction|reload|reload-tool|reload-late|tree) ;; *) echo "FAIL no section $s"; exit 1;; esac; done
 unset ODLE_RELOAD_FROM
 reload=/reload-quick; [[ $B != */release/* ]] || reload=/reload
 
@@ -122,6 +122,22 @@ basics(){
     leave; ok "exiting says how to resume" 'n "To resume this session:"' 1
     local id=$(all | sed -n 's/^odle --session //p'); keys "clear" Enter; sleep .3; $X clear-history; start "" "--session $id"
     ok "and that does" 'n "› usetool"' 1
+}
+
+jobs(){
+    # The status is cut off in a narrow pane.
+    resize 120 40
+    call(){ if [ -n "$mode" ]; then keys -l "call:bash {\"command\":\"$1\"}"; else keys -l "lua:print(bash([[$1]]).output)"; fi; keys Enter; }
+    call "until [ -e go ]; do sleep .1; done; echo job-is-over"; await 'n "● bash until"' 1
+    keys "look at this" Enter; ok "a message does not wait for a call" 'logged "goes on in the background as job 1, as a message came in"' 1
+    idle 1; ok "which goes on, as the status says" 'n " · 1 job · "' 1
+    keys "/jobs" Enter; ok "jobs are listed" 'n "Job 1 ("' 1
+    touch $T/work/go; idle 2; ok "its result starts a turn" 'logged "Job 1 ("' 1
+    # In Lua, once for the command and once for the script.
+    ok "and is shown" 'all | grep -c "^  job-is-over *$"' $([ -n "$mode" ] && echo 1 || echo 2); ok "and the status has no job" 'n " · 1 job · "' 0
+    rm $T/work/go; call "until [ -e go ]; do sleep .1; done"; await 'n "Esc to stop"' 1; keys "and this" Enter; idle 3
+    keys "/reload" Enter; ok "a reload waits for jobs" 'n "Reloads when this session is free"' 1; keys Escape; await 'n "Reloads when"' 0
+    keys "/jobs stop 2" Enter; idle 4; ok "a job can be stopped" 'logged "failed after"' 1
 }
 
 shell(){

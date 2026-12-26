@@ -4,6 +4,7 @@ mod ask;
 mod bash;
 mod decide;
 mod files;
+mod jobs;
 pub mod lua;
 mod mcp;
 mod session;
@@ -23,6 +24,7 @@ pub use bash::Bash;
 pub use decide::Decide;
 pub use mcp::Mcp;
 pub use files::{Edit, Glob, Read, Write};
+pub use jobs::Jobs;
 pub use session::{Compact, History, Status};
 
 /// The most a tool result may hold. Longer output is cut, and the model is
@@ -117,8 +119,9 @@ pub trait Tool: Send + Sync {
     async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput;
 }
 
-pub fn builtin() -> Vec<Arc<dyn Tool>> {
-    vec![Arc::new(Read), Arc::new(Write), Arc::new(Edit), Arc::new(Glob), Arc::new(Bash)]
+/// `patient` is for when calls can go on in the background; see [`Bash`].
+pub fn builtin(patient: bool) -> Vec<Arc<dyn Tool>> {
+    vec![Arc::new(Read), Arc::new(Write), Arc::new(Edit), Arc::new(Glob), Arc::new(Bash { patient })]
 }
 
 /// Cut `text` as other output is, unless it is for a script.

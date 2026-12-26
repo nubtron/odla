@@ -18,7 +18,7 @@ target/release/odle -r               # choose a session to continue
 
 In the interactive prompt:
 
-- **Enter** sends a prompt. While the agent is working, it steers the next model request.
+- **Enter** sends a prompt. While the agent is working, it steers the next model request, which does not wait for a [long call](#long-calls).
 - **Shift+Enter** inserts a newline without sending. **Ctrl+J** also works.
 - **Alt+Enter** queues a follow-up that starts after the current turn finishes.
 - **Alt+Up** brings pending steering back to the editor without stopping the current turn or clearing follow-ups.
@@ -30,7 +30,7 @@ In the interactive prompt:
 - **`/reply`** answers the last reply part by part, also while the agent works. It shows the paragraphs and list items of that reply: type below the marked one, and go to others with ↑/↓, Tab or Page Up/Down. **Enter** sends all answers as one prompt, each below a quote of its part, and **Alt+Enter** queues them. **Esc** moves them to the prompt, to add to them there; Ctrl+C drops them.
 - **`/new`** or **`/clear`** starts a new session when idle. Use `/resume` to return to a previous session.
 - **Ctrl+C** twice, **Ctrl+D** in the empty editor or **`/quit`** exits, and prints the command that resumes the session: `odle --session <id>`, for the same directory.
-- **Esc** stops the work; `/help` lists the commands.
+- **Esc** stops the work, but not [jobs](#long-calls); `/help` lists the commands.
 - **Esc Esc** with an empty editor or **`/tree`** opens the current session's tree when idle.
 
 The bar at the bottom shows how full the context is and, inside it, what the replies
@@ -77,6 +77,19 @@ model is told that the call may have done its work or not, and to check first.
 `--model` takes `codex/<model>`, or `<provider>/<model>` with `<PROVIDER>_API_KEY`
 set, such as `openrouter/...` with `OPENROUTER_API_KEY`. `<PROVIDER>_BASE_URL`
 sends either one elsewhere, such as to an AI gateway.
+
+### Long calls
+
+The model does not wait for a call that takes more than 30 seconds, or during which
+you, a trigger or another agent write something. It is told that the call goes on as a
+job, and does something else or ends its turn. The result reaches it by itself, with
+its next request or as a new turn, however long that takes. Until then the job may
+still change files.
+
+The status shows how many jobs there are, `/jobs` lists them and `/jobs stop 3` stops
+one; the model can do the same. Jobs are a part of odle: they end when it exits or
+the session is left, and `/reload` waits for them. For what should outlive it, there
+is [tmux](#in-tmux). `odle "..."`, which does one thing and exits, waits for each call.
 
 ## Installing the current checkout
 

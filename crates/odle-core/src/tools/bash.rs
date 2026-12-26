@@ -22,7 +22,12 @@ const DEFAULT_TIMEOUT: u64 = 120;
 /// it left in the background still holds the pipe.
 const DRAIN: Duration = Duration::from_millis(100);
 
-pub struct Bash;
+#[derive(Default)]
+pub struct Bash {
+    /// Stop a command only after the time that the call gives, if any. The agent
+    /// does not wait for it.
+    pub patient: bool,
+}
 
 #[derive(Deserialize)]
 struct BashArgs {
@@ -53,7 +58,11 @@ impl Tool for Bash {
                     "cwd": {"type": "string", "description": "Run in this directory instead (relative or absolute)"},
                     "timeout": {
                         "type": "integer", "minimum": 1,
-                        "description": format!("Seconds before the command is stopped (default {DEFAULT_TIMEOUT})")
+                        "description": if self.patient {
+                            "Seconds before the command is stopped (default never)".to_owned()
+                        } else {
+                            format!("Seconds before the command is stopped (default {DEFAULT_TIMEOUT})")
+                        }
                     }
                 },
                 "required": ["command"]
@@ -62,10 +71,13 @@ impl Tool for Bash {
     }
 
     async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput {
-        let args: BashArgs = match parse(arguments) {
+        let mut args: BashArgs = match parse(arguments) {
             Ok(args) => args,
             Err(output) => return output,
         };
+        if !self.patient {
+            args.timeout.get_or_insert(DEFAULT_TIMEOUT);
+        }
         match run(&args, ctx).await {
             Ok(output) => output,
             Err(error) => ToolOutput::error(format!("Could not run the command: {error}")),
@@ -115,8 +127,13 @@ async fn run(args: &BashArgs, ctx: &ToolCtx) -> std::io::Result<ToolOutput> {
     let mut group = Group(child.id().and_then(|id| Pid::from_raw(id as i32)));
     let mut pipe = pipe::Receiver::from_owned_fd(OwnedFd::from(reader))?;
 
-    let seconds = args.timeout.unwrap_or(DEFAULT_TIMEOUT).max(1);
-    let deadline = sleep(Duration::from_secs(seconds));
+    let seconds = args.timeout.map(|seconds| seconds.max(1));
+    let deadline = async {
+        match seconds {
+            Some(seconds) => sleep(Duration::from_secs(seconds)).await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::pin!(deadline);
     let mut output = Output::new(if ctx.whole { MAX_WHOLE } else { MAX_BYTES });
     let mut buffer = vec![0; 16 * 1024];
@@ -173,7 +190,7 @@ async fn run(args: &BashArgs, ctx: &ToolCtx) -> std::io::Result<ToolOutput> {
         End::TimedOut => ToolOutput {
             timed_out: ctx.whole && !args.check,
             output_path,
-            ..ToolOutput::error(format!("{text}\n[Stopped after {seconds} s]"))
+            ..ToolOutput::error(format!("{text}\n[Stopped after {} s]", seconds.unwrap_or_default()))
         },
         End::Cancelled => ToolOutput::error(format!("{text}\n[Cancelled]")),
     })
@@ -279,7 +296,7 @@ mod tests {
     }
 
     async fn bash(command: &str) -> ToolOutput {
-        Bash.run(json!({"command": command}), &ctx()).await
+        Bash::default().run(json!({"command": command}), &ctx()).await
     }
 
     #[tokio::test]
@@ -301,12 +318,12 @@ mod tests {
         let marker = tempfile::tempdir().unwrap();
         let file = marker.path().join("late");
         let command = format!("(sleep 2; touch {}) & wait", file.display());
-        let out = Bash.run(json!({"command": command, "timeout": 1}), &ctx()).await;
+        let out = Bash::default().run(json!({"command": command, "timeout": 1}), &ctx()).await;
         assert!(out.is_error && out.text.contains("Stopped after 1 s"), "{}", out.text);
 
         let ctx = ctx();
         ctx.cancel.cancel();
-        assert!(Bash.run(json!({"command": "sleep 9"}), &ctx).await.text.contains("Cancelled"));
+        assert!(Bash::default().run(json!({"command": "sleep 9"}), &ctx).await.text.contains("Cancelled"));
         sleep(Duration::from_millis(1500)).await;
         assert!(!file.exists(), "the child outlived the timeout");
     }
@@ -340,7 +357,7 @@ mod tests {
     async fn a_failure_in_a_script_is_cut_as_for_the_model() {
         let ctx = ToolCtx { whole: true, ..ctx() };
         for (command, size) in [("seq 1 300000", 1_988_895), ("yes | head -c 70000000", 70_000_000)] {
-            let out = Bash.run(json!({"command": format!("{command}; exit 3"), "check": true}), &ctx).await;
+            let out = Bash::default().run(json!({"command": format!("{command}; exit 3"), "check": true}), &ctx).await;
             assert!(out.is_error && out.text.len() <= MAX_BYTES + 300, "{}", out.text.len());
             let note = out.text.lines().find(|line| line.contains("were cut here")).unwrap();
             let path = note.rsplit(' ').next().unwrap().trim_end_matches(']');

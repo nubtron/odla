@@ -135,12 +135,13 @@ fn config(model: Arc<Script>, cwd: &Path) -> Config {
         compaction_model: None,
         judge: None,
         compaction_log: Some(cwd.join("log")),
-        tools: tools::builtin(),
+        tools: tools::builtin(false),
         tool_mode: ToolMode::Separate,
         extensions: Vec::new(),
         host: Host::new(|_| None),
         effort: Effort::Medium,
         cwd: cwd.into(),
+        patience: None,
         trusted: true,
         system: "test".into(),
     }
@@ -181,6 +182,16 @@ impl Fixture {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("no {what} in {:?}", std::fs::read_to_string(self.dir.path().join("log")));
+    }
+
+    async fn until_saved(&self, what: &str) {
+        for _ in 0..500 {
+            if self.path.exists() && self.saved().iter().any(|message| format!("{message:?}").contains(what)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no {what} in {:?}", self.saved());
     }
 
     fn saved(&self) -> Vec<Message> {
@@ -1095,4 +1106,112 @@ async fn each_request_starts_with_the_one_before() {
         assert_eq!((&before.system, &before.session_id), (&after.system, &after.session_id));
         assert_eq!(format!("{:?}", before.tools), format!("{:?}", after.tools));
     }
+}
+
+/// Waits only a moment for calls, which then go on as jobs.
+fn impatient(tool_mode: ToolMode, patience: Duration, steps: Vec<Step>) -> (Fixture, Host) {
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::create_in(&dir.path().join("sessions"), Path::new("/p"));
+    let (path, model) = (session.path.clone(), Script::new(100_000, steps));
+    let host = Host::new(|_| None);
+    let mut tools = tools::builtin(true);
+    tools.push(Arc::new(tools::Jobs(host.clone())));
+    let config = Config { tool_mode, tools, host: host.clone(), patience: Some(patience), ..config(model.clone(), dir.path()) };
+    (Fixture { agent: Agent::spawn(config, session, Vec::new()), model, path, dir }, host)
+}
+
+const LONG: Duration = Duration::from_secs(600);
+const SHORT: Duration = Duration::from_millis(100);
+const UNTIL_GO: &str = "until [ -e go ]; do sleep .01; done; echo finished";
+
+fn text(message: &Message) -> String {
+    let Message::User { content } = message else { panic!("{message:?}") };
+    let [UserContent::Text(text)] = &content[..] else { panic!("{content:?}") };
+    text.text.clone()
+}
+
+#[tokio::test]
+async fn a_long_call_goes_on_and_its_result_starts_a_turn() {
+    let steps = vec![Step::Call("bash", json!({"command": UNTIL_GO})), Step::Say("meanwhile"), Step::Say("got it")];
+    let (mut t, host) = impatient(ToolMode::Separate, SHORT, steps);
+    t.agent.send(Command::Prompt("go".into()));
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    let (told, is_error) = result(&t.saved()[2]);
+    assert!(told.contains("as job 1, after 0 s") && !is_error, "{told}");
+    assert!(host.has_jobs() && host.is_busy() && host.list_jobs().starts_with("Job 1 (bash until"));
+    std::fs::write(t.dir.path().join("go"), "").unwrap();
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    let saved = t.saved();
+    let (from, news) = (text(&saved[4]), saved.len());
+    assert!(from.starts_with("<from extension=\"jobs\">\nJob 1 (bash until") && from.contains("ended after") && from.contains("\nfinished"), "{from}");
+    assert!(news == 6 && !host.has_jobs() && !host.is_busy());
+}
+
+#[tokio::test]
+async fn a_message_does_not_wait_for_a_call() {
+    for tool_mode in [ToolMode::Separate, ToolMode::Lua] {
+        let (name, arguments) = match tool_mode {
+            ToolMode::Separate => ("bash", json!({"command": UNTIL_GO})),
+            ToolMode::Lua => ("lua", json!({"code": format!("n = 1 local r = bash('{UNTIL_GO}').output print(r .. n)")})),
+        };
+        let mut steps = vec![Step::Call(name, arguments), Step::Say("steered"), Step::Say("later"), Step::Say("got it")];
+        if tool_mode == ToolMode::Lua {
+            steps.insert(1, Step::Call("lua", json!({"code": "n = n + 1"})));
+        }
+        let (mut t, host) = impatient(tool_mode, LONG, steps);
+        t.agent.send(Command::Prompt("go".into()));
+        while !matches!(t.agent.next().await.unwrap(), Event::ToolStart(_)) {}
+        t.agent.send(Command::Queue("later".into()));
+        t.agent.send(Command::Wake("news".into()));
+        t.agent.send(Command::Prompt("look".into()));
+        // Not for the queued prompt, which has a turn of its own.
+        while !matches!(t.agent.next().await.unwrap(), Event::Prompt { kind: PromptKind::Steering, .. }) {}
+        let saved = t.saved();
+        assert!(result(&saved[2]).0.contains("as a message came in"));
+        assert_eq!(saved[3..5], [Message::user("news"), Message::user("look")]);
+        assert!(host.has_jobs());
+        std::fs::write(t.dir.path().join("go"), "").unwrap();
+        // In Lua, it went on with the same globals as the other script.
+        let end = if tool_mode == ToolMode::Lua { "finished\\n2" } else { "\\nfinished" };
+        t.until_saved(end).await;
+        assert!(!host.has_jobs());
+    }
+}
+
+#[tokio::test]
+async fn stopping_the_work_leaves_jobs_alone() {
+    let steps = vec![
+        Step::Call("bash", json!({"command": UNTIL_GO})),
+        Step::Hang,
+        Step::Say("got it"),
+    ];
+    let (mut t, host) = impatient(ToolMode::Separate, SHORT, steps);
+    t.agent.send(Command::Prompt("go".into()));
+    while t.model.requests.lock().unwrap().len() < 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    t.agent.send(Command::Abort);
+    assert_eq!(t.until_idle().await.1, Outcome::Aborted);
+    assert!(host.has_jobs());
+    std::fs::write(t.dir.path().join("go"), "").unwrap();
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    assert!(!host.stop_job(1));
+}
+
+#[tokio::test]
+async fn jobs_can_be_stopped_and_end_with_the_session() {
+    let sleep = || Step::Call("bash", json!({"command": "sleep 60"}));
+    // Its result may come along with a reply, or start another turn.
+    let steps = vec![sleep(), Step::Call("jobs", json!({"stop": 1})), Step::Say("stopping"), Step::Say("stopped")];
+    let (t, host) = impatient(ToolMode::Separate, SHORT, steps);
+    t.agent.send(Command::Prompt("go".into()));
+    t.until_saved("Job 1 (bash sleep 60) failed after").await;
+    assert!(!host.has_jobs() && !host.stop_job(1));
+
+    let (mut t, host) = impatient(ToolMode::Separate, SHORT, vec![sleep(), Step::Say("on")]);
+    t.agent.send(Command::Prompt("go".into()));
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    assert!(host.has_jobs());
+    tokio::time::timeout(Duration::from_secs(5), host.close()).await.expect("the job went on");
+    assert!(!host.has_jobs());
 }

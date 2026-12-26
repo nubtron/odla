@@ -88,11 +88,12 @@ fn describe(tool: &ToolSpec) -> String {
                    once in the file as it was before the call. Either all edits are applied or none."
             .into(),
         "glob" => "- glob(pattern, {cwd=}): sorted relative file names, e.g. crates/**/*.rs. Dot names must be explicit; includes gitignored files.".into(),
-        "bash" => "- bash(command, {cwd=, timeout=, check=}): run in cwd (default here), timeout in seconds (default 120). \
-                   Returns output (stdout and stderr), code (exit status), truncated, and path to full output if cut. \
+        "bash" => format!(
+            "- bash(command, {{cwd=, timeout=, check=}}): run in cwd (default here). timeout: {}. Returns output (stdout and stderr), code (exit status), truncated, and path to full output if cut. \
                    At the timeout, output ends with a note, timed_out is true and code is 124. \
-                   Nonzero exit and timeout raise only with check=true."
-            .into(),
+                   Nonzero exit and timeout raise only with check=true.",
+            tool.parameters["properties"]["timeout"]["description"].as_str().unwrap_or_default()
+        ),
         "decide" => format!(
             "- decide(state, questions, {{each=}}): {} state is a text or a table. questions has, by names of your \
              choice, any of\n    \"a yes or no question\", answered with the probability of yes, from 0 to 1\n    \
@@ -428,8 +429,8 @@ fn printed(path: &Path) -> std::io::Result<String> {
 }
 
 /// A short name for a call: the tool and its first argument.
-fn label((name, arguments): &Call) -> String {
-    let about = ["path", "pattern", "command", "pane", "task", "tool", "prompt"].iter().find_map(|key| arguments[*key].as_str()).unwrap_or_default();
+pub(crate) fn label((name, arguments): &Call) -> String {
+    let about = ["path", "pattern", "command", "pane", "task", "tool", "prompt", "code"].iter().find_map(|key| arguments[*key].as_str()).unwrap_or_default();
     let line = about.lines().next().unwrap_or_default();
     let short: String = line.chars().take(60).collect();
     let dots = if short.len() < about.len() { "…" } else { "" };
@@ -754,7 +755,7 @@ mod tests {
     }
 
     async fn in_session(runtime: &Runtime, dir: &Path, code: &str, cancel: &CancellationToken) -> ToolOutput {
-        let tools = builtin();
+        let tools = builtin(false);
         let ctx = ToolCtx { cwd: dir.into(), cancel: cancel.clone(), whole: true };
         run(json!({"code": code}), &tools, dir, runtime, cancel, |calls| {
             futures::future::join_all(calls.into_iter().map(|(name, arguments)| {

@@ -541,7 +541,7 @@ fn tail(text: &str) -> &str {
 async fn look(when: &When, known: Option<&[u64]>, cwd: &Path, seconds: u64) -> Look {
     let (When::WaitFor { script, .. } | When::Watch { script, .. }) = when else { return Look::No(String::new()) };
     let ctx = ToolCtx { cwd: cwd.into(), cancel: CancellationToken::new(), whole: true };
-    let output = Bash.run(json!({"command": script, "timeout": seconds}), &ctx).await;
+    let output = Bash::default().run(json!({"command": script, "timeout": seconds}), &ctx).await;
     let text = tail(&output.text).to_owned();
     match (when, output.exit_code) {
         (When::WaitFor { .. }, Some(0)) => Look::Yes(Due { text, ..Due::new(Kind::Look, "it is there (exit code 0)") }),
@@ -790,7 +790,7 @@ impl Tend {
         self.record(What::Started { seen: due.seen })?;
         let ctx = ToolCtx { cwd, cancel: CancellationToken::new(), whole: true };
         let arguments = json!({"command": command, "timeout": self.state.settings.run_timeout, "stdin_from": input.path()});
-        let output = Bash.run(arguments, &ctx).await;
+        let output = Bash::default().run(arguments, &ctx).await;
         let mut now = self.state.now.lock().unwrap();
         if output.exit_code == Some(0) {
             self.state.finish(&mut now, &self.name, self.id, What::Done)?;

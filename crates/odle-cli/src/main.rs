@@ -5,6 +5,7 @@ mod tui;
 use std::io::{BufWriter, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
@@ -95,10 +96,15 @@ enum McpAction {
     Logout { server: String },
 }
 
+/// How long the model waits for a call before it can do something else.
+const PATIENCE: Duration = Duration::from_secs(30);
+
 /// What stays the same when the model changes.
 #[derive(Clone)]
 struct Shared {
     mcp: Arc<Servers>,
+    /// Whether the session goes on between prompts.
+    interactive: bool,
     /// Whether this one is a scout.
     scout: bool,
     /// What the scouts that it starts have, a line for each server; empty if
@@ -118,7 +124,7 @@ impl Shared {
         let (extensions, more) = extension::load(&Settings::load(), interactive);
         let problems = mcp.problems.iter().cloned().chain(more).collect();
         let mcp = Arc::new(if scout { scouts } else { mcp });
-        Self { mcp, scout, scouts_have, extensions, host: Host::new(model_info), problems }
+        Self { mcp, interactive, scout, scouts_have, extensions, host: Host::new(model_info), problems }
     }
 }
 
@@ -278,14 +284,18 @@ impl Setup {
             effort: self.effort,
             system: self.system(),
             cwd: self.cwd.clone(),
+            patience: self.shared.interactive.then_some(PATIENCE),
             trusted: self.trusted(),
         })
     }
 
     fn tools(&self) -> anyhow::Result<Vec<Arc<dyn Tool>>> {
-        let mut tools = tools::builtin();
+        let mut tools = tools::builtin(self.shared.interactive);
         let host = || self.shared.host.clone();
         tools.push(Arc::new(tools::History(host())));
+        if self.shared.interactive {
+            tools.push(Arc::new(tools::Jobs(host())));
+        }
         if self.shared.scout {
             tools.retain(|tool| !matches!(tool.spec().name.as_str(), "write" | "edit"));
         } else {

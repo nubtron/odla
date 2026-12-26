@@ -207,7 +207,8 @@ end
 -- Commands go through `bash`, so they are shown and can be stopped.
 
 local function shell(cmd, options)
-  options.command, options.timeout = cmd, 3600
+  -- A year, as standard Lua has no timeout here.
+  options.command, options.timeout = cmd, 31536000
   local result = call({ { name = "bash", args = pack(options) } })[1]
   -- Standard Lua has no way to tell of a timeout.
   if not result.ok or result.timed_out then error("bash: " .. result.text, 3) end

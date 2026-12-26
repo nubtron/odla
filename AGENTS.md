@@ -93,8 +93,8 @@ appear (`ok`, `await`, `idle`) rather than sleep. The scripts use a mock server
 and no quota. Do not send prompts to a real model from a test or script without
 asking.
 
-`bash` stops after 120 seconds unless it is given a longer `timeout`; the first
-build in a new worktree may need one.
+`bash` in `odle "..."` stops after 120 seconds unless it is given a longer `timeout`;
+the first build in a new worktree may need one.
 
 ## Rules
 

@@ -217,7 +217,8 @@ impl Extension for Agents {
                 if let (Some(parent), Some(by_user)) = (&self.0.parent, now.turn.take()) {
                     let state = Arc::clone(&self.0);
                     let file = host.session().map(|(_, file)| file);
-                    host.spawn(tell_parent(state, parent.clone(), outcome.clone(), file, by_user));
+                    let jobs = host.has_jobs().then(|| host.list_jobs());
+                    host.spawn(tell_parent(state, parent.clone(), outcome.clone(), file, by_user, jobs));
                 }
             }
             _ => {}
@@ -332,17 +333,23 @@ async fn pass_on(report: Report, host: Host) {
     host.wake(&format!("The agent you started ({}) {text}", from.describe()));
 }
 
-async fn tell_parent(state: Arc<State>, parent: String, outcome: Outcome, file: Option<PathBuf>, keep: bool) {
+/// `jobs` is what still runs in the background, and starts another turn later.
+async fn tell_parent(state: Arc<State>, parent: String, outcome: Outcome, file: Option<PathBuf>, keep: bool, jobs: Option<String>) {
     let text = match outcome {
         Outcome::Done => {
             let reply = tokio::task::spawn_blocking(move || fit(session::last_reply(&file?).ok()?, false).ok()).await;
             let Ok(Some(reply)) = reply else { return };
-            format!("is done. Its reply:\n\n{reply}")
+            match &jobs {
+                None => format!("is done. Its reply:\n\n{reply}"),
+                Some(jobs) => format!("is not done yet. It goes on when this ends, and reports again:\n{jobs}\n\nIts reply so far:\n\n{reply}"),
+            }
         }
         Outcome::Failed(error) => format!("failed: {error}"),
         // The user takes over.
         Outcome::Aborted => return,
     };
+    // Its pane must stay for what it runs.
+    let keep = keep || jobs.is_some();
     // Without its parent, there is nobody to tell.
     let _ = state.send(&parent, |to, from| Request::Report(Report { to, from, text: text.clone(), keep })).await;
 }
