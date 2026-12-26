@@ -614,9 +614,13 @@ impl Worker {
             return self.transcript_job(compaction::SUMMARIZE, old);
         }
         // The same start as other requests, so the provider's cache applies.
-        let mut messages = old.to_vec();
-        messages.push(Arc::new(Message::user(compaction::SUMMARIZE)));
-        Job { model: Arc::clone(&self.config.model), request: self.request(messages), separate: false }
+        Job {
+            model: Arc::clone(&self.config.model),
+            request: self.request(Vec::new()),
+            messages: old.to_vec(),
+            ask: Some(compaction::SUMMARIZE),
+            separate: false,
+        }
     }
 
     /// Have `messages` summed up as the text of a single one, by the compaction
@@ -628,12 +632,12 @@ impl Worker {
         };
         let request = Request {
             system: format!("{instructions}\n\n{}", compaction::AS_SOURCE),
-            messages: vec![Arc::new(Message::user(compaction::transcript(messages)))],
+            messages: Vec::new(),
             tools: Vec::new(),
             effort,
             session_id: self.session.id.clone(),
         };
-        Job { model: Arc::clone(model), request, separate }
+        Job { model: Arc::clone(model), request, messages: messages.to_vec(), ask: None, separate }
     }
 
     /// Start on a summary for later, unless there is one that still helps. One that

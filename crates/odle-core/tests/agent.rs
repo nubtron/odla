@@ -446,6 +446,40 @@ async fn compacts_when_asked_and_survives_a_failure() {
     assert_eq!(t.until_idle().await.1, Outcome::Done);
 }
 
+/// As after a change to a model with a smaller context.
+#[tokio::test]
+async fn a_conversation_too_long_to_sum_up_is_made_smaller() {
+    let summary = || vec![Step::Overflow, Step::Overflow, Step::Say("S")];
+    for separate in [false, true] {
+        let mut steps = vec![Step::Say("one"), Step::Call("bash", json!({"command": "echo START; seq 1500; echo END"})), Step::Say("two")];
+        let other = Script::new(100_000, if separate { summary() } else { Vec::new() });
+        if !separate {
+            steps.extend(summary());
+        }
+        let model = separate.then(|| CompactionModel { client: other.clone(), effort: Effort::Low });
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::create_in(&dir.path().join("sessions"), Path::new("/p"));
+        let (path, script) = (session.path.clone(), Script::new(100_000, steps));
+        let config = Config { compaction_model: model, ..config(script.clone(), dir.path()) };
+        let mut t = Fixture { agent: Agent::spawn(config, session, Vec::new()), model: script, path, dir };
+        for prompt in ["FIRST ".repeat(1000), "go".into()] {
+            t.agent.send(Command::Prompt(prompt));
+            assert_eq!(t.until_idle().await.1, Outcome::Done);
+        }
+        t.agent.send(Command::Compact);
+        assert_eq!(t.until_idle().await.1, Outcome::Done);
+        assert!(matches!(&t.saved()[..], [one] if sums_up(one, "S")));
+        let requests = if separate { &other.requests } else { &t.model.requests };
+        let requests = requests.lock().unwrap();
+        let [all, cut, less] = &requests[requests.len() - 3..] else { panic!() };
+        let [all, cut, less] = [all, cut, less].map(|request| format!("{:?}", request.messages));
+        assert!(all.contains("FIRST") && all.contains("750\\n751"));
+        // First only the middle of long results goes, then the oldest messages.
+        assert!(cut.contains("FIRST") && cut.contains("START") && cut.contains("END") && !cut.contains("750\\n751"));
+        assert!(!less.contains("FIRST") && less.contains("Earlier messages were too long") && less.contains("START"));
+    }
+}
+
 #[tokio::test]
 async fn a_separate_model_compacts_automatically_and_on_overflow() {
     for overflow in [false, true] {

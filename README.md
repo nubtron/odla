@@ -636,6 +636,10 @@ The last six messages, yours and the final replies of the agent, are also never
 reworded: those that are among the older ones are quoted after the summary, with about
 4,000 tokens for all. A long one is quoted without its middle.
 
+If the conversation is too long for the model that sums it up, as after a change to one
+with a smaller context, that model gets long tool results without their middle, and if
+need be only the later part of the conversation. The summary then says so.
+
 To save you the wait, the summary is written ahead of time, in the background, and
 used later. From 60,000 tokens on, or a quarter of the limit if that is less:
 

@@ -22,8 +22,8 @@ use uuid::Uuid;
 use crate::agent::Why;
 use crate::decision::{Answer, Answers, DecisionModel, Full, Question, Questions};
 use crate::extension::woken;
-use crate::message::{AssistantContent, Message, UserContent};
-use crate::model::{Delta, ModelClient, ModelError, Request, Turn, Usage};
+use crate::message::{AssistantContent, Message, ToolResultContent, UserContent};
+use crate::model::{Delta, ModelClient, ModelError, Request, Turn, Usage, compaction_limit};
 use crate::session::{self, is_summary, summary_message};
 use crate::skills;
 
@@ -239,6 +239,41 @@ pub(crate) fn replacement(summary: &str, messages: &[Arc<Message>], cut: usize, 
     message
 }
 
+/// `messages` without the middle of long tool results, or if there are none, without
+/// the older half, and what is beyond `window`. `None` if that leaves nothing.
+fn smaller(messages: &[Arc<Message>], window: Option<u64>) -> Option<Vec<Arc<Message>>> {
+    let mut cut = false;
+    let shorter: Vec<_> = messages.iter().map(|message| {
+        let Message::User { content } = &**message else { return Arc::clone(message) };
+        let is_long = |part: &ToolResultContent| matches!(part, ToolResultContent::Text(text) if text.text.len() > RESULT);
+        if !content.iter().any(|part| matches!(part, UserContent::ToolResult(result) if result.content.iter().any(is_long))) {
+            return Arc::clone(message);
+        }
+        cut = true;
+        let mut content = content.clone();
+        for part in &mut content {
+            let UserContent::ToolResult(result) = part else { continue };
+            for part in result.content.iter_mut().filter(|part| is_long(part)) {
+                *part = ToolResultContent::text(shorten(part.to_text(""), RESULT));
+            }
+        }
+        Arc::new(Message::User { content })
+    }).collect();
+    if cut {
+        return Some(shorter);
+    }
+    let size: u64 = messages.iter().map(|message| estimate(message)).sum();
+    // The estimate is rough, and the summary needs room.
+    let keep = window.map_or(size / 2, |window| (size / 2).min(compaction_limit(window) / 4 * 3));
+    let from = cut_point(messages, keep);
+    if from == 0 || from == messages.len() {
+        return None;
+    }
+    // What came before an earlier summary is nowhere else.
+    let summary = messages.first().filter(|message| !has_news(std::slice::from_ref(message)));
+    Some(summary.cloned().into_iter().chain([Arc::new(Message::user(LEFT_OUT))]).chain(messages[from..].iter().cloned()).collect())
+}
+
 /// Call `model`, again when that can help, until it was down for `patience`.
 pub(crate) async fn call(
     model: &dyn ModelClient,
@@ -277,19 +312,47 @@ fn pause(attempt: u32, asked: Option<Duration>) -> Duration {
     Duration::from_secs(1 << attempt.min(6)).min(PAUSE).max(asked.unwrap_or_default())
 }
 
+/// How often a request for a summary that is too long is made smaller.
+const SMALLER: usize = 4;
+/// Of a longer tool result only the start and the end are left then, in bytes.
+const RESULT: usize = 2000;
+/// In place of the messages that are left out then.
+const LEFT_OUT: &str = "[Earlier messages were too long to be shown here. If you write a summary, say that it lacks them.]";
+
 /// What it takes to write a summary, also while the agent goes on.
 pub(crate) struct Job {
     pub model: Arc<dyn ModelClient>,
-    /// It has the messages to sum up, and asks for that.
+    /// Without messages.
     pub request: Request,
+    /// Those to sum up.
+    pub messages: Vec<Arc<Message>>,
+    /// Asks for that after the messages. Without it, the system prompt does, and
+    /// they are sent as a [`transcript`].
+    pub ask: Option<&'static str>,
     /// The model is not the active one.
     pub separate: bool,
 }
 
 impl Job {
     pub async fn run(self, patience: Duration, on_retry: OnRetry<'_>) -> anyhow::Result<(String, Usage)> {
-        let Self { model, request, separate } = self;
-        let turn = call(&*model, request, patience, &mut |_| {}, on_retry).await;
+        let Self { model, request, mut messages, ask, separate } = self;
+        let mut attempt = 0;
+        let turn = loop {
+            let messages_now = match ask {
+                Some(ask) => messages.iter().cloned().chain([Arc::new(Message::user(ask))]).collect(),
+                None => vec![Arc::new(Message::user(transcript(&messages)))],
+            };
+            let turn = call(&*model, Request { messages: messages_now, ..request.clone() }, patience, &mut |_| {}, on_retry).await;
+            attempt += 1;
+            // As after a change to a model that takes less.
+            if !matches!(&turn, Err(error) if error.overflow) || attempt > SMALLER {
+                break turn;
+            }
+            match smaller(&messages, model.context_window()) {
+                Some(less) => messages = less,
+                None => break turn,
+            }
+        };
         let turn = if separate {
             turn.with_context(|| format!("using compaction model {}", model.name()))?
         } else {
@@ -556,6 +619,24 @@ mod tests {
 
     fn put(messages: &[Arc<Message>], cut: usize, room: u64) -> Message {
         replacement("S", messages, cut, room, Path::new("/s/x.jsonl"))
+    }
+
+    #[test]
+    fn what_is_left_out_is_never_an_earlier_summary_or_half_a_call() {
+        let call = ToolCall::from_wire("1", ToolFunction::new("read".try_into().unwrap(), json!({})));
+        let result = call.result(vec![ToolResultContent::text("x".repeat(1900))]);
+        let messages: Vec<Arc<Message>> = [
+            summary_message("before"),
+            Message::user("y".repeat(3000)),
+            Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(call)])),
+            Message::User { content: vec![UserContent::ToolResult(result)] },
+            Message::assistant("done"),
+        ].map(Arc::new).into();
+        let note = Arc::new(Message::user(LEFT_OUT));
+        assert_eq!(smaller(&messages, None).unwrap(), [&messages[..1], std::slice::from_ref(&note), &messages[2..]].concat());
+        // The call does not fit this window, so its result goes too.
+        assert_eq!(smaller(&messages, Some(1000)).unwrap(), [&messages[..1], &[note], &messages[4..]].concat());
+        assert_eq!(smaller(&messages[1..2], None), None);
     }
 
     #[test]
