@@ -61,7 +61,7 @@ ok "a new session leaves them" "$(gone 3 ' · waiting for')" 0; ok "and stops th
 echo b >> list; sleep 1.5; ok "nothing fires there" "$(journal '"event":"due"')" 0
 S=$(ls "$T"/home/sessions/*/*.jsonl); open --session "$S"
 ok "they go on in their session" "$(until_ 5 'The trigger `list` fired: there is a new line.')" 1; until_ 5 ' · waiting for list, old' > /dev/null
-X new-session -d -s two -x 150 -y 50 "$B" --session "$S"; for _ in $(seq 50); do X capture-pane -p -t two | grep -q 'Another odle has' && break; sleep .1; done
+X new-session -d -s two -x 150 -y 50 "'$B' --session '$S'; sleep 60"; for _ in $(seq 50); do X capture-pane -p -t two | grep -q 'Another odle has' && break; sleep .1; done
 ok "but in one odle at a time" "$(X capture-pane -p -J -t two | grep -c 'Another odle has this session open')" 1; X kill-session -t two
 key /reload Enter; sleep .5; echo c >> list; ok "and after a reload that fails" "$(until_ 8 'printed, which' > /dev/null; sleep 2; journal '"event":"started"')" 2
 key "/triggers pause" Enter; ok "they can be paused" "$(until_ 3 ' · 2 paused')" 1; echo d >> list; sleep 1.5; ok "and are quiet then" "$(journal '"event":"started"')" 2

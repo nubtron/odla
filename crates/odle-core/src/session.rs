@@ -1,9 +1,10 @@
 //! Conversations on disk: one JSON object per line, appended as they happen.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, bail};
@@ -100,8 +101,9 @@ pub struct Session {
     pub id: String,
     pub path: PathBuf,
     cwd: PathBuf,
-    /// Opened by the first message, so an unused session leaves no file.
-    file: Option<File>,
+    /// Opened by the first message, so an unused session leaves no file. It is
+    /// locked; see [`lock`].
+    file: Option<Arc<File>>,
     last: Option<Uuid>,
     /// The entry of each message in use, oldest first.
     ids: Vec<Uuid>,
@@ -260,6 +262,36 @@ pub(crate) fn time(entry: Uuid) -> Option<SystemTime> {
 fn private(options: &mut OpenOptions) -> &mut OpenOptions {
     use std::os::unix::fs::OpenOptionsExt;
     options.mode(0o600)
+}
+
+/// The session files that this process has open.
+static OPEN: Mutex<Vec<Weak<File>>> = Mutex::new(Vec::new());
+
+/// Keep other odles from writing to the session in `file`, as two would each go on
+/// without what the other adds. The system ends the lock with the process, however
+/// that ends. Here, a session is opened again before the agent that had it is gone,
+/// as for another model, so all in this process share one lock.
+fn lock(file: File) -> anyhow::Result<Arc<File>> {
+    use std::os::unix::fs::MetadataExt;
+    let id = |file: &File| file.metadata().map(|data| (data.dev(), data.ino()));
+    let own = id(&file)?;
+    let mut open = OPEN.lock().unwrap();
+    open.retain(|file| file.strong_count() > 0);
+    if let Some(file) = open.iter().filter_map(Weak::upgrade).find(|file| id(file).is_ok_and(|id| id == own)) {
+        return Ok(file);
+    }
+    for attempt in 0.. {
+        match file.try_lock() {
+            // A program that is just being started has all files open for a moment.
+            Err(TryLockError::WouldBlock) if attempt < 20 => std::thread::sleep(Duration::from_millis(10)),
+            Err(TryLockError::WouldBlock) => bail!("Another odle has this session open. Go on there, or close it first."),
+            // Some file systems have no locks. The session is worth more than this.
+            Ok(()) | Err(TryLockError::Error(_)) => break,
+        }
+    }
+    let file = Arc::new(file);
+    open.push(Arc::downgrade(&file));
+    Ok(file)
 }
 
 impl Session {
@@ -439,8 +471,12 @@ impl Session {
     }
 
     fn load(path: &Path, target: Option<&TreeNode>) -> anyhow::Result<(Self, Vec<Message>)> {
-        let mut file = OpenOptions::new().read(true).append(true).open(path)
+        let file = OpenOptions::new().read(true).append(true).open(path)
             .with_context(|| format!("opening {}", path.display()))?;
+        // Before the last line is looked at: another odle may be writing it.
+        let locked = lock(file)?;
+        let mut file = &*locked;
+        file.seek(SeekFrom::Start(0))?;
         let mut text = Vec::new();
         file.read_to_end(&mut text)?;
         let complete = text.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1);
@@ -507,7 +543,7 @@ impl Session {
                 _ => unreachable!(),
             }
         }
-        let mut session = Self { id, path: path.into(), cwd, file: Some(file), last: head, ids, used: last_used.clone(), saved: last_used, previous };
+        let mut session = Self { id, path: path.into(), cwd, file: Some(locked), last: head, ids, used: last_used.clone(), saved: last_used, previous };
         if head != last {
             session.write(&Entry::Branch { parent: head })?;
         }
@@ -557,21 +593,22 @@ impl Session {
         if self.file.is_none() {
             self.file = Some(self.start()?);
         }
-        let file = self.file.as_mut().expect("just opened");
+        let mut file = &**self.file.as_ref().expect("just opened");
         file.write_all(&line).with_context(|| format!("writing {}", self.path.display()))
     }
 
     /// Create the file with its header line.
-    fn start(&self) -> anyhow::Result<File> {
+    fn start(&self) -> anyhow::Result<Arc<File>> {
         if let Some(directory) = self.path.parent() {
             fs::create_dir_all(directory).with_context(|| format!("creating {}", directory.display()))?;
         }
-        let mut file = private(OpenOptions::new().append(true).create_new(true)).open(&self.path)
+        let file = private(OpenOptions::new().read(true).append(true).create_new(true)).open(&self.path)
             .with_context(|| format!("creating {}", self.path.display()))?;
+        let file = lock(file)?;
         let header = Entry::Session { version: VERSION, id: self.id.clone(), cwd: self.cwd.clone() };
         let mut line = serde_json::to_vec(&header)?;
         line.push(b'\n');
-        file.write_all(&line)?;
+        (&*file).write_all(&line)?;
         Ok(file)
     }
 }
@@ -597,6 +634,31 @@ mod tests {
         let (_, messages) = Session::open(&path).unwrap();
         assert_eq!(messages, [Message::user("one"), Message::assistant("two")]);
         assert_eq!(Session::list_in(root.path(), cwd).unwrap()[0].title, "one");
+    }
+
+    #[test]
+    fn only_one_odle_writes_to_a_session() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = Session::create_in(root.path(), Path::new("/p"));
+        let path = session.path.clone();
+        // Its lock counts as that of another process.
+        let other = || File::open(&path).unwrap();
+        session.append(&Message::user("one")).unwrap();
+        assert!(matches!(other().try_lock(), Err(TryLockError::WouldBlock)));
+        // The same odle can open it again, and has it until both are gone.
+        let (again, _) = Session::open(&path).unwrap();
+        drop(session);
+        assert!(other().try_lock().is_err());
+        drop(again);
+        let lock = other();
+        lock.try_lock().unwrap();
+        // Not even the end is cut, which the other may be writing.
+        OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"type\"").unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(Session::open(&path).unwrap_err().to_string().starts_with("Another odle has this session open"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        drop(lock);
+        assert_eq!(Session::open(&path).unwrap().1, [Message::user("one")]);
     }
 
     #[test]

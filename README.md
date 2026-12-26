@@ -602,6 +602,10 @@ opened with `/resume`. `--model`, `ODLE_MODEL` and `--effort` come first. When t
 model cannot be used, such as without its key, odle says so and uses the default,
 or for `/resume` the current one.
 
+A session can be open in one odle at a time, as two would each go on without what the
+other adds. Another one that is to open it says so and leaves it alone. The lock goes
+with the process, so a crash leaves none behind.
+
 Odle reads both `AGENTS.md` and `CLAUDE.md` in `~/.odle`, `~/.agents` and
 `~/.claude`. In a trusted project it then reads both in each directory from the
 repository's root down to the current one, followed in each by `.claude/CLAUDE.md`
