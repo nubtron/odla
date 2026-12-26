@@ -1,0 +1,1080 @@
+//! The agent loop: prompt, model reply, tool calls, until the model is done.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use futures::future::{BoxFuture, FutureExt, join_all};
+use serde_json::json;
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::cache::CacheMiss;
+use crate::compaction::{self, Job, Judge, KEEP, Log, OUTAGE, Pending, Saved, TooSlow, WORTH_IT, cut_point, estimate, since};
+use crate::decision::DecisionModel;
+use crate::extension::{CommandSpec, Extension, Hooks, Host, State};
+use crate::images;
+use crate::message::{Message, ToolCall, ToolFunction, ToolResultContent, UserContent};
+use crate::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage, compaction_limit};
+use crate::session::{Session, TreeNode, Used, ran_message};
+use crate::skills;
+use crate::tools::{Bash, Tool, ToolCtx, ToolMode, ToolOutput, ToolSpec, lua};
+
+/// Seconds, a year, for a command that the user watches and can stop.
+const NO_TIMEOUT: u64 = 31_536_000;
+
+/// From this identical call in a row on, the model is told that it repeats itself.
+const REPEATED: u32 = 3;
+/// This one is not run, and ends the turn.
+const STUCK: u32 = 20;
+/// A call that takes so long is taken to wait for something, and does not count.
+const WAITS: Duration = Duration::from_secs(10);
+
+/// The result of a call when odle was killed or crashed during it.
+const CUT_OFF: &str = "[Odle ended while this ran, so its result is lost. It may have done all, a part or none of its \
+work. Check how things stand before you do it again.]";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Start working on this, or add it to the work in progress. When it starts
+    /// with `/` and the name of a skill, the model also gets the skill's text.
+    Prompt(String),
+    /// Start a separate turn once the current work is done.
+    Queue(String),
+    /// Give back steering prompts that have not been taken up yet.
+    CancelSteering,
+    /// Like `Queue`, but from an extension; see [`Host::wake`].
+    Wake(String),
+    /// Run an extension's command, one of [`Agent::commands`], at once.
+    Run { name: String, arguments: String },
+    /// Run a command for the user, at once, also during other work. With `tell`,
+    /// the model sees it and its output from the next request on. One runs at a
+    /// time, for as long as it takes.
+    Shell { command: String, tell: bool },
+    /// Stop that command. `Abort` leaves it alone.
+    StopShell,
+    /// Set the thinking level for new model requests.
+    SetEffort(Effort),
+    /// Sum up the conversation to free context. Ignored during other work.
+    Compact,
+    /// Sum up what the conversation has and `TreeNode` has not, to go there with
+    /// [`Event::Left`]. Ignored during other work.
+    Leave(TreeNode),
+    /// Stop the work in progress and drop prompts still waiting.
+    Abort,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptKind {
+    Steering,
+    FollowUp,
+    /// From an extension, with a mark that [`crate::extension::woken`] reads.
+    Wake,
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    /// The agent took up this prompt; it is now part of the conversation.
+    Prompt { kind: PromptKind, text: String },
+    /// Pending prompts removed without sending them to the model.
+    PromptsCancelled(Vec<(PromptKind, String)>),
+    Delta(Delta),
+    /// A model reply is complete; `time` is what the model took to write it.
+    Reply { usage: Usage, time: Duration, miss: Option<CacheMiss> },
+    /// A tool had another model do something for so many dollars.
+    Spent(f64),
+    ToolStart(ToolCall),
+    ToolEnd { call: ToolCall, output: ToolOutput },
+    /// The command of [`Command::Shell`] ended.
+    ShellEnd { command: String, tell: bool, output: ToolOutput },
+    /// The call failed and is sent again after `wait`; forget the reply's deltas so far.
+    Retry { attempt: u32, wait: Duration, error: String },
+    Warning(String),
+    /// From an extension, for the user.
+    Note(String),
+    /// Another odle installed this binary. Restart into it when nothing is lost
+    /// by that; see [`Host::is_busy`].
+    Restart(PathBuf),
+    /// What to show of an extension from now on; one text for each.
+    Status { extension: &'static str, text: Option<String> },
+    /// The work waits for older messages to be summed up.
+    Compacting,
+    /// They are, taking the context from about `before` to `after` tokens.
+    Compacted { before: u64, after: u64, why: Why },
+    /// The work of [`Command::Leave`] is done, and this agent does no more: go on in
+    /// another. There is no summary if nothing is left behind. `waiting` came for
+    /// this agent meanwhile, each for a [`Command::Wake`].
+    Left { summary: Option<String>, waiting: Vec<String> },
+    /// Nothing left to do until the next prompt.
+    Idle(Outcome),
+}
+
+/// Why older messages were replaced with a summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// The context is.
+    Full,
+    /// With [`Command::Compact`].
+    Asked,
+    /// The model asked for it.
+    Model,
+    /// By the provider, which would have to read them all again.
+    Forgotten,
+    /// The prompt starts one.
+    NewTask,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Done,
+    Aborted,
+    Failed(String),
+}
+
+#[derive(Clone)]
+pub struct CompactionModel {
+    pub client: Arc<dyn ModelClient>,
+    pub effort: Effort,
+}
+
+pub struct Config {
+    pub model: Arc<dyn ModelClient>,
+    /// Kept in the session, to go on with the same model later.
+    pub model_name: String,
+    pub compaction_model: Option<CompactionModel>,
+    /// Says where the conversation can be summed up. It is sent parts of it.
+    pub judge: Option<Arc<DecisionModel>>,
+    /// Where to note what was summed up and why.
+    pub compaction_log: Option<PathBuf>,
+    pub tools: Vec<Arc<dyn Tool>>,
+    pub tool_mode: ToolMode,
+    pub extensions: Vec<Arc<dyn Extension>>,
+    pub host: Host,
+    pub effort: Effort,
+    pub cwd: PathBuf,
+    /// Whether the skills of the project in `cwd` can be used.
+    pub trusted: bool,
+    pub system: String,
+}
+
+/// A running agent. Dropping it stops the work in progress.
+pub struct Agent {
+    commands: mpsc::UnboundedSender<Command>,
+    events: mpsc::UnboundedReceiver<Event>,
+    extra: Vec<CommandSpec>,
+}
+
+impl Agent {
+    /// `history` is what [`Session::open`] returned, or empty.
+    pub fn spawn(config: Config, session: Session, history: Vec<Message>) -> Self {
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let (event_tx, events) = mpsc::unbounded_channel();
+        let mut tools = config.tools.clone();
+        config.host.attach(&commands, &event_tx, &session.id, &session.path);
+        let hooks = Hooks::new(&config.extensions, &config.host, event_tx);
+        let extra = hooks.commands();
+        tools.extend(hooks.tools());
+        let names: Vec<ToolSpec> = tools.iter().map(|tool| tool.spec()).collect();
+        let worker = Worker {
+            lua: lua::Runtime::default(),
+            specs: match config.tool_mode {
+                ToolMode::Separate => names.clone(),
+                ToolMode::Lua => vec![lua::spec(&names)],
+            },
+            names: names.into_iter().map(|spec| spec.name).collect(),
+            tools,
+            inbox: Arc::new(Mutex::new(Inbox { prompts: VecDeque::new(), ran: Vec::new(), effort: config.effort })),
+            log: Log { path: config.compaction_log.clone(), session: session.id.clone() },
+            pending: None,
+            judging: JoinSet::new(),
+            judge_failed: false,
+            replied: None,
+            idled: false,
+            config,
+            session,
+            messages: history.into_iter().map(Arc::new).collect(),
+            hooks,
+            cancel: CancellationToken::new(),
+            reported: None,
+            may_compact: true,
+        };
+        tokio::spawn(worker.run(command_rx));
+        Self { commands, events, extra }
+    }
+
+    pub fn send(&self, command: Command) {
+        // Fails only when the worker panicked, which `next` reports as `None`.
+        let _ = self.commands.send(command);
+    }
+
+    /// The commands that extensions add.
+    pub fn commands(&self) -> &[CommandSpec] {
+        &self.extra
+    }
+
+    pub async fn next(&mut self) -> Option<Event> {
+        self.events.recv().await
+    }
+}
+
+struct Worker {
+    lua: lua::Runtime,
+    config: Config,
+    tools: Vec<Arc<dyn Tool>>,
+    /// The name of each tool.
+    names: Vec<String>,
+    /// What the model is told it can call.
+    specs: Vec<ToolSpec>,
+    session: Session,
+    messages: Vec<Arc<Message>>,
+    hooks: Hooks,
+    inbox: Arc<Mutex<Inbox>>,
+    cancel: CancellationToken,
+    /// The context size the last reply reported, and how many messages it covers.
+    reported: Option<(u64, usize)>,
+    /// Cleared when summing up fails, so it is not tried on every reply.
+    may_compact: bool,
+    log: Log,
+    /// A summary for later.
+    pending: Option<Pending>,
+    /// Whether the task that ended last is done.
+    judging: JoinSet<anyhow::Result<bool>>,
+    /// The user was told.
+    judge_failed: bool,
+    /// When the provider last had the conversation.
+    replied: Option<SystemTime>,
+    /// A summary was considered since then.
+    idled: bool,
+}
+
+struct Inbox {
+    prompts: VecDeque<(PromptKind, String)>,
+    /// Commands the user ran, to add to the conversation where that can be done.
+    ran: Vec<Message>,
+    effort: Effort,
+}
+
+impl Inbox {
+    fn receive(&mut self, command: Command, hooks: &Hooks) {
+        match command {
+            Command::Prompt(text) => self.prompts.push_back((PromptKind::Steering, text)),
+            Command::Queue(text) => self.prompts.push_back((PromptKind::FollowUp, text)),
+            Command::Wake(text) => self.prompts.push_back((PromptKind::Wake, text)),
+            Command::Run { name, arguments } => hooks.command(name, arguments),
+            Command::CancelSteering => self.cancel(false, hooks),
+            Command::SetEffort(effort) => self.effort = effort,
+            Command::Abort => self.cancel(true, hooks),
+            // These are not for the work in progress.
+            Command::Compact | Command::Leave(_) | Command::Shell { .. } | Command::StopShell => {}
+        }
+    }
+
+    fn ended(&mut self, (command, tell, output): (String, bool, ToolOutput), hooks: &Hooks) {
+        if tell {
+            self.ran.push(ran_message(&command, &output.text));
+        }
+        hooks.emit(Event::ShellEnd { command, tell, output });
+    }
+
+    fn cancel(&mut self, all: bool, hooks: &Hooks) {
+        let mut removed = Vec::new();
+        self.prompts.retain_mut(|(kind, text)| {
+            if all || *kind == PromptKind::Steering {
+                removed.push((*kind, std::mem::take(text)));
+                false
+            } else {
+                true
+            }
+        });
+        if !removed.is_empty() {
+            hooks.emit(Event::PromptsCancelled(removed));
+        }
+    }
+
+    fn take(&mut self, starting: bool) -> Option<(PromptKind, String)> {
+        if starting {
+            self.prompts.pop_front()
+        } else {
+            let at = self.prompts.iter().position(|(kind, _)| *kind == PromptKind::Steering)?;
+            self.prompts.remove(at)
+        }
+    }
+}
+
+/// The command that the user runs. Dropping this stops it.
+struct Shell {
+    cwd: PathBuf,
+    /// One at most.
+    running: JoinSet<(String, bool, ToolOutput)>,
+    stop: CancellationToken,
+    /// Whether the model has to know of it before it starts on a prompt.
+    awaited: bool,
+}
+
+impl Shell {
+    /// Do what `command` says, if it is for this.
+    fn receive(&mut self, command: &Command, hooks: &Hooks) {
+        match command {
+            Command::StopShell => self.stop.cancel(),
+            Command::Shell { .. } if !self.running.is_empty() => {
+                hooks.emit(Event::Warning("Another command is still running.".into()));
+            }
+            Command::Shell { command, tell } => {
+                self.stop = CancellationToken::new();
+                self.awaited = *tell;
+                let ctx = ToolCtx { cwd: self.cwd.clone(), cancel: self.stop.clone(), whole: false };
+                let (command, tell) = (command.clone(), *tell);
+                self.running.spawn(async move {
+                    let output = Bash.run(json!({"command": command, "timeout": NO_TIMEOUT}), &ctx).await;
+                    (command, tell, output)
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Wait for the command to end. `None` when there is none.
+    async fn ended(&mut self) -> Option<(String, bool, ToolOutput)> {
+        let ended = self.running.join_next().await?;
+        self.awaited = false;
+        Some(ended.unwrap_or_else(|error| (String::new(), false, ToolOutput::error(error.to_string()))))
+    }
+}
+
+enum Task {
+    Turns,
+    Compact,
+    Leave(TreeNode),
+}
+
+enum Compaction {
+    Done,
+    Nothing,
+    Aborted,
+}
+
+impl Worker {
+    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
+        self.hooks.session_start(&self.session.id, &self.config.cwd);
+        self.resume().await;
+        // A prompt that is there already goes on with the conversation.
+        if commands.is_empty() && self.ends_with_reply() {
+            self.judge_end();
+        }
+        let mut shell =
+            Shell { cwd: self.config.cwd.clone(), running: JoinSet::new(), stop: CancellationToken::new(), awaited: false };
+        loop {
+            let mut task = Task::Turns;
+            loop {
+                if let Err(error) = self.add_ran() {
+                    self.emit(Event::Warning(format!("{error:#}")));
+                }
+                let waiting = !self.inbox.lock().unwrap().prompts.is_empty();
+                // A prompt may be about the output of the command before it.
+                if waiting && !shell.awaited {
+                    break;
+                }
+                let forgets = self.forgets_in();
+                tokio::select! {
+                    Some(judged) = self.judging.join_next() => self.judged(judged),
+                    () = tokio::time::sleep(forgets.unwrap_or_default()), if forgets.is_some() => {
+                        self.idled = true;
+                        self.prepare("idle");
+                    }
+                    Some(ended) = shell.ended() => self.inbox.lock().unwrap().ended(ended, &self.hooks),
+                    command = commands.recv() => match command {
+                        Some(Command::Compact) => {
+                            task = Task::Compact;
+                            break;
+                        }
+                        Some(Command::Leave(node)) => {
+                            task = Task::Leave(node);
+                            break;
+                        }
+                        Some(command) => {
+                            shell.receive(&command, &self.hooks);
+                            let stopped = waiting && command == Command::Abort;
+                            self.inbox.lock().unwrap().receive(command, &self.hooks);
+                            if stopped {
+                                self.emit(Event::Idle(Outcome::Aborted));
+                            }
+                        }
+                        None => return,
+                    },
+                }
+            }
+            // It was about the task before.
+            self.judging = JoinSet::new();
+            self.cancel = CancellationToken::new();
+            let cancel = self.cancel.clone();
+            let inbox = Arc::clone(&self.inbox);
+            let hooks = self.hooks.clone();
+            let mut connected = true;
+            let (turns, leaves) = (matches!(task, Task::Turns), matches!(task, Task::Leave(_)));
+            let outcome = {
+                let work = self.work(task);
+                tokio::pin!(work);
+                loop {
+                    tokio::select! {
+                        // Apply keys already received before starting another request.
+                        biased;
+                        command = commands.recv(), if connected => match command {
+                            Some(command) => {
+                                if command == Command::Abort {
+                                    cancel.cancel();
+                                }
+                                shell.receive(&command, &hooks);
+                                inbox.lock().unwrap().receive(command, &hooks);
+                            }
+                            None => {
+                                connected = false;
+                                cancel.cancel();
+                            }
+                        },
+                        Some(ended) = shell.ended() => inbox.lock().unwrap().ended(ended, &hooks),
+                        outcome = &mut work => break outcome,
+                    }
+                }
+            };
+            let done = outcome == Outcome::Done;
+            self.emit(Event::Idle(outcome));
+            // Another agent has the session's file now.
+            if !connected || (leaves && done) {
+                return;
+            }
+            self.idled = false;
+            if done && turns {
+                self.judge_end();
+            }
+        }
+    }
+
+    fn emit(&self, event: Event) {
+        self.hooks.emit(event);
+    }
+
+    fn push(&mut self, message: Message) -> anyhow::Result<()> {
+        self.set_used();
+        self.session.append(&message)?;
+        self.messages.push(Arc::new(message));
+        Ok(())
+    }
+
+    fn push_reply(&mut self, message: Message, usage: &Usage) -> anyhow::Result<Option<CacheMiss>> {
+        self.set_used();
+        let miss = self.session.append_reply(&message, usage)?;
+        self.messages.push(Arc::new(message));
+        Ok(miss)
+    }
+
+    fn set_used(&mut self) {
+        let effort = self.inbox.lock().unwrap().effort;
+        self.session.used = Some(Used { model: self.config.model_name.clone(), effort });
+    }
+
+    /// Add the commands that the user ran since the last time.
+    fn add_ran(&mut self) -> anyhow::Result<()> {
+        let ran = std::mem::take(&mut self.inbox.lock().unwrap().ran);
+        if !ran.is_empty() {
+            self.answer_cut_off()?;
+        }
+        ran.into_iter().try_for_each(|message| self.push(message))
+    }
+
+    async fn work(&mut self, task: Task) -> Outcome {
+        self.may_compact = true;
+        if let Err(error) = self.answer_cut_off() {
+            return Outcome::Failed(format!("{error:#}"));
+        }
+        let outcome = match task {
+            Task::Turns => self.turns().await,
+            Task::Compact => self.compact_now().await,
+            Task::Leave(node) => self.leave(&node).await,
+        };
+        outcome.unwrap_or_else(|error| Outcome::Failed(format!("{error:#}")))
+    }
+
+    async fn compact_now(&mut self) -> anyhow::Result<Outcome> {
+        Ok(match self.compact(0, Why::Asked).await? {
+            Compaction::Done => Outcome::Done,
+            Compaction::Aborted => Outcome::Aborted,
+            Compaction::Nothing => {
+                self.emit(Event::Warning("There is nothing to sum up yet.".into()));
+                Outcome::Done
+            }
+        })
+    }
+
+    async fn leave(&mut self, node: &TreeNode) -> anyhow::Result<Outcome> {
+        let stays = if self.messages.is_empty() { Default::default() } else { node.entries(&self.session.path)? };
+        let left: Vec<_> = self.session.ids().iter().zip(&self.messages)
+            .filter(|(id, _)| !stays.contains(id)).map(|(_, message)| Arc::clone(message)).collect();
+        let mut summary = None;
+        if compaction::has_news(&left) {
+            self.emit(Event::Compacting);
+            let mut on_retry = |attempt, wait, error| self.emit(Event::Retry { attempt, wait, error });
+            let written = tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return Ok(Outcome::Aborted),
+                written = self.transcript_job(compaction::SUMMARIZE_BRANCH, &left).run(OUTAGE, &mut on_retry) => written,
+            };
+            summary = Some(written?.0);
+        }
+        let waiting = self.inbox.lock().unwrap().prompts.drain(..).map(|(_, text)| text).collect();
+        self.emit(Event::Left { summary, waiting });
+        Ok(Outcome::Done)
+    }
+
+    /// About how many tokens the next request takes.
+    fn context(&self) -> u64 {
+        let (reported, covered) = self.reported.unwrap_or_default();
+        reported + self.messages[covered..].iter().map(|message| estimate(message)).sum::<u64>()
+    }
+
+    fn compact_at(&self) -> Option<u64> {
+        let summary_limit = self.config.compaction_model.as_ref()
+            .and_then(|model| model.client.context_window())
+            .map(compaction_limit);
+        self.config.model.compact_at().into_iter().chain(summary_limit).min()
+    }
+
+    fn keep(&self) -> u64 {
+        self.compact_at().map_or(KEEP, |limit| KEEP.min(limit / 4))
+    }
+
+    fn worth_it(&self) -> u64 {
+        self.compact_at().map_or(WORTH_IT, |limit| WORTH_IT.min(limit / 4))
+    }
+
+    /// Whether the summary for later leaves at most one in `parts` of the context.
+    fn is_fresh(&self, parts: u64) -> bool {
+        self.pending.as_ref().is_some_and(|pending| {
+            let rest: u64 = self.messages[pending.cut..].iter().map(|message| estimate(message)).sum();
+            rest * parts <= self.context()
+        })
+    }
+
+    fn job(&self, cut: usize) -> Job {
+        let old = &self.messages[..cut];
+        if self.config.compaction_model.is_some() {
+            return self.transcript_job(compaction::SUMMARIZE, old);
+        }
+        // The same start as other requests, so the provider's cache applies.
+        let mut messages = old.to_vec();
+        messages.push(Arc::new(Message::user(compaction::SUMMARIZE)));
+        Job { model: Arc::clone(&self.config.model), request: self.request(messages), separate: false }
+    }
+
+    /// Have `messages` summed up as the text of a single one, by the compaction
+    /// model if there is one.
+    fn transcript_job(&self, instructions: &str, messages: &[Arc<Message>]) -> Job {
+        let (model, effort, separate) = match &self.config.compaction_model {
+            Some(model) => (&model.client, model.effort, true),
+            None => (&self.config.model, self.inbox.lock().unwrap().effort, false),
+        };
+        let request = Request {
+            system: format!("{instructions}\n\n{}", compaction::AS_SOURCE),
+            messages: vec![Arc::new(Message::user(compaction::transcript(messages)))],
+            tools: Vec::new(),
+            effort,
+            session_id: self.session.id.clone(),
+        };
+        Job { model: Arc::clone(model), request, separate }
+    }
+
+    /// Start on a summary for later, unless there is one that still helps. One that
+    /// failed counts, so that this is not tried on every reply.
+    fn prepare(&mut self, on: &str) {
+        let filling = on == "filling";
+        if (!filling && self.context() < self.worth_it()) || self.is_fresh(if filling { 3 } else { 2 }) {
+            return;
+        }
+        let cut = cut_point(&self.messages, self.keep());
+        if !compaction::has_news(&self.messages[..cut]) {
+            return;
+        }
+        let id = Uuid::now_v7();
+        self.log.write("started", json!({"summary": id, "on": on, "context": self.context(), "after": self.session.last()}));
+        self.pending = Some(Pending::start(self.job(cut), cut, self.session.ids()[cut - 1], id, &self.session.path, self.log.clone()));
+    }
+
+    /// Take up what is known of a conversation from before, as after a reload.
+    async fn resume(&mut self) {
+        self.pending = Pending::restore(&self.session.path, self.session.ids()).await;
+        // Another model's provider never had it.
+        if self.session.used.as_ref().is_some_and(|used| used.model == self.config.model_name) {
+            let reply = self.messages.iter().rposition(|message| matches!(**message, Message::Assistant(_)));
+            self.replied = reply.and_then(|at| crate::session::time(self.session.ids()[at]));
+        }
+        // When it is forgotten already, a summary saves nothing until there is a
+        // prompt, and the user may only want to look.
+        self.idled = self.is_forgotten();
+        if self.cut_off().is_some() {
+            self.emit(Event::Warning("Odle ended during the last call, so it is not known how far that got. \
+                The model is told to check, with your next prompt.".into()));
+        }
+    }
+
+    /// The last reply, if its calls have no results. That only happens when odle
+    /// was killed or crashed.
+    fn cut_off(&self) -> Option<&Message> {
+        self.messages.last().map(|message| &**message)
+            .filter(|message| matches!(message, Message::Assistant(reply) if reply.tool_calls().next().is_some()))
+    }
+
+    /// Say so in place of the results, before anything else is added. Not when the
+    /// session is opened: the user may only want to look.
+    fn answer_cut_off(&mut self) -> anyhow::Result<()> {
+        let Some(Message::Assistant(reply)) = self.cut_off() else { return Ok(()) };
+        let content = reply.tool_calls().map(|call| {
+            let mut result = call.result(vec![ToolResultContent::text(CUT_OFF)]);
+            result.is_error = true;
+            UserContent::ToolResult(result)
+        }).collect();
+        self.push(Message::User { content })
+    }
+
+    /// Whether the last turn came to its end.
+    fn ends_with_reply(&self) -> bool {
+        matches!(self.messages.last().map(|message| &**message), Some(Message::Assistant(reply)) if reply.tool_calls().next().is_none())
+    }
+
+    /// Whether the break was too long for the provider.
+    fn is_forgotten(&self) -> bool {
+        self.config.model.cache_lifetime().zip(self.replied).is_some_and(|(lifetime, replied)| since(replied) >= lifetime)
+    }
+
+    /// How long until the provider forgets the conversation, less the time to sum it
+    /// up. `None` when that is not known, or there is nothing to do about it.
+    fn forgets_in(&self) -> Option<Duration> {
+        let lifetime = self.config.model.cache_lifetime()?;
+        let replied = self.replied.filter(|_| !self.idled && self.context() >= self.worth_it())?;
+        Some((lifetime * 5 / 6).saturating_sub(since(replied)))
+    }
+
+    /// Ask whether the task is done.
+    fn judge_end(&mut self) {
+        let Some(model) = &self.config.judge else { return };
+        if self.context() < self.worth_it() || self.is_fresh(2) || !self.inbox.lock().unwrap().prompts.is_empty() {
+            return;
+        }
+        let judge = Judge { model: Arc::clone(model), log: self.log.clone() };
+        self.judging.spawn(judge.finished(compaction::state(&self.messages), self.session.last()));
+    }
+
+    fn judged(&mut self, judged: Result<anyhow::Result<bool>, tokio::task::JoinError>) {
+        match judged {
+            Ok(Ok(true)) => self.prepare("finished"),
+            Ok(Err(error)) => self.judge_fails(&error),
+            _ => {}
+        }
+    }
+
+    fn judge_fails(&mut self, error: &anyhow::Error) {
+        if !error.is::<TooSlow>() && !std::mem::replace(&mut self.judge_failed, true) {
+            self.emit(Event::Warning(format!("Could not ask where to sum up the conversation: {error:#}")));
+        }
+    }
+
+    /// Before a turn with `prompt`, the last message: use the summary for later if
+    /// it is written, and this is a good time.
+    async fn use_early(&mut self, prompt: Option<&str>) -> anyhow::Result<()> {
+        if !self.is_fresh(2) || !self.pending.as_ref().is_some_and(Pending::is_ready) {
+            return Ok(());
+        }
+        if self.is_forgotten() {
+            self.use_pending(Why::Forgotten).await?;
+            return Ok(());
+        }
+        let (Some(model), Some(prompt)) = (&self.config.judge, prompt) else { return Ok(()) };
+        let judge = Judge { model: Arc::clone(model), log: self.log.clone() };
+        let state = compaction::state(&self.messages[..self.messages.len() - 1]);
+        let new = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Ok(()),
+            new = judge.is_new_task(state, prompt, self.session.last()) => new,
+        };
+        match new {
+            Ok(true) => {
+                self.use_pending(Why::NewTask).await?;
+            }
+            Ok(false) => {}
+            Err(error) => self.judge_fails(&error),
+        }
+        Ok(())
+    }
+
+    /// Use the summary for later, once it is written. `Nothing` when it failed.
+    async fn use_pending(&mut self, why: Why) -> anyhow::Result<Compaction> {
+        let Some(pending) = &mut self.pending else { return Ok(Compaction::Nothing) };
+        if !pending.is_ready() {
+            self.hooks.emit(Event::Compacting);
+        }
+        let written = tokio::select! {
+            biased;
+            // It is still written, for the next time.
+            () = self.cancel.cancelled() => return Ok(Compaction::Aborted),
+            written = &mut pending.task => written,
+        };
+        let (cut, id) = (pending.cut, pending.id);
+        self.pending = None;
+        let Ok(Ok(text)) = written else { return Ok(Compaction::Nothing) };
+        self.replace(cut, &text, why, Some(id))?;
+        Ok(Compaction::Done)
+    }
+
+    fn replace(&mut self, cut: usize, text: &str, why: Why, id: Option<Uuid>) -> anyhow::Result<()> {
+        let before = self.context();
+        let last = self.session.last();
+        let message = compaction::replacement(text, &self.messages, cut, self.keep() / 5, &self.session.path);
+        self.session.compact(&message, cut)?;
+        Saved::remove(&self.session.path);
+        self.messages.splice(..cut, [Arc::new(message)]);
+        self.reported = None;
+        let after = self.context();
+        self.log.write("used", json!({"summary": id, "why": compaction::name(why), "before": before, "after": after,
+            "after_message": last, "idle": self.replied.map(|at| since(at).as_secs())}));
+        self.emit(Event::Compacted { before, after, why });
+        Ok(())
+    }
+
+    /// Replace older messages with a summary: one written before, else a new one of
+    /// all but the last `keep` tokens.
+    async fn compact(&mut self, keep: u64, why: Why) -> anyhow::Result<Compaction> {
+        if self.is_fresh(2) {
+            match self.use_pending(why).await? {
+                Compaction::Nothing => {}
+                // What came since may be too much.
+                Compaction::Done if why == Why::Full && self.is_full() => {}
+                done => return Ok(done),
+            }
+        }
+        self.pending = None;
+        let cut = cut_point(&self.messages, keep);
+        if !compaction::has_news(&self.messages[..cut]) {
+            return Ok(Compaction::Nothing);
+        }
+        self.emit(Event::Compacting);
+        let mut on_retry = |attempt, wait, error| self.emit(Event::Retry { attempt, wait, error });
+        let written = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Ok(Compaction::Aborted),
+            written = self.job(cut).run(OUTAGE, &mut on_retry) => written,
+        };
+        self.replace(cut, &written?.0, why, None)?;
+        Ok(Compaction::Done)
+    }
+
+    fn is_full(&self) -> bool {
+        self.compact_at().is_some_and(|limit| self.context() > limit)
+    }
+
+    /// Make room when the context is nearly full. `false` when aborted.
+    async fn make_room(&mut self) -> bool {
+        if !self.is_full() || !self.may_compact {
+            // At 85%, so that it is done by the time that it is needed.
+            if self.compact_at().is_some_and(|limit| self.context() > limit / 20 * 17) {
+                self.prepare("filling");
+            }
+            return true;
+        }
+        match self.compact(self.keep(), Why::Full).await {
+            Ok(Compaction::Aborted) => return false,
+            Ok(Compaction::Done) => {}
+            Ok(Compaction::Nothing) => self.may_compact = false,
+            Err(error) => {
+                self.may_compact = false;
+                self.emit(Event::Warning(format!("Could not sum up the conversation: {error:#}")));
+            }
+        }
+        true
+    }
+
+    /// Sum up older messages if the model asked for that with its last calls.
+    /// `false` when aborted.
+    async fn compact_for_model(&mut self) -> bool {
+        if !self.config.host.take_compact() {
+            return true;
+        }
+        match self.compact(self.keep(), Why::Model).await {
+            Ok(Compaction::Aborted) => return false,
+            Ok(Compaction::Done) => {}
+            Ok(Compaction::Nothing) => self.emit(Event::Warning("There is nothing to sum up yet.".into())),
+            Err(error) => self.emit(Event::Warning(format!("Could not sum up the conversation: {error:#}"))),
+        }
+        true
+    }
+
+    /// What tools can know of this agent.
+    fn state(&self) -> State {
+        State {
+            model: self.config.model_name.clone(),
+            effort: self.inbox.lock().unwrap().effort,
+            context: self.context(),
+            limit: self.compact_at(),
+            worth_it: self.worth_it(),
+            cost: None,
+        }
+    }
+
+    async fn turns(&mut self) -> anyhow::Result<Outcome> {
+        // Left from a turn that was stopped.
+        self.config.host.take_compact();
+        let mut starting = true;
+        let mut needs_reply = false;
+        // For the log: whether the provider still knew the conversation.
+        let mut idle = self.replied.map(since);
+        // The calls of the last reply, and how often they came in a row.
+        let (mut last_calls, mut times) = (Vec::new(), 0);
+        loop {
+            if self.cancel.is_cancelled() {
+                return Ok(Outcome::Aborted);
+            }
+            self.add_ran()?;
+            let mut prompt = self.inbox.lock().unwrap().take(starting);
+            if prompt.is_none() && !needs_reply {
+                return Ok(Outcome::Done);
+            }
+            while let Some((kind, text)) = prompt {
+                times = 0;
+                let expanded = skills::expand(&self.config.cwd, self.config.trusted, &text).unwrap_or_else(|error| {
+                    self.emit(Event::Warning(format!("Could not use the skill: {error:#}")));
+                    None
+                });
+                if let Err(error) = self.push(Message::user(expanded.unwrap_or_else(|| text.clone()))) {
+                    self.emit(Event::PromptsCancelled(vec![(kind, text)]));
+                    return Err(error);
+                }
+                let typed = (kind != PromptKind::Wake).then(|| text.clone());
+                if typed.is_some() {
+                    self.config.host.prompted();
+                }
+                self.emit(Event::Prompt { kind, text });
+                if starting {
+                    self.use_early(typed.as_deref()).await?;
+                    break;
+                }
+                prompt = self.inbox.lock().unwrap().take(false);
+            }
+            starting = false;
+            if !self.make_room().await {
+                return Ok(Outcome::Aborted);
+            }
+            let turn = match self.reply().await {
+                Ok(Some(turn)) => turn,
+                Ok(None) => return Ok(Outcome::Aborted),
+                Err(error) if error.overflow && self.may_compact => {
+                    // One written before may be too little.
+                    self.may_compact = self.pending.is_some();
+                    match self.compact(self.keep(), Why::Full).await? {
+                        Compaction::Done => {
+                            needs_reply = true;
+                            continue;
+                        }
+                        Compaction::Aborted => return Ok(Outcome::Aborted),
+                        Compaction::Nothing => return Err(error.into()),
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let calls: Vec<ToolCall> = match &turn.message {
+                Message::Assistant(message) => message.tool_calls().cloned().collect(),
+                _ => Vec::new(),
+            };
+            let miss = self.push_reply(turn.message, &turn.usage)?;
+            self.replied = Some(SystemTime::now());
+            if let Some(idle) = idle.take().filter(|idle| idle.as_secs() >= 60) {
+                self.log.write("resumed", json!({"idle": idle.as_secs(), "model": self.config.model_name,
+                    "input": turn.usage.input_tokens, "cached": turn.usage.cached_input_tokens, "after": self.session.last()}));
+            }
+            self.reported = turn.usage.context_tokens().map(|tokens| (tokens, self.messages.len()));
+            self.config.host.add_cost(&turn.usage);
+            self.emit(Event::Reply { usage: turn.usage, time: turn.time, miss });
+            if turn.truncated {
+                self.emit(Event::Warning("The reply hit the model's output limit.".into()));
+            }
+            needs_reply = !calls.is_empty();
+            if !needs_reply {
+                continue;
+            }
+            let same = calls.iter().map(|call| (call.function.name.to_string(), call.function.arguments_json().to_string())).collect();
+            times = if last_calls == same { times + 1 } else { 1 };
+            last_calls = same;
+            if times >= STUCK {
+                let content = calls.iter().map(|call| {
+                    let mut result = call.result(vec![ToolResultContent::text("[Not run: the same call was made too often in a row]")]);
+                    result.is_error = true;
+                    UserContent::ToolResult(result)
+                }).collect();
+                self.push(Message::User { content })?;
+                anyhow::bail!("Stopped: the model made the same call {STUCK} times in a row. Send a prompt to go on.");
+            }
+            self.config.host.set_state(self.state());
+            let started = Instant::now();
+            // Every call gets a result, even when aborted: providers reject a
+            // history with an unanswered call.
+            let mut results = self.run_tools(&calls, turn.truncated).await;
+            if started.elapsed() >= WAITS {
+                times -= 1;
+            } else if times >= REPEATED && let Some(last) = results.last_mut() {
+                last.text.push_str(&format!("\n[You made this same call {times} times in a row. Do something else, or say what \
+                    is in the way. If you wait for something, wait longer in one call.]"));
+            }
+            let shown: Vec<String> = results.iter().flat_map(|output| output.images.iter().cloned()).collect();
+            let mut content: Vec<UserContent> = calls
+                .iter()
+                .zip(results)
+                .map(|(call, output)| {
+                    let mut result = call.result(vec![ToolResultContent::text(output.text)]);
+                    result.is_error = output.is_error;
+                    UserContent::ToolResult(result)
+                })
+                .collect();
+            // After the results, as in pi: not every provider takes them within.
+            content.extend(shown.iter().map(|name| images::part(name)));
+            self.push(Message::User { content })?;
+            if self.cancel.is_cancelled() || !self.compact_for_model().await {
+                return Ok(Outcome::Aborted);
+            }
+        }
+    }
+
+    /// One model reply, retried when that can help. `None` when aborted.
+    async fn reply(&self) -> Result<Option<Turn>, ModelError> {
+        let mut request = self.request(self.messages.clone());
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Ok(None),
+            () = self.hooks.before_request(&mut request) => {}
+        }
+        let mut on_delta = |delta| self.emit(Event::Delta(delta));
+        let mut on_retry = |attempt, wait, error| self.emit(Event::Retry { attempt, wait, error });
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Ok(None),
+            result = compaction::call(&*self.config.model, request, OUTAGE, &mut on_delta, &mut on_retry) => result.map(Some),
+        }
+    }
+
+    fn request(&self, messages: Vec<Arc<Message>>) -> Request {
+        Request {
+            system: self.config.system.clone(),
+            messages,
+            tools: self.specs.clone(),
+            effort: self.inbox.lock().unwrap().effort,
+            session_id: self.session.id.clone(),
+        }
+    }
+
+    /// Results in the order of `calls`. Calls run together when all of them
+    /// only read, else one after another.
+    async fn run_tools(&self, calls: &[ToolCall], truncated: bool) -> Vec<ToolOutput> {
+        let read_only = calls.iter().all(|call| self.tool(call).is_some_and(|tool| tool.read_only()));
+        if read_only {
+            return join_all(calls.iter().map(|call| self.run_tool(call, truncated, false))).await;
+        }
+        let mut results = Vec::with_capacity(calls.len());
+        for call in calls {
+            results.push(self.run_tool(call, truncated, false).await);
+        }
+        results
+    }
+
+    fn tool(&self, call: &ToolCall) -> Option<&Arc<dyn Tool>> {
+        let index = self.names.iter().position(|name| name == call.function.name.as_str())?;
+        self.tools.get(index)
+    }
+
+    /// `in_script`: a script made this call, not the model.
+    async fn run_tool(&self, call: &ToolCall, truncated: bool, in_script: bool) -> ToolOutput {
+        self.emit(Event::ToolStart(call.clone()));
+        let mut output = self.tool_output(call, truncated, in_script).await;
+        tokio::select! {
+            biased;
+            () = self.hooks.tool_result(call, &mut output) => {}
+            () = self.cancel.cancelled() => {}
+        }
+        self.emit(Event::ToolEnd { call: call.clone(), output: output.clone() });
+        output
+    }
+
+    async fn tool_output(&self, call: &ToolCall, truncated: bool, in_script: bool) -> ToolOutput {
+        if self.cancel.is_cancelled() {
+            return ToolOutput::error("[Cancelled before it ran]");
+        }
+        if truncated {
+            // The arguments may be cut short yet still parse.
+            return ToolOutput::error("Not run: the reply hit the output limit. Send a smaller call.");
+        }
+        let script = self.config.tool_mode == ToolMode::Lua && !in_script;
+        let is_script = script && call.function.name.as_str() == lua::NAME;
+        let tool = if script { None } else { self.tool(call) };
+        if tool.is_none() && !is_script {
+            return ToolOutput::error(format!("There is no tool named `{}`", call.function.name.as_str()));
+        }
+        if call.function.invalid_arguments.is_some() {
+            return ToolOutput::error("The arguments are not a JSON object");
+        }
+        let changed = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return ToolOutput::error("[Cancelled before it ran]"),
+            changed = self.hooks.tool_call(call) => changed,
+        };
+        let changed = match changed {
+            Ok(changed) => changed,
+            Err(reason) => return ToolOutput::error(reason),
+        };
+        let call = changed.as_deref().unwrap_or(call);
+        let Some(tool) = tool else { return self.run_script(call).await };
+        let ctx = ToolCtx { cwd: self.config.cwd.clone(), cancel: self.cancel.clone(), whole: in_script };
+        tool.run(call.function.arguments_value(), &ctx).await
+    }
+
+    /// Run a script. Its calls are shown, and pass the extensions, like others.
+    fn run_script<'a>(&'a self, script: &'a ToolCall) -> BoxFuture<'a, ToolOutput> {
+        let mut count = 0;
+        lua::run(script.function.arguments_value(), &self.tools, &self.config.cwd, &self.lua, &self.cancel, move |calls| {
+            let calls: Vec<ToolCall> = calls
+                .into_iter()
+                .map(|(name, arguments)| {
+                    count += 1;
+                    let name = name.as_str().try_into().expect("the name of a tool");
+                    ToolCall::from_wire(format!("{}/{count}", script.id), ToolFunction::new(name, arguments))
+                })
+                .collect();
+            async move { join_all(calls.iter().map(|call| self.run_tool(call, false, true))).await }
+        })
+        .boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::{AssistantContent, AssistantMessage};
+
+    #[test]
+    fn a_cut_never_separates_a_call_from_its_result() {
+        let call = ToolCall::from_wire("1", rig_core::message::ToolFunction::new("read".try_into().unwrap(), serde_json::json!({})));
+        let result = call.result(vec![ToolResultContent::text("x".repeat(400))]);
+        let messages: Vec<Arc<Message>> = [
+            Message::user("a".repeat(400)),
+            Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(call)])),
+            Message::User { content: vec![UserContent::ToolResult(result)] },
+            Message::assistant("done"),
+        ]
+        .map(Arc::new)
+        .into();
+        assert_eq!(cut_point(&messages, 0), 4);
+        assert_eq!(cut_point(&messages, 10), 3);
+        // The result fits but its call does not.
+        assert_eq!(cut_point(&messages, 112), 3);
+        assert_eq!(cut_point(&messages, 130), 1);
+        assert_eq!(cut_point(&messages, 1000), 0);
+        // A prompt still to be answered stays, whatever its size.
+        assert_eq!(cut_point(&messages[..1], 0), 0);
+    }
+}

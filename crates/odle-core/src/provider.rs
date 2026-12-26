@@ -1,0 +1,471 @@
+//! Model providers, on top of rig. A provider is three independent choices:
+//!
+//! - the protocol, which rig picks from the vendor (Codex: Responses,
+//!   OpenRouter: Chat Completions) unless [`Endpoint::protocol`] overrides it;
+//! - the [`Endpoint`] it is sent to;
+//! - the [`Auth`] it is sent with.
+//!
+//! An AI gateway is therefore a vendor's protocol with another base URL and key.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::{Context, bail};
+use async_trait::async_trait;
+use futures::StreamExt;
+use rig_core::catalog::{Catalog, ModelFacts, ModelSpec, ReasoningSupport};
+use rig_core::completion::options::{CacheRetention, Effort as RigEffort, GenerationOptions, Reasoning, Verbosity as RigVerbosity};
+use rig_core::completion::{CompletionRequest, FinishReason, ToolDefinition};
+use rig_core::driver::DynModel;
+use rig_core::http_client::DynHttpClient;
+use rig_core::message::Message;
+use rig_core::operation::Completion;
+use rig_core::providers::auth::{AuthContext, DeviceCodeHandler, DeviceCodePrompt, FileTokenStore};
+use rig_core::providers::chatgpt::auth::{AuthSource, Authenticator};
+use rig_core::providers::openai::responses_api::SystemInstructionsPlacement;
+use rig_core::providers::openai::wire::OpenAIConfig;
+use rig_core::providers::openrouter::extension::OpenRouterOptions;
+use rig_core::providers::registry::{ProviderConfig, ProviderId};
+use rig_core::streaming::{Item, StreamEvent};
+use serde_json::Value;
+
+pub use rig_core::providers::registry::Format as Protocol;
+
+use crate::config::{Limits, ModelConfig, variable};
+use crate::images;
+use crate::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Verbosity, compaction_limit};
+use crate::paths;
+use crate::secrets::SealedStore;
+
+#[derive(Clone, Debug)]
+pub struct Endpoint {
+    /// rig's vendor name: `chatgpt`, `openrouter`, `openai`...
+    pub vendor: String,
+    pub base_url: Option<String>,
+    pub protocol: Option<Protocol>,
+}
+
+#[derive(Clone)]
+pub enum Auth {
+    /// The ChatGPT login made by `odle login`, refreshed as needed.
+    ChatGpt(Authenticator),
+    ApiKey(String),
+}
+
+impl Auth {
+    async fn resolve(&self, http: &DynHttpClient) -> Result<AuthContext, ModelError> {
+        match self {
+            Self::ChatGpt(auth) => auth.auth_context(http).await.map_err(|error| {
+                let report = rig_core::client::signed_in::failed_sign_in(error);
+                ModelError {
+                    message: format!("{}. Run `odle login`", report.message),
+                    retryable: report.retryable,
+                    overflow: false,
+                    wait: None,
+                }
+            }),
+            Self::ApiKey(key) => Ok(AuthContext {
+                api_key: key.clone().into(),
+                account_id: None,
+                api_base: None,
+            }),
+        }
+    }
+}
+
+fn authenticator(allow_device_flow: bool, show: impl Fn(DeviceCodePrompt) + Send + Sync + 'static) -> Authenticator {
+    Authenticator::new(
+        AuthSource::OAuth,
+        SealedStore(FileTokenStore::new(paths::auth())),
+        DeviceCodeHandler::new(show),
+        allow_device_flow,
+    )
+}
+
+/// Sign in to ChatGPT with a code entered in any browser. `show` gets the page
+/// to open and the code.
+pub async fn login(show: impl Fn(&str, &str) + Send + Sync + 'static) -> anyhow::Result<()> {
+    let auth = authenticator(true, move |prompt| show(&prompt.verification_uri, &prompt.user_code));
+    auth.sign_in_with_device_code(&rig_reqwest::shared()).await?;
+    Ok(())
+}
+
+/// What rig's catalog says about one model.
+///
+/// The catalog lists every model there is and takes about 8 MB once loaded, so
+/// a program that stays open should get this from a short-lived process:
+/// [`ModelInfo::load`] there, then [`ModelInfo::from_json`] here.
+#[derive(Clone, Debug)]
+pub struct ModelInfo {
+    spec: ModelSpec,
+    /// The catalog's rows that rig may ask for besides the model's own: the
+    /// same model as OpenAI lists it. Asking for any other loads the catalog.
+    related: Catalog,
+}
+
+/// The window assumed for a model that the catalog does not list. When it is
+/// less, the provider says so and the conversation is summed up then.
+const UNLISTED_WINDOW: u32 = 1_000_000;
+/// And the efforts: about all models that think take these.
+const UNLISTED_EFFORTS: [Effort; 3] = [Effort::Low, Effort::Medium, Effort::High];
+
+impl ModelInfo {
+    /// `None` when rig does not know the vendor. Loads the catalog.
+    pub fn load(vendor: &str, model: &str) -> Option<Self> {
+        let spec = match Catalog::builtin().resolve(&format!("{vendor}/{model}")) {
+            Ok(found) => found.spec.clone(),
+            Err(_) => {
+                let mut spec = ModelSpec::new(ProviderId::catalog(vendor)?, model)
+                    .with_context_window(UNLISTED_WINDOW)
+                    .with_tools(true)
+                    .with_reasoning(ReasoningSupport::Unknown { default: None });
+                spec.input.image = true;
+                spec
+            }
+        };
+        let plain = model.rsplit('/').next().unwrap_or(model);
+        let related = Catalog::builtin().resolve(&format!("openai/{plain}")).ok().map(|found| found.spec.clone());
+        Some(Self::new(spec, related))
+    }
+
+    fn new(spec: ModelSpec, related: Option<ModelSpec>) -> Self {
+        let mut rows = Catalog::default();
+        rows.insert(spec.clone());
+        if let Some(related) = related {
+            rows.insert(related);
+        }
+        Self { spec, related: rows }
+    }
+
+    pub fn to_json(&self) -> String {
+        let related = self.related.iter().find(|row| **row != self.spec);
+        serde_json::to_string(&(&self.spec, related)).expect("a model spec is plain data")
+    }
+
+    pub fn from_json(json: &str) -> Option<Self> {
+        let (spec, related) = serde_json::from_str(json).ok()?;
+        Some(Self::new(spec, related))
+    }
+
+    /// These facts with what `config` says instead.
+    fn configured(mut self, config: &ModelConfig) -> anyhow::Result<Self> {
+        let mut spec = self.spec.clone();
+        if let Some(window) = config.limits.context_window {
+            spec.context_window = Some(window);
+            spec.max_input_tokens = None;
+        }
+        if let Some(efforts) = &config.limits.efforts {
+            let mut levels: Vec<RigEffort> = efforts.iter().copied().filter_map(to_level).collect();
+            levels.sort_by_key(|level| level.as_str().parse::<Effort>().ok());
+            let can_disable = efforts.contains(&Effort::Off);
+            spec.reasoning = ReasoningSupport::Listed { levels, budget: None, can_disable, default: None };
+        }
+        if let Some(format) = config.format {
+            spec.provider = ProviderId::new(&config.vendor, format)
+                .with_context(|| format!("{} does not speak the {} format", config.vendor, format.as_str()))?;
+        }
+        // Claude's API refuses a request that does not say how long the reply may be.
+        if config.limits.max_output_tokens.is_none()
+            && let Some(ProviderConfig::Anthropic(api)) = spec.provider.config("")
+            && api.dialect.default_max_tokens(&ModelFacts::new(spec.clone()), &config.model).is_none()
+        {
+            bail!(
+                "it is not known how long a reply of {0} may be. Say so in {1}, under `models`: `{0}: {{max_output_tokens: ...}}`",
+                config.name,
+                paths::home().join("models.yaml").display()
+            );
+        }
+        self.related.insert(spec.clone());
+        self.spec = spec;
+        Ok(self)
+    }
+
+    pub fn context_window(&self) -> Option<u64> {
+        self.spec.input_limit().map(u64::from)
+    }
+
+    fn efforts(&self) -> Vec<Effort> {
+        match &self.spec.reasoning {
+            ReasoningSupport::None => Vec::new(),
+            // The first choice is to say nothing. The others are named as ours.
+            known @ ReasoningSupport::Listed { .. } => known.choices().iter().filter_map(|choice| choice.name.parse().ok()).collect(),
+            _ => UNLISTED_EFFORTS.into(),
+        }
+    }
+}
+
+/// The efforts that `config` can be used with, least first. `info` is what the
+/// catalog says about it. Empty when the model takes none.
+pub fn efforts(config: &ModelConfig, info: Option<&ModelInfo>) -> Vec<Effort> {
+    if config.limits.reasoning == Some(false) {
+        return Vec::new();
+    }
+    if let Some(mut efforts) = config.limits.efforts.clone() {
+        efforts.sort();
+        return efforts;
+    }
+    info.map_or_else(|| UNLISTED_EFFORTS.into(), ModelInfo::efforts)
+}
+
+pub struct RigClient {
+    name: String,
+    model: String,
+    endpoint: Endpoint,
+    auth: Auth,
+    info: Option<ModelInfo>,
+    limits: Limits,
+    http: DynHttpClient,
+    /// The model connected with the last credential, kept until that changes.
+    connected: Mutex<Option<(AuthContext, DynModel<Completion>)>>,
+}
+
+impl RigClient {
+    pub fn new(endpoint: Endpoint, model: impl Into<String>, auth: Auth) -> Self {
+        let model = model.into();
+        Self {
+            name: format!("{}/{model}", endpoint.vendor),
+            model,
+            endpoint,
+            auth,
+            info: None,
+            limits: Limits::default(),
+            http: rig_reqwest::shared(),
+            connected: Mutex::default(),
+        }
+    }
+
+    /// Connect with these facts instead of loading the catalog.
+    pub fn with_info(mut self, info: Option<ModelInfo>) -> Self {
+        self.info = info;
+        self
+    }
+
+    /// The model `config` describes: `codex` with the ChatGPT login, others
+    /// with a key from the environment. `<PROVIDER>_BASE_URL` redirects any.
+    pub fn from_config(config: &ModelConfig, info: Option<ModelInfo>) -> anyhow::Result<Self> {
+        let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        let auth = if config.provider == "codex" {
+            Auth::ChatGpt(authenticator(false, |_| {}))
+        } else {
+            Auth::ApiKey(config.api_key()?)
+        };
+        let base_url = var(&variable(&config.provider, "BASE_URL")).or_else(|| config.base_url.clone());
+        let info = info.map(|info| info.configured(config)).transpose()?;
+        // With facts, the format is in them.
+        let protocol = if info.is_some() { None } else { config.format };
+        let endpoint = Endpoint { vendor: config.vendor.clone(), base_url, protocol };
+        let mut client = Self::new(endpoint, &config.model, auth).with_info(info);
+        client.limits = config.limits.clone();
+        Ok(client)
+    }
+
+    async fn connect(&self) -> Result<DynModel<Completion>, ModelError> {
+        let context = self.auth.resolve(&self.http).await?;
+        if let Some((held, model)) = &*self.connected.lock().unwrap()
+            && *held == context
+        {
+            return Ok(model.clone());
+        }
+        let unknown = || ModelError::fatal(format!("rig cannot connect to {}", self.endpoint.vendor));
+        let (mut spec, catalog) = match &self.info {
+            Some(ModelInfo { spec, related }) => (spec.clone(), related),
+            None => (ModelInfo::load(&self.endpoint.vendor, &self.model).ok_or_else(unknown)?.spec, Catalog::builtin()),
+        };
+        if let Some(protocol) = self.endpoint.protocol {
+            spec.provider = ProviderId::new(&self.endpoint.vendor, protocol).ok_or_else(unknown)?;
+        }
+        let mut config = spec.provider.config(context.api_key.clone()).ok_or_else(unknown)?;
+        if let Some(url) = self.endpoint.base_url.as_ref().or(context.api_base.as_ref()) {
+            config = config.with_base_url(url);
+        }
+        if let ProviderConfig::OpenAi(openai) = &mut config {
+            openai.account_id = context.account_id.clone().or(openai.account_id.take());
+            lead_with_system(openai);
+        }
+        let facts = ModelFacts::new(spec).with_catalog(catalog);
+        let model = config.completion_model(&self.model, self.http.clone(), facts);
+        *self.connected.lock().unwrap() = Some((context, model.clone()));
+        Ok(model)
+    }
+}
+
+/// Send the system prompt as the first item of the input, not as the top-level
+/// `instructions` of the Responses format: from GPT-6.2 on, OpenAI puts those after
+/// the conversation, so they are never read from the cache. The other formats have
+/// one place for it, which comes first. pi does the same.
+fn lead_with_system(config: &mut OpenAIConfig) {
+    let responses = &mut config.dialect.quirks.responses;
+    // Who takes no `system` role in the input, as ChatGPT, has `developer` for it.
+    // The others all take `system`, also gateways to models that are not OpenAI's.
+    if responses.system_instructions == SystemInstructionsPlacement::AllInstructions {
+        responses.system_role = "developer";
+    }
+    config.system_instructions = Some(SystemInstructionsPlacement::InputSystemMessages);
+    // rig has a line of its own for ChatGPT, which needs none.
+    config.instructions = None;
+}
+
+/// rig's name for `effort`, which has another way to say `off`.
+fn to_level(effort: Effort) -> Option<RigEffort> {
+    Some(match effort {
+        Effort::Off => return None,
+        Effort::Minimal => RigEffort::Minimal,
+        Effort::Low => RigEffort::Low,
+        Effort::Medium => RigEffort::Medium,
+        Effort::High => RigEffort::High,
+        Effort::XHigh => RigEffort::XHigh,
+        Effort::Max => RigEffort::Max,
+    })
+}
+
+/// How to ask for `effort`, or for what is closest to it that the model takes.
+fn reasoning(effort: Effort, info: Option<&ModelInfo>) -> Option<Reasoning> {
+    let effort = match info {
+        Some(info) => effort.within(&info.efforts())?,
+        None => effort,
+    };
+    // Some models take a number of tokens instead, which rig knows.
+    if let Some(choice) = info.and_then(|info| info.spec.reasoning.named(effort.name()).ok()) {
+        return choice.reasoning;
+    }
+    Some(to_level(effort).map_or(Reasoning::Off, Reasoning::from))
+}
+
+/// Claude caches only when asked to. Others do it by themselves, and OpenRouter
+/// may have fewer hosts for a request that asks.
+fn asks_for_cache(name: &str) -> bool {
+    name.starts_with("anthropic/") || name.starts_with("openrouter/anthropic/")
+}
+
+fn to_rig(name: &str, request: Request, limits: &Limits, info: Option<&ModelInfo>) -> Result<CompletionRequest, ModelError> {
+    let mut tools = Vec::with_capacity(request.tools.len());
+    for tool in request.tools {
+        let name = tool
+            .name
+            .as_str()
+            .try_into()
+            .map_err(|_| ModelError::fatal(format!("invalid tool name `{}`", tool.name)))?;
+        tools.push(Arc::new(ToolDefinition::new(name, tool.description, tool.parameters)));
+    }
+    let mut out = CompletionRequest::new("");
+    out.chat_history = Vec::with_capacity(request.messages.len() + 1);
+    out.chat_history.push(Arc::new(Message::system(request.system)));
+    let sees = limits.images.or(info.map(|info| info.spec.input.image)).unwrap_or(true);
+    out.chat_history.extend(request.messages.into_iter().map(|message| images::load(message, sees)));
+    out.tools = tools;
+    // OpenRouter has its own name for the key: it keeps a session on one host.
+    out = out.provider_option(OpenRouterOptions::new().session_id(&request.session_id));
+    out.options = GenerationOptions::new().cache_key(request.session_id);
+    if asks_for_cache(name) {
+        out.options = out.options.cache(CacheRetention::Short);
+    }
+    if limits.reasoning != Some(false) && let Some(reasoning) = reasoning(request.effort, info) {
+        out.options = out.options.reasoning(reasoning);
+    }
+    if let Some(verbosity) = limits.verbosity {
+        out.options = out.options.verbosity(match verbosity {
+            Verbosity::Low => RigVerbosity::Low,
+            Verbosity::Medium => RigVerbosity::Medium,
+            Verbosity::High => RigVerbosity::High,
+        });
+    }
+    out.max_tokens = limits.max_output_tokens.map(u64::from);
+    out.additional_params = limits.request.clone().map(Value::Object);
+    Ok(out)
+}
+
+fn failed(error: rig_core::error::ProviderError) -> ModelError {
+    let report = error.report();
+    let overflow = is_overflow(&report.message);
+    let now = SystemTime::now();
+    let mut wait = report.retry_after(now);
+    let mut retryable = report.retryable && !overflow;
+    // A ChatGPT plan that is used up looks like any other 429, but says when it is not.
+    if matches!(report.code.as_deref(), Some("usage_limit_reached" | "usage_not_included")) {
+        let body = report.provider_response_json().ok().flatten();
+        let resets = body.as_ref().and_then(|body| body.pointer("/error/resets_at")?.as_u64());
+        wait = resets.map(|at| (SystemTime::UNIX_EPOCH + Duration::from_secs(at)).duration_since(now).unwrap_or_default());
+        retryable &= wait.is_some();
+    }
+    ModelError { message: report.message, retryable, overflow, wait }
+}
+
+/// Providers have no common code for a request that is too long, only words.
+fn is_overflow(message: &str) -> bool {
+    let message = message.to_lowercase();
+    if message.contains("rate limit") || message.contains("too many requests") {
+        return false;
+    }
+    [
+        "exceeds the context window",
+        "context window exceeded",
+        "context_window_exceeded",
+        "context_length_exceeded",
+        "context length exceeded",
+        "maximum context length",
+        "prompt is too long",
+        "prompt too long",
+        "input is too long",
+        "reduce the length of the messages",
+        "exceeds the maximum number of tokens",
+        "exceeds the available context size",
+    ]
+    .iter()
+    .any(|words| message.contains(words))
+}
+
+#[async_trait]
+impl ModelClient for RigClient {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn context_window(&self) -> Option<u64> {
+        self.info.as_ref()?.context_window()
+    }
+
+    fn compact_at(&self) -> Option<u64> {
+        self.context_window().map(compaction_limit).into_iter().chain(self.limits.compact_at).min()
+    }
+
+    fn cache_lifetime(&self) -> Option<Duration> {
+        let minutes = self.limits.cache_minutes.filter(|minutes| *minutes > 0.0)?;
+        Duration::try_from_secs_f64(minutes * 60.0).ok()
+    }
+
+    async fn stream(
+        &self,
+        request: Request,
+        on_delta: &mut (dyn FnMut(Delta) + Send),
+    ) -> Result<Turn, ModelError> {
+        let request = to_rig(&self.name, request, &self.limits, self.info.as_ref())?;
+        let model = self.connect().await?;
+        let mut stream = model.stream(request).map_err(failed)?;
+        let mut start = None;
+        while let Some(item) = stream.next().await {
+            start.get_or_insert_with(Instant::now);
+            match item.map_err(failed)? {
+                Item::Event(StreamEvent::Text { text, .. }) => on_delta(Delta::Text(text)),
+                Item::Event(StreamEvent::Reasoning { text, .. }) => on_delta(Delta::Reasoning(text)),
+                Item::Event(StreamEvent::Arguments { json, .. }) => on_delta(Delta::Arguments(json)),
+                _ => {}
+            }
+        }
+        let response = stream.finish().await.map_err(failed)?;
+        if let Some(error) = &response.error {
+            return Err(ModelError::fatal(error.clone()));
+        }
+        let message = response.message().ok_or_else(|| ModelError {
+            message: format!("{} sent an empty reply", self.model),
+            retryable: true,
+            overflow: false,
+            wait: None,
+        })?;
+        Ok(Turn {
+            truncated: response.finish_reason() == Some(FinishReason::Length),
+            usage: response.usage,
+            time: start.map(|start| start.elapsed()).unwrap_or_default(),
+            message,
+        })
+    }
+}

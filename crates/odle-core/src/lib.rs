@@ -1,0 +1,33 @@
+//! The odle agent: everything except the user interface.
+//!
+//! A front end talks to an [`agent::Agent`] only through [`agent::Command`]
+//! and [`agent::Event`], so it can live in this process or, later, in another.
+
+pub mod agent;
+pub mod cache;
+mod compaction;
+pub mod config;
+pub mod context;
+pub mod decision;
+pub mod extension;
+mod images;
+pub mod mcp;
+pub mod model;
+pub mod paths;
+pub mod provider;
+mod secrets;
+pub mod session;
+pub mod settings;
+pub mod skills;
+pub mod tools;
+pub mod trust;
+
+/// The conversation types. They are rig's, because each message also carries
+/// the provider's own items (Codex's encrypted reasoning, for one), which have
+/// to be sent back unchanged on later turns.
+pub mod message {
+    pub use rig_core::message::{
+        AssistantContent, AssistantMessage, Message, ToolCall, ToolFunction, ToolResult, ToolResultContent,
+        UserContent,
+    };
+}

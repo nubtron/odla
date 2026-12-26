@@ -1,0 +1,503 @@
+//! Settings for models and providers: `models.yaml`, compiled in, with the
+//! user's `~/.odle/models.yaml` over it.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, bail, ensure};
+use indexmap::IndexMap;
+use serde::Deserialize;
+use serde_json::{Map, Value};
+
+use crate::decision::Endpoint;
+use crate::model::{Effort, Verbosity};
+use crate::paths;
+use crate::provider::Protocol;
+use crate::tools::ToolMode;
+
+const BUILT_IN: &str = include_str!("../models.yaml");
+
+/// The roles that always have a model. `main` is `default_model`, `worker` does
+/// a part of the work, and `flash` small things fast. `scout` looks things up
+/// for others, and is `flash` if not set.
+const ROLES: [&str; 4] = ["main", "worker", "flash", SCOUT];
+pub const SCOUT: &str = "scout";
+/// Also a role, but its model does not chat.
+const DECISION: &str = "decision";
+
+/// One file. A misspelled key is an error, not ignored.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct File {
+    default_model: Option<String>,
+    default_effort: Option<Effort>,
+    selectable_models: Option<Vec<String>>,
+    compaction_model: Option<String>,
+    decision_model: Option<String>,
+    compact_at_checkpoints: Option<bool>,
+    /// Models by what they are for. These names go wherever a model is named.
+    roles: BTreeMap<String, String>,
+    providers: BTreeMap<String, Provider>,
+    /// In the order written.
+    models: IndexMap<String, Limits>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct Provider {
+    /// rig's name for the API this speaks; the provider's own name if not set.
+    vendor: Option<String>,
+    base_url: Option<String>,
+    /// The variable with the key; `<PROVIDER>_API_KEY` if not set.
+    api_key_env: Option<String>,
+    /// A shell command that prints the key, for when the variable is not set.
+    api_key_command: Option<String>,
+    format: Option<Protocol>,
+    /// Where decision models are asked.
+    decisions: Option<Endpoint>,
+    /// Roles, unless set at the top, when the main model is from here.
+    roles: BTreeMap<String, String>,
+}
+
+impl Provider {
+    fn apply(&mut self, over: &Provider) {
+        let over = over.clone();
+        self.vendor = over.vendor.or(self.vendor.take());
+        self.base_url = over.base_url.or(self.base_url.take());
+        self.api_key_env = over.api_key_env.or(self.api_key_env.take());
+        self.api_key_command = over.api_key_command.or(self.api_key_command.take());
+        self.format = over.format.or(self.format);
+        self.decisions = over.decisions.or(self.decisions.take());
+        self.roles.extend(over.roles);
+    }
+}
+
+/// What an entry under `models` can set.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Limits {
+    /// What the interface calls the model; see [`ModelConfig::short_name`].
+    pub short_name: Option<String>,
+    /// The most tokens a request may hold.
+    pub context_window: Option<u32>,
+    /// The most tokens a reply may have. Claude's API has to be told.
+    pub max_output_tokens: Option<u32>,
+    /// Sum up older messages beyond this many tokens, if not sooner.
+    pub compact_at: Option<u64>,
+    /// How long the provider remembers a conversation; 0 when that is not known.
+    pub cache_minutes: Option<f64>,
+    /// `lua`, the default: one tool that runs scripts. `separate`: one for each task.
+    pub tools: Option<ToolMode>,
+    /// Thinking effort to use instead of the global default for this model.
+    pub default_effort: Option<Effort>,
+    /// The efforts to choose from, where the catalog is wrong or does not say.
+    pub efforts: Option<Vec<Effort>>,
+    /// `false`: do not send an effort.
+    pub reasoning: Option<bool>,
+    /// How long its answers are; up to the model when not set. Not all have this.
+    pub verbosity: Option<Verbosity>,
+    /// Whether it sees images, where the catalog is wrong or does not say.
+    pub images: Option<bool>,
+    /// Fields to add to each request.
+    pub request: Option<Map<String, Value>>,
+}
+
+impl Limits {
+    fn apply(&mut self, over: &Limits) {
+        if over.short_name.is_some() {
+            self.short_name.clone_from(&over.short_name);
+        }
+        self.context_window = over.context_window.or(self.context_window);
+        self.max_output_tokens = over.max_output_tokens.or(self.max_output_tokens);
+        self.compact_at = over.compact_at.or(self.compact_at);
+        self.cache_minutes = over.cache_minutes.or(self.cache_minutes);
+        self.tools = over.tools.or(self.tools);
+        self.default_effort = over.default_effort.or(self.default_effort);
+        if over.efforts.is_some() {
+            self.efforts.clone_from(&over.efforts);
+        }
+        self.reasoning = over.reasoning.or(self.reasoning);
+        self.verbosity = over.verbosity.or(self.verbosity);
+        self.images = over.images.or(self.images);
+        if over.request.is_some() {
+            self.request.clone_from(&over.request);
+        }
+    }
+}
+
+/// A model with everything the files say about it and its provider.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelConfig {
+    /// `provider/model`, as the user writes it.
+    pub name: String,
+    pub provider: String,
+    pub vendor: String,
+    pub model: String,
+    pub base_url: Option<String>,
+    pub api_key_env: String,
+    pub api_key_command: Option<String>,
+    pub format: Option<Protocol>,
+    pub decisions: Option<Endpoint>,
+    pub limits: Limits,
+}
+
+impl ModelConfig {
+    /// The name to show where there is little room.
+    pub fn short_name(&self) -> &str {
+        self.limits.short_name.as_deref().unwrap_or_else(|| self.model.rsplit('/').next().unwrap_or(&self.model))
+    }
+
+    /// The provider's key. Waits for the command that prints it, if there is one.
+    pub fn api_key(&self) -> anyhow::Result<String> {
+        let name = &self.api_key_env;
+        if let Some(key) = std::env::var(name).ok().filter(|key| !key.is_empty()) {
+            return Ok(key);
+        }
+        let command = self.api_key_command.as_ref().with_context(|| format!("set {name} to use {}", self.provider))?;
+        let output = Command::new("sh").arg("-c").arg(command).stdin(Stdio::null()).output()
+            .with_context(|| format!("running the api_key_command of {}", self.provider))?;
+        let key = String::from_utf8(output.stdout).unwrap_or_default().trim().to_owned();
+        // Its output is left out: it may have a key in it.
+        ensure!(
+            output.status.success() && !key.is_empty() && !key.contains(char::is_whitespace),
+            "the api_key_command of {} printed no key ({}) {}",
+            self.provider,
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(key)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// The compiled-in file, then the user's.
+    files: Vec<File>,
+}
+
+impl Config {
+    pub fn load() -> anyhow::Result<Self> {
+        Self::load_from(&paths::home().join("models.yaml"))
+    }
+
+    /// Without the user's file.
+    pub fn built_in() -> Self {
+        Self { files: vec![parse(BUILT_IN).expect("the compiled-in models.yaml is valid")] }
+    }
+
+    fn load_from(path: &Path) -> anyhow::Result<Self> {
+        let mut files = Self::built_in().files;
+        match fs::read_to_string(path) {
+            Ok(text) => files.push(parse(&text).with_context(|| format!("in {}", path.display()))?),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+        }
+        Ok(Self { files })
+    }
+
+    pub fn default_model(&self) -> &str {
+        self.files.iter().rev().find_map(|file| file.default_model.as_deref()).expect("set in the compiled-in file")
+    }
+
+    /// An explicit user list replaces the built-in choices, in the order written.
+    pub fn selectable_models(&self) -> &[String] {
+        self.files.iter().rev().find_map(|file| file.selectable_models.as_deref()).unwrap_or_default()
+    }
+
+    pub fn default_effort(&self, model: &ModelConfig) -> Effort {
+        model.limits.default_effort.or_else(|| self.files.iter().rev().find_map(|file| file.default_effort)).unwrap_or_default()
+    }
+
+    /// A separate model for summaries, unless the active model is already that model.
+    pub fn compaction_model(&self, active: &ModelConfig) -> anyhow::Result<Option<ModelConfig>> {
+        let name = self.files.iter().rev().find_map(|file| file.compaction_model.as_deref());
+        let model = name.map(|name| self.model(name).context("invalid compaction_model")).transpose()?;
+        Ok(model.filter(|model| model.name != active.name))
+    }
+
+    /// The model for quick judgments, if one is set.
+    pub fn decision_model(&self) -> anyhow::Result<Option<ModelConfig>> {
+        let set = |file: &File| file.roles.get(DECISION).or(file.decision_model.as_ref()).cloned();
+        self.files.iter().rev().find_map(set).map(|name| self.model(&name)).transpose()
+    }
+
+    /// Whether the decision model says where to sum up the conversation.
+    pub fn compact_at_checkpoints(&self) -> bool {
+        self.files.iter().rev().find_map(|file| file.compact_at_checkpoints).unwrap_or(true)
+    }
+
+    /// The model that has `role`: the user's choice, else the one that goes with
+    /// the main model, else the main model.
+    fn role(&self, role: &str) -> anyhow::Result<String> {
+        ensure!(role != DECISION, "a decision model answers questions and cannot chat");
+        let main = self.default_model();
+        let set = self.files.iter().rev().find_map(|file| file.roles.get(role)).cloned();
+        let set = set.or_else(|| self.provider(main.split_once('/')?.0).roles.remove(role));
+        let name = match set {
+            Some(name) => name,
+            None if role == SCOUT => return self.role("flash"),
+            None if ROLES.contains(&role) => main.to_owned(),
+            None => bail!("expected `provider/model` or a role, such as {}, got `{role}`", ROLES.join(", ")),
+        };
+        ensure!(name.contains('/'), "the model for {role} has to be `provider/model`, not `{name}`");
+        Ok(name)
+    }
+
+    fn provider(&self, name: &str) -> Provider {
+        let mut set = Provider::default();
+        for entry in self.files.iter().filter_map(|file| file.providers.get(name)) {
+            set.apply(entry);
+        }
+        set
+    }
+
+    /// `name` is `provider/model`, or a role.
+    pub fn model(&self, name: &str) -> anyhow::Result<ModelConfig> {
+        let name = &if name.contains('/') { name.to_owned() } else { self.role(name)? };
+        let (provider, model) = name.split_once('/').context("a model has a provider")?;
+        let set = self.provider(provider);
+        let mut limits = Limits::default();
+        for (pattern, entry) in self.files.iter().flat_map(|file| &file.models) {
+            if matches(pattern, name) {
+                limits.apply(entry);
+            }
+        }
+        let own = if provider == "codex" { "chatgpt" } else { provider };
+        Ok(ModelConfig {
+            name: name.into(),
+            provider: provider.into(),
+            vendor: set.vendor.unwrap_or_else(|| own.into()),
+            model: model.into(),
+            base_url: set.base_url,
+            api_key_env: set.api_key_env.unwrap_or_else(|| variable(provider, "API_KEY")),
+            api_key_command: set.api_key_command,
+            format: set.format,
+            decisions: set.decisions,
+            limits,
+        })
+    }
+}
+
+/// `OPEN_ROUTER_API_KEY` for `open-router` and `API_KEY`.
+pub(crate) fn variable(provider: &str, suffix: &str) -> String {
+    format!("{}_{suffix}", provider.to_uppercase().replace('-', "_"))
+}
+
+fn parse(text: &str) -> anyhow::Result<File> {
+    // A file with only comments has no value, which is not a mapping.
+    if is_empty(text) {
+        return Ok(File::default());
+    }
+    Ok(serde_saphyr::from_str(text)?)
+}
+
+/// Whether there is nothing but comments in `text`.
+pub(crate) fn is_empty(text: &str) -> bool {
+    text.lines().all(|line| line.trim().is_empty() || line.trim_start().starts_with('#'))
+}
+
+/// Whether `pattern`, where `*` is any text, covers all of `name`.
+pub(crate) fn matches(pattern: &str, name: &str) -> bool {
+    let Some((start, rest)) = pattern.split_once('*') else { return pattern == name };
+    let Some(name) = name.strip_prefix(start) else { return false };
+    name.char_indices().map(|(at, _)| at).chain([name.len()]).any(|at| matches(rest, &name[at..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(text: &str) -> anyhow::Result<Config> {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("models.yaml");
+        fs::write(&path, text).unwrap();
+        Config::load_from(&path)
+    }
+
+    #[test]
+    fn stars_stand_for_any_text() {
+        for (pattern, name, expected) in [
+            ("a/b", "a/b", true),
+            ("a/b", "a/bc", false),
+            ("a/*", "a/b/c", true),
+            ("a/gpt-6.*-astra", "a/gpt-6.2-astra", true),
+            ("a/gpt-6.*-astra", "a/gpt-6.2-sol", false),
+            ("*é*", "aéb", true),
+            ("*", "", true),
+        ] {
+            assert_eq!(matches(pattern, name), expected, "{pattern} {name}");
+        }
+    }
+
+    #[test]
+    fn the_users_file_wins_field_by_field() {
+        let config = config(
+            "default_model: my-box/new\n\
+             providers:\n  my-box: {vendor: openrouter, base_url: 'http://box/v1', format: openai}\n\
+             models:\n  \"*\": {compact_at: 100000}\n  codex/gpt-6.2-sol: {compact_at: 300000, verbosity: low}\n  \
+             my-box/*:\n    tools: lua\n    context_window: 1000000\n    reasoning: false\n    request: {provider: {only: [modal]}}\n",
+        )
+        .unwrap();
+        assert_eq!(config.default_model(), "my-box/new");
+        let codex = config.model("codex/gpt-6.2-sol").unwrap();
+        assert_eq!((codex.limits.context_window, codex.limits.compact_at), (Some(500_000), Some(300_000)));
+        assert_eq!(codex.limits.verbosity, Some(Verbosity::Low));
+        assert_eq!((codex.vendor.as_str(), codex.model.as_str()), ("chatgpt", "gpt-6.2-sol"));
+        let new = config.model("my-box/new").unwrap();
+        assert_eq!((new.vendor.as_str(), new.api_key_env.as_str()), ("openrouter", "MY_BOX_API_KEY"));
+        assert_eq!((new.base_url.as_deref(), new.format), (Some("http://box/v1"), Some(Protocol::OpenAi)));
+        assert_eq!((new.limits.context_window, new.limits.compact_at), (Some(1_000_000), Some(100_000)));
+        assert_eq!((new.limits.tools, codex.limits.tools), (Some(ToolMode::Lua), None));
+        assert_eq!(new.limits.request.unwrap()["provider"]["only"][0], "modal");
+        assert!(config.model("no-slash").is_err());
+    }
+
+    #[test]
+    fn compaction_can_use_another_model() {
+        let name = "openrouter/org/summary";
+        let built_in = Config::built_in();
+        let active = built_in.model(built_in.default_model()).unwrap();
+        assert!(built_in.compaction_model(&active).unwrap().is_none());
+
+        let custom = config(
+            "compaction_model: openrouter/org/summary\nmodels:\n  openrouter/org/summary: {default_effort: low}\n",
+        ).unwrap();
+        let summary = custom.compaction_model(&active).unwrap().unwrap();
+        assert_eq!(summary.name, name);
+        assert_eq!(custom.default_effort(&summary), Effort::Low);
+        assert!(custom.compaction_model(&summary).unwrap().is_none());
+        let error = config("compaction_model: no-provider\n").unwrap().compaction_model(&active).unwrap_err();
+        assert!(format!("{error:#}").contains("invalid compaction_model: expected `provider/model`"));
+    }
+
+    #[test]
+    fn how_long_a_provider_remembers_can_be_set() {
+        let minutes = |config: &Config, name: &str| config.model(name).unwrap().limits.cache_minutes;
+        let built_in = Config::built_in();
+        assert_eq!((minutes(&built_in, "codex/gpt-6.2-sol"), minutes(&built_in, "a/b")), (Some(30.0), None));
+        assert!(built_in.compact_at_checkpoints());
+        let own = config("compact_at_checkpoints: false\nmodels: {codex/*: {cache_minutes: 0}, a/b: {cache_minutes: 7.5}}\n").unwrap();
+        assert_eq!((minutes(&own, "codex/gpt-6.2-sol"), minutes(&own, "a/b")), (Some(0.0), Some(7.5)));
+        assert!(!own.compact_at_checkpoints());
+    }
+
+    #[test]
+    fn efforts_are_words() {
+        let config = config("models:\n  a/b: {default_effort: xhigh, efforts: [off, xhigh]}\n").unwrap();
+        let limits = config.model("a/b").unwrap().limits;
+        assert_eq!((limits.default_effort, limits.efforts), (Some(Effort::XHigh), Some(vec![Effort::Off, Effort::XHigh])));
+        for effort in Effort::ALL {
+            assert_eq!(serde_json::to_value(effort).unwrap(), effort.name());
+        }
+    }
+
+    #[test]
+    fn a_decision_model_needs_only_its_name_and_a_key() {
+        assert!(Config::built_in().decision_model().unwrap().is_none());
+        let config = config(
+            "decision_model: openrouter/typesafe/jev-1.16\n\
+             providers:\n  openrouter: {api_key_env: ODLE_TEST_UNSET, api_key_command: 'echo a-key'}\n",
+        )
+        .unwrap();
+        let mut model = config.decision_model().unwrap().unwrap();
+        assert_eq!(model.model, "typesafe/jev-1.16");
+        assert!(model.decisions.as_ref().unwrap().url.starts_with("https://openrouter.ai/"));
+        assert_eq!(model.api_key().unwrap(), "a-key");
+        for (command, said) in [("echo secret words", "printed no key"), ("echo secret; echo why >&2; false", "why")] {
+            model.api_key_command = Some(command.into());
+            let error = format!("{:#}", model.api_key().unwrap_err());
+            assert!(error.contains(said) && !error.contains("secret"), "{error}");
+        }
+        model.api_key_command = None;
+        assert!(model.api_key().unwrap_err().to_string().contains("ODLE_TEST_UNSET"));
+    }
+
+    #[test]
+    fn the_selectable_models_list_can_be_replaced_or_emptied() {
+        let built_in = Config::built_in();
+        assert_eq!(built_in.selectable_models().first().unwrap(), built_in.default_model());
+        assert_eq!(config("# no list yet").unwrap().selectable_models(), built_in.selectable_models());
+        let custom = config("selectable_models: [gateway/org/model, codex/gpt-6.2-sol]\n").unwrap();
+        assert_eq!(custom.selectable_models(), ["gateway/org/model", "codex/gpt-6.2-sol"]);
+        assert!(config("selectable_models: []\n").unwrap().selectable_models().is_empty());
+    }
+
+    #[test]
+    fn a_role_is_the_users_or_goes_with_the_main_model() {
+        let name = |config: &Config, role: &str| config.model(role).map(|model| model.name).map_err(|error| error.to_string());
+        let config_of = |text: &str| config(text).unwrap();
+        let built_in = Config::built_in();
+        assert_eq!(name(&built_in, "main").unwrap(), "codex/gpt-6.2-sol");
+        assert_eq!(name(&built_in, "worker").unwrap(), "codex/gpt-6.2-sol");
+        assert_eq!(name(&built_in, "flash").unwrap(), "codex/gpt-6-luna");
+        assert_eq!(name(&built_in, "scout").unwrap(), "codex/gpt-6-luna");
+        assert_eq!(name(&config_of("roles: {flash: a/b}"), "scout").unwrap(), "a/b");
+        assert_eq!(name(&config_of("roles: {flash: a/b, scout: a/c}"), "scout").unwrap(), "a/c");
+        // Those of Codex are not for who uses another provider.
+        let other = config_of("default_model: box/big\nroles: {review: box/r}\n");
+        assert_eq!(name(&other, "flash").unwrap(), "box/big");
+        assert_eq!(name(&other, "review").unwrap(), "box/r");
+        let own = config_of("default_model: box/big\nproviders: {box: {roles: {flash: box/small, worker: box/mid}}}\nroles: {worker: a/b}\n");
+        assert_eq!((name(&own, "flash").unwrap(), name(&own, "worker").unwrap()), ("box/small".into(), "a/b".into()));
+        assert!(name(&built_in, "nope").unwrap_err().contains("main, worker, flash"));
+        assert!(name(&config_of("roles: {flash: small}"), "flash").unwrap_err().contains("not `small`"));
+        assert!(name(&config_of("default_model: flash\n"), "main").is_err());
+        let compact = config_of("compaction_model: flash");
+        let summary = |active: &str| compact.compaction_model(&compact.model(active).unwrap()).unwrap().map(|model| model.name);
+        assert_eq!((summary("main").as_deref(), summary("flash")), (Some("codex/gpt-6-luna"), None));
+        let decision = config_of("roles: {decision: openrouter/typesafe/jev-1.16}");
+        assert_eq!(decision.decision_model().unwrap().unwrap().model, "typesafe/jev-1.16");
+        assert!(name(&decision, "decision").unwrap_err().contains("cannot chat"));
+    }
+
+    #[test]
+    fn a_short_name_is_set_or_the_end_of_the_full_one() {
+        let short = |config: &Config, name: &str| config.model(name).unwrap().short_name().to_owned();
+        let built_in = Config::built_in();
+        assert_eq!(short(&built_in, "codex/gpt-6.2-sol"), "Sol-6.2");
+        assert_eq!(short(&built_in, "openrouter/z-ai/glm-5.3-flash"), "glm-5.3-flash");
+        let custom = config("models:\n  codex/gpt-6.2-sol: {short_name: Sol}\n").unwrap();
+        assert_eq!(short(&custom, "codex/gpt-6.2-sol"), "Sol");
+    }
+
+    #[test]
+    fn effort_defaults_to_high_for_sol_and_medium_for_other_models() {
+        let config = Config::built_in();
+        for (name, effort) in [
+            (config.default_model(), Effort::High),
+            ("codex/gpt-6.1-sol", Effort::High),
+            ("codex/gpt-6.1-terra", Effort::Medium),
+            ("openrouter/another-model", Effort::Medium),
+        ] {
+            assert_eq!(config.default_effort(&config.model(name).unwrap()), effort, "{name}");
+        }
+    }
+
+    #[test]
+    fn effort_can_be_overridden_globally_and_per_model() {
+        let config = config(
+            "default_effort: low\nmodels:\n  codex/gpt-6.2-sol: {default_effort: medium}\n",
+        )
+        .unwrap();
+        for (name, effort) in [
+            ("codex/gpt-6.2-sol", Effort::Medium),
+            ("codex/gpt-6.1-sol", Effort::High),
+            ("codex/gpt-6.1-terra", Effort::Low),
+        ] {
+            assert_eq!(config.default_effort(&config.model(name).unwrap()), effort, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_mistake_is_reported_and_an_empty_file_is_fine() {
+        let error = format!("{:#}", config("models:\n  a/b: {context_windw: 5}\n").unwrap_err());
+        assert!(error.contains("models.yaml") && error.contains("context_windw"), "{error}");
+        for text in ["", "# nothing yet\n"] {
+            assert_eq!(config(text).unwrap().default_model(), "codex/gpt-6.2-sol");
+        }
+        assert!(Config::load_from(Path::new("/no/such/file")).is_ok());
+    }
+}

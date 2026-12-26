@@ -1,0 +1,1098 @@
+//! The loop against a scripted model.
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::json;
+use odle_core::agent::{Agent, Command, CompactionModel, Config, Event, Outcome, PromptKind, Why};
+use odle_core::decision::DecisionModel;
+use odle_core::extension::{CommandSpec, Decision, Extension, Host, woken};
+use odle_core::message::{AssistantContent, AssistantMessage, Message, ToolCall, UserContent};
+use odle_core::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage};
+use odle_core::session::{self, Session};
+use odle_core::tools::{self, ToolMode};
+
+enum Step {
+    Say(&'static str),
+    Call(&'static str, serde_json::Value),
+    Fail(bool),
+    /// The provider asks to wait so many seconds.
+    Busy(u64),
+    Overflow,
+    /// Say this, and report this many tokens of context.
+    Fill(&'static str, u64),
+    Hang,
+    Wait(Arc<tokio::sync::Notify>),
+}
+
+struct Script {
+    window: u64,
+    cache: Option<Duration>,
+    steps: Mutex<VecDeque<Step>>,
+    requests: Mutex<Vec<Request>>,
+}
+
+impl Script {
+    fn new(window: u64, steps: Vec<Step>) -> Arc<Self> {
+        Arc::new(Self { window, cache: None, steps: Mutex::new(steps.into()), requests: Mutex::default() })
+    }
+}
+
+#[async_trait]
+impl ModelClient for Script {
+    fn name(&self) -> &str {
+        "test/script"
+    }
+
+    fn context_window(&self) -> Option<u64> {
+        Some(self.window)
+    }
+
+    fn cache_lifetime(&self) -> Option<Duration> {
+        self.cache
+    }
+
+    async fn stream(&self, request: Request, on: &mut (dyn FnMut(Delta) + Send)) -> Result<Turn, ModelError> {
+        self.requests.lock().unwrap().push(request);
+        let step = self.steps.lock().unwrap().pop_front().expect("an unscripted call");
+        let mut usage = Usage::new();
+        let content = match step {
+            Step::Say(text) => {
+                on(Delta::Text(text.into()));
+                AssistantContent::text(text)
+            }
+            Step::Call(name, arguments) => {
+                let function = rig_core::message::ToolFunction::new(name.try_into().unwrap(), arguments);
+                AssistantContent::ToolCall(ToolCall::from_wire("call_1", function))
+            }
+            Step::Fail(retryable) => return Err(ModelError { message: "boom".into(), retryable, overflow: false, wait: None }),
+            Step::Busy(wait) => {
+                return Err(ModelError { message: "busy".into(), retryable: true, overflow: false, wait: Some(Duration::from_secs(wait)) });
+            }
+            Step::Overflow => return Err(ModelError { message: "too long".into(), retryable: false, overflow: true, wait: None }),
+            Step::Fill(text, tokens) => {
+                usage = usage.input_tokens(tokens).output_tokens(0).total_tokens(tokens);
+                AssistantContent::text(text)
+            }
+            Step::Hang => std::future::pending().await,
+            Step::Wait(release) => {
+                on(Delta::Text("working".into()));
+                release.notified().await;
+                AssistantContent::text("working")
+            }
+        };
+        let message = Message::Assistant(AssistantMessage::new(vec![content]));
+        Ok(Turn { message, usage, time: Duration::ZERO, truncated: false })
+    }
+}
+
+struct Fixture {
+    agent: Agent,
+    model: Arc<Script>,
+    path: std::path::PathBuf,
+    dir: tempfile::TempDir,
+}
+
+fn start(steps: Vec<Step>, extensions: Vec<Arc<dyn Extension>>) -> Fixture {
+    start_with(ToolMode::Separate, steps, extensions)
+}
+
+fn start_with(tool_mode: ToolMode, steps: Vec<Step>, extensions: Vec<Arc<dyn Extension>>) -> Fixture {
+    fixture(tool_mode, steps, extensions, None)
+}
+
+fn fixture(
+    tool_mode: ToolMode,
+    steps: Vec<Step>,
+    extensions: Vec<Arc<dyn Extension>>,
+    compaction_model: Option<CompactionModel>,
+) -> Fixture {
+    early(tool_mode, Script::new(1000, steps), extensions, compaction_model, None)
+}
+
+/// With all that a summary ahead of time can depend on.
+fn early(
+    tool_mode: ToolMode,
+    model: Arc<Script>,
+    extensions: Vec<Arc<dyn Extension>>,
+    compaction_model: Option<CompactionModel>,
+    judge: Option<Arc<DecisionModel>>,
+) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::create_in(&dir.path().join("sessions"), Path::new("/p"));
+    let path = session.path.clone();
+    let config = Config { compaction_model, judge, tool_mode, extensions, ..config(model.clone(), dir.path()) };
+    Fixture { agent: Agent::spawn(config, session, Vec::new()), model, path, dir }
+}
+
+fn config(model: Arc<Script>, cwd: &Path) -> Config {
+    Config {
+        model,
+        model_name: "a/model".into(),
+        compaction_model: None,
+        judge: None,
+        compaction_log: Some(cwd.join("log")),
+        tools: tools::builtin(),
+        tool_mode: ToolMode::Separate,
+        extensions: Vec::new(),
+        host: Host::new(|_| None),
+        effort: Effort::Medium,
+        cwd: cwd.into(),
+        trusted: true,
+        system: "test".into(),
+    }
+}
+
+impl Fixture {
+    async fn wait_for_model(&mut self) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !matches!(self.agent.next().await.unwrap(), Event::Delta(Delta::Text(_))) {}
+        }).await.expect("the model was not called");
+    }
+
+    async fn until_idle(&mut self) -> (Vec<Event>, Outcome) {
+        let mut events = Vec::new();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(10), self.agent.next()).await;
+            match event.expect("the agent hung").expect("the agent died") {
+                Event::Idle(outcome) => return (events, outcome),
+                event => events.push(event),
+            }
+        }
+    }
+
+    /// The next turn's outcome, and why the conversation was summed up in it.
+    async fn turn(&mut self, prompt: &str) -> (Outcome, Vec<Why>) {
+        self.agent.send(Command::Prompt(prompt.into()));
+        let (events, outcome) = self.until_idle().await;
+        (outcome, events.iter().filter_map(|e| match e { Event::Compacted { why, .. } => Some(*why), _ => None }).collect())
+    }
+
+    /// Until the log has `count` lines with `what`, which come in the background.
+    async fn logged(&self, what: &str, count: usize) -> String {
+        for _ in 0..500 {
+            let log = std::fs::read_to_string(self.dir.path().join("log")).unwrap_or_default();
+            if log.lines().filter(|line| line.contains(what)).count() >= count {
+                return log;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no {what} in {:?}", std::fs::read_to_string(self.dir.path().join("log")));
+    }
+
+    fn saved(&self) -> Vec<Message> {
+        Session::open(&self.path).unwrap().1
+    }
+}
+
+/// Whether `message` is the summary `text`, whatever is quoted after it.
+fn sums_up(message: &Message, text: &str) -> bool {
+    let Message::User { content } = message else { return false };
+    let Message::User { content: expected } = session::summary_message(text) else { return false };
+    let (UserContent::Text(is), UserContent::Text(expected)) = (&content[0], &expected[0]) else { return false };
+    is.text.starts_with(&format!("{}\n\n[", expected.text))
+}
+
+fn result(message: &Message) -> (String, bool) {
+    let Message::User { content } = message else { panic!("{message:?}") };
+    let [UserContent::ToolResult(result)] = &content[..] else { panic!("{content:?}") };
+    (result.content[0].to_text(""), result.is_error)
+}
+
+#[tokio::test]
+async fn runs_a_tool_and_answers() {
+    let steps = vec![Step::Call("write", json!({"path": "f", "content": "hi"})), Step::Say("done")];
+    let mut t = start(steps, vec![]);
+    t.agent.send(Command::Prompt("go".into()));
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Done);
+    assert!(events.iter().any(|e| matches!(e, Event::ToolEnd { output, .. } if !output.is_error)));
+    assert_eq!(std::fs::read_to_string(t.dir.path().join("f")).unwrap(), "hi");
+    let saved = t.saved();
+    assert_eq!(saved.len(), 4);
+    assert!(!result(&saved[2]).1);
+    assert_eq!(t.model.requests.lock().unwrap()[1].messages.len(), 3);
+}
+
+#[tokio::test]
+async fn an_unknown_tool_is_reported_to_the_model() {
+    let mut t = start(vec![Step::Call("nope", json!({})), Step::Say("ok")], vec![]);
+    t.agent.send(Command::Prompt("go".into()));
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    assert_eq!(result(&t.saved()[2]), ("There is no tool named `nope`".into(), true));
+}
+
+#[tokio::test]
+async fn abort_stops_a_tool_and_keeps_the_history_valid() {
+    let mut t = start(vec![Step::Call("bash", json!({"command": "sleep 30"})), Step::Say("back")], vec![]);
+    t.agent.send(Command::Prompt("go".into()));
+    while !matches!(t.agent.next().await.unwrap(), Event::ToolStart(_)) {}
+    t.agent.send(Command::Abort);
+    assert_eq!(t.until_idle().await.1, Outcome::Aborted);
+    let saved = t.saved();
+    assert!(result(&saved[2]).0.contains("Cancelled"));
+    t.agent.send(Command::Prompt("again".into()));
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+}
+
+#[tokio::test]
+async fn abort_stops_a_reply() {
+    let mut t = start(vec![Step::Hang], vec![]);
+    t.agent.send(Command::Prompt("go".into()));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    t.agent.send(Command::Abort);
+    assert_eq!(t.until_idle().await.1, Outcome::Aborted);
+}
+
+#[tokio::test]
+async fn a_prompt_during_work_joins_it() {
+    let mut t = start(vec![Step::Call("bash", json!({"command": "sleep 0.3"})), Step::Say("both")], vec![]);
+    t.agent.send(Command::Prompt("one".into()));
+    while !matches!(t.agent.next().await.unwrap(), Event::ToolStart(_)) {}
+    t.agent.send(Command::Prompt("two".into()));
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    assert_eq!(t.saved()[3], Message::user("two"));
+}
+
+#[tokio::test]
+async fn steering_joins_the_next_request_but_follow_ups_start_separate_turns() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut t = start(
+        vec![Step::Wait(release.clone()), Step::Say("steered"), Step::Say("first"), Step::Say("second")],
+        vec![],
+    );
+    t.agent.send(Command::Prompt("start".into()));
+    t.wait_for_model().await;
+    t.agent.send(Command::Queue("follow-up one".into()));
+    t.agent.send(Command::Prompt("steer".into()));
+    t.agent.send(Command::Queue("follow-up two".into()));
+    t.agent.send(Command::SetEffort(Effort::High));
+    release.notify_one();
+
+    for expected in ["steer", "follow-up one", "follow-up two"] {
+        let (events, outcome) = t.until_idle().await;
+        assert_eq!(outcome, Outcome::Done);
+        let prompts: Vec<_> = events.iter().filter_map(|event| match event {
+            Event::Prompt { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(prompts, [expected]);
+    }
+    let requests = t.model.requests.lock().unwrap();
+    for (request, (prompt, effort)) in requests.iter().zip([
+        ("start", Effort::Medium), ("steer", Effort::High),
+        ("follow-up one", Effort::High), ("follow-up two", Effort::High),
+    ]) {
+        assert_eq!(*request.messages.last().unwrap().as_ref(), Message::user(prompt));
+        assert_eq!(request.effort, effort);
+    }
+    assert_eq!(requests.len(), 4);
+}
+
+#[tokio::test]
+async fn cancelling_steering_leaves_the_active_request_and_follow_ups_alone() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut t = start(vec![Step::Wait(release.clone()), Step::Say("followed up")], vec![]);
+    t.agent.send(Command::Prompt("start".into()));
+    t.wait_for_model().await;
+    t.agent.send(Command::Prompt("identical".into()));
+    t.agent.send(Command::Queue("identical".into()));
+    t.agent.send(Command::Prompt("never sent".into()));
+    t.agent.send(Command::CancelSteering);
+    release.notify_one();
+
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Done);
+    assert!(events.iter().any(|e| matches!(e, Event::PromptsCancelled(prompts) if prompts == &[
+        (PromptKind::Steering, "identical".into()), (PromptKind::Steering, "never sent".into()),
+    ])));
+    assert!(!events.iter().any(|e| matches!(e, Event::Prompt { .. })));
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Done);
+    assert!(events.iter().any(|e| matches!(e, Event::Prompt { kind: PromptKind::FollowUp, text } if text == "identical")));
+    assert_eq!(t.saved().len(), 4);
+}
+
+// It really waits before the retry: pausing the clock needs a feature of tokio, with
+// which the tests would need their own build of nearly every dependency.
+#[tokio::test]
+async fn retries_only_what_can_succeed() {
+    let mut t = start(vec![Step::Fail(true), Step::Say("ok"), Step::Fail(false)], vec![]);
+    t.agent.send(Command::Prompt("go".into()));
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Done);
+    assert!(events.iter().any(|e| matches!(e, Event::Retry { attempt: 1, .. })));
+    t.agent.send(Command::Prompt("go".into()));
+    assert_eq!(t.until_idle().await.1, Outcome::Failed("boom".into()));
+}
+
+#[tokio::test]
+async fn waits_as_long_as_asked_but_not_for_hours() {
+    let mut t = start(vec![Step::Busy(3), Step::Say("ok"), Step::Busy(3 * 3600)], vec![]);
+    let started = std::time::Instant::now();
+    t.agent.send(Command::Prompt("go".into()));
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Done);
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    assert!(events.iter().any(|e| matches!(e, Event::Retry { wait, .. } if wait.as_secs() == 3)));
+    assert_eq!(t.turn("go").await.0, Outcome::Failed("busy (it asks to wait 180 minutes)".into()));
+}
+
+#[tokio::test]
+async fn the_same_call_again_and_again_is_stopped() {
+    let same = || Step::Call("bash", json!({"command": "echo same"}));
+    let mut steps: Vec<Step> = (0..20).map(|_| same()).collect();
+    // The next turn starts to count anew, and another call does too.
+    steps.extend([same(), same(), Step::Call("bash", json!({"command": "echo other"})), same(), same(), Step::Say("done")]);
+    // With room, so that nothing is summed up in between.
+    let mut t = early(ToolMode::Separate, Script::new(100_000, steps), vec![], None, None);
+    let Outcome::Failed(error) = t.turn("go").await.0 else { panic!("it was not stopped") };
+    assert!(error.contains("20 times in a row"), "{error}");
+    let results: Vec<_> = t.saved().iter().skip(2).step_by(2).map(result).collect();
+    let told: Vec<_> = results.iter().map(|(text, _)| text.contains("times in a row")).collect();
+    assert_eq!(told, [vec![false; 2], vec![true; 17], vec![false]].concat());
+    assert!(results[19].0.contains("Not run") && results[19].1);
+
+    let before = t.saved().len();
+    assert_eq!(t.turn("go on").await.0, Outcome::Done);
+    assert!(!format!("{:?}", &t.saved()[before..]).contains("times in a row"));
+}
+
+#[tokio::test]
+async fn a_call_that_was_cut_off_is_told_with_the_next_prompt() {
+    let mut t = start(vec![Step::Call("bash", json!({"command": "echo hi"})), Step::Say("done"), Step::Say("checked")], vec![]);
+    t.turn("go").await;
+    // As if odle was killed during the call.
+    let text = std::fs::read_to_string(&t.path).unwrap();
+    std::fs::write(&t.path, text.lines().take(3).map(|line| format!("{line}\n")).collect::<String>()).unwrap();
+    let (session, history) = Session::open(&t.path).unwrap();
+    assert_eq!(history.len(), 2);
+    t.agent = Agent::spawn(config(t.model.clone(), t.dir.path()), session, history);
+    let warned = tokio::time::timeout(Duration::from_secs(5), t.agent.next()).await.unwrap();
+    assert!(matches!(warned, Some(Event::Warning(text)) if text.contains("ended during the last call")));
+    assert_eq!(t.saved().len(), 2, "looking changes nothing");
+    // Also when a command of the user comes first.
+    t.agent.send(shell("echo mine", true));
+    t.shell_output().await;
+    assert_eq!(t.turn("on").await.0, Outcome::Done);
+    let saved = t.saved();
+    let (text, is_error) = result(&saved[2]);
+    assert!(is_error && text.contains("Check how things stand"), "{text}");
+    assert_eq!(saved.len(), 6);
+}
+
+#[tokio::test]
+async fn a_full_context_is_summed_up_before_the_next_call() {
+    let mut t = start(vec![Step::Fill("one", 900), Step::Say("SUMMARY"), Step::Fill("two", 100), Step::Say("three")], vec![]);
+    t.agent.send(Command::Prompt("a".repeat(2000)));
+    let (events, _) = t.until_idle().await;
+    assert!(!events.iter().any(|e| matches!(e, Event::Compacting)));
+    t.agent.send(Command::Prompt("next".into()));
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Done);
+    assert!(events.iter().any(|e| matches!(e, Event::Compacted { before, after, why: Why::Full } if before > after)));
+    // The summary is not shown as a reply.
+    assert!(!events.iter().any(|e| matches!(e, Event::Delta(_))));
+    let expected = [Message::assistant("one"), Message::user("next")];
+    let sent: Vec<Message> = t.model.requests.lock().unwrap()[2].messages.iter().map(|m| (**m).clone()).collect();
+    assert!(sums_up(&sent[0], "SUMMARY"));
+    assert_eq!(sent[1..], expected);
+    assert_eq!(t.saved()[..3], sent);
+    t.agent.send(Command::Prompt("more".into()));
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    assert_eq!(t.model.requests.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn an_overflow_is_summed_up_once() {
+    let mut t = start(vec![Step::Fill("one", 10), Step::Overflow, Step::Say("S"), Step::Overflow], vec![]);
+    t.agent.send(Command::Prompt("a".repeat(2000)));
+    t.until_idle().await;
+    t.agent.send(Command::Prompt("next".into()));
+    assert_eq!(t.until_idle().await.1, Outcome::Failed("too long".into()));
+    assert!(sums_up(&t.saved()[0], "S"));
+}
+
+#[tokio::test]
+async fn compacts_when_asked_and_survives_a_failure() {
+    let mut t = start(vec![Step::Say("one"), Step::Fail(false), Step::Say("S"), Step::Say("two")], vec![]);
+    t.agent.send(Command::Compact);
+    assert!(matches!(&t.until_idle().await.0[..], [Event::Warning(_)]));
+    t.agent.send(Command::Prompt("go".into()));
+    t.until_idle().await;
+    t.agent.send(Command::Compact);
+    assert_eq!(t.until_idle().await.1, Outcome::Failed("boom".into()));
+    assert_eq!(t.saved().len(), 2);
+    t.agent.send(Command::SetEffort(Effort::High));
+    t.agent.send(Command::Compact);
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    assert!(matches!(&t.saved()[..], [one] if sums_up(one, "S")));
+    assert_eq!(t.model.requests.lock().unwrap()[2].effort, Effort::High);
+    t.agent.send(Command::Prompt("on".into()));
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+}
+
+#[tokio::test]
+async fn a_separate_model_compacts_automatically_and_on_overflow() {
+    for overflow in [false, true] {
+        let summary = Script::new(500, vec![Step::Say("S")]);
+        let mut steps = vec![Step::Fill("one", if overflow { 10 } else { 400 })];
+        if overflow {
+            steps.push(Step::Overflow);
+        }
+        steps.push(Step::Say("two"));
+        let mut t = fixture(ToolMode::Separate, steps, vec![], Some(CompactionModel {
+            client: summary.clone(), effort: Effort::Low,
+        }));
+        t.agent.send(Command::SetEffort(Effort::High));
+        t.agent.send(Command::Prompt("a".repeat(800)));
+        assert_eq!(t.until_idle().await.1, Outcome::Done);
+        t.agent.send(Command::Prompt("next".into()));
+        let (events, outcome) = t.until_idle().await;
+        assert_eq!(outcome, Outcome::Done);
+        assert!(events.iter().any(|e| matches!(e, Event::Compacted { .. })));
+        let requests = summary.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].effort, Effort::Low);
+        assert!(requests[0].tools.is_empty());
+        assert!(sums_up(&t.saved()[0], "S"));
+        let main = t.model.requests.lock().unwrap();
+        assert_eq!(main.len(), if overflow { 3 } else { 2 });
+        assert!(main.iter().all(|request| request.effort == Effort::High && !request.tools.is_empty()));
+        assert_eq!(*main.last().unwrap().messages[0], t.saved()[0]);
+    }
+}
+
+#[tokio::test]
+async fn manual_compaction_sends_a_transcript_and_keeps_history_on_failure() {
+    let summary = Script::new(1000, vec![Step::Fail(false), Step::Say("S")]);
+    let steps = vec![Step::Call("bash", json!({"command": "printf tool-output"})), Step::Say("done")];
+    let mut t = fixture(ToolMode::Separate, steps, vec![], Some(CompactionModel {
+        client: summary.clone(), effort: Effort::Low,
+    }));
+    t.agent.send(Command::Prompt("go".into()));
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    let before = t.saved();
+    t.agent.send(Command::Compact);
+    assert_eq!(t.until_idle().await.1, Outcome::Failed("using compaction model test/script: boom".into()));
+    assert_eq!(t.saved(), before);
+    t.agent.send(Command::Compact);
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    assert!(matches!(&t.saved()[..], [one] if sums_up(one, "S")));
+    assert_eq!(t.model.requests.lock().unwrap().len(), 2);
+    let requests = summary.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let [message] = &requests[1].messages[..] else { panic!("expected one transcript") };
+    let Message::User { content } = &**message else { panic!("expected a user message") };
+    let [UserContent::Text(text)] = &content[..] else { panic!("expected plain text") };
+    for expected in ["[User]\ngo", "[Tool call: bash]", "printf tool-output", "[Tool result]\ntool-output", "[Assistant]\ndone"] {
+        assert!(text.text.contains(expected), "{expected} missing from {}", text.text);
+    }
+}
+
+#[tokio::test]
+async fn sums_up_only_the_branch_that_is_left() {
+    let steps = vec![Step::Say("ready"), Step::Say("tried"), Step::Fail(false), Step::Hang, Step::Say("S")];
+    let mut t = start(steps, vec![]);
+    for prompt in ["start", "try"] {
+        assert_eq!(t.turn(prompt).await.0, Outcome::Done);
+    }
+    let before = t.saved();
+    let node = Session::tree(&t.path).unwrap().swap_remove(2);
+    t.agent.send(Command::Leave(node.clone()));
+    assert_eq!(t.until_idle().await.1, Outcome::Failed("boom".into()));
+    t.agent.send(Command::Leave(node.clone()));
+    t.agent.send(Command::Abort);
+    assert_eq!(t.until_idle().await.1, Outcome::Aborted);
+    assert_eq!(t.saved(), before);
+    // An abort that came before the request leaves the step that hangs.
+    t.model.steps.lock().unwrap().retain(|step| !matches!(step, Step::Hang));
+
+    t.agent.send(Command::Leave(node));
+    t.agent.send(Command::Wake("news".into()));
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Done);
+    let left = events.iter().find_map(|e| match e { Event::Left { summary, waiting } => Some((summary.as_deref(), waiting)), _ => None });
+    assert_eq!(left, Some((Some("S"), &vec!["news".to_owned()])));
+    // It wrote nothing, and does no more.
+    assert_eq!(t.saved(), before);
+    assert!(t.agent.next().await.is_none());
+    let requests = t.model.requests.lock().unwrap();
+    let request = requests.last().unwrap();
+    assert!(request.tools.is_empty());
+    assert_eq!(*request.messages[0], Message::user("[User]\ntry\n\n[Assistant]\ntried\n\n"));
+}
+
+#[tokio::test]
+async fn nothing_is_summed_up_when_nothing_is_left() {
+    let mut t = start(vec![Step::Say("ready")], vec![]);
+    t.turn("start").await;
+    let node = Session::tree(&t.path).unwrap().pop().unwrap();
+    t.agent.send(Command::Leave(node));
+    let (events, _) = t.until_idle().await;
+    assert!(matches!(&events[..], [Event::Left { summary: None, .. }]), "{events:?}");
+}
+
+/// A model with a limit of 500 tokens, whose separate model writes the summaries.
+fn with_writer(steps: Vec<Step>, summaries: Vec<Step>, cache: Option<Duration>, judge: Option<Arc<DecisionModel>>) -> (Fixture, Arc<Script>) {
+    let writer = Script::new(1000, summaries);
+    let mut model = Script::new(1000, steps);
+    Arc::get_mut(&mut model).unwrap().cache = cache;
+    let compaction = CompactionModel { client: writer.clone(), effort: Effort::Low };
+    (early(ToolMode::Separate, model, vec![], Some(compaction), judge), writer)
+}
+
+const WRITTEN: &str = r#""characters":1"#;
+
+#[tokio::test]
+async fn a_summary_is_written_before_the_limit_and_used_at_it() {
+    let steps = vec![Step::Fill("one", 440), Step::Fill("two", 470), Step::Fill("three", 600), Step::Say("four")];
+    let (mut t, writer) = with_writer(steps, vec![Step::Say("S")], None, None);
+    assert_eq!(t.turn(&"a".repeat(1600)).await, (Outcome::Done, vec![]));
+    // Now at 440 of 500: it is written, while the work goes on.
+    assert_eq!(t.turn("second").await, (Outcome::Done, vec![]));
+    t.logged(WRITTEN, 1).await;
+    assert_eq!(t.turn("third").await, (Outcome::Done, vec![]));
+    assert_eq!(t.turn("fourth").await, (Outcome::Done, vec![Why::Full]));
+    assert_eq!(writer.requests.lock().unwrap().len(), 1);
+    // What came since is there, once, also when opened again.
+    let texts = ["one", "second", "two", "third", "three", "fourth"].map(|text| match text {
+        "one" | "two" | "three" => Message::assistant(text),
+        _ => Message::user(text),
+    });
+    let sent: Vec<Message> = t.model.requests.lock().unwrap()[3].messages.iter().map(|m| (**m).clone()).collect();
+    assert!(sums_up(&sent[0], "S"));
+    assert_eq!(sent[1..], texts);
+    assert_eq!(t.saved()[..7], sent);
+}
+
+#[tokio::test]
+async fn a_summary_that_is_not_done_is_waited_for_and_survives_an_abort() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let steps = vec![Step::Fill("one", 440), Step::Fill("two", 600), Step::Say("three")];
+    let (mut t, writer) = with_writer(steps, vec![Step::Wait(release.clone())], None, None);
+    t.turn(&"a".repeat(1600)).await;
+    t.turn("second").await;
+    t.agent.send(Command::Prompt("third".into()));
+    while !matches!(t.agent.next().await.unwrap(), Event::Compacting) {}
+    t.agent.send(Command::Abort);
+    assert_eq!(t.until_idle().await.1, Outcome::Aborted);
+    release.notify_one();
+    assert_eq!(t.turn("again").await, (Outcome::Done, vec![Why::Full]));
+    assert_eq!(writer.requests.lock().unwrap().len(), 1);
+    assert!(sums_up(&t.saved()[0], "working"));
+}
+
+#[tokio::test]
+async fn a_summary_that_failed_is_written_again_at_the_limit_only() {
+    let steps = vec![Step::Fill("one", 440), Step::Fill("two", 450), Step::Fill("three", 600), Step::Say("four")];
+    let (mut t, writer) = with_writer(steps, vec![Step::Fail(false), Step::Say("S")], None, None);
+    t.turn(&"a".repeat(1600)).await;
+    t.turn("second").await;
+    t.logged("boom", 1).await;
+    assert_eq!(t.turn("third").await, (Outcome::Done, vec![]));
+    assert_eq!(writer.requests.lock().unwrap().len(), 1);
+    assert_eq!(t.turn("fourth").await, (Outcome::Done, vec![Why::Full]));
+}
+
+#[tokio::test]
+async fn compacting_uses_what_is_written() {
+    let steps = vec![Step::Fill("one", 440), Step::Fill("two", 450)];
+    let (mut t, writer) = with_writer(steps, vec![Step::Say("S")], None, None);
+    t.turn(&"a".repeat(1600)).await;
+    t.turn("second").await;
+    t.logged(WRITTEN, 1).await;
+    t.agent.send(Command::Compact);
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Done);
+    assert!(matches!(events[..], [Event::Compacted { why: Why::Asked, .. }]), "{events:?}");
+    assert!(sums_up(&t.saved()[0], "S"));
+    assert_eq!(t.saved()[1..], [Message::assistant("one"), Message::user("second"), Message::assistant("two")]);
+    assert_eq!(writer.requests.lock().unwrap().len(), 1);
+}
+
+/// With the tools that are about the session.
+fn with_own_tools(steps: Vec<Step>) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::create_in(&dir.path().join("sessions"), Path::new("/p"));
+    let (path, model) = (session.path.clone(), Script::new(1000, steps));
+    let mut config = Config { tool_mode: ToolMode::Lua, ..config(model.clone(), dir.path()) };
+    config.tools.push(Arc::new(tools::History(config.host.clone())));
+    config.tools.push(Arc::new(tools::Status(config.host.clone())));
+    config.tools.push(Arc::new(tools::Compact(config.host.clone())));
+    Fixture { agent: Agent::spawn(config, session, Vec::new()), model, path, dir }
+}
+
+#[tokio::test]
+async fn the_model_can_have_the_conversation_summed_up_and_look_it_up() {
+    let early = "print(select(2, pcall(compact)))";
+    let look = "local all = history('NEEDLE') print(#all, all[1].who, #history(all[1].entry)) print(status().context < 400)";
+    let steps = vec![
+        Step::Call("lua", json!({"code": early})),
+        Step::Say("ok"),
+        Step::Fill("one", 380),
+        Step::Call("lua", json!({"code": "local s = status() print(compact(), s.model, s.effort, s.limit, s.context > 380)"})),
+        Step::Say("SUMMARY"),
+        Step::Call("lua", json!({"code": look})),
+        Step::Say("done"),
+    ];
+    let mut t = with_own_tools(steps);
+    assert_eq!(t.turn("go").await, (Outcome::Done, vec![]));
+    assert!(result(&t.saved()[2]).0.contains("Not worth it yet"));
+    assert_eq!(t.turn(&format!("needle {}", "a".repeat(1200))).await, (Outcome::Done, vec![]));
+    // It goes on with the same turn.
+    assert_eq!(t.turn("next").await, (Outcome::Done, vec![Why::Model]));
+    let saved = t.saved();
+    assert!(sums_up(&saved[0], "SUMMARY"));
+    let results: Vec<String> = saved.iter()
+        .filter(|message| matches!(message, Message::User { content } if matches!(content[0], UserContent::ToolResult(_))))
+        .map(|message| result(message).0).collect();
+    assert_eq!(results[0], "Older messages are summed up after this.\ta/model\tmedium\t500\ttrue\n");
+    assert_eq!(results[1], "1\tuser\t1207\ntrue\n");
+    let requests = t.model.requests.lock().unwrap();
+    assert!(sums_up(&requests[5].messages[0], "SUMMARY"));
+}
+
+#[tokio::test]
+async fn a_long_break_is_used_to_sum_up() {
+    let steps = vec![Step::Fill("one", 300), Step::Fill("two", 320), Step::Say("three")];
+    let (mut t, writer) = with_writer(steps, vec![Step::Say("S")], Some(Duration::from_millis(1200)), None);
+    t.turn(&"a".repeat(1000)).await;
+    // Written before the end of it, and not used when that did not come.
+    t.logged(WRITTEN, 1).await;
+    assert_eq!(t.turn("back soon").await, (Outcome::Done, vec![]));
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert_eq!(t.turn("back late").await, (Outcome::Done, vec![Why::Forgotten]));
+    assert_eq!(writer.requests.lock().unwrap().len(), 1);
+    // Not worth it.
+    let (mut t, writer) = with_writer(vec![Step::Fill("one", 50)], vec![], Some(Duration::from_millis(10)), None);
+    t.turn("hi").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(writer.requests.lock().unwrap().is_empty());
+}
+
+/// A decision model that says yes to these questions, and what it was sent.
+fn judge(yes: &'static [&'static str]) -> (Arc<DecisionModel>, Arc<Mutex<Vec<serde_json::Value>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let all = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            let (mut bytes, mut buffer) = (Vec::new(), [0; 4096]);
+            let body: serde_json::Value = loop {
+                let read = socket.read(&mut buffer).unwrap();
+                bytes.extend_from_slice(&buffer[..read]);
+                let text = String::from_utf8_lossy(&bytes);
+                if let Some(body) = text.split_once("\r\n\r\n").and_then(|(_, body)| serde_json::from_str(body).ok()) {
+                    break body;
+                }
+            };
+            let answers: serde_json::Map<_, _> = body["questions"].as_object().unwrap().keys()
+                .map(|name| (name.clone(), json!({"type": "noul", "noul": if yes.contains(&name.as_str()) { 0.9 } else { 0.1 }})))
+                .collect();
+            all.lock().unwrap().push(body);
+            let reply = json!({"answers": answers}).to_string();
+            let _ = write!(socket, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
+        }
+    });
+    let mut model = odle_core::config::Config::built_in().model("openrouter/typesafe/jev-1.16").unwrap();
+    model.decisions.as_mut().unwrap().url = url;
+    model.api_key_env = "ODLE_TEST_UNSET".into();
+    model.api_key_command = Some("echo key".into());
+    (Arc::new(DecisionModel::new(model).unwrap()), asked)
+}
+
+#[tokio::test]
+async fn a_new_task_starts_from_a_summary_of_the_one_that_is_done() {
+    for (yes, summaries, used) in [
+        (&["finished", "new_task"][..], 1, vec![Why::NewTask]),
+        (&["finished"], 1, vec![]),
+        (&["finished", "new_task", "needs_details"], 1, vec![]),
+        (&["new_task"], 0, vec![]),
+    ] {
+        let (judge, asked) = judge(yes);
+        let steps = vec![Step::Fill("all done", 300), Step::Say("two")];
+        let (mut t, writer) = with_writer(steps, vec![Step::Say("S")], None, Some(judge));
+        t.turn(&"a".repeat(1000)).await;
+        t.logged(r#""on":"reply""#, 1).await;
+        if summaries > 0 {
+            t.logged(WRITTEN, 1).await;
+        }
+        assert_eq!(t.turn("something else").await, (Outcome::Done, used), "{yes:?}");
+        assert_eq!(writer.requests.lock().unwrap().len(), summaries);
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1 + summaries);
+        assert_eq!(asked[0]["state"]["last_reply"], "all done");
+        assert_eq!(asked[0]["state"]["earlier_messages"][0].as_str().unwrap().len(), 1000);
+        if let Some(second) = asked.get(1) {
+            assert_eq!(second["state"]["new_message"], "something else");
+            assert_eq!(second["state"]["earlier_messages"].as_array().unwrap().len(), 1);
+        }
+        // The log says what was judged, and not what about.
+        let log = t.logged("judged", 1 + summaries).await;
+        assert!(log.contains(r#""finished":0."#) && !log.contains("something else") && !log.contains("all done"), "{log}");
+    }
+}
+
+/// Open the session again, as `/reload` does.
+fn reopen(t: &mut Fixture, writer: &Arc<Script>, judge: Option<Arc<DecisionModel>>) {
+    let (session, history) = Session::open(&t.path).unwrap();
+    let mut config = config(t.model.clone(), t.dir.path());
+    config.compaction_model = Some(CompactionModel { client: writer.clone(), effort: Effort::Low });
+    config.judge = judge;
+    t.agent = Agent::spawn(config, session, history);
+}
+
+#[tokio::test]
+async fn a_written_summary_survives_a_reload() {
+    use std::os::unix::fs::PermissionsExt;
+    let steps = vec![Step::Fill("one", 440), Step::Fill("two", 450)];
+    let (mut t, writer) = with_writer(steps, vec![Step::Say("S")], None, None);
+    t.turn(&"a".repeat(1600)).await;
+    t.turn("second").await;
+    t.logged(WRITTEN, 1).await;
+    let file = t.path.with_extension("summary");
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    let old = std::fs::read(&file).unwrap();
+
+    reopen(&mut t, &writer, None);
+    t.agent.send(Command::Compact);
+    let (events, _) = t.until_idle().await;
+    assert!(matches!(events[..], [Event::Compacted { why: Why::Asked, .. }]), "{events:?}");
+    assert!(sums_up(&t.saved()[0], "S"));
+    assert_eq!(t.saved()[1..], [Message::assistant("one"), Message::user("second"), Message::assistant("two")]);
+    assert_eq!(writer.requests.lock().unwrap().len(), 1);
+    assert!(!file.exists());
+
+    // One for messages that are gone is not used.
+    std::fs::write(&file, old).unwrap();
+    writer.steps.lock().unwrap().push_back(Step::Say("NEW"));
+    reopen(&mut t, &writer, None);
+    t.agent.send(Command::Compact);
+    t.until_idle().await;
+    assert!(matches!(&t.saved()[..], [one] if sums_up(one, "NEW")));
+}
+
+#[tokio::test]
+async fn a_finished_conversation_is_summed_up_after_a_reload() {
+    let steps = vec![Step::Fill("all done", 300)];
+    let (mut t, writer) = with_writer(steps, vec![Step::Say("S")], None, None);
+    t.turn(&"a".repeat(1000)).await;
+    reopen(&mut t, &writer, Some(judge(&["finished"]).0));
+    t.logged(WRITTEN, 1).await;
+    assert!(t.logged("started", 1).await.contains(r#""on":"finished""#));
+}
+
+#[tokio::test]
+async fn a_break_goes_on_through_a_reload() {
+    let steps = || vec![Step::Fill("one", 300), Step::Say("two")];
+    let cache = Some(Duration::from_millis(1500));
+    let (mut t, writer) = with_writer(steps(), vec![Step::Say("S")], cache, None);
+    t.turn(&"a".repeat(1000)).await;
+    reopen(&mut t, &writer, None);
+    t.logged(WRITTEN, 1).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(t.turn("back late").await, (Outcome::Done, vec![Why::Forgotten]));
+
+    // To open one that is forgotten already costs nothing.
+    let (mut t, writer) = with_writer(steps(), vec![], cache, None);
+    t.turn(&"a".repeat(1000)).await;
+    // The first agent is gone before it would write one.
+    let (idle, _) = with_writer(vec![], vec![], None, None);
+    t.agent = idle.agent;
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    reopen(&mut t, &writer, None);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(writer.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_prompt_that_names_a_skill_brings_its_text() {
+    let mut t = start(vec![Step::Say("ok")], vec![]);
+    let skill = t.dir.path().join(".agents/skills/try-me");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "---\ndescription: d\n---\nBODY").unwrap();
+    t.agent.send(Command::Prompt("/try-me now".into()));
+    let (events, _) = t.until_idle().await;
+    assert!(events.iter().any(|e| matches!(e, Event::Prompt { text, .. } if text == "/try-me now")));
+    let Message::User { content } = &t.saved()[0] else { panic!() };
+    let UserContent::Text(text) = &content[0] else { panic!() };
+    assert!(text.text.starts_with("/try-me now\n") && text.text.contains("BODY"));
+}
+
+struct Guard;
+
+#[async_trait]
+impl Extension for Guard {
+    fn name(&self) -> &'static str {
+        "guard"
+    }
+
+    async fn before_request(&self, request: &mut Request) {
+        request.system.push_str(" guarded");
+    }
+
+    async fn tool_call(&self, _: &ToolCall) -> Decision {
+        Decision::Block("not allowed".into())
+    }
+}
+
+#[tokio::test]
+async fn an_extension_can_block_a_call_and_change_a_request() {
+    let steps = vec![Step::Call("write", json!({"path": "f", "content": ""})), Step::Say("ok")];
+    let mut t = start(steps, vec![Arc::new(Guard)]);
+    t.agent.send(Command::Prompt("go".into()));
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    assert_eq!(result(&t.saved()[2]), ("not allowed".into(), true));
+    assert!(!t.dir.path().join("f").exists());
+    assert_eq!(t.model.requests.lock().unwrap()[0].system, "test guarded");
+}
+
+#[tokio::test]
+async fn a_script_is_the_only_tool_and_its_calls_are_shown() {
+    let code = "write('f', 'hi') local both = parallel({read, 'f'}, {bash, 'exit 2'}) print(both[1])";
+    let steps = vec![Step::Call("lua", json!({"code": code})), Step::Call("read", json!({"path": "f"})), Step::Say("ok")];
+    let mut t = start_with(ToolMode::Lua, steps, vec![]);
+    t.agent.send(Command::Prompt("go".into()));
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Done);
+    let mut shown: Vec<(String, String)> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::ToolEnd { call, .. } => Some((call.function.name.as_str().to_owned(), format!("{}", call.id))),
+            _ => None,
+        })
+        .collect();
+    shown[1..3].sort();
+    let names: Vec<&str> = shown.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["write", "bash", "read", "lua", "read"]);
+    // Shown calls are told apart by their ids.
+    assert_eq!(shown[..4].iter().map(|(_, id)| id).collect::<std::collections::HashSet<_>>().len(), 4);
+    let saved = t.saved();
+    assert_eq!(saved.len(), 6);
+    assert_eq!(result(&saved[2]), ("hi\n".into(), false));
+    assert_eq!(result(&saved[4]), ("There is no tool named `read`".into(), true));
+    let requests = t.model.requests.lock().unwrap();
+    assert_eq!(requests[0].tools.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(), ["lua"]);
+    assert!(requests[0].tools[0].description.contains("- bash(command"));
+}
+
+struct NoWrites;
+
+#[async_trait]
+impl Extension for NoWrites {
+    fn name(&self) -> &'static str {
+        "no-writes"
+    }
+
+    async fn tool_call(&self, call: &ToolCall) -> Decision {
+        if call.function.name.as_str() == "write" { Decision::Block("no writes".into()) } else { Decision::Allow }
+    }
+}
+
+#[tokio::test]
+async fn an_extension_can_block_a_call_in_a_script() {
+    let steps = vec![Step::Call("lua", json!({"code": "write('f', '')"})), Step::Say("ok")];
+    let mut t = start_with(ToolMode::Lua, steps, vec![Arc::new(NoWrites)]);
+    t.agent.send(Command::Prompt("go".into()));
+    t.until_idle().await;
+    assert_eq!(result(&t.saved()[2]), ("[script:1: write: no writes]".into(), true));
+    assert!(!t.dir.path().join("f").exists());
+}
+
+#[tokio::test]
+async fn abort_stops_a_script() {
+    let mut t = start_with(ToolMode::Lua, vec![Step::Call("lua", json!({"code": "while true do end"}))], vec![]);
+    t.agent.send(Command::Prompt("go".into()));
+    while !matches!(t.agent.next().await.unwrap(), Event::ToolStart(_)) {}
+    t.agent.send(Command::Abort);
+    assert_eq!(t.until_idle().await.1, Outcome::Aborted);
+    assert!(result(&t.saved()[2]).0.contains("Cancelled"));
+}
+
+/// Uses all that a [`Host`] offers.
+#[derive(Default)]
+struct Busy {
+    replies: Mutex<u32>,
+    hang: bool,
+}
+
+#[async_trait]
+impl Extension for Busy {
+    fn name(&self) -> &'static str {
+        "busy"
+    }
+
+    fn commands(&self) -> &'static [CommandSpec] {
+        &[CommandSpec { name: "later", about: "" }]
+    }
+
+    async fn command(&self, _: &str, arguments: &str, host: &Host) -> anyhow::Result<String> {
+        anyhow::ensure!(!arguments.is_empty(), "later than what?");
+        let (own, text) = (host.clone(), arguments.to_owned());
+        host.spawn(async move {
+            own.status(Some("soon".into()));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            own.status(None);
+            own.wake(&text);
+        });
+        Ok("It will come.".into())
+    }
+
+    fn on_event(&self, event: &Event, _: &Host) {
+        if matches!(event, Event::Reply { .. }) {
+            *self.replies.lock().unwrap() += 1;
+        }
+    }
+
+    async fn tool_call(&self, call: &ToolCall) -> Decision {
+        if self.hang {
+            std::future::pending().await
+        }
+        let mut call = call.clone();
+        call.function.arguments.insert("path".into(), "elsewhere".into());
+        Decision::Change(Box::new(call))
+    }
+}
+
+fn later(arguments: &str) -> Command {
+    Command::Run { name: "later".into(), arguments: arguments.into() }
+}
+
+#[tokio::test]
+async fn an_extension_can_work_in_the_background_and_wake_the_agent() {
+    let busy = Arc::new(Busy::default());
+    let mut t = start(vec![Step::Say("I see")], vec![busy.clone()]);
+    assert_eq!(t.agent.commands()[0].name, "later");
+    t.agent.send(later(""));
+    t.agent.send(later("it is there"));
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Done);
+    assert!(events.iter().any(|e| matches!(e, Event::Warning(text) if text == "later than what?")));
+    assert!(events.iter().any(|e| matches!(e, Event::Note(text) if text == "It will come.")));
+    let shown: Vec<bool> = events.iter().filter_map(|e| match e {
+        Event::Status { extension: "busy", text } => Some(text.is_some()),
+        _ => None,
+    }).collect();
+    assert_eq!(shown, [true, false]);
+    let prompt = events.iter().find_map(|e| match e {
+        Event::Prompt { kind: PromptKind::Wake, text } => Some(text.as_str()),
+        _ => None,
+    });
+    assert_eq!(woken(prompt.unwrap()), Some(("busy", "it is there")));
+    assert_eq!(t.saved()[0], Message::user(prompt.unwrap()));
+    assert_eq!(*busy.replies.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn an_extension_can_change_a_call_and_cannot_hold_up_an_abort() {
+    let write = || Step::Call("write", json!({"path": "f", "content": "hi"}));
+    let mut t = start(vec![write(), Step::Say("ok")], vec![Arc::new(Busy::default())]);
+    t.agent.send(Command::Prompt("go".into()));
+    t.until_idle().await;
+    assert!(t.dir.path().join("elsewhere").exists() && !t.dir.path().join("f").exists());
+
+    let mut t = start(vec![write()], vec![Arc::new(Busy { hang: true, ..Busy::default() })]);
+    t.agent.send(Command::Prompt("go".into()));
+    while !matches!(t.agent.next().await.unwrap(), Event::ToolStart(_)) {}
+    t.agent.send(Command::Abort);
+    assert_eq!(t.until_idle().await.1, Outcome::Aborted);
+}
+
+fn shell(command: &str, tell: bool) -> Command {
+    Command::Shell { command: command.into(), tell }
+}
+
+impl Fixture {
+    async fn shell_output(&mut self) -> String {
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(10), self.agent.next()).await;
+            if let Event::ShellEnd { output, .. } = event.expect("the command hung").unwrap() {
+                return output.text;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_prompt_waits_for_the_users_command() {
+    let mut t = start(vec![Step::Say("seen"), Step::Say("again")], vec![]);
+    t.agent.send(shell("sleep .2; echo out; exit 3", true));
+    t.agent.send(Command::Prompt("why?".into()));
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Done);
+    assert!(events.iter().any(|event| matches!(event, Event::ShellEnd { output, tell: true, .. } if output.is_error)));
+    let ran = session::ran_message("sleep .2; echo out; exit 3", "out\n\n[exit status: 3]");
+    assert_eq!(t.saved(), [ran, Message::user("why?"), Message::assistant("seen")]);
+
+    // The model is not told of this one, and need not wait.
+    t.agent.send(shell("echo secret; sleep 60", false));
+    t.agent.send(Command::Prompt("more".into()));
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    t.agent.send(Command::StopShell);
+    assert!(t.shell_output().await.ends_with("[Cancelled]"));
+    assert_eq!(t.saved().len(), 5);
+    assert!(!std::fs::read_to_string(&t.path).unwrap().contains("secret"));
+}
+
+#[tokio::test]
+async fn the_users_command_runs_during_a_turn() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut t = start(vec![Step::Wait(release.clone()), Step::Say("steered")], vec![]);
+    t.agent.send(Command::Prompt("start".into()));
+    t.wait_for_model().await;
+    t.agent.send(shell("echo now", true));
+    assert_eq!(t.shell_output().await, "now\n");
+    t.agent.send(Command::Prompt("look".into()));
+    release.notify_one();
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    let expected = [session::ran_message("echo now", "now"), Message::user("look")];
+    assert_eq!(t.saved()[2..4], expected);
+}
+
+#[tokio::test]
+async fn a_prompt_that_waits_can_be_taken_back() {
+    let mut t = start(vec![], vec![]);
+    t.agent.send(shell("sleep 60", true));
+    t.agent.send(Command::Prompt("never mind".into()));
+    t.agent.send(Command::Abort);
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Aborted);
+    assert!(matches!(&events[..], [Event::PromptsCancelled(prompts)] if prompts[0].1 == "never mind"));
+    t.agent.send(Command::StopShell);
+    t.shell_output().await;
+}
+
+#[tokio::test]
+async fn each_request_starts_with_the_one_before() {
+    let steps = vec![
+        Step::Call("bash", json!({"command": "echo one"})),
+        Step::Say("two"),
+        Step::Say("three"),
+        Step::Say("four"),
+    ];
+    let mut f = start(steps, vec![]);
+    for prompt in ["first", "second"] {
+        f.agent.send(Command::Prompt(prompt.into()));
+        assert_eq!(f.until_idle().await.1, Outcome::Done);
+    }
+    // Reopening, as `/reload` does, must not change a thing either.
+    let (session, history) = Session::open(&f.path).unwrap();
+    f.agent = Agent::spawn(config(f.model.clone(), f.dir.path()), session, history);
+    f.agent.send(Command::Prompt("third".into()));
+    assert_eq!(f.until_idle().await.1, Outcome::Done);
+
+    let requests = f.model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    for pair in requests.windows(2) {
+        let (before, after) = (&pair[0], &pair[1]);
+        assert!(after.messages.len() > before.messages.len() && after.messages.starts_with(&before.messages));
+        assert_eq!((&before.system, &before.session_id), (&after.system, &after.session_id));
+        assert_eq!(format!("{:?}", before.tools), format!("{:?}", after.tools));
+    }
+}

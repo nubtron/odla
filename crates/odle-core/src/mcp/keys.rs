@@ -1,0 +1,89 @@
+//! What the commands in `mcp.json` printed, kept in memory only. Such a command
+//! may ask the user each time, as a password manager does. An agent that
+//! another started, such as a scout, asks that one, so that the user is asked
+//! once and not for each scout.
+
+use std::collections::HashMap;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, LazyLock, Mutex};
+
+use anyhow::{Context, ensure};
+use tokio::runtime::Handle;
+
+use crate::extension::agents;
+
+#[derive(Default)]
+struct Held {
+    value: Option<String>,
+    /// It was not printed just now, so it may have expired.
+    old: bool,
+    /// What it was for failed.
+    doubted: bool,
+}
+
+static HELD: LazyLock<Mutex<HashMap<String, Arc<Mutex<Held>>>>> = LazyLock::new(Mutex::default);
+
+fn held(command: &str) -> Arc<Mutex<Held>> {
+    Arc::clone(HELD.lock().unwrap().entry(command.to_owned()).or_default())
+}
+
+/// What `command` prints, or printed before if that is not `wrong`. Waits for
+/// the command, and for others that want the same, so not for async code.
+pub(crate) fn get(command: &str, wrong: Option<&str>) -> anyhow::Result<String> {
+    let held = held(command);
+    let mut held = held.lock().unwrap();
+    if let Some(value) = held.value.clone().filter(|value| !held.doubted && Some(value.as_str()) != wrong) {
+        held.old = true;
+        return Ok(value);
+    }
+    let wrong = held.value.as_deref().filter(|_| held.doubted).or(wrong);
+    let parent = Handle::try_current().ok().and_then(|runtime| runtime.block_on(agents::ask_parent(command, wrong)));
+    let old = parent.is_some();
+    let value = parent.unwrap_or_else(|| run(command))?;
+    *held = Held { value: Some(value.clone()), old, doubted: false };
+    Ok(value)
+}
+
+/// Run `command` again when it is next needed, if what it printed was old.
+/// Returns whether it was.
+pub(super) fn doubt(command: &str) -> bool {
+    let held = held(command);
+    let mut held = held.lock().unwrap();
+    held.doubted |= held.old;
+    held.doubted
+}
+
+fn run(command: &str) -> anyhow::Result<String> {
+    let output = Command::new("sh").arg("-c").arg(command).stdin(Stdio::null()).output()?;
+    // What it printed may be a key, so it is not shown.
+    ensure!(output.status.success(), "`{command}` failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+    Ok(String::from_utf8(output.stdout).ok().context("a command printed something other than text")?.trim().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_runs_again_only_when_its_value_is_wrong() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = format!("echo x >> {0}/n; wc -l < {0}/n", dir.path().display());
+        assert_eq!(get(&command, None).unwrap(), "1");
+        // It has just been printed, so running it again would not help.
+        assert!(!doubt(&command));
+        assert_eq!(get(&command, None).unwrap(), "1");
+        assert!(doubt(&command));
+        assert_eq!(get(&command, None).unwrap(), "2");
+        assert_eq!(get(&command, Some("1")).unwrap(), "2");
+        assert_eq!(get(&command, Some("2")).unwrap(), "3");
+    }
+
+    #[test]
+    fn a_failure_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = format!("cat {}/key", dir.path().display());
+        assert!(get(&command, None).is_err());
+        std::fs::write(dir.path().join("key"), "k").unwrap();
+        assert_eq!(get(&command, None).unwrap(), "k");
+    }
+}

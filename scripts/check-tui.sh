@@ -1,0 +1,339 @@
+#!/bin/bash
+# Drives the interface in tmux against a mock server, resizing as it works.
+# Usage: scripts/check-tui.sh path/to/odle [separate] [section...]
+# Sections: basics shell images stash reply models compaction reload reload-tool reload-late tree. All run unless some are named,
+# side by side, each with its own tmux, home and mock server.
+here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1") || exit 1; shift
+mode=; [ "$1" != separate ] || { mode=separate; shift; }
+sections=${*:-basics shell images stash reply models compaction reload reload-tool reload-late tree}
+for s in $sections; do case $s in basics|shell|images|stash|reply|models|compaction|reload|reload-tool|reload-late|tree) ;; *) echo "FAIL no section $s"; exit 1;; esac; done
+unset ODLE_RELOAD_FROM
+reload=/reload-quick; [[ $B != */release/* ]] || reload=/reload
+
+all(){ $X capture-pane -p -S - -J; }
+# How many lines have each text, as 1/0/2, all from one look at the screen.
+n(){ local screen out= text; screen=$(all); for text; do out=$out/$(grep -cF -- "$text" <<<"$screen"); done; echo "${out#/}"; }
+keys(){ $X send-keys "$@"; }
+# Run an expression until it gives what is wanted, for LIMIT seconds (10). What
+# is already so before a key takes effect proves nothing: wait for a change first.
+poll(){ local end=$((SECONDS + ${LIMIT:-10})); while got=$(eval "$1"); [ "$got" != "$2" ]; do [ $SECONDS -lt $end ] || return 1; sleep .05; done; }
+fail(){ echo "FAIL $1: got '$got', want '$2'"; $X capture-pane -p -S -; }
+ok(){ if poll "$2" "$3"; then echo "PASS $1"; else fail "$1" "$3"; fi; }
+await(){ poll "$1" "$2" || fail "waiting for $1" "$2"; }
+# Redrawing after a resize has no sign to wait for.
+resize(){ $X resize-window -x $1 -y $2; sleep .4; }
+log(){ cat "$T"/home/sessions/*/*.jsonl 2>/dev/null; }
+logged(){ log | grep -cF -- "$1"; }
+# Wait until this many replies are complete and nothing runs.
+# How many replies there are, not counting those quoted in a summary
+replies(){ log | grep -vF '"type":"compaction"' | grep -cF LAST-LINE; }
+idle(){ await replies $1; await 'n "Esc to stop"' 0; }
+pid(){ ps -ww -t "$tty" -o pid=,command= | awk -v bin="$B" '$2 == bin {print $1; exit}'; }
+resumed(){ ps -ww -p "${before:-0}" -o command= | grep -cF -- "$1"; }
+raw(){ stty -a < /dev/$tty | grep -c -- -icanon; }
+start(){ keys "clear; $1$run $2" Enter; await 'n "glm-5.3-flash · "' 1; await raw 1; }
+leave(){ before=$(pid); keys C-c C-c; ok "exits" 'ps -p ${before:-0} -o pid= | wc -l | tr -d " "' 0; }
+installed(){ cksum < "$T/install/bin/odle"; }
+
+setup(){
+    T=$(mktemp -d); X="tmux -L odletest-$$-$1 -f /dev/null"
+    trap '$X kill-server 2>/dev/null; kill $mock; rm -rf "$T"' EXIT; trap 'exit 1' INT TERM HUP
+    mkdir -p $T/work/.agents/skills/try-{me,too} $T/home $T/install/bin $T/bin
+    printf -- '---\ndescription: Tries it.\n---\nSKILL-BODY\n' > $T/work/.agents/skills/try-me/SKILL.md
+    printf -- '---\ndescription: Another.\n---\n' > $T/work/.agents/skills/try-too/SKILL.md
+    echo '{"/": true}' > $T/home/trust.json
+    printf 'old odle\n' > "$T/install/bin/odle"
+    [ -z "$mode" ] || printf 'models:\n  "*": {tools: separate}\n' > $T/home/models.yaml
+    # Only a quick or release build reloads through Cargo itself, with its own
+    # profile. For others a stand-in installs the given binary; Cargo itself
+    # still answers for a bad checkout.
+    build=120; if [[ $B != */release/* && $B != */quick/* ]]; then build=10
+        cat > $T/bin/cargo <<EOF
+#!/bin/sh
+[ -f crates/odle-cli/Cargo.toml ] || exec "$(command -v cargo)" "\$@"
+[ ! -f "$T/hold-build" ] || exec sleep 15
+[ ! -f "$T/slow-build" ] || sleep 4
+install -m 755 "$B" "$T/install/bin/odle"
+echo '{"reason":"compiler-artifact","target":{"name":"odle"},"executable":"$B"}'
+EOF
+        chmod +x $T/bin/cargo
+    fi
+    python3 -I "$here/mock-server.py" $T/port & mock=$!; while [ ! -s $T/port ]; do sleep .05; done
+    run="cd $T/work; TMPDIR=$T PATH=$T/bin:\$PATH CARGO_INSTALL_ROOT=$T/install CARGO_NET_OFFLINE=true ODLE_HOME=$T/home OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat $T/port) $B -m openrouter/z-ai/glm-5.3-flash"
+    $X new-session -d -x 80 -y 24 "sh"; $X set -s extended-keys on; $X set -s extended-keys-format csi-u
+    tty=$($X display-message -p '#{pane_tty}' | sed 's#/dev/##')
+    start
+}
+
+configure(){
+    cat > "$T/home/models.yaml" <<'EOF'
+compaction_model: openrouter/odle-compaction-test
+selectable_models:
+  - openrouter/z-ai/glm-5.3-flash
+  - openrouter/picker-alpha
+  - openrouter/picker-beta
+  - odle-picker-unconfigured/unknown
+models:
+  openrouter/picker-beta: {default_effort: high}
+EOF
+    [ -z "$mode" ] || echo '  "*": {tools: separate}' >> "$T/home/models.yaml"
+}
+
+basics(){
+    ok "one status at start" 'n "glm-5.3-flash · "' 1
+    keys "hello" Enter; idle 1; keys "usetool" Enter; idle 2
+    ok "the status has the context, the speed and the cache" 'all | grep -cE "^ +1% .*glm-5.3-flash · medium · [0-9]+ tok/s · 20.1k/[^ ]+ · cache 75%"' 1
+    resize 38 24; resize 30 24; resize 100 24
+    # Without joining rows: these are wrapped by odle, not by tmux.
+    ok "text is wrapped again for the new width" '$X capture-pane -p -S - | grep -cF "wrap when the pane is narrow, with code in it."' 2
+    resize 38 24
+    ok "at words in a narrow pane" '$X capture-pane -p -S - | grep -c "^  .*narrow pane *$"' 2
+    ok "the scrollback has no old copy" 'n "● bash printf" "› hello"' 1/1
+    resize 100 24
+    ok "one status after resizes" 'n "glm-5.3-flash · "' 1
+    ok "replies" 'n LAST-LINE' 2; ok "the command is shown" 'n "● bash printf"' 1
+    [ -n "$mode" ] || ok "and the script" 'n "● lua print"' 1
+    ok "prompt once" 'n "› hello"' 1
+    keys "/try"; ok "the menu shows what matches" 'n "/try-me " "/try-too "' 1/1
+    keys Down Enter; ok "an arrow and Enter complete" 'n "› /try-too" Another.' 1/0
+    keys C-c; await 'n "› /try"' 0; keys "/try"; await 'n Another.' 1
+    keys Escape; ok "Esc closes the menu" 'n "› /try" Another.' 1/0; keys C-c; await 'n "› /try"' 0
+    keys "/skills" Enter; ok "skills are listed" 'n "/try-me  Tries it."' 1
+    keys "/ry-m" Tab "now" Enter; idle 3; ok "a skill is sent as typed" 'n "› /try-me now" SKILL-BODY' 1/0
+    ok "the skill's text is in the session" 'logged SKILL-BODY' 1
+    keys "slow one" Enter; await 'n "word0 "' 1; keys "queued next" M-Enter "steer now" Enter
+    ok "follow-up and steering are pending" 'n "[queued] queued next" "[steering] steer now"' 1/1
+    keys M-Up; ok "Alt+Up recalls only steering" 'n "› steer now" "[steering] steer now" "[queued] queued next"' 1/0/1
+    keys C-c S-Tab; ok "Shift+Tab changes thinking while working" 'n "glm-5.3-flash · high"' 1
+    keys S-Tab S-Tab; ok "and reaches the highest level" 'n "glm-5.3-flash · max"' 1
+    keys S-Tab S-Tab; ok "thinking wraps around" 'n "glm-5.3-flash · low"' 1
+    resize 50 20; resize 90 20
+    ok "streamed text once" 'n "word0 "' 1; ok "one spinner" 'n "Esc to stop"' 1
+    keys Escape; ok "stopped" 'n Stopped.' 1; ok "queued prompt is back in the editor" 'n "› queued next"' 1
+    keys C-c; keys "line one" S-Enter "line two" C-j "line three"
+    ok "Shift+Enter and Ctrl+J insert newlines" 'n "  line two" "  line three"' 1/1
+    resize 90 5; resize 90 30
+    ok "one status after a very short pane" 'n "glm-5.3-flash · "' 1
+    keys C-c; await 'n "  line two"' 0; keys "/resume" Enter; ok picker 'n "now  hello"' 1
+    keys Escape; await 'n "now  hello"' 0; keys "/nope" Enter; ok "unknown command" 'n "There is no command or skill /nope"' 1
+    leave; ok "the prompt line is clean" 'n "glm-5.3-flash · "' 0
+    keys "clear" Enter; sleep .3; $X clear-history; start "" -c
+    ok "continue shows history once" 'n "› usetool"' 1; ok "and the skill as typed" 'n "› /try-me now" SKILL-BODY' 1/0
+    leave; ok "exiting says how to resume" 'n "To resume this session:"' 1
+    local id=$(all | sed -n 's/^odle --session //p'); keys "clear" Enter; sleep .3; $X clear-history; start "" "--session $id"
+    ok "and that does" 'n "› usetool"' 1
+}
+
+shell(){
+    keys '!echo to-the-model; exit 3' Enter; ok "! runs a command" 'n "● ! echo to-the-model" "  to-the-model" "exit status: 3" "Esc to stop"' 1/1/1/0
+    ok "and tells the model" 'logged "<command-run-by-user>"' 1
+    keys '!!echo not-to-the-model' Enter; ok "!! runs one too" 'n "● !! echo not-to-the-model" "  not-to-the-model"' 1/1
+    ok "without telling the model" 'logged not-to-the-model' 0
+    keys '!sleep 61' Enter; await 'n "Esc to stop it"' 1; keys '!other' Enter
+    ok "one runs at a time" 'n "Another command is running" "› !other"' 1/1; keys C-c '/new' Enter; ok "it is not left behind" 'n "Stop the work first"' 1
+    keys 'hello' Enter; ok "a prompt waits for it" 'n "[steering] hello"' 1
+    keys Escape; ok "Esc stops the command only" 'n "[Cancelled]"' 1; idle 1; ok "and the prompt goes on" 'n "› hello" "[steering] hello"' 1/0
+    keys 'slow one' Enter; await 'n "word0 "' 1; keys '!echo meanwhile' Enter; ok "it runs while the agent works" 'n "  meanwhile"' 1
+    ok "which goes on" 'n "s · Esc to stop"' 1; keys Escape; ok "until stopped" 'n Stopped.' 1
+    leave; $X clear-history; start "" -c; ok "it is shown again" 'n "● ! echo to-the-model" "  to-the-model" "command-run"' 1/1/0
+    keys '/tree' Enter; ok "and in the tree" 'n "● !echo meanwhile"' 1
+}
+
+# png <file> <width> <height>
+png(){ python3 -I -c 'import struct,sys,zlib
+f,w,h=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); c=lambda t,d: struct.pack(">I",len(d))+t+d+struct.pack(">I",zlib.crc32(t+d))
+open(f,"wb").write(b"\x89PNG\r\n\x1a\n"+c(b"IHDR",struct.pack(">IIBBBBB",w,h,8,2,0,0,0))+c(b"IDAT",zlib.compress((b"\0"+b"\x40\x80\xff"*w)*h))+c(b"IEND",b""))' "$@"; }
+look(){ if [ -n "$mode" ]; then keys -l "call:read {\"path\":\"$1\"}"; else keys -l "lua:read('$1')"; fi; keys Enter; }
+
+images(){
+    png $T/work/small.png 30 20; png $T/work/large.png 3000 1500; png "$T/work/Screenshot at 1.02.03"$'\xe2\x80\xaf'"PM.png" 40 40
+    look small.png; idle 1; ok "the model is shown an image" 'n "SAW 30x20"' 1
+    ok "the session has only its name" 'log | grep -c "odle:[0-9a-f-]*.png"; logged iVBOR' $'1\n0'
+    look small.png; idle 2; ok "and one copy is kept" 'ls $T/home/images | wc -l | tr -d " "' 1
+    look 'Screenshot at 1.02.03 PM.png'; idle 3; ok "a screenshot is found by its plain name" 'n "SAW 40x40"' 1
+    if command -v sips magick convert > /dev/null; then look large.png; idle 4; ok "a large one is made smaller" 'n "SAW 2000x1000"' 1; else look small.png; idle 4; fi
+    if [ -z "$mode" ]; then
+        keys -l 'lua:print("two") parallel({read, "small.png"}, {read, "Screenshot at 1.02.03 PM.png"})'; keys Enter; idle 5
+        ok "a script can show several" 'n "SAW 30x20 40x40"' 1
+        keys -l 'lua:read("small.png") error("oh no")'; keys Enter; idle 6; ok "also when it fails" 'n "oh no]" "SAW 30x20"' 1/4
+    fi
+    printf '#!/bin/sh\n[ ! -e "%s/work/copied" ] || cp "%s/work/small.png" "$2"\n' "$T" "$T" > $T/bin/osascript; chmod +x $T/bin/osascript
+    keys C-v; ok "there may be none to paste" 'n "There is no image in the clipboard"' 1
+    touch $T/work/copied; keys "see " C-v; ok "Ctrl+V pastes one as a file" 'all | tr -d "\n " | grep -c "›see/.*odle-paste-.*\.png"' 1
+    keys C-c; await 'n "› see"' 0; leave
+    printf 'models:\n  "*": {images: false%s}\n' "${mode:+, tools: separate}" > $T/home/models.yaml; $X clear-history; start "" -c; look small.png
+    ok "a model without eyes gets a note" 'n "SAW NOTHING"' 1
+}
+
+reply(){
+    keys "/reply" Enter; ok "nothing to reply to" 'n "There is no reply to answer yet"' 1
+    keys "hello" Enter; idle 1; keys "my draft" C-s; await 'n "prompt stashed"' 1
+    keys "/reply" Enter; ok "/reply marks the first part" 'n "▌ Plan" "▌ This is" "Enter sends all"' 1/0/1
+    keys Down "why so long" Down Down "not this" S-Enter "one"; ok "answers are below their parts" 'n "  › why so long" "▌ • second" "▌ › not this" "▌   one"' 1/1/1/1
+    resize 60 12; ok "the marked part shows in a small pane" 'n "▌ • second" "▌   one"' 1/1; resize 80 24
+    keys Escape; ok "Esc moves them to the prompt" 'n "Enter sends all" "why so long" "  > - second"' 0/1/1
+    keys C-c C-s; ok "the stashed prompt waited" 'n "› my draft"' 1; keys C-c
+    keys "/reply" Enter; await 'n "▌ Plan"' 1; keys "dropped" C-c; ok "Ctrl+C drops them" 'n "▌ Plan" dropped' 0/0
+    keys "/reply" Enter; await 'n "▌ Plan"' 1; keys Tab Tab "first answer" Tab "second answer" Enter
+    ok "Enter sends them below quotes" 'n "› > - first item" "  first answer" "  > - second" "  second answer" "Enter sends all"' 1/1/1/1/0
+    ok "in one prompt" 'logged "narrow pane\\n\\nfirst answer\\n\\n> - second\\n\\nsecond answer"' 1; idle 2
+    keys "slow one" Enter; await 'n "word0 "' 1; keys "/reply" Enter; await 'n "▌ Plan"' 1; keys "meanwhile" M-Enter
+    ok "it works during a turn" 'n "[queued] > # Plan" "  meanwhile"' 1/1; keys Escape; await 'n Stopped.' 1
+}
+
+stash(){
+    keys C-s; ok "nothing to stash" 'n "There is no prompt to stash"' 1
+    keys "my draft" S-Enter "- line two" C-s; ok "Ctrl+S stashes" 'n "› my draft" "low · prompt stashed" "medium · prompt stashed"' 0/0/1
+    keys C-s; ok "Ctrl+S in an empty editor brings it back" 'n "› my draft" "  - line two" "prompt stashed"' 1/1/0
+    keys C-s; await 'n "prompt stashed"' 1; keys "other" C-s
+    ok "a second stash keeps both" 'n "already stashed" "› other" "prompt stashed"' 1/1/1
+    keys C-c "/effort low" Enter; ok "it comes back after a command" 'n "flash · low" "› my draft" "prompt stashed"' 1/1/0
+    keys C-s "hello" Enter; ok "and after a prompt" 'n "› hello" "› my draft" "prompt stashed"' 1/1/0; idle 1
+    keys C-s; await 'n "prompt stashed"' 1; keys "/tree" Enter; ok "it waits for the picker" 'n "Session tree" "prompt stashed"' 1/0
+    keys Up Enter; ok "a prompt from the tree is not replaced" 'n "Continuing from the session tree" "› my draft" "prompt stashed"' 1/0/1
+    keys C-c "/unstash" Enter; ok "/unstash brings it back" 'n "› my draft" "prompt stashed"' 1/0
+    keys C-s "/unstash" Enter; await 'n "› my draft"' 1; keys C-c "/unstash" Enter
+    ok "/unstash without a stash" 'n "There is no stashed prompt"' 1
+    keys -- "- my draft" S-Enter "line two" C-s; await 'n "prompt stashed"' 1; before=$(pid); keys "$reload" Enter
+    LIMIT=$build ok "a stashed prompt survives $reload" 'resumed "--draft=- my draft"' 1; await raw 1
+    ok "and is in the editor" 'n "› - my draft" "  line two"' 1/1
+}
+
+models(){
+    keys "usetool" Enter; idle 1; keys "/effort off" Enter; ok "/effort says what the model takes" 'n "Use /effort minimal, low, medium, high, xhigh or max."' 1
+    keys "/effort low" Enter; await 'n "glm-5.3-flash · low"' 1
+    keys "/model" Enter
+    ok "built-in picker shows one model per Codex family" 'n codex/gpt-6.2-sol codex/gpt-6.3-astra codex/gpt-6.1-terra codex/gpt-6-luna codex/gpt-6.1-sol codex/gpt-6.2-astra' 1/1/1/1/0/0
+    keys Escape; await 'n codex/gpt-6.2-sol' 0; configure; keys "/model" Enter
+    ok "model picker rereads the configured list" 'n openrouter/picker-alpha openrouter/picker-beta codex/gpt-6.2-sol' 1/1/0
+    keys 'DOES-NOT-MATCH' Enter; ok "model picker handles no match" 'n "No matching models"' 1
+    keys Escape; await 'n "No matching models"' 0
+    ok "cancelling picker keeps model and effort" 'n "glm-5.3-flash · low"' 1
+    keys '/m' Tab Down
+    ok "Tab on /m opens the picker ready for arrows" 'n "✓ openrouter/z-ai/glm" "→   openrouter/picker-alpha"' 1/1
+    keys Up 'pkrbt'
+    ok "typing filters models by nonconsecutive letters" 'n "→   openrouter/picker-beta" "picker-alpha"' 1/0
+    keys Escape; await 'n "picker-beta"' 0
+    keys 'unsent draft' C-l 'PICKER-' Down Enter
+    ok "Ctrl+L filters and selects with the configured effort" 'n "picker-beta · high" "› unsent draft"' 1/1
+    keys C-c 'after model switch' Enter; idle 2
+    ok "model switch keeps the conversation" 'grep -l "after model switch" "$T"/home/sessions/*/*.jsonl | xargs grep -l usetool | wc -l | tr -d " "' 1
+    keys '/model openrouter/not-in-picker' Enter; ok "explicit model can be outside the picker" 'n "not-in-picker · medium"' 1
+    keys C-l 'unconfigured' Enter
+    ok "an unusable model leaves the active model unchanged" 'n "set ODLE_PICKER_UNCONFIGURED_API_KEY" "not-in-picker · medium"' 1/1
+    keys '/effort low' Enter 'with another model' Enter; idle 3; leave
+    keys "clear; ${run% -m *} -c" Enter; ok "a session goes on with its model and effort" 'n "not-in-picker · low"' 1; await raw 1
+    keys '/model openrouter/picker-beta' Enter; await 'n "picker-beta · high"' 1; keys '/new' Enter; await 'n "New session."' 1
+    keys '/resume' Enter; await 'n "Resume a session"' 1; keys Enter; ok "also after /resume" 'n "not-in-picker · low"' 1; leave
+    start "" "-e max -c"; ok "what is asked for comes first" 'n "glm-5.3-flash · max"' 1; leave
+    keys "clear; ${run% -m *} -m openrouter/picker-alpha -r" Enter; await 'n "Resume a session"' 1; keys Enter
+    ok "also for a session that is picked" 'n "picker-alpha · medium"' 1; leave
+    sed -i.bak 's/not-in-picker/x/; s#"openrouter/x"#"odle-picker-unconfigured/x"#' "$T"/home/sessions/*/*.jsonl; echo 'default_model: openrouter/picker-beta' >> "$T/home/models.yaml"
+    keys "clear; ${run% -m *} -c" Enter; ok "without its key, the default is used" 'n "Could not go on with odle-picker-unconfigured/x" "picker-beta · high"' 1/1
+}
+
+compaction(){
+    leave; $X clear-history; set_up(){ cat > $T/home/models.yaml <<EOF
+compaction_model: openrouter/odle-compaction-test
+decision_model: my-box/typesafe/jev-1.16
+$1
+providers:
+  my-box: {decisions: {url: "http://127.0.0.1:$(cat $T/port)/decisions", format: system_one}, api_key_command: echo the-key}
+models:
+  "*": {compact_at: 40000$2${mode:+, tools: separate}}
+EOF
+    }
+    written(){ grep -c '"characters":' $T/home/compactions.jsonl; }
+    set_up; start; keys "hello" Enter; idle 1; keys "usetool" Enter; idle 2; keys "bigtool yes" Enter; idle 3
+    ok "a summary is written when a task is done" written 1; ok "and not yet used" 'n "Summed up"' 0
+    keys "now something else" Enter; idle 4; ok "a new task starts from it" 'n "Summed up the conversation for a new task: 20k → "' 1
+    ok "the session has it" 'logged MOCK-COMPACTION-SUMMARY' 1
+    leave; local asked=$(grep -c judged $T/home/compactions.jsonl); $X clear-history; set_up "compact_at_checkpoints: false" ", cache_minutes: 0.05"; start
+    keys "hello" Enter; idle 5; keys "usetool" Enter; idle 6; keys "bigtool yes" Enter; idle 7
+    ok "one is written before the provider forgets" written 2; sleep 1; keys "back again" Enter; idle 8
+    ok "and used after that" 'n "Summed up the conversation after a long break: 20k → "' 1
+    ok "the log is private and has no text" 'ls -l $T/home/compactions.jsonl | cut -c1-10; grep -c bigtool $T/home/compactions.jsonl' $'-rw-------\n0'
+    ok "without questions when they are turned off" 'grep -c judged $T/home/compactions.jsonl' $asked
+}
+
+reload(){
+    configure; keys "hello" Enter; idle 1; keys "usetool" Enter; idle 2
+    if [ -x "$T/bin/cargo" ]; then
+        touch "$T/hold-build"; keys "$reload" Enter
+        ok "reload shows elapsed time and how to cancel" 'n "Reloading Odle · 1s · Esc to cancel"' 1
+        keys Escape; ok "cancel clears the indicator" 'n "Reload cancelled." "Reloading Odle ·"' 1/0
+        rm "$T/hold-build"
+    fi
+    if [ -x "$T/bin/cargo" ]; then
+        keys '!sleep 30' Enter; await 'n "Running · Esc to stop it"' 1; keys "$reload" Enter
+        ok "reload waits for the work" 'n "Reloads when this session is free" "Reloading Odle ·"' 1/0
+        keys Escape; ok "Esc cancels the wait and not the work" 'n "Reload cancelled." "Reloads when" "Running · Esc to stop it"' 2/0/1
+        touch "$T/hold-build"; keys "$reload force" Enter
+        ok "a forced reload stops the work" 'n "Reloading Odle ·" "Running · Esc to stop it"' 1/0
+        keys Escape; await 'n "Reload cancelled."' 3; rm "$T/hold-build"
+        before=$(pid); keys '!sleep 2' Enter; await 'n "Running · Esc to stop it"' 1; keys "$reload" Enter
+        await 'n "Reloads when this session is free"' 1
+        LIMIT=$build ok "a reload that waited happens after the work" 'resumed "--session $T/home/"' 1; await raw 1
+    fi
+    before=$(pid); keys S-Tab "$reload" Enter
+    LIMIT=$build ok "reload finds its checkout and resumes the exact session" 'resumed "--session $T/home/"' 1
+    ok "reload replaces the installed Odle" '"$T/install/bin/odle" --version' "$("$B" --version)"
+    local was=$(installed); await raw 1
+    keys "after reload" Enter; idle 3
+    ok "reloaded Odle accepts prompts in the same session" 'grep -l "after reload" "$T"/home/sessions/*/*.jsonl | xargs grep -l usetool | wc -l | tr -d " "' 1
+    ok "reload preserves thinking effort" '$X capture-pane -p | grep -cF "glm-5.3-flash · high"' 1
+    leave; $X clear-history; start "export ODLE_RELOAD_FROM='$T/work'; " -c
+    keys "/reload" Enter; ok "failed reload shows diagnostics" 'n "Cargo install failed"' 1
+    ok "failed reload leaves installed Odle unchanged" installed "$was"
+    keys "/help" Enter; ok "failed reload leaves Odle usable" 'n "Enter sends or steers"' 1
+    keys "/compact" Enter
+    ok "/compact uses the configured model and sends it the older history" 'logged MOCK-COMPACTION-SUMMARY' 1
+    ok "/compact keeps the active model and effort" 'n "glm-5.3-flash · high"' 1
+    keys 'please reload Odle' Enter; ok "the reload tool uses the same Cargo error path" 'n "Cargo install failed"' 2
+    ok "a failed tool-triggered reload leaves the installed Odle unchanged" installed "$was"
+}
+
+reload-tool(){
+    before=$(pid); keys 'please reload Odle' Enter; await 'n "Esc to stop"' 1; keys 'unsent reload draft'
+    ok "the reload tool does not discard an unsent draft" 'n "› unsent reload draft" "Reload skipped to keep your draft"' 1/1
+    ok "the tool did not restart with a draft" 'resumed --session' 0
+    keys C-c S-Tab 'please reload Odle' Enter; await 'n "Esc to stop"' 1; keys 'queued before tool reload' M-Enter
+    session=$(find "$T/home/sessions" -name '*.jsonl')
+    LIMIT=$build ok "the tool-triggered reload execs in place with the exact session and effort" 'resumed "--effort high --session $session"' 1
+    ok "the model finishes its reply before tool-triggered reload" 'logged MOCK-RELOAD-FINAL' 2
+    ok "queued work completes before tool-triggered reload" 'log | grep -A 1 -F "queued before tool reload" | grep -cF LAST-LINE' 1
+}
+
+# Its trigger is set in a script, and its build is that of the stand-in.
+reload-late(){
+    [ -z "$mode" ] && [ -x "$T/bin/cargo" ] || return 0
+    # In two parts, as the mock server is slow for who says the whole word.
+    keys 'lua:trigger("mid", {at = "+3s", prompt = "sl" .. "ow one"})' Enter; idle 1
+    touch "$T/slow-build"; before=$(pid); keys "$reload" Enter; await 'n "Reloading Odle ·"' 1
+    ok "a turn that starts during the build is not cut off" 'n "New Odle installed · reloads when" "Esc to stop"; resumed --session' $'1/1\n0'
+    LIMIT=20 ok "and the reload follows it" 'resumed "--session $T/home/"; logged word199' $'1\n1'
+}
+
+tree(){
+    keys "hello" Enter; idle 1
+    keys '/clear' Enter; ok "/clear starts a new session" 'n "New session."' 1
+    keys '/new' Enter 'first path' Enter; idle 2
+    keys Escape; sleep .12; keys Escape
+    ok "double Esc opens the session tree" 'n "Session tree" "● Odle:"' 1/1
+    keys Up Enter; ok "tree restores the prompt to edit" 'n "› first path"' 2
+    keys C-c 'other path' Enter; idle 3
+    keys '/tree' Enter; ok "tree keeps both branches" 'n "├─ You: first path" "└─ You: other path"' 1/1
+    keys 'FIRST PATH' Enter
+    ok "filter finds the original prompt" 'all | grep "^› " | tail -1 | sed "s/ *$//"' '› first path'
+    keys C-c 'third path' Enter; idle 4
+    keys '/tree' Enter; await 'n "Session tree"' 1; keys 'other path' M-Enter
+    ok "Alt+Enter also sums up the branch that is left" 'n "The branch you left was summed up."; logged "[Summary of a branch"' $'1\n1'
+    ok "and restores the prompt to edit" 'all | grep "^› " | tail -1 | sed "s/ *$//"' '› other path'
+    keys C-c '/tree' Enter; ok "the tree shows the summary" 'n "● └─ Summary of a branch: # Plan"' 1; keys Escape
+}
+
+out=$(mktemp -d)
+for s in $sections; do (setup $s; $s) > $out/$s 2>&1 & done
+wait
+for s in $sections; do echo "--- $s"; cat $out/$s; done
+rm -r $out

@@ -1,0 +1,121 @@
+#!/bin/bash
+# Checks MCP servers, local and remote, and signing in to them, against mocks.
+# Usage: scripts/check-mcp.sh path/to/odle
+here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir "$T/work" "$T/home" "$T/apart" "$T/tools" "$T/many"; cd "$T/work" || exit
+# Keeps odle from opening the browser.
+export SSH_CONNECTION=test ODLE_HOME=$T/home; unset TMUX
+python3 -I "$here/mock-server.py" "$T/port" & model=$!; python3 -I "$here/mock-mcp.py" http "$T/mcp" & mcp=$!; disown -a
+X="tmux -L odlemcp-$$ -f /dev/null"; trap 'kill $model $mcp; $X kill-server 2>/dev/null; rm -rf "$T"' EXIT
+until [ -s "$T/port" ] && [ -s "$T/mcp" ]; do sleep .1; done; url=http://127.0.0.1:$(cat "$T/mcp"); : > "$T/mcp.log"
+export OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") ODLE_MODEL=openrouter/z-ai/glm-5.3-flash
+ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; fi; }
+# Stands in for the keychain, which has to keep the user's own. It gives up while $T/locked is there.
+mkdir "$T/bin"; cat > "$T/bin/security" <<END
+#!/bin/bash
+[ -e "$T/locked" ] && { echo "it is locked" >&2; exit 36; }
+case \$1 in
+  -i) read -r line; [ -e "$T/key" ] && exit 45; echo "\${line##* }" > "$T/key";;
+  store) cat > "$T/key";;
+  lookup) cat "$T/key" 2>/dev/null;;
+  *) cat "$T/key" 2>/dev/null || exit 44;;
+esac
+END
+chmod +x "$T/bin/security"; cp "$T/bin/security" "$T/bin/secret-tool"; export PATH=$T/bin:$PATH
+# Each part has a copy of the mock, to tell their processes apart.
+cp "$here/mock-mcp.py" "$T/home"; cp "$here/mock-mcp.py" "$T/tools"
+local_server="\"command\": \"python3\", \"args\": [\"-I\", \"$T/home/mock-mcp.py\", \"stdio\"]"
+cat > "$T/home/mcp.json" <<END
+{"mcpServers": {
+  "my-jira": {$local_server, "description": "Issues of the team", "toolExposure": {"delete_*": "hidden"}},
+  "broken": {"command": "python3", "args": ["-I", "$T/home/mock-mcp.py", "stdio", "crash"]},
+  "impatient": {$local_server, "timeout": 0},
+  "open": {"url": "$url/open/mcp"},
+  "keyed": {$local_server, "env": {"KEY": "!cat $T/token"}},
+  "expiring": {"url": "$url/dcr/mcp", "headers": {"Authorization": "!cat $T/token"}},
+  "fixed": {"url": "$url/dcr/mcp", "headers": {"Authorization": "!echo Bearer fixed"}},
+  "atlassian": {"url": "$url/dcr/mcp"},
+  "slack": {"url": "$url/own/mcp", "oauth": {"clientId": "app", "clientSecret": "!echo s3cret", "scope": "read"}},
+  "noapp": {"url": "$url/own/mcp"}
+}}
+END
+sed "s#$T/home/#$T/tools/#" "$T/home/mcp.json" | tee "$T/tools/mcp.json" > "$T/apart/mcp.json"; echo 'models: {"*": {tools: separate}}' > "$T/apart/models.yaml"
+many="\"command\": \"python3\", \"args\": [\"-I\", \"$T/tools/mock-mcp.py\", \"stdio\", \"many\"]"
+echo "{\"mcpServers\": {\"many\": {$many}}}" > "$T/many/mcp.json"
+decisions(){ echo "{decision_model: box/typesafe/jev-1.16, providers: {box: {api_key_command: echo $1, decisions: {url: 'http://127.0.0.1:$(cat "$T/port")/decisions', format: system_one}}}}" > "$T/many/models.yaml"; }
+# say <prompt>: what the last tool call returned
+say(){ local d; d=$(mktemp -d "$T/run.XXXX"); cd "$d" || return; "$B" "$1" > out 2>&1 || cat out; python3 -I -c '
+import glob,json,os,sys
+for path in glob.glob(sys.argv[1]+"/sessions/*/*.jsonl"):
+    lines=open(path).read()
+    if os.path.basename(sys.argv[2]) not in lines: continue
+    for line in lines.splitlines():
+        for part in (json.loads(line).get("message") or {}).get("content") or []:
+            if isinstance(part.get("content"),list): text="".join(x.get("text","") for x in part["content"])
+print(text.strip())' "$ODLE_HOME" "$d"; }
+
+calling(){ export ODLE_HOME=$T/tools
+ok "a word finds tools" "$(say 'lua:print(mcp.help("my-jira", "issues"))')" "search-issues{text=, [fields=], [limit=]}: Search issues by text."
+ok "all about one tool" "$(say 'lua:print(mcp.help("my_jira", "search_issues"))' | grep -cE '^(More about it.|Arguments: .*"limit")')" 2
+ok "a hidden tool is not there" "$(say 'lua:print(mcp.help("my-jira"):find("delete"), pcall(mcp.my_jira.delete_all))' | head -1)" "nil	false	mcp: \`my-jira\` has no tool \`delete_all\`. It has:"
+ok "text and data" "$(say 'lua:local r = mcp.my_jira.search_issues{text = "a", limit = 2, fields = {}} print(#r.data.found, r.data.given.fields, r)')" '2	{}	{"found": ["a", "a"], "given": {"fields": {}, "limit": 2, "text": "a"}}'
+ok "calls at the same time" "$(say 'lua:local t = os.time() local l = {} for i = 1, 8 do l[i] = {mcp.open.slow} end l[9] = {bash, "echo hi"} local r = parallel(l) print(r[8].text, r[9].output, os.time() - t < 4)' | tr -d '\n')" "done	hi	true"
+ok "a tool that fails" "$(say 'lua:print(pcall(mcp.open.fail))')" "false	mcp: it broke"
+ok "a picture is saved" "$(say 'lua:local p = mcp.open.picture().text:match("saved to (.*)%]") print(io.open(p):read("a")) os.remove(p)')" "png!"
+ok "a program's complaint is shown" "$(say 'lua:print(pcall(mcp.broken.x))' | grep -c 'the database is missing')" 1
+ok "a call that takes too long" "$(say 'lua:print(pcall(mcp.impatient.slow))')" "false	mcp: no answer within 0 s; it may still have been done"
+ok "a key in a header" "$(say 'lua:print(mcp.fixed.search_issues{text = "b"}.data.found[1])')" "b"
+echo Bearer old > "$T/token"
+ok "a key that expired is read again" "$(say "lua:mcp.keyed.search_issues{text = 'a'} bash('echo Bearer fixed > $T/token') print(mcp.expiring.search_issues{text = 'b'}.data.found[1])")" "b"
+ok "an unknown server" "$(say 'lua:print(pcall(mcp.nope.x))' | grep -c 'no MCP server `nope`; there is atlassian, broken')" 1
+ok "as a separate tool" "$(ODLE_HOME=$T/apart say 'call:mcp {"server":"open","tool":"search-issues","arguments":{"text":"c"}}')" '{"found": ["c"], "given": {"text": "c"}}'
+export ODLE_HOME=$T/many; decisions the-key; slow='"why is it slow, looking at the page"'
+ok "many tools are not all listed" "$(say 'lua:print(mcp.help("many"))' | tail -1 | sed 's/ Ask.*each:/ .../')" "It has 50 tools. ... logs (3)"
+ok "a word finds some of many" "$(say 'lua:print(mcp.help("many", "logs"))' | cut -d'{' -f1 | tr '\n' ' ')" "list_logs search_logs clear_logs "
+ok "a decision model finds those for a task" "$(say "lua:print(mcp.help('many', $slow))" | sed -n '1p;2p;$=' | tr '\n' ' ')" "Those that fit best, of 50: start_trace{}: Records what the page does 11 "
+ok "a wrong name of many" "$(say 'lua:print(pcall(mcp.many.serch_log))' | sed -n '1p;2p' | tr '\n' ' ')" "false	mcp: \`many\` has no tool \`serch_log\`. The closest are: search_logs{}: Searches log lines "
+decisions wrong; ok "by words when the decision model fails" "$(say "lua:print(mcp.help('many', $slow))" | head -3 | cut -c1-75 | tr '\n' '|')" "[Searched by words only: asking box/typesafe/jev-1.16: 401 Unauthorized: wr|Those with the most of these words, of 50:|start_trace{}: Records what the page does|"
+ok "local servers end with odle" "$(sleep .5; pgrep -f "$T/tools/mock-mcp.py stdio" | wc -l | tr -d ' ')" 0
+
+}
+
+signing_in(){
+ok "told to sign in" "$(say 'lua:print(pcall(mcp.atlassian.fail))')" "false	mcp: connecting to \`atlassian\`: the user has to sign in first: ask them to run /mcp login atlassian"
+# browser <server> [curl options]: sign in as a browser on this computer would.
+browser(){ local s=$1; shift; "$B" mcp login "$s" < /dev/null > "$T/$s.out" 2>&1 & local p=$!; for _ in $(seq 50); do grep -q '^http' "$T/$s.out" && break; kill -0 $p 2>/dev/null || break; sleep .1; done
+  page=$(grep '^http' "$T/$s.out") && curl -sL "$@" "$page" > "$T/$s.page"; wait $p; tail -1 "$T/$s.out"; }
+ok "a sign-in that is refused" "$(browser atlassian -A deny)" "Error: The user said no"
+ok "an app is registered" "$(browser atlassian)" "Signed in."
+ok "the browser gets a page" "$(cat "$T/atlassian.page")" "You can close this page and go back to odle."
+ok "one's own app" "$(browser slack)" "Signed in."
+ok "a server that wants one's own app" "$(browser noapp > /dev/null; grep -c 'takes only apps that it knows.*clientId' "$T/noapp.out")" 1
+ok "only the user can read it" "$(stat -f %Lp "$T/home/mcp-auth" "$T/home/mcp-auth/slack.json" 2>/dev/null | tr '\n' ' ' || stat -c %a "$T/home/mcp-auth" "$T/home/mcp-auth/slack.json" | tr '\n' ' ')" "700 600 "
+ok "sign-ins are not in plain text" "$(cd "$T/home/mcp-auth"; grep -lE '"secret":"sealed:' *.json | tr '\n' ' '; grep -lE 'access_token|refresh|s3cret' *.json)" "atlassian.json slack.json "
+sleep 2.1; renewing=
+for s in atlassian slack; do for i in 1 2 3; do say "lua:print(mcp.$s.search_issues{text = \"$i\"}.data.found[1])" > "$T/$s.$i" & renewing+=" $!"; done; done; wait $renewing
+ok "access is renewed, by one odle at a time" "$(cat "$T"/{atlassian,slack}.[123] | tr '\n' ' ')$(grep -vc renewed "$T/mcp.log")" "1 2 3 1 2 3 0"
+sed "s#$url/own#$url/dcr#" "$T/home/mcp.json" > "$T/m"; cp "$T/home/mcp.json" "$T/keep"; cp "$T/m" "$T/home/mcp.json"
+ok "a sign-in is not sent to another address" "$(say 'lua:print(pcall(mcp.slack.fail))' | grep -c 'sign in first')" 1; cp "$T/keep" "$T/home/mcp.json"
+ok "all servers in a list" "$("$B" mcp | grep -cE '^(my-jira: 4|open: 5|fixed: 5|atlassian: 5|slack: 5) tools$')" 5
+touch "$T/locked"; ok "a keychain that is locked" "$(say 'lua:print(pcall(mcp.slack.fail))' | grep -c 'it is locked.*secrets: plain')" 1; rm "$T/locked"
+mv "$T/key" "$T/kept"; ok "a key that is gone" "$(say 'lua:print(pcall(mcp.slack.fail))' | grep -c 'sign in first')" 1; mv "$T/kept" "$T/key"
+echo 'secrets: plain' > "$T/home/config.yaml"
+ok "plain text, if asked for" "$(browser slack)$(grep -c access_token "$T/home/mcp-auth/slack.json")" "Signed in.1"; rm "$T/home/config.yaml"
+ok "which is not used otherwise" "$(say 'lua:print(pcall(mcp.slack.fail))' | grep -c 'sign in first')" 1
+ok "but replaced" "$(browser slack)$(grep -c access_token "$T/home/mcp-auth/slack.json")" "Signed in.0"
+ok "sign out" "$("$B" mcp logout atlassian; "$B" mcp logout atlassian)" "Signed out.
+There was no sign-in."
+
+$X new-session -d -x 200 -y 40 "$B"; sleep 1; shot(){ $X capture-pane -p -S - ; }
+ok "servers at the start" "$(shot | grep -c 'MCP servers: atlassian, broken')" 1
+$X send-keys "/mcp" Enter; sleep .4; ok "/mcp" "$(shot | grep -cE '^ *(slack .*own/mcp · signed in|atlassian .*dcr/mcp)$')" 2
+$X send-keys "/mcp login atlassian" Enter; sleep 1; ok "the page to sign in at" "$(shot | grep -c 'Sign in at this page')" 1
+$X send-keys Escape; sleep .4; ok "Esc cancels" "$(shot | grep -c 'Not signed in.')" 1
+$X send-keys "/mcp login atlassian" Enter; sleep 1
+page=$(shot | tr -d '\n ' | sed "s#.*\($url/dcr/authorize.*\)Ifthebrowser.*#\1#"); to=$(curl -s -o /dev/null -w '%{redirect_url}' "$page")
+$X set-buffer "$to"; $X paste-buffer -p; sleep 1; ok "the address can be pasted" "$(shot | grep -c 'Signed in to atlassian.')" 1
+$X send-keys "lua:print(mcp.atlassian.slow().text, mcp.my_jira.slow().text)" Enter; sleep 4; $X send-keys "/mcp" Enter; sleep .4
+ok "they stay running" "$(shot | grep -c 'running, [45] tools')" 2
+ok "calls are shown" "$(shot | grep -c 'mcp atlassian.slow')" 1
+$X send-keys C-d; sleep 1; ok "and end with the interface" "$(pgrep -f "$T/home/mock-mcp.py stdio" | wc -l | tr -d ' ')" 0
+}
+calling > "$T/calling" & part=$!; signing_in; wait $part; cat "$T/calling"

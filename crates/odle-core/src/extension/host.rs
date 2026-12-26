@@ -1,0 +1,266 @@
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::mpsc::{WeakUnboundedSender, UnboundedSender};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TaskTrackerToken;
+
+use crate::agent::{Command, Event};
+use crate::config::{Config, ModelConfig};
+use crate::decision::DecisionModel;
+use crate::model::{Effort, ModelClient, Usage};
+use crate::provider::{ModelInfo, RigClient};
+
+/// How an extension acts on the session that is open, from anywhere and at any
+/// time. A front end makes one and gives it to each agent it starts, so what
+/// extensions do in the background goes on when only the model changes.
+#[derive(Clone)]
+pub struct Host {
+    /// The extension's.
+    name: &'static str,
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    link: Mutex<Link>,
+    tasks: TaskTracker,
+    /// Those of [`Host::spawn_idle`].
+    idle: TaskTracker,
+    info: InfoSource,
+}
+
+/// Where a front end gets what is known about a model. May block.
+pub type InfoSource = fn(&ModelConfig) -> Option<ModelInfo>;
+
+#[derive(Default)]
+struct Link {
+    /// To the agent there is now. Weak, as an agent ends when its front end
+    /// drops the last sender.
+    agent: Option<(WeakUnboundedSender<Command>, WeakUnboundedSender<Event>)>,
+    /// The id and the file of the session it works on.
+    session: Option<(String, PathBuf)>,
+    state: State,
+    /// The model wants older messages summed up.
+    compact: bool,
+    /// How many replies it asked other models for since the user's last prompt.
+    asked: usize,
+    /// Cancelled when the session is left; then there is another for the next.
+    cancel: CancellationToken,
+}
+
+/// What the agent tells its tools of itself, before it runs them.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct State {
+    pub model: String,
+    pub effort: Effort,
+    /// About how many tokens the next request takes.
+    pub context: u64,
+    /// From how many on older messages are summed up.
+    pub limit: Option<u64>,
+    /// With fewer, that is not worth it.
+    pub worth_it: u64,
+    /// Since the session was opened, as in the status bar.
+    pub cost: Option<f64>,
+}
+
+/// A model that has a role in `models.yaml`, ready to use.
+#[derive(Clone)]
+pub struct RoleModel {
+    pub client: Arc<dyn ModelClient>,
+    pub effort: Effort,
+}
+
+impl Host {
+    pub fn new(info: InfoSource) -> Self {
+        Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), info }) }
+    }
+
+    pub(super) fn named(&self, name: &'static str) -> Self {
+        Self { name, shared: Arc::clone(&self.shared) }
+    }
+
+    pub(crate) fn attach(&self, commands: &UnboundedSender<Command>, events: &UnboundedSender<Event>, session_id: &str, file: &Path) {
+        let mut link = self.shared.link.lock().unwrap();
+        link.agent = Some((commands.downgrade(), events.downgrade()));
+        link.session = Some((session_id.into(), file.into()));
+        (link.state, link.compact) = (State::default(), false);
+    }
+
+    pub(crate) fn state(&self) -> State {
+        self.shared.link.lock().unwrap().state.clone()
+    }
+
+    /// The cost stays as it is.
+    pub(crate) fn set_state(&self, state: State) {
+        let mut link = self.shared.link.lock().unwrap();
+        link.state = State { cost: link.state.cost, ..state };
+    }
+
+    pub(crate) fn add_cost(&self, usage: &Usage) {
+        if let Some(cost) = &usage.cost {
+            *self.shared.link.lock().unwrap().state.cost.get_or_insert_default() += cost.total;
+        }
+    }
+
+    /// The same for what the front end does not know of yet.
+    pub(crate) fn spent(&self, usage: &Usage) {
+        self.add_cost(usage);
+        if let Some(cost) = &usage.cost {
+            self.emit(Event::Spent(cost.total));
+        }
+    }
+
+    pub(crate) fn ask_to_compact(&self, compact: bool) {
+        self.shared.link.lock().unwrap().compact = compact;
+    }
+
+    /// Whether the model asked for that since the last time.
+    pub(crate) fn take_compact(&self) -> bool {
+        std::mem::take(&mut self.shared.link.lock().unwrap().compact)
+    }
+
+    /// The user said something.
+    pub(crate) fn prompted(&self) {
+        self.shared.link.lock().unwrap().asked = 0;
+    }
+
+    /// Count `more` replies of other models, unless that is over `limit`.
+    pub(crate) fn count_asked(&self, more: usize, limit: usize) -> anyhow::Result<()> {
+        let asked = &mut self.shared.link.lock().unwrap().asked;
+        let left = limit - *asked;
+        anyhow::ensure!(more <= left, "this takes {more}, but there are {left} of {limit} replies left until the user's next prompt");
+        *asked += more;
+        Ok(())
+    }
+
+    /// The id of the session that is open, and its file, which is not there
+    /// before the first message.
+    pub fn session(&self) -> Option<(String, PathBuf)> {
+        self.shared.link.lock().unwrap().session.clone()
+    }
+
+    /// Stop what extensions do in the background, as the session is left.
+    pub fn stop(&self) {
+        std::mem::take(&mut self.shared.link.lock().unwrap().cancel).cancel();
+    }
+
+    /// The same, and wait until it has ended.
+    pub async fn close(&self) {
+        self.stop();
+        for tasks in [&self.shared.tasks, &self.shared.idle] {
+            tasks.close();
+            tasks.wait().await;
+            tasks.reopen();
+        }
+    }
+
+    /// Do `work` in the background. It is dropped when the session is left.
+    pub fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
+        self.shared.tasks.spawn(until(self.left(), work));
+    }
+
+    /// The same for what mostly waits, and goes on after a restart: it does not
+    /// make this busy.
+    pub fn spawn_idle(&self, work: impl Future<Output = ()> + Send + 'static) {
+        self.shared.idle.spawn(until(self.left(), work));
+    }
+
+    /// Cancelled when the session that is open now is left.
+    pub(super) fn left(&self) -> CancellationToken {
+        self.shared.link.lock().unwrap().cancel.clone()
+    }
+
+    /// This is busy until the result is dropped.
+    pub(super) fn busy(&self) -> TaskTrackerToken {
+        self.shared.tasks.token()
+    }
+
+    /// Whether an extension does something in the background that a restart
+    /// would lose.
+    pub fn is_busy(&self) -> bool {
+        !self.shared.tasks.is_empty()
+    }
+
+    /// Ask the front end to go on in another binary.
+    pub(super) fn restart(&self, binary: PathBuf) {
+        self.emit(Event::Restart(binary));
+    }
+
+    /// Give the agent something to work on. It starts when there is no other
+    /// work, and is told that this is not from the user.
+    pub fn wake(&self, text: &str) {
+        let text = format!("<from extension=\"{}\">\n{}\n</from>", self.name, text.trim());
+        let commands = self.shared.link.lock().unwrap().agent.as_ref().and_then(|(commands, _)| commands.upgrade());
+        if let Some(commands) = commands {
+            let _ = commands.send(Command::Wake(text));
+        }
+    }
+
+    /// Show a few words for as long as they hold. Each extension has one place.
+    pub fn status(&self, text: Option<String>) {
+        self.emit(Event::Status { extension: self.name, text });
+    }
+
+    /// Tell the user something, but not the model.
+    pub fn note(&self, text: impl Into<String>) {
+        self.emit(Event::Note(text.into()));
+    }
+
+    fn emit(&self, event: Event) {
+        let events = self.shared.link.lock().unwrap().agent.as_ref().and_then(|(_, events)| events.upgrade());
+        if let Some(events) = events {
+            let _ = events.send(event);
+        }
+    }
+
+    /// The model for `role`: `main`, `worker`, `flash`, or another that the user
+    /// named. It is made on each call, so it follows changes to `models.yaml`.
+    pub async fn model(&self, role: &str) -> anyhow::Result<RoleModel> {
+        let (role, info) = (role.to_owned(), self.shared.info);
+        // The key may come from a command, and `info` from another process.
+        tokio::task::spawn_blocking(move || role_model(&Config::load()?, &role, info)).await?
+    }
+
+    /// The model for quick judgments, if the user set one.
+    pub fn decision_model(&self) -> anyhow::Result<Option<DecisionModel>> {
+        Config::load()?.decision_model()?.map(DecisionModel::new).transpose()
+    }
+}
+
+/// Do `work`, but drop it once `cancel` is.
+pub(super) async fn until(cancel: CancellationToken, work: impl Future<Output = ()>) {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {}
+        () = work => {}
+    }
+}
+
+fn role_model(config: &Config, role: &str, info: InfoSource) -> anyhow::Result<RoleModel> {
+    let model = config.model(role)?;
+    let effort = config.default_effort(&model);
+    Ok(RoleModel { client: Arc::new(RigClient::from_config(&model, info(&model))?), effort })
+}
+
+/// The extension that a message comes from, if [`Host::wake`] made it, and what
+/// it says.
+pub fn woken(message: &str) -> Option<(&str, &str)> {
+    let (name, text) = message.strip_prefix("<from extension=\"")?.split_once("\">\n")?;
+    Some((name, text.strip_suffix("\n</from>")?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_role_gives_a_model_with_its_own_effort() {
+        let config = Config::built_in();
+        let flash = role_model(&config, "flash", |_| None).unwrap();
+        assert_eq!((flash.client.name(), flash.effort), ("chatgpt/gpt-6-luna", Effort::Medium));
+        assert_eq!(role_model(&config, "worker", |_| None).unwrap().effort, Effort::High);
+        assert!(role_model(&config, "nope", |_| None).is_err());
+    }
+}

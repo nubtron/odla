@@ -1,0 +1,180 @@
+//! The status bar: how full the context is, the cost, model, effort and speed.
+
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Span;
+use odle_core::cache::CacheMiss;
+use odle_core::model::Usage;
+
+use super::dim;
+
+const BAR: usize = 16;
+/// Rates over a shorter time say more about the network than the model.
+const SHORTEST: Duration = Duration::from_millis(100);
+/// Minutes after which a cache may be gone, as in pi.
+const FORGOTTEN: u64 = 5;
+const LIVE_AFTER: Duration = Duration::from_millis(500);
+
+/// Output tokens per second: a guess during a reply, then what was reported.
+#[derive(Default)]
+pub struct Speed {
+    since: Option<Instant>,
+    characters: usize,
+    last: Option<f64>,
+}
+
+impl Speed {
+    pub fn delta(&mut self, text: &str) {
+        self.since.get_or_insert_with(Instant::now);
+        self.characters += text.chars().count();
+    }
+
+    /// Forget the reply so far, which failed or was stopped.
+    pub fn drop_reply(&mut self) {
+        self.since = None;
+        self.characters = 0;
+    }
+
+    pub fn reply(&mut self, usage: &Usage, time: Duration) {
+        let tokens = usage.output_tokens.filter(|tokens| *tokens > 0).map_or(self.guess(), |tokens| tokens as f64);
+        if tokens > 0.0 && time >= SHORTEST {
+            self.last = Some(tokens / time.as_secs_f64());
+        }
+        self.drop_reply();
+    }
+
+    /// About four characters are a token, as in pi.
+    fn guess(&self) -> f64 {
+        self.characters as f64 / 4.0
+    }
+
+    pub fn span(&self) -> Option<Span<'static>> {
+        let live = self.since.map(|since| since.elapsed()).filter(|time| *time >= LIVE_AFTER);
+        let live = live.map(|time| self.guess() / time.as_secs_f64());
+        let style = if live.is_some() { Style::new().fg(Color::Green) } else { dim() };
+        live.or(self.last).map(|rate| Span::styled(format!("{rate:.0} tok/s"), style))
+    }
+}
+
+/// A bar that fills up with the context, with its label inside.
+pub fn bar(context: Option<(u64, Option<u64>)>, cost: Option<f64>) -> Vec<Span<'static>> {
+    let percent = context.and_then(|(used, window)| Some((used * 100 / window.filter(|window| *window > 0)?).min(100)));
+    let mut label = percent.map_or("–".into(), |percent| format!("{percent}%"));
+    if let Some(cost) = cost {
+        label += &format!(" ${cost:.2}");
+    }
+    let width = BAR.max(label.chars().count() + 2);
+    let text: Vec<char> = format!("{label:^width$}").chars().collect();
+    let percent = percent.unwrap_or_default() as usize;
+    let (full, empty) = text.split_at((percent * width + 50) / 100);
+    // The colors of the bars in pi and Claude Code. Fixed ones, because the
+    // text on them has to be readable in any theme.
+    let fill = match percent {
+        95.. => Color::Rgb(255, 50, 50),
+        90.. => Color::Rgb(220, 60, 60),
+        70.. => Color::Rgb(255, 140, 0),
+        50.. => Color::Rgb(255, 191, 0),
+        30.. => Color::Rgb(200, 200, 0),
+        _ => Color::Rgb(80, 200, 80),
+    };
+    let part = |text: &[char], fg, bg| Span::styled(text.iter().collect::<String>(), Style::new().fg(fg).bg(bg));
+    vec![part(full, Color::Rgb(0, 0, 0), fill), part(empty, Color::Rgb(235, 235, 235), Color::Rgb(55, 55, 55))]
+}
+
+pub fn model(name: &str) -> Span<'static> {
+    Span::styled(name.to_owned(), Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+}
+
+/// The percentage of the request that came from the cache, if the provider tells.
+pub fn cached(usage: &Usage) -> Option<u64> {
+    let input = usage.input_tokens.filter(|tokens| *tokens > 0)?;
+    Some((usage.cached_input_tokens? * 100 / input).min(100))
+}
+
+pub fn missed(miss: &CacheMiss) -> String {
+    let minutes = miss.idle.as_secs() / 60;
+    let why = if miss.model_changed {
+        " after a change of model".into()
+    } else if minutes >= FORGOTTEN {
+        format!(" after {minutes}m idle")
+    } else {
+        String::new()
+    };
+    format!("Cache miss{why}: {} tokens read again at full price.", tokens(miss.tokens))
+}
+
+/// Such as `84.6k` and `1M`.
+pub fn tokens(count: u64) -> String {
+    let (size, unit) = match count {
+        // From here on it would round to 1000k.
+        999_950.. => (count as f64 / 1e6, "M"),
+        1000.. => (count as f64 / 1e3, "k"),
+        _ => return count.to_string(),
+    };
+    format!("{}{unit}", format!("{size:.1}").trim_end_matches(".0"))
+}
+
+/// The Git branch that `directory` is on. Reads Git's files, as this is asked
+/// after every tool call.
+pub fn branch(directory: &Path) -> Option<String> {
+    let git = directory.ancestors().map(|parent| parent.join(".git")).find(|git| git.exists())?;
+    // In a worktree, a file says where the directory is.
+    let git = match fs::read_to_string(&git) {
+        Ok(text) => git.parent()?.join(text.strip_prefix("gitdir: ")?.trim_end()),
+        Err(_) => git,
+    };
+    let head = fs::read_to_string(git.join("HEAD")).ok()?;
+    let head = head.trim_end();
+    Some(head.strip_prefix("ref: refs/heads/").or(head.get(..7))?.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parts(context: Option<(u64, Option<u64>)>, cost: Option<f64>) -> Vec<String> {
+        bar(context, cost).into_iter().map(|span| span.content.into_owned()).collect()
+    }
+
+    #[test]
+    fn the_bar_fills_up() {
+        assert_eq!(parts(Some((100, Some(200))), Some(0.374)), ["   50% $", "0.37    "].map(|part| part.to_owned()));
+        assert_eq!(parts(Some((300, Some(200))), None), ["      100%      ", ""]);
+        assert_eq!(parts(None, None), ["", "       –        "]);
+        assert_eq!(parts(Some((5, None)), None), ["", "       –        "]);
+    }
+
+    #[test]
+    fn token_counts_are_short() {
+        let counts = [999, 1000, 84_640, 272_000, 999_999, 1_000_000, 1_250_000];
+        assert_eq!(counts.map(tokens), ["999", "1k", "84.6k", "272k", "1M", "1M", "1.2M"]);
+    }
+
+    #[test]
+    fn a_miss_says_why() {
+        let miss = |minutes: u64, model_changed| missed(&CacheMiss { tokens: 80_000, idle: Duration::from_secs(minutes * 60), model_changed });
+        assert_eq!(miss(1, false), "Cache miss: 80k tokens read again at full price.");
+        assert_eq!(miss(12, false), "Cache miss after 12m idle: 80k tokens read again at full price.");
+        assert_eq!(miss(12, true), "Cache miss after a change of model: 80k tokens read again at full price.");
+        let usage = Usage::new().input_tokens(200);
+        assert_eq!((cached(&usage.clone()), cached(&usage.cached_input_tokens(188))), (None, Some(94)));
+    }
+
+    #[test]
+    fn speed_is_what_was_reported() {
+        let mut speed = Speed::default();
+        assert!(speed.span().is_none());
+        speed.delta("12345678");
+        speed.reply(&Usage::new().output_tokens(100), Duration::from_secs(2));
+        assert_eq!(speed.span().unwrap().content, "50 tok/s");
+        // Too short to tell, so the last one stays.
+        speed.reply(&Usage::new().output_tokens(100), Duration::from_millis(1));
+        assert_eq!(speed.span().unwrap().content, "50 tok/s");
+        speed.delta("12345678");
+        speed.reply(&Usage::new(), Duration::from_secs(1));
+        assert_eq!(speed.span().unwrap().content, "2 tok/s");
+    }
+}

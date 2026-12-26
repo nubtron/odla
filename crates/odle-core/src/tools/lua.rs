@@ -1,0 +1,754 @@
+//! One tool in place of the others: a Lua script that calls them as functions.
+//!
+//! The script runs on its own thread and asks for each call through a channel,
+//! so the calls run where all others do, and a script that never ends cannot
+//! hold up the agent. This is not a sandbox: `bash` can do anything.
+
+use std::future::Future;
+use std::io::Read;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use mlua::{HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Table, Value as LuaValue, Variadic, VmState};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{sleep, timeout};
+use tokio_util::sync::CancellationToken;
+
+use super::bash::Output;
+use super::{MAX_BYTES, Tool, ToolOutput, ToolSpec, parse};
+
+pub const NAME: &str = "lua";
+/// The longest a script may compute between two calls.
+const MAX_COMPUTING: Duration = Duration::from_secs(30);
+/// How long a script told to stop gets to do so.
+const STOPPING: Duration = Duration::from_secs(1);
+/// The most images a script can show.
+const MAX_IMAGES: usize = 20;
+const MAX_MEMORY: usize = 256 * 1024 * 1024;
+/// How many instructions run between two looks at whether to stop.
+const CHECK_EVERY: u32 = 10_000;
+
+/// A tool's name and arguments.
+pub type Call = (String, Value);
+
+struct Batch {
+    calls: Vec<Call>,
+    reply: oneshot::Sender<Vec<ToolOutput>>,
+}
+
+#[derive(Deserialize)]
+struct Args {
+    code: String,
+}
+
+/// The one tool the model sees, which offers `tools` as functions.
+pub fn spec(tools: &[ToolSpec]) -> ToolSpec {
+    let functions: Vec<String> = tools.iter().map(describe).collect();
+    ToolSpec {
+        name: NAME.into(),
+        description: format!(
+            "Run Lua 5.4. Combine calls and filter results here; print or return only what you need. \
+             Prefer file functions to shell commands for reads and edits.\n\n{}\n\
+             - parallel({{read, \"a\"}}, {{bash, \"ls\"}}, ...): run calls at the same time. Also takes one list of \
+             them. Returns a list of what each returns.\n\
+             - workspace(dir): returns read, write, edit, glob and bash scoped to dir, e.g. workspace(dir).read(\"a\").\n\
+             - Lua globals (including functions and tables) persist across calls in this live session, not after reload or resume. \
+             Use local for scratch data. Interruptions or retaining over 8 MiB reset Lua.\n\
+             - json.decode(text), json.encode(value)\n\n\
+             Standard library available. Quote code with [=[...]=], as ]] ends [[. Tables print as JSON. Of output over {} KB you get the start and the end, and a file with all of it. Failed calls raise errors.",
+            functions.join("\n"),
+            MAX_BYTES / 1024
+        ),
+        parameters: json!({
+            "type": "object",
+            "properties": {"code": {"type": "string", "description": "The script"}},
+            "required": ["code"]
+        }),
+    }
+}
+
+fn describe(tool: &ToolSpec) -> String {
+    // What these return to a script differs from what they return to the model.
+    match tool.name.as_str() {
+        "read" => "- read(path, {offset=, limit=}): the text of a file, all of it unless given a first line and a \
+                   number of lines. An image (PNG, JPEG, GIF or WebP) is shown to you after the script."
+            .into(),
+        "write" => "- write(path, content): create a file or replace all of its content. Missing directories are \
+                    created."
+            .into(),
+        "edit" => "- edit(path, {{old_text=, new_text=}, ...}): replace exact text. Each old_text must occur exactly \
+                   once in the file as it was before the call. Either all edits are applied or none."
+            .into(),
+        "glob" => "- glob(pattern, {cwd=}): sorted relative file names, e.g. crates/**/*.rs. Dot names must be explicit; includes gitignored files.".into(),
+        "bash" => "- bash(command, {cwd=, timeout=, check=}): run in cwd (default here), timeout in seconds (default 120). \
+                   Returns output (stdout and stderr), code (exit status), truncated, and path to full output if cut. \
+                   At the timeout, output ends with a note, timed_out is true and code is 124. \
+                   Nonzero exit and timeout raise only with check=true."
+            .into(),
+        "decide" => format!(
+            "- decide(state, questions, {{each=}}): {} state is a text or a table. questions has, by names of your \
+             choice, any of\n    \"a yes or no question\", answered with the probability of yes, from 0 to 1\n    \
+             {{ask=, yes=, no=}}, the same, saying what each answer means\n    {{ask=, options={{name=meaning, ...}}}}, \
+             answered with {{choice=, probabilities=}}; an option such as none helps when nothing may fit\n    {{ask=, \
+             levels={{lowest, ..., highest}}}}, answered with {{score=}}, where 0 is the first level\n  Returns a table \
+             with the answers by the same names. With each=true, state is a list, and so is the result, with the \
+             answers for each item: decide(lines, {{auth=\"Is this code about signing in?\"}}, {{each=true}})[1].auth",
+            tool.description
+        ),
+        super::mcp::NAME => format!(
+            "- mcp.<server>.<tool>{{name=value, ...}}: call a tool of an MCP server. Returns a table: text has the \
+             answer, and data the same as a table if it is JSON. {}\n\
+             - mcp.help(server): its tools, with their arguments, or what they are about if there are many. \
+             mcp.help(server, \"what you want to do\") finds those for a task, also by one word, and mcp.help(server, \
+             tool) has all about one. Look there before you use a tool for the first time.",
+            tool.description
+        ),
+        "tmux_wait" => "- tmux_wait(pane, {timeout=}): wait until the command in a pane from tmux_run ends. Returns a \
+                        table like that of bash. For a pane with an agent, wait until it is done; output is its reply. \
+                        The timeout is in seconds, 600 if not given; reaching it raises an error, and the command goes \
+                        on."
+            .into(),
+        _ => {
+            let (required, optional) = parameters(tool);
+            let mut names = required.clone();
+            if !optional.is_empty() {
+                names.push(format!("{{{}}}", optional.iter().map(|name| format!("{name}=")).collect::<Vec<_>>().join(", ")));
+            }
+            let mut text = format!("- {}({}): {}", tool.name, names.join(", "), tool.description);
+            for name in required.iter().chain(&optional) {
+                if let Some(about) = tool.parameters["properties"][name]["description"].as_str() {
+                    text += &format!("\n  {name}: {about}");
+                }
+            }
+            text
+        }
+    }
+}
+
+/// The names of the required parameters, in order, and of the others.
+fn parameters(tool: &ToolSpec) -> (Vec<String>, Vec<String>) {
+    let required: Vec<String> =
+        tool.parameters["required"].as_array().into_iter().flatten().filter_map(|name| Some(name.as_str()?.to_owned())).collect();
+    let all = tool.parameters["properties"].as_object().into_iter().flat_map(Map::keys);
+    let optional = all.filter(|name| !required.contains(name)).cloned().collect();
+    (required, optional)
+}
+
+/// `f(a, b, {c = 1})` or `f{a = 1, b = 2, c = 3}` as the tool's arguments.
+fn arguments(tool: &ToolSpec, mut given: Vec<Value>) -> Result<Value, String> {
+    let (required, optional) = parameters(tool);
+    let known = |value: &Value| {
+        value.as_object().is_some_and(|map| map.keys().any(|key| required.contains(key) || optional.contains(key)))
+    };
+    if given.len() == 1 && known(&given[0]) {
+        return Ok(given.remove(0));
+    }
+    let mut out = Map::new();
+    let mut given = given.into_iter();
+    for (name, value) in required.iter().zip(given.by_ref()) {
+        if !value.is_null() {
+            out.insert(name.clone(), value);
+        }
+    }
+    for value in given {
+        match value {
+            Value::Null => {}
+            Value::Object(map) => out.extend(map),
+            // An empty table.
+            Value::Array(list) if list.is_empty() => {}
+            // The count from `write(path, text:gsub(...))`. Anything else, such as
+            // the "a" of a mode, may ask for what `write` does not do.
+            Value::Number(_) if tool.name == "write" => {}
+            _ => {
+                let optional = if optional.is_empty() { "nothing more".into() } else { format!("a table with {}", optional.join(", ")) };
+                return Err(format!("it takes {}, then {optional}", required.join(", ")));
+            }
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+/// Lua makes `60 / 2` a float; the tools want whole numbers as such.
+fn whole_numbers(value: &mut Value) {
+    match value {
+        Value::Number(number) => {
+            if let Some(float) = number.as_f64().filter(|float| number.is_f64() && float.fract() == 0.0 && float.abs() < 1e15) {
+                *value = (float as i64).into();
+            }
+        }
+        Value::Array(list) => list.iter_mut().for_each(whole_numbers),
+        Value::Object(map) => map.values_mut().for_each(whole_numbers),
+        _ => {}
+    }
+}
+
+/// Each agent starts one Lua thread on first use. Taking the sender out while
+/// busy means an interrupted script can never hold up the next one.
+#[derive(Default)]
+pub struct Runtime(tokio::sync::Mutex<Option<std::sync::mpsc::Sender<Job>>>);
+
+struct Job {
+    code: String,
+    output: std::path::PathBuf,
+    batches: mpsc::UnboundedSender<Batch>,
+    stop: CancellationToken,
+    end: oneshot::Sender<(Result<(), String>, bool)>,
+}
+
+fn start(tools: Vec<ToolSpec>, cwd: std::path::PathBuf) -> std::io::Result<std::sync::mpsc::Sender<Job>> {
+    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    std::thread::Builder::new().name(NAME.into()).spawn(move || {
+        let state = initialize(&tools, &cwd);
+        for job in rx {
+            let (result, reset) = match &state {
+                Err(error) => (Err(message(error)), true),
+                Ok((lua, host, redirect)) => {
+                    let result = execute(lua, host, redirect, &tools, &job).map_err(|error| message(&error));
+                    let reset = lua.gc_collect().is_err() || lua.used_memory() > 8 * 1024 * 1024;
+                    (result, reset)
+                }
+            };
+            if job.end.send((result, reset)).is_err() || reset { break; }
+        }
+    })?;
+    Ok(tx)
+}
+
+/// Run the script in `arguments`. `call` runs tools, together, and returns
+/// their results in the same order.
+pub async fn run<F, R>(
+    arguments: Value,
+    tools: &[Arc<dyn Tool>],
+    cwd: &Path,
+    runtime: &Runtime,
+    cancel: &CancellationToken,
+    mut call: F,
+) -> ToolOutput
+where
+    F: FnMut(Vec<Call>) -> R + Send,
+    R: Future<Output = Vec<ToolOutput>> + Send,
+{
+    let args: Args = match parse(arguments) {
+        Ok(args) => args,
+        Err(output) => return output,
+    };
+    // A file, so that `io.stdout` is one, as scripts expect.
+    let output = match tempfile::NamedTempFile::new() {
+        Ok(file) => file,
+        Err(error) => return ToolOutput::error(format!("Could not start the script: {error}")),
+    };
+    let stop = CancellationToken::new();
+    // Stops the thread also when this future is dropped.
+    let _guard = stop.clone().drop_guard();
+    let (batch_tx, mut batches) = mpsc::unbounded_channel();
+    let (end_tx, mut end) = oneshot::channel();
+    let mut idle = runtime.0.lock().await;
+    let thread = match idle.take() {
+        Some(thread) => thread,
+        None => match start(tools.iter().map(|tool| tool.spec()).collect(), cwd.to_owned()) {
+            Ok(thread) => thread,
+            Err(error) => return ToolOutput::error(format!("Could not start the script: {error}")),
+        },
+    };
+    let job = Job { code: args.code, output: output.path().to_owned(), batches: batch_tx, stop: stop.clone(), end: end_tx };
+    if thread.send(job).is_err() { return ToolOutput::error("Lua thread stopped; globals reset"); }
+
+    // What has been changed, for a script that fails halfway.
+    let mut done = Vec::new();
+    let mut shown = Vec::new();
+    let mut images = Vec::new();
+    let mut ended = false;
+    let failure = loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break Some("Cancelled".to_owned()),
+            batch = batches.recv() => {
+                let Some(Batch { calls, reply }) = batch else {
+                    ended = true;
+                    break match (&mut end).await {
+                        Ok((result, reset)) => {
+                            if !reset { *idle = Some(thread); }
+                            result.err()
+                        }
+                        Err(_) => Some("The script's thread crashed".into()),
+                    };
+                };
+                let labels: Vec<String> = calls.iter().map(label).collect();
+                let reads: Vec<bool> = calls.iter().map(|(name, _)| tools.iter().any(|tool| tool.spec().name == *name && tool.read_only())).collect();
+                let results = call(calls).await;
+                for ((label, read), result) in labels.into_iter().zip(reads).zip(&results) {
+                    if !read && (!result.is_error || result.exit_code.is_some() || result.timed_out) {
+                        done.push(label);
+                    }
+                }
+                for result in results.iter().filter(|result| !result.images.is_empty()) {
+                    shown.push(result.text.clone());
+                    images.extend(result.images.iter().cloned());
+                }
+                let _ = reply.send(results);
+            }
+            () = sleep(MAX_COMPUTING) => {
+                break Some(format!("Stopped: the script computed for {} s without a call", MAX_COMPUTING.as_secs()));
+            }
+        }
+    };
+    if !ended {
+        // A thread stuck inside a library function is left behind.
+        stop.cancel();
+        let _ = timeout(STOPPING, end).await;
+    }
+    let mut text = printed(output.path()).unwrap_or_else(|error| format!("[Could not get the output: {error}]"));
+    if idle.is_none() {
+        if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
+        text += if ended && failure.is_none() {
+            "[Lua globals reset: retained memory exceeded 8 MiB]\n"
+        } else {
+            "[Lua globals reset]\n"
+        };
+    }
+    if images.len() > MAX_IMAGES {
+        images.truncate(MAX_IMAGES);
+        shown.truncate(MAX_IMAGES);
+        shown.push(format!("[No more than {MAX_IMAGES} images are shown]"));
+    }
+    if failure.is_none() && text.is_empty() && shown.is_empty() {
+        return ToolOutput::ok("[The script printed nothing]");
+    }
+    if (failure.is_some() || !shown.is_empty()) && !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    // In the order of the images, whatever the script printed.
+    text += &shown.join("\n");
+    let Some(failure) = failure else {
+        return ToolOutput { images, ..ToolOutput::ok(text) };
+    };
+    if !shown.is_empty() {
+        text.push('\n');
+    }
+    text += &format!("[{failure}]");
+    if !done.is_empty() {
+        let hidden = done.len().saturating_sub(20);
+        done.drain(..hidden);
+        let more = if hidden > 0 { format!("{hidden} earlier calls, ") } else { String::new() };
+        text += &format!("\n[Already done, and not undone: {more}{}]", done.join(", "));
+    }
+    ToolOutput { images, ..ToolOutput::error(text) }
+}
+
+/// What was printed to the file at `path`, cut like the output of a command.
+fn printed(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut output = Output::new(MAX_BYTES);
+    let mut buffer = vec![0; 16 * 1024];
+    loop {
+        match file.read(&mut buffer)? {
+            0 => return output.finish(),
+            read => output.push(&buffer[..read])?,
+        }
+    }
+}
+
+/// A short name for a call: the tool and its first argument.
+fn label((name, arguments): &Call) -> String {
+    let about = ["path", "pattern", "command", "pane", "task", "tool", "prompt"].iter().find_map(|key| arguments[*key].as_str()).unwrap_or_default();
+    let line = about.lines().next().unwrap_or_default();
+    let short: String = line.chars().take(60).collect();
+    let dots = if short.len() < about.len() { "…" } else { "" };
+    format!("{name} {short}{dots}").trim_end().to_owned()
+}
+
+/// The error without mlua's own words and the stack.
+fn message(error: &mlua::Error) -> String {
+    let text = match error {
+        mlua::Error::RuntimeError(text) => text.clone(),
+        mlua::Error::SyntaxError { message, .. } => message.clone(),
+        mlua::Error::CallbackError { cause, .. } => return message(cause),
+        other => other.to_string(),
+    };
+    text.split("\nstack traceback:").next().unwrap_or_default().trim().to_owned()
+}
+
+fn decode(lua: &Lua, value: &Value) -> mlua::Result<LuaValue> {
+    // JSON's null becomes nil, so `if x.y then` works.
+    lua.to_value_with(value, mlua::serde::SerializeOptions::new().serialize_none_to_null(false).serialize_unit_to_null(false))
+}
+
+fn initialize(tools: &[ToolSpec], cwd: &Path) -> mlua::Result<(Lua, Table, mlua::Function)> {
+    // SAFETY: none. Scripts get all of `debug` and can load C modules, and a
+    // wrong use of either can crash the process. That is the price of a Lua
+    // that works as models know it.
+    let lua = unsafe { Lua::unsafe_new_with(StdLib::ALL, LuaOptions::default()) };
+    lua.set_memory_limit(MAX_MEMORY)?;
+    let globals = lua.globals();
+    let json = lua.create_table()?;
+    json.set("decode", lua.create_function(|lua, text: String| {
+        let value: Value = serde_json::from_str(&text).map_err(|error| mlua::Error::runtime(format!("json.decode: {error}")))?;
+        decode(lua, &value)
+    })?)?;
+    json.set("encode", lua.create_function(|lua, value: LuaValue| to_json(lua, value).map(|value| value.to_string()))?)?;
+    globals.set("json", json)?;
+
+    let host = lua.create_table()?;
+    host.set("names", tools.iter().map(|tool| tool.name.clone()).collect::<Vec<_>>())?;
+    if std::env::current_dir().ok().as_deref() != Some(cwd) {
+        host.set("cwd", cwd)?;
+    }
+    host.set("show", lua.create_function(|lua, value: LuaValue| show(lua, &value))?)?;
+    let redirect = lua.load(include_str!("prelude.lua")).set_name("=odle").call(host.clone())?;
+    Ok((lua, host, redirect))
+}
+
+fn execute(lua: &Lua, host: &Table, redirect: &mlua::Function, tools: &[ToolSpec], job: &Job) -> mlua::Result<()> {
+    // Set by os.exit.
+    let exit = Arc::new(OnceLock::new());
+    let check = {
+        let (stop, exit) = (job.stop.clone(), Arc::clone(&exit));
+        move || if stop.is_cancelled() || exit.get().is_some() { Err(mlua::Error::runtime("stopped")) } else { Ok(()) }
+    };
+    let hook = check.clone();
+    lua.set_global_hook(HookTriggers::new().every_nth_instruction(CHECK_EVERY), move |_, _| {
+        hook().map(|()| VmState::Continue)
+    })?;
+
+    host.set("check", lua.create_function(move |_, ()| check())?)?;
+    host.set("exit", {
+        let exit = Arc::clone(&exit);
+        lua.create_function(move |_, code: i32| {
+            let _ = exit.set(code);
+            Ok(())
+        })?
+    })?;
+    let stdout: mlua::AnyUserData = redirect.call(job.output.as_path())?;
+    // Saved functions use the current script's channel, never a previous one.
+    let result = lua.scope(|scope| {
+        host.set("call", scope.create_function(|lua, jobs: Vec<Table>| call(lua, tools, &job.batches, jobs))?)?;
+        let returned: Variadic<LuaValue> = lua.load(&job.code).set_name("=script").set_mode(mlua::chunk::ChunkMode::Text).call(())?;
+        if returned.iter().any(|value| !value.is_nil()) {
+            lua.globals().get::<mlua::Function>("print")?.call::<()>(returned)?;
+        }
+        Ok(())
+    });
+    use mlua::ObjectLike;
+    let _ = stdout.call_method::<()>("close", ());
+    match exit.get() {
+        Some(0) => Ok(()),
+        Some(code) => Err(mlua::Error::runtime(format!("The script ended with os.exit({code})"))),
+        None => result.map_err(|error| match error {
+            // Easily missed in quoted code, such as `a[b[0]]`.
+            mlua::Error::SyntaxError { message, .. } if job.code.contains("[[") && job.code.contains("]]") => {
+                mlua::Error::runtime(format!("{message}\nA [[ string ends at the first ]]. Quote text that has ]] with [=[...]=]"))
+            }
+            error => error,
+        }),
+    }
+}
+
+/// Ask for `jobs` to be run and wait for them.
+fn call(lua: &Lua, tools: &[ToolSpec], batches: &mpsc::UnboundedSender<Batch>, jobs: Vec<Table>) -> mlua::Result<Vec<Table>> {
+    let fail = |name: &str, error: String| mlua::Error::runtime(format!("{name}: {error}"));
+    let mut calls = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let name: String = job.get("name")?;
+        let tool = tools.iter().find(|tool| tool.name == name).ok_or_else(|| fail(&name, "there is no such function".into()))?;
+        let packed: Table = job.get("args")?;
+        let mut given = Vec::new();
+        for at in 1..=packed.get::<i64>("n")? {
+            given.push(to_json(lua, packed.get(at)?)?);
+        }
+        calls.push((name.clone(), arguments(tool, given).map_err(|error| fail(&name, error))?));
+    }
+    if calls.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stopped = |_| mlua::Error::runtime("stopped");
+    let (reply, results) = oneshot::channel();
+    batches.send(Batch { calls, reply }).map_err(|_| mlua::Error::runtime("stopped"))?;
+    results
+        .blocking_recv()
+        .map_err(stopped)?
+        .into_iter()
+        .map(|result| {
+            let table = lua.create_table()?;
+            table.set("ok", !result.is_error || result.exit_code.is_some() || result.timed_out)?;
+            table.set("text", result.text)?;
+            table.set("data", result.data.map(|data| decode(lua, &data)).transpose()?)?;
+            // 124 is what the command `timeout` gives.
+            table.set("code", if result.timed_out { Some(124) } else { result.exit_code })?;
+            table.set("timed_out", result.timed_out)?;
+            table.set("path", result.output_path)?;
+            Ok(table)
+        })
+        .collect()
+}
+
+fn to_json(lua: &Lua, value: LuaValue) -> mlua::Result<Value> {
+    let mut value: Value = lua.from_value(value).map_err(|error| mlua::Error::runtime(message(&error)))?;
+    whole_numbers(&mut value);
+    Ok(value)
+}
+
+/// A value as `print` shows it: tables as JSON when they can be.
+fn show(lua: &Lua, value: &LuaValue) -> mlua::Result<String> {
+    if let LuaValue::String(text) = value {
+        return Ok(text.to_string_lossy());
+    }
+    if let LuaValue::Table(table) = value
+        && table.metatable().is_none_or(|meta| !meta.contains_key("__tostring").unwrap_or_default())
+        && let Ok(json) = to_json(lua, value.clone())
+    {
+        return Ok(json.to_string());
+    }
+    value.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::tools::{ToolCtx, builtin};
+
+    async fn script(dir: &std::path::Path, code: &str, cancel: &CancellationToken) -> ToolOutput {
+        in_session(&Runtime::default(), dir, code, cancel).await
+    }
+
+    async fn in_session(runtime: &Runtime, dir: &Path, code: &str, cancel: &CancellationToken) -> ToolOutput {
+        let tools = builtin();
+        let ctx = ToolCtx { cwd: dir.into(), cancel: cancel.clone(), whole: true };
+        run(json!({"code": code}), &tools, dir, runtime, cancel, |calls| {
+            futures::future::join_all(calls.into_iter().map(|(name, arguments)| {
+                let tool = tools.iter().find(|tool| tool.spec().name == name).unwrap();
+                tool.run(arguments, &ctx)
+            }))
+        })
+        .await
+    }
+
+    async fn ok(dir: &std::path::Path, code: &str) -> String {
+        let output = script(dir, code, &CancellationToken::new()).await;
+        assert!(!output.is_error, "{}", output.text);
+        output.text
+    }
+
+    async fn error(dir: &std::path::Path, code: &str) -> String {
+        let output = script(dir, code, &CancellationToken::new()).await;
+        assert!(output.is_error, "{}", output.text);
+        output.text
+    }
+
+    #[tokio::test]
+    async fn workspace_and_checked_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = r#"
+            local w = workspace('a [dir]')
+            w.write('src/a.txt', 'one')
+            w.write('z.txt', 'two')
+            w.write('.cache/no.txt', 'hidden')
+            w.edit('z.txt', {{old_text='two', new_text='edited'}})
+            print(w.read('z.txt'), w.glob('**/*.txt'))
+            local opts = {cwd='src', check=true}
+            print(w.bash('cat a.txt', opts).output, opts.cwd, #w.glob('missing'))
+            print(bash('test -d src').code, pcall(function() assert(load('return 42'))() end))
+        "#;
+        assert_eq!(ok(dir.path(), code).await, "edited\t[\"src/a.txt\",\"z.txt\"]\none\tsrc\t0\n1\ttrue\n");
+        let text = error(dir.path(), "bash('echo bad; exit 7', {check=true}); write('oops', 'x')").await;
+        assert!(text.contains("exit code 7") && text.contains("bad"), "{text}");
+        assert!(!dir.path().join("oops").exists());
+        assert!(error(dir.path(), "parallel({bash, 'exit 3', {check=true}})").await.contains("exit code 3"));
+    }
+
+    #[tokio::test]
+    async fn globals_last_for_one_live_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::default();
+        let cancel = CancellationToken::new();
+        let run = |code| in_session(&runtime, dir.path(), code, &cancel);
+        let first = run("local x = 1; t = {2}; w = workspace('.'); function f() print(x + t[1], w.read('a')) end; print('first')").await;
+        assert_eq!(first.text, "first\n");
+        assert_eq!(run("assert(not x and not store and not recall); write('a','ok'); f()").await.text, "3\tok\n");
+        assert_eq!(ok(dir.path(), "print(t)").await, "nil\n");
+        assert!(run("error('oops')").await.is_error);
+        assert_eq!(run("local tmp = ('x'):rep(9*1024*1024); return t").await.text, "[2]\n");
+        assert!(run("big = ('x'):rep(9*1024*1024)").await.text.contains("globals reset"));
+        assert_eq!(run("print(t, big)").await.text, "nil\tnil\n");
+    }
+
+    #[tokio::test]
+    async fn bash_exposes_the_complete_output_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = r#"
+            local r = bash('head -c 17000000 /dev/zero')
+            assert(r.truncated and #r.output < 17000000)
+            local file = assert(io.open(r.path))
+            print(file:seek('end'))
+            file:close()
+            os.remove(r.path)
+        "#;
+        assert_eq!(ok(dir.path(), code).await, "17000000\n");
+    }
+
+    #[tokio::test]
+    async fn a_script_reads_edits_and_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = r#"
+            write("a/b.txt", "one\ntwo\nthree\n")
+            edit("a/b.txt", {{old_text = "two", new_text = "2"}})
+            print(read("a/b.txt", {offset = 2, limit = 4 / 4}))
+            local r = bash("cat a/b.txt; exit 3")
+            print(#r.output, r.code, {x = 1, y = {1, 2}}, nil)
+            local both = parallel({read, "a/b.txt"}, {bash, "echo hi"})
+            print(#both, both[1] == read("a/b.txt"), both[2], bash("exit 1"))
+            local list = {}
+            for i = 1, 3 do list[i] = {"bash", "echo " .. i} end
+            for _, r in ipairs(parallel(list)) do table.insert(list, r) end
+            print(#list, tonumber(list[6].output), json.encode(list[4]))
+            print(read{path = "a/b.txt", limit = 1})
+            print(json.decode('{"a": null, "b": [1]}').a, json.encode({b = {1}}))
+            return "end"
+        "#;
+        assert_eq!(
+            ok(dir.path(), code).await,
+            "2\n\n12\t3\t{\"x\":1,\"y\":[1,2]}\tnil\n2\ttrue\thi\n\t\n[exit code 1]\n6\t3\t{\"code\":0,\"output\":\"1\\n\",\"truncated\":false}\none\n\nnil\t{\"b\":[1]}\nend\n"
+        );
+        assert_eq!(ok(dir.path(), "local x = 1").await, "[The script printed nothing]");
+        // A script gets all of a file, and no notes in the text.
+        std::fs::write(dir.path().join("big"), "x".repeat(300_000)).unwrap();
+        std::fs::write(dir.path().join("empty"), "").unwrap();
+        assert_eq!(ok(dir.path(), "print(#read('big'), #read('empty'), #bash('cat big').output, #bash('true').output)").await, "300000\t0\t300000\t0\n");
+    }
+
+    #[tokio::test]
+    async fn write_takes_what_gsub_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = "write('a', ('one'):gsub('o', '0')) workspace('.').write('b', ('two'):gsub('o', '0')) print(read('a'), read('b'))";
+        assert_eq!(ok(dir.path(), code).await, "0ne\ttw0\n");
+        for code in ["write('a', 'x', 'a')", "workspace('.').write('a', 'x', 'a')"] {
+            assert!(error(dir.path(), code).await.contains("it takes path, content, then nothing more"));
+        }
+        assert_eq!(std::fs::read_to_string(dir.path().join("a")).unwrap(), "0ne");
+    }
+
+    #[tokio::test]
+    async fn a_timeout_does_not_end_the_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = r#"
+            local slow = "echo begun; sleep 30"
+            local r = parallel({bash, slow, {timeout=1}}, {bash, "echo hi"})
+            print(r[1].timed_out, r[1].code, r[2].timed_out, r[2].output)
+            print(r[1])
+            print(pcall(bash, slow, {timeout=1, check=true}))
+            error("end")
+        "#;
+        let text = error(dir.path(), code).await;
+        assert!(text.starts_with("true\t124\tnil\thi\n\nbegun\n\n[Stopped after 1 s]\nfalse\t"), "{text}");
+        assert!(text.contains("not undone: bash echo begun; sleep 30, bash echo hi]"), "{text}");
+        let code = "local r = bash('head -c 300000 /dev/zero; sleep 30', {timeout=1}) print(#r.output > 300000, r.truncated)";
+        assert_eq!(ok(dir.path(), code).await, "true\tfalse\n");
+    }
+
+    #[tokio::test]
+    async fn an_error_says_where_and_what_was_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = error(dir.path(), "print('before')\nwrite('x', '1')\nread('none')").await;
+        assert!(text.starts_with("before\n[script:3: read: none: "), "{text}");
+        assert!(text.ends_with("[Already done, and not undone: write x]"), "{text}");
+        assert!(error(dir.path(), "x = = 1").await.contains("script:1:"));
+        assert!(!error(dir.path(), "x = = 1").await.contains("[=["));
+        let text = error(dir.path(), "write('x', '1')\nwrite('x', [[a[b[0]] = 1]])").await;
+        assert!(text.starts_with("[script:2:") && text.contains("[=[...]=]") && !text.contains("Already done"), "{text}");
+        assert_eq!(ok(dir.path(), "print([=[a[b[0]] = 1]=])").await, "a[b[0]] = 1\n");
+        assert!(error(dir.path(), "read('x', 1, 2)").await.contains("it takes path, then a table with limit, offset"));
+        assert!(error(dir.path(), "parallel('x')").await.contains("job 1"));
+        assert_eq!(ok(dir.path(), "local good, e = pcall(read, 'none') print(good, type(e))").await, "false\tstring\n");
+    }
+
+    #[tokio::test]
+    async fn the_standard_library_works_as_usual() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = r#"
+            local f = assert(io.open("f.txt", "w"))
+            f:write("a\nb\n"):close()
+            for line in io.lines("f.txt") do io.write(line, ",") end
+            io.stdout:write("out ") io.stderr:write("err ") print(io.type(io.stdout))
+            assert(os.rename("f.txt", "g.txt"))
+            print(io.open("f.txt"), read("g.txt") == "a\nb\n", os.remove("g.txt"))
+            io.output("h.txt") io.write("in a file") io.close() io.output(io.stdout)
+            print(read("h.txt"), io.read(), io.read("a"))
+            write("mod.lua", "return { x = 5 }") write("run.lua", "return 6")
+            print(require("mod").x, dofile("run.lua"), require("cjson").encode({ 1 }))
+            print(type(os.time()), os.date("%Y") + 0 > 2000, os.getenv("PATH") ~= nil, type(debug.traceback()))
+            print(type(debug.sethook), type(debug.getregistry()), type(package.loadlib), package.cpath ~= "")
+        "#;
+        let text = ok(dir.path(), files).await;
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "a,b,out err file");
+        assert!(lines[1].starts_with("nil\t") && lines[1].ends_with("\ttrue\ttrue"), "{text}");
+        assert_eq!(lines[2..], ["in a file\tnil\t", "5\t6\t[1]", "number\ttrue\ttrue\tstring", "function\ttable\tfunction\ttrue"]);
+
+        let commands = r#"
+            print(os.execute("pwd >&2; echo out; exit 3"))
+            local p = io.popen("echo one; echo two; echo noise >&2; exit 2")
+            for line in p:lines() do io.write(line, ";") end
+            print(p:close())
+            local w = io.popen("tr a-z A-Z", "w")
+            w:write("shout\n")
+            print(w:close())
+        "#;
+        let text = ok(dir.path(), commands).await;
+        let here = dir.path().canonicalize().unwrap();
+        assert_eq!(
+            text,
+            format!("{}\nout\nnil\texit\t3\nnoise\none;two;nil\texit\t2\nSHOUT\ntrue\texit\t0\n", here.display())
+        );
+
+        // A generator may call tools.
+        let generator = r#"
+            local files = coroutine.wrap(function() for i = 1, 3 do coroutine.yield(bash("echo " .. i).output) end end)
+            for text in files do io.write((text:gsub("\n", " "))) end
+        "#;
+        assert_eq!(ok(dir.path(), generator).await, "1 2 3 ");
+        assert_eq!(ok(dir.path(), "print(1) pcall(os.exit) print(2)").await, "1\n");
+        assert!(error(dir.path(), "coroutine.wrap(function() os.exit(4) end)() print(2)").await.starts_with("[The script ended with os.exit(4)"));
+    }
+
+    #[tokio::test]
+    async fn an_endless_script_can_be_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        for code in [
+            "while true do end",
+            "while true do pcall(function() while true do end end) end",
+            "while true do coroutine.resume(coroutine.create(function() while true do end end)) end",
+            "coroutine.wrap(function() while true do end end)()",
+            "os.execute('sleep 30')",
+            "io.popen('sleep 30')",
+            "bash('sleep 30')",
+            // Stuck in the library, where the thread cannot be stopped.
+            "print(1) string.find(string.rep('a', 40000), string.rep('a-', 30) .. 'b')",
+        ] {
+            let cancel = CancellationToken::new();
+            let started = Instant::now();
+            let stop = async {
+                sleep(Duration::from_millis(100)).await;
+                cancel.cancel();
+            };
+            let (output, ()) = tokio::join!(script(dir.path(), code, &cancel), stop);
+            assert!(output.is_error && output.text.contains("Cancelled"), "{code}: {}", output.text);
+            assert!(started.elapsed() < Duration::from_secs(5), "{code}");
+        }
+        assert!(error(dir.path(), "local t = {} while true do t[#t + 1] = string.rep('x', 1e6) .. #t end").await.contains("memory"));
+    }
+
+    #[test]
+    fn other_tools_are_described_by_their_schema() {
+        let tool = ToolSpec {
+            name: "search".into(),
+            description: "Search the web.".into(),
+            parameters: json!({"properties": {"count": {"description": "How many"}, "query": {}}, "required": ["query"]}),
+        };
+        assert_eq!(describe(&tool), "- search(query, {count=}): Search the web.\n  count: How many");
+        assert_eq!(arguments(&tool, vec![json!("q"), json!({"count": 2})]).unwrap(), json!({"query": "q", "count": 2}));
+    }
+}

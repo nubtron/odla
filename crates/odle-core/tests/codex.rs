@@ -1,0 +1,385 @@
+//! The Codex and OpenRouter wires against a local server.
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use odle_core::config::{Config, ModelConfig};
+use odle_core::message::Message;
+use odle_core::model::{Delta, Effort, ModelClient, Request, Verbosity};
+use odle_core::provider::{self, Auth, Endpoint, ModelInfo, RigClient};
+use odle_core::tools;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+/// Answers one request with `body` and returns its head and JSON.
+async fn serve_once(status: &str, body: String) -> (String, tokio::task::JoinHandle<(String, Value)>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let status = status.to_owned();
+    let task = tokio::spawn(async move {
+        // A client that failed before it got here would leave the test waiting.
+        let accepted = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept()).await;
+        let (mut socket, _) = accepted.expect("nothing connected").unwrap();
+        let mut bytes = Vec::new();
+        let (head, length) = loop {
+            socket.read_buf(&mut bytes).await.unwrap();
+            if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8(bytes[..end].to_vec()).unwrap().to_lowercase();
+                let length = head.lines().find_map(|l| l.strip_prefix("content-length: ")).unwrap().parse::<usize>().unwrap();
+                bytes.drain(..end + 4);
+                break (head, length);
+            }
+        };
+        while bytes.len() < length {
+            socket.read_buf(&mut bytes).await.unwrap();
+        }
+        let reply = format!("HTTP/1.1 {status}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        socket.write_all(reply.as_bytes()).await.unwrap();
+        (head, serde_json::from_slice(&bytes).unwrap())
+    });
+    (url, task)
+}
+
+fn sse(events: &[Value]) -> String {
+    events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap())).collect()
+}
+
+fn request(messages: Vec<Message>) -> Request {
+    Request {
+        system: "be brief".into(),
+        messages: messages.into_iter().map(Arc::new).collect(),
+        tools: tools::builtin().iter().map(|t| t.spec()).collect(),
+        effort: Effort::High,
+        session_id: "session-1".into(),
+    }
+}
+
+fn client(vendor: &str, model: &str, url: String) -> RigClient {
+    let endpoint = Endpoint { vendor: vendor.into(), base_url: Some(url), protocol: None };
+    // As the command line does: the facts cross a process as JSON.
+    let info = ModelInfo::load(vendor, model).and_then(|info| ModelInfo::from_json(&info.to_json()));
+    assert!(info.is_some());
+    RigClient::new(endpoint, model, Auth::ApiKey("secret".into())).with_info(info)
+}
+
+#[tokio::test]
+async fn codex_streams_and_replays_encrypted_reasoning() {
+    let reasoning = json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "OPAQUE"});
+    let text = json!({"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+        "content": [{"type": "output_text", "text": "Hello", "annotations": []}]});
+    let response = |status: &str, output: Value| json!({"id": "resp_1", "object": "response", "created_at": 1,
+        "model": "gpt-6.2-sol", "status": status, "output": output,
+        "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15,
+                  "input_tokens_details": {"cached_tokens": 4}, "output_tokens_details": {"reasoning_tokens": 2}}});
+    let body = sse(&[
+        json!({"type": "response.created", "sequence_number": 0, "response": response("in_progress", json!([]))}),
+        json!({"type": "response.output_item.added", "sequence_number": 1, "output_index": 0, "item": reasoning}),
+        json!({"type": "response.output_item.done", "sequence_number": 2, "output_index": 0, "item": reasoning}),
+        json!({"type": "response.output_item.added", "sequence_number": 3, "output_index": 1,
+               "item": {"type": "message", "id": "msg_1", "role": "assistant", "status": "in_progress", "content": []}}),
+        json!({"type": "response.output_text.delta", "sequence_number": 4, "output_index": 1, "content_index": 0, "item_id": "msg_1", "delta": "Hello"}),
+        json!({"type": "response.output_item.done", "sequence_number": 5, "output_index": 1, "item": text}),
+        json!({"type": "response.completed", "sequence_number": 6, "response": response("completed", json!([]))}),
+    ]);
+
+    let (url, served) = serve_once("200 OK", body.clone()).await;
+    let mut deltas = Vec::new();
+    let turn = client("chatgpt", "gpt-6.2-sol", url).stream(request(vec![Message::user("hi")]), &mut |d| deltas.push(d)).await.unwrap();
+    assert_eq!(deltas, [Delta::Text("Hello".into())]);
+    assert_eq!(turn.usage.input_tokens, Some(10));
+    assert!(!turn.truncated);
+    let (head, sent) = served.await.unwrap();
+    assert!(head.starts_with("post /responses "), "{head}");
+    assert!(head.contains("authorization: bearer secret"));
+    assert_eq!(sent["store"], false);
+    assert_eq!(sent["stream"], true);
+    assert_eq!(sent["reasoning"]["effort"], "high");
+    assert_eq!((&sent["input"][0]["role"], sent.get("instructions")), (&json!("developer"), None));
+    assert_eq!(sent["input"][0]["content"][0]["text"], "be brief");
+    assert_eq!(sent["tools"].as_array().unwrap().len(), 5);
+    assert!(sent["include"].as_array().unwrap().contains(&json!("reasoning.encrypted_content")));
+
+    // The saved form of the reply must carry the reasoning back.
+    let saved: Message = serde_json::from_str(&serde_json::to_string(&turn.message).unwrap()).unwrap();
+    let (url, served) = serve_once("200 OK", body).await;
+    client("chatgpt", "gpt-6.2-sol", url).stream(request(vec![Message::user("hi"), saved, Message::user("more")]), &mut |_| {}).await.unwrap();
+    let (head_after, after) = served.await.unwrap();
+    assert!(after["input"].to_string().contains("OPAQUE"), "{}", after["input"]);
+
+    // The provider's cache needs the same start and the same key.
+    let (before, now) = (sent["input"].as_array().unwrap(), after["input"].as_array().unwrap());
+    assert!(now.len() > before.len() && now.starts_with(before), "{before:?}\n{now:?}");
+    for part in ["tools", "reasoning"] {
+        assert_eq!(sent[part], after[part]);
+    }
+    assert!(head.contains("session-id: session-1") && head_after.contains("session-id: session-1"), "{head}");
+}
+
+#[tokio::test]
+async fn openrouter_uses_chat_completions() {
+    let chunk = |delta: Value, finish: Value| format!("data: {}\n\n", json!({"id": "c1", "object": "chat.completion.chunk", "created": 1,
+        "model": "m", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}));
+    let body = chunk(json!({"role": "assistant", "content": "Yo"}), Value::Null) + &chunk(json!({}), json!("stop")) + "data: [DONE]\n\n";
+    let (url, served) = serve_once("200 OK", body.clone()).await;
+    let mut deltas = Vec::new();
+    client("openrouter", "z-ai/glm-5.3-flash", url).stream(request(vec![Message::user("hi")]), &mut |d| deltas.push(d)).await.unwrap();
+    assert_eq!(deltas, [Delta::Text("Yo".into())]);
+    let (head, sent) = served.await.unwrap();
+    assert!(head.starts_with("post /chat/completions "), "{head}");
+    assert_eq!(sent["messages"][0]["role"], "system");
+    assert_eq!(sent["session_id"], "session-1");
+    assert!(sent.get("cache_control").is_none());
+
+    // Claude has to be asked to cache.
+    let (url, served) = serve_once("200 OK", body).await;
+    client("openrouter", "anthropic/claude-sonnet-4.5", url).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap();
+    assert_eq!(served.await.unwrap().1["cache_control"], json!({"type": "ephemeral"}));
+}
+
+#[tokio::test]
+async fn a_server_error_can_be_retried_and_a_bad_key_cannot() {
+    for (status, retryable) in [("503 Service Unavailable", true), ("401 Unauthorized", false)] {
+        let (url, _served) = serve_once(status, "{\"error\":{\"message\":\"no\"}}".into()).await;
+        let error = client("chatgpt", "gpt-6.2-sol", url).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap_err();
+        assert_eq!(error.retryable, retryable, "{status}: {error}");
+        assert!(!error.overflow);
+    }
+}
+
+#[tokio::test]
+async fn a_provider_can_say_how_long_to_wait() {
+    let soon = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 7200;
+    let limit = |more: Value| {
+        let mut error = json!({"type": "usage_limit_reached", "message": "The usage limit has been reached"});
+        error.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!({"error": error}).to_string()
+    };
+    for (status, body, retryable, wait) in [
+        ("429 Too Many Requests\r\nretry-after: 45", "{\"error\":{\"message\":\"no\"}}".to_owned(), true, Some(45)),
+        // A plan that is used up.
+        ("429 Too Many Requests", limit(json!({"resets_at": soon})), true, Some(7200)),
+        ("429 Too Many Requests", limit(json!({})), false, None),
+    ] {
+        let (url, _served) = serve_once(status, body).await;
+        let error = client("chatgpt", "gpt-6.2-sol", url).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap_err();
+        assert_eq!(error.retryable, retryable, "{error}");
+        assert_eq!(error.wait.map(|wait| wait.as_secs().div_ceil(15) * 15), wait, "{error}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_is_too_long_is_recognized() {
+    let body = json!({"error": {"code": "context_length_exceeded", "type": "invalid_request_error",
+        "message": "Your input exceeds the context window of this model."}});
+    let (url, _served) = serve_once("400 Bad Request", body.to_string()).await;
+    let error = client("chatgpt", "gpt-6.2-sol", url).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap_err();
+    assert!(error.overflow && !error.retryable, "{error}");
+}
+
+/// Whichever API and format it is, also through a gateway: what comes after the
+/// conversation is not cached.
+#[tokio::test]
+async fn the_system_prompt_comes_before_the_conversation() {
+    use provider::Protocol::{Anthropic, OpenAi};
+    for (vendor, model, format, path, role) in [
+        ("chatgpt", "gpt-6.2-sol", None, "/responses", "developer"),
+        ("openai", "gpt-6.2-sol", None, "/responses", "system"),
+        ("openai", "someone/new-model", Some(OpenAi), "/responses", "system"),
+        ("openrouter", "openai/gpt-6.2-sol", None, "/chat/completions", "system"),
+        ("anthropic", "claude-sonnet-4-5", Some(Anthropic), "/v1/messages", ""),
+    ] {
+        let (url, served) = serve_once("401 Unauthorized", "{}".into()).await;
+        let mut config = Config::built_in().model(&format!("gateway/{model}")).unwrap();
+        config.vendor = vendor.into();
+        config.format = format;
+        config.base_url = Some(url);
+        config.api_key_command = Some("echo key".into());
+        let error = configured(&config).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap_err();
+        assert!(error.message.contains("401"), "{vendor}/{model}: {error}");
+        let (head, sent) = served.await.unwrap();
+        let what = format!("{vendor}/{model} {format:?}: {head}\n{sent}");
+        assert!(head.starts_with(&format!("post {path} ")), "{what}");
+        assert!(sent.get("instructions").is_none(), "{what}");
+        if role.is_empty() {
+            // Claude has a field for it, which comes first, and caches when asked.
+            assert!(sent["system"].to_string().contains("be brief"), "{what}");
+            assert!(sent.to_string().contains("cache_control"), "{what}");
+            continue;
+        }
+        let items = sent.get("input").or(sent.get("messages")).unwrap();
+        assert_eq!(items[0]["role"], role, "{what}");
+        assert!(items[0].to_string().contains("be brief"), "{what}");
+        assert_eq!(items[1]["role"], "user", "{what}");
+    }
+}
+
+/// Claude's API refuses a request that does not say how long the reply may be.
+#[tokio::test]
+async fn an_unlisted_claude_needs_a_limit_in_the_config() {
+    for (vendor, model, set, field, sent_as) in [
+        ("anthropic", "someone/new-claude", Some(5000), "max_tokens", json!(5000)),
+        ("anthropic", "claude-sonnet-4-5", None, "max_tokens", json!(64_000)),
+        ("openai", "someone/new-model", None, "max_output_tokens", Value::Null),
+        ("openai", "someone/new-model", Some(5000), "max_output_tokens", json!(5000)),
+    ] {
+        let (url, served) = serve_once("401 Unauthorized", "{}".into()).await;
+        let mut config = Config::built_in().model(&format!("gateway/{model}")).unwrap();
+        config.vendor = vendor.into();
+        config.base_url = Some(url);
+        config.api_key_command = Some("echo key".into());
+        config.limits.max_output_tokens = set;
+        let error = configured(&config).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap_err();
+        assert!(error.message.contains("401"), "{model}: {error}");
+        let sent = served.await.unwrap().1;
+        assert_eq!(sent[field], sent_as, "{model}: {sent}");
+    }
+    let mut config = Config::built_in().model("gateway/someone/new-claude").unwrap();
+    config.vendor = "anthropic".into();
+    config.api_key_command = Some("echo key".into());
+    let info = ModelInfo::load(&config.vendor, &config.model);
+    let error = RigClient::from_config(&config, info).err().unwrap().to_string();
+    assert!(error.contains("`gateway/someone/new-claude: {max_output_tokens: ...}`"), "{error}");
+}
+
+/// What a client sends must not depend on where its facts come from.
+#[tokio::test]
+async fn passing_the_facts_along_sends_the_same_as_the_full_catalog() {
+    for (vendor, model) in [
+        ("chatgpt", "gpt-6.2-sol"),
+        ("openrouter", "z-ai/glm-5.3-flash"),
+        ("openrouter", "~anthropic/claude-sonnet-latest"),
+        ("openrouter", "deepseek/deepseek-v4.1-flash-1017"),
+        ("openrouter", "x-ai/grok-4.7"),
+        // Not in the catalog.
+        ("openrouter", "someone/new-model"),
+        ("chatgpt", "gpt-99"),
+    ] {
+        for effort in [Effort::Low, Effort::High] {
+            let mut bodies = Vec::new();
+            for passed in [true, false] {
+                let (url, served) = serve_once("401 Unauthorized", "{}".into()).await;
+                let mut client = client(vendor, model, url);
+                if !passed {
+                    client = client.with_info(None);
+                }
+                let mut request = request(vec![Message::user("hi")]);
+                request.effort = effort;
+                let error = client.stream(request, &mut |_| {}).await.unwrap_err();
+                assert!(!served.is_finished() || error.message.contains("401"), "{model}: {error}");
+                bodies.push(served.await.unwrap().1);
+            }
+            assert_eq!(bodies[0], bodies[1], "{vendor}/{model}");
+        }
+    }
+}
+
+fn configured(config: &ModelConfig) -> RigClient {
+    let info = ModelInfo::load(&config.vendor, &config.model);
+    RigClient::from_config(config, info).unwrap()
+}
+
+#[test]
+fn the_limits_come_from_the_config_then_the_catalog() {
+    let config = Config::built_in();
+    let limits = |name: &str| {
+        let client = configured(&config.model(name).unwrap());
+        (client.context_window().unwrap(), client.compact_at().unwrap())
+    };
+    assert_eq!(limits("codex/gpt-6.2-sol"), (500_000, 483_616));
+    assert_eq!(limits("codex/gpt-6.2-astra"), (272_000, 255_616));
+    assert_eq!(limits("codex/gpt-99"), (1_000_000, 983_616));
+    let mut model = config.model("codex/gpt-6.2-sol").unwrap();
+    model.limits.compact_at = Some(100_000);
+    assert_eq!(configured(&model).compact_at(), Some(100_000));
+    // Never past the point where the window is full.
+    model.limits.compact_at = Some(900_000);
+    assert_eq!(configured(&model).compact_at(), Some(483_616));
+}
+
+#[tokio::test]
+async fn the_config_can_add_to_a_request() {
+    let (url, served) = serve_once("401 Unauthorized", "{}".into()).await;
+    let mut model = Config::built_in().model("local/someone/new-model").unwrap();
+    model.vendor = "openrouter".into();
+    model.base_url = Some(url);
+    model.api_key_env = "PATH".into(); // Any variable that is set.
+    model.limits.reasoning = Some(false);
+    model.limits.request = json!({"provider": {"only": ["modal"]}}).as_object().cloned();
+    configured(&model).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap_err();
+    let (head, sent) = served.await.unwrap();
+    assert!(head.starts_with("post /chat/completions "), "{head}");
+    assert_eq!(sent["model"], "someone/new-model");
+    assert_eq!(sent["provider"], json!({"only": ["modal"]}));
+    assert!(sent.get("reasoning").is_none() && sent.get("reasoning_effort").is_none(), "{sent}");
+}
+
+#[tokio::test]
+async fn verbosity_is_sent_only_when_set() {
+    for (name, field, verbosity, value) in
+        [("codex/gpt-6.2-sol", "/text/verbosity", Verbosity::Low, "low"), ("openrouter/openai/gpt-6.2-sol", "/verbosity", Verbosity::High, "high")]
+    {
+        for (set, expected) in [(Some(verbosity), Some(json!(value))), (None, None)] {
+            let (url, served) = serve_once("401 Unauthorized", "{}".into()).await;
+            let mut model = Config::built_in().model(name).unwrap();
+            assert_eq!(model.limits.verbosity, None);
+            model.limits.verbosity = set;
+            model.base_url = Some(url);
+            // `codex` would use the login of whoever runs this.
+            model.provider = "test".into();
+            model.api_key_command = Some("echo key".into());
+            configured(&model).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap_err();
+            let sent = served.await.unwrap().1;
+            assert_eq!(sent.pointer(field), expected.as_ref(), "{name}: {sent}");
+        }
+    }
+    let mut claude = Config::built_in().model("anthropic/claude-sonnet-4-5").unwrap();
+    claude.limits.verbosity = Some(Verbosity::Low);
+    claude.api_key_command = Some("echo key".into());
+    let error = configured(&claude).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap_err();
+    assert!(error.message.contains("verbosity"), "{error}");
+}
+
+#[tokio::test]
+async fn an_effort_is_one_that_the_model_takes() {
+    let info = |vendor: &str, model: &str| ModelInfo::load(vendor, model);
+    let config = Config::built_in();
+    let efforts = |name: &str| {
+        let model = config.model(name).unwrap();
+        Effort::list(&provider::efforts(&model, info(&model.vendor, &model.model).as_ref()))
+    };
+    assert_eq!(efforts("codex/gpt-6.2-sol"), "low, medium, high, xhigh or max");
+    assert_eq!(efforts("codex/gpt-6-luna"), "off, low, medium, high, xhigh or max");
+    // From models.yaml, then for a model that nothing is known about.
+    assert_eq!(efforts("codex/gpt-6.3-astra"), "low, medium, high, xhigh or max");
+    assert_eq!(efforts("openrouter/someone/new-model"), "low, medium or high");
+
+    for (model, asked, sent) in [
+        ("gpt-6.2-sol", Effort::Max, "max"),
+        ("gpt-6.2-sol", Effort::Off, "low"),
+        ("gpt-6-luna", Effort::Off, "none"),
+        ("gpt-6-luna", Effort::Minimal, "low"),
+        ("gpt-99", Effort::Max, "high"),
+    ] {
+        let (url, served) = serve_once("401 Unauthorized", "{}".into()).await;
+        let mut request = request(vec![Message::user("hi")]);
+        request.effort = asked;
+        client("chatgpt", model, url).stream(request, &mut |_| {}).await.unwrap_err();
+        assert_eq!(served.await.unwrap().1["reasoning"]["effort"], sent, "{model} {asked:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_config_can_say_which_efforts_there_are() {
+    let mut model = Config::built_in().model("codex/gpt-6.3-astra").unwrap();
+    model.provider = "test".into();
+    model.api_key_command = Some("echo key".into());
+    model.limits.efforts = Some(vec![Effort::Max, Effort::Off]);
+    for (asked, sent) in [(Effort::Off, "none"), (Effort::Low, "max")] {
+        let (url, served) = serve_once("401 Unauthorized", "{}".into()).await;
+        model.base_url = Some(url);
+        let mut request = request(vec![Message::user("hi")]);
+        request.effort = asked;
+        configured(&model).stream(request, &mut |_| {}).await.unwrap_err();
+        assert_eq!(served.await.unwrap().1["reasoning"]["effort"], sent);
+    }
+}

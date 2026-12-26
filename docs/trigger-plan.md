@@ -1,0 +1,161 @@
+# Triggers
+
+- Status: step 1 is built, in `crates/odle-core/src/extension/triggers`. 2026-12-26.
+- It replaced the extension `monitor`.
+
+A trigger is "when X, if Y, do Z", attached to a session. It lets odle react to a
+time or to something outside, without the model looking for it and without anyone typing.
+
+```yaml
+name: pr-comments
+watch: "a script that lists the comments of PR 42, one per line"
+every: 120
+only_if: "Does this comment ask for a change, or report a problem with the code?"   # step 2
+prompt: "Address the new comments"
+```
+
+## Decided
+
+- **It belongs to a session.** It runs while that session is open in an odle, and is
+  kept on disk, so it survives `/reload` and closing and resuming. No launchd, no daemon.
+  `/new` leaves the session, so its triggers wait until it is resumed.
+- **The model sets it up** when asked in plain words, with a tool `trigger`. `/triggers`
+  lists, pauses, runs and deletes them, and the status shows the next one.
+- **Triggers do not expire.** They stay visible instead.
+- **No confirmation.** It can do nothing that the session cannot do already.
+- **No workflow language.** For several steps, the agent sets the next trigger at each
+  step. The conversation holds the plan.
+
+## When
+
+| Kind | Fires | For |
+| --- | --- | --- |
+| `at` | once at a time, or on a schedule; local time | weekdays at 9, in an hour |
+| `wait_for` | when a script begins to succeed. Exit 1 is "not yet" | CI is finished, the disk is nearly full |
+| `watch` | when a script prints lines that it did not print before | comments, issues, errors in a log |
+| `listen` | on each line of a command that keeps running | later, when there is a use for it |
+
+- `wait_for` is what `monitor` was. It fires once and ends, or with `again` each time it
+  becomes true again. Another exit code ends it, and the agent is told at once.
+- `wait_for` looks once when it is made, for up to 5 seconds, and the agent sees what was
+  printed. `gh` exits with 1 also without a network or a login, and that would look like
+  "not yet" for ever. `/triggers` shows the last line of the last look for the same reason.
+- `watch` takes its first look when it is made, as what is known already, so nothing fires
+  for old lines and a mistake in the script shows at once. Any exit other than 0 is a
+  failed look, not "nothing there": `gh` exits with 1 when the network is down, and that
+  must not make every old comment look new afterwards.
+- `within` is a prediction, in seconds. When a `wait_for` has not fired by then, it ends
+  and the agent is told.
+- The names are not `until`, `in` and `repeat`, as those are words of Lua.
+- Times are compared with the wall clock, as a sleeping Mac stops the other one. What was
+  missed while asleep or closed runs once, however often it was missed.
+
+## Only if
+
+One yes or no question to the decision model, such as Jev, about an event that has
+already happened. Optional; without a decision model it is refused with an explanation.
+
+- `watch` asks about each new line by itself, `wait_for` about the whole output.
+- **An event is left out only when the model is sure that the answer is no.** Start at a
+  probability of yes under 0.25, and set it from the journal. An error or no answer wakes.
+- What is left out is told in one line at the next wake ("3 events were left out"), and
+  is in the journal with its probability.
+- Never for what code can decide: times, numbers, exit codes, whether something changed.
+- It is no protection against text written to mislead. Event text goes to the model as
+  information, not instructions, but there is no sandbox. The text also goes to the
+  provider of the decision model.
+
+## Do
+
+- `prompt`: a turn in this session, once there is no other work.
+- `run`: a command and no model, with what the script printed as its input. The agent is
+  woken only if it fails.
+
+**Look again before delivering.** An event can wait behind other work for a long time. The
+script runs once more just before the turn starts; the agent gets what is new since the
+last delivery, or nothing if there is nothing any more. This also makes many events one turn.
+
+**Keep the message short:** the name, the prompt, the new lines and how many were left
+out. At most the last 8 KB. The conversation grows with every turn.
+
+**A limit on loops:** more than 20 turns by triggers in an hour pauses them all and says
+so. A rate rather than a total, so that a daily trigger can run for months.
+
+## States and journal
+
+`waiting → due → running → waiting`, and `paused` or `ended`.
+
+One file next to the session, `<session id>.triggers`, with a line for each thing
+that happens: created, due, left out, started, done, failed, cancelled,
+paused, ended. It is the only storage: resuming reads it back. Not in the session's own
+file, as going back in `/tree` must not bring deleted triggers back.
+
+- `due` when odle ended: still delivered. It was written before anything was started.
+- `running` when odle ended: not repeated, as it may have half done something. The
+  agent is told that it was interrupted.
+- A turn that failed: the agent is told again after 1, 5 and 15 minutes, also when odle
+  was closed meanwhile. What was found counts as known once the turn starts, so it would
+  not come again. The agent is pointed to the conversation, to not do things twice.
+- Dropped with Esc: `cancelled`, and not lost without a word.
+- A judgment is written with the question, the text shown, the probability and the
+  outcome. A new wording can then be tried on old events, with `decide` in a Lua script.
+- Quiet looks are not written. Old lines are trimmed when the session is opened.
+- The file is locked while an odle runs its triggers. A second one on the same session
+  shows them and leaves them alone.
+
+**A trigger that stops working must say so.** Three failed looks in a row are reported
+once, and `/triggers` shows when each one last looked.
+
+## Rules behind this
+
+- Leave an event out only when the model is sure, and show what was left out: answers
+  that sound sure can be wrong, too.
+- `only_if` is one small yes or no question, and code does the rest. It says what counts
+  and what does not.
+- Decision models do not calculate, compare durations or join two facts well. The script
+  prints the fact that decides: "80 s, usually 20 to 30 s", not two times.
+- Ask only about something new, and send what is new, not everything.
+- Wake when it changes what to do: at the first failed check, not when all of CI has ended.
+- Changing or deleting a trigger drops a judgment still on its way.
+- The journal keeps what is needed to try a new wording on old events.
+
+What belongs in the tool's description, as the model writes the script and the question:
+print one line per thing, with an id; print facts already compared; wake at the first
+moment that changes what to do.
+
+## Missions, perhaps later
+
+A trigger is a sensor and an alarm clock. A job that lasts, with something to decide along
+the way, would be a second layer, called a **mission** here to tell it apart. The main
+model writes it once, a decision model chooses each next step from a short menu, such as
+rerun, wait, nudge or stop, and the main model is woken only when that is not enough. It
+would use triggers as its events and the same journal.
+
+That pays when there are **many small decisions from a short, fixed menu**:
+
+- Watching several agents at work fits best: still going, stuck, waiting for an answer,
+  or done, asked every few minutes for each pane.
+- So may flaky CI (rerun, or a real failure) and long training runs or benchmarks.
+- One PR does not. It has a few events a day, and each needs the main model anyway.
+
+Do not build it now. Build it when the journal shows one trigger waking the main model
+again and again to choose among the same few commands. If a short rule in code would
+choose the same, use the rule.
+
+What triggers already do so as not to stand in its way: what is done is a field of its
+own, so another can be added; the journal records decisions; `within` is a prediction.
+
+## Steps
+
+1. **Done: `at`, `wait_for` and `watch`, with the journal, `/triggers`, `prompt` and `run`.**
+   `monitor:` in `config.yaml` gets a message with the new name.
+2. **`only_if`.** Try the wording and the limit on about 12 real events, half of them to
+   be left out, then on some held back. This calls a real model, so ask first.
+3. **`listen`, and missions,** each when there is a use for it.
+
+Checks: `cargo test triggers`, and `scripts/check-extensions.sh` in the interface.
+
+## Open
+
+- **A long conversation:** a frequent trigger makes it grow. Compaction may do. Otherwise
+  there can be a third thing to do, which starts a fresh agent and returns only its result.

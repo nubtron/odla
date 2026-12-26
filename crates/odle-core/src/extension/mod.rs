@@ -1,0 +1,198 @@
+//! Compiled-in extensions. To add one, implement [`Extension`] in a module here
+//! and list it in [`BUILT_IN`]; nothing is loaded from elsewhere.
+//!
+//! One extension serves all sessions of the process, and lives as long as it.
+//! What it does for a session goes through that session's [`Host`].
+
+pub(crate) mod agents;
+mod host;
+mod triggers;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use tokio::sync::mpsc;
+
+pub use agents::restart_others;
+pub use host::{Host, RoleModel, woken};
+pub(crate) use host::State;
+
+use crate::agent::Event;
+use crate::message::ToolCall;
+use crate::model::Request;
+use crate::settings::Settings;
+use crate::tools::{Tool, ToolOutput};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Decision {
+    Allow,
+    /// Skip the call and give the model this reason.
+    Block(String),
+    /// Run it with this instead. Extensions after this one see the new call.
+    Change(Box<ToolCall>),
+}
+
+/// A command that the user types after `/`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandSpec {
+    pub name: &'static str,
+    pub about: &'static str,
+}
+
+/// All methods do nothing unless implemented.
+///
+/// The agent runs on one thread, along with the interface. So work that takes
+/// long goes to [`Host::spawn`], and what blocks to `tokio::task::spawn_blocking`.
+#[async_trait]
+pub trait Extension: Send + Sync {
+    /// Also the name of its settings in `config.yaml`.
+    fn name(&self) -> &'static str;
+
+    /// Asked for once by each agent.
+    fn tools(&self, _host: &Host) -> Vec<Arc<dyn Tool>> {
+        Vec::new()
+    }
+
+    fn commands(&self) -> &'static [CommandSpec] {
+        &[]
+    }
+
+    /// Run one of [`Self::commands`]. The user sees what it returns. The agent
+    /// does not wait for it.
+    async fn command(&self, _name: &str, _arguments: &str, _host: &Host) -> anyhow::Result<String> {
+        Ok(String::new())
+    }
+
+    /// An agent starts, on a new session or an old one. Another model for the
+    /// same session is another agent.
+    fn session_start(&self, _session_id: &str, _cwd: &Path, _host: &Host) {}
+
+    /// See all that the agent does, each part of a reply included. This is not
+    /// async so that it cannot make the agent wait.
+    fn on_event(&self, _event: &Event, _host: &Host) {}
+
+    // The agent waits for these, one extension after another, until the user
+    // stops the work.
+
+    /// Change a request before it is sent. The saved history is unaffected.
+    async fn before_request(&self, _request: &mut Request) {}
+
+    /// The first extension to block a call wins.
+    async fn tool_call(&self, _call: &ToolCall) -> Decision {
+        Decision::Allow
+    }
+
+    async fn tool_result(&self, _call: &ToolCall, _output: &mut ToolOutput) {}
+}
+
+/// Makes an extension from its settings. `None` when it has no use here.
+type Load = fn(&Loader) -> anyhow::Result<Option<Arc<dyn Extension>>>;
+
+const BUILT_IN: &[(&str, Load)] = &[(agents::NAME, agents::load), (triggers::NAME, triggers::load)];
+
+/// What an extension can go by when it is made.
+pub struct Loader<'a> {
+    settings: &'a Settings,
+    name: &'static str,
+    /// Whether the session goes on between prompts, so that something can still
+    /// happen after a reply.
+    pub interactive: bool,
+}
+
+impl Loader<'_> {
+    /// The extension's own settings. Those not in the file have their defaults.
+    pub fn settings<T: serde::de::DeserializeOwned + Default>(&self) -> anyhow::Result<T> {
+        self.settings.of(self.name)
+    }
+}
+
+/// The extensions that are not turned off, and what is wrong with the others.
+pub fn load(settings: &Settings, interactive: bool) -> (Vec<Arc<dyn Extension>>, Vec<String>) {
+    let mut found = Vec::new();
+    let mut problems = settings.problems(BUILT_IN.iter().map(|(name, _)| *name));
+    for (name, load) in BUILT_IN {
+        if !settings.enabled(name) {
+            continue;
+        }
+        match load(&Loader { settings, name, interactive }) {
+            Ok(extension) => found.extend(extension),
+            Err(error) => problems.push(format!("The extension {name} is off: {error:#}")),
+        }
+    }
+    (found, problems)
+}
+
+/// The extensions of one agent, and the way for its events to the front end.
+#[derive(Clone)]
+pub(crate) struct Hooks {
+    all: Arc<[(Arc<dyn Extension>, Host)]>,
+    events: mpsc::UnboundedSender<Event>,
+}
+
+impl Hooks {
+    pub fn new(extensions: &[Arc<dyn Extension>], host: &Host, events: mpsc::UnboundedSender<Event>) -> Self {
+        Self { all: extensions.iter().map(|one| (Arc::clone(one), host.named(one.name()))).collect(), events }
+    }
+
+    pub fn emit(&self, event: Event) {
+        for (extension, host) in &*self.all {
+            extension.on_event(&event, host);
+        }
+        let _ = self.events.send(event);
+    }
+
+    pub fn tools(&self) -> impl Iterator<Item = Arc<dyn Tool>> {
+        self.all.iter().flat_map(|(extension, host)| extension.tools(host))
+    }
+
+    pub fn commands(&self) -> Vec<CommandSpec> {
+        self.all.iter().flat_map(|(extension, _)| extension.commands()).copied().collect()
+    }
+
+    pub fn session_start(&self, session_id: &str, cwd: &Path) {
+        for (extension, host) in &*self.all {
+            extension.session_start(session_id, cwd, host);
+        }
+    }
+
+    pub fn command(&self, name: String, arguments: String) {
+        let found = self.all.iter().find(|(extension, _)| extension.commands().iter().any(|spec| spec.name == name));
+        let Some((extension, host)) = found.cloned() else {
+            return self.emit(Event::Warning(format!("There is no command /{name}.")));
+        };
+        let hooks = self.clone();
+        host.clone().spawn(async move {
+            match extension.command(&name, &arguments, &host).await {
+                Ok(text) if text.is_empty() => {}
+                Ok(text) => hooks.emit(Event::Note(text)),
+                Err(error) => hooks.emit(Event::Warning(format!("{error:#}"))),
+            }
+        });
+    }
+
+    pub async fn before_request(&self, request: &mut Request) {
+        for (extension, _) in &*self.all {
+            extension.before_request(request).await;
+        }
+    }
+
+    /// The call to run, if it is another one, or why it may not run.
+    pub async fn tool_call(&self, call: &ToolCall) -> Result<Option<Box<ToolCall>>, String> {
+        let mut changed: Option<Box<ToolCall>> = None;
+        for (extension, _) in &*self.all {
+            match extension.tool_call(changed.as_deref().unwrap_or(call)).await {
+                Decision::Allow => {}
+                Decision::Block(reason) => return Err(reason),
+                Decision::Change(call) => changed = Some(call),
+            }
+        }
+        Ok(changed)
+    }
+
+    pub async fn tool_result(&self, call: &ToolCall, output: &mut ToolOutput) {
+        for (extension, _) in &*self.all {
+            extension.tool_result(call, output).await;
+        }
+    }
+}

@@ -1,0 +1,109 @@
+#!/bin/bash
+# Checks messages between odles, in its own tmux server and with a mock model.
+# Usage: scripts/check-agents.sh path/to/odle
+# Its parts do not depend on each other, so they run at the same time.
+if [ $# = 1 ]; then
+    out=$(mktemp -d)
+    for part in messages reload all child more off; do "$0" "$1" $part > "$out/$part" 2>&1 & done
+    wait; cat "$out"/*; rm -r "$out"; exit
+fi
+here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir -p "$T/one" "$T/two" "$T/home" "$T/bin"
+unset TMUX TMUX_PANE ODLE_CHILD
+X(){ tmux -L "odleagents-$$" -f /dev/null "$@"; }
+python3 -I "$here/mock-server.py" "$T/port" & mock=$!; disown
+trap 'X kill-server 2>/dev/null; kill $mock; rm -rf "$T"' EXIT
+until [ -s "$T/port" ]; do sleep .1; done
+# Reloads into the same binary, without building.
+printf '#!/bin/sh\necho "$@" >> "$ODLE_HOME/builds"\necho '"'"'{"reason":"compiler-artifact","target":{"name":"odle"},"executable":"%s"}'"'"'\n' "$B" > "$T/bin/cargo"; chmod +x "$T/bin/cargo"
+export ODLE_HOME=$T/home OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") ODLE_RELOAD_FROM=$T PATH=$T/bin:$PATH
+echo 'default_model: openrouter/z-ai/glm-5.3-flash' > "$T/home/models.yaml"
+[ "$2" != off ] || echo '{extensions: {agents: false}}' > "$T/home/config.yaml"
+ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; for p in $(X list-panes -a -F '#{pane_id}'); do echo "--- $p"; X capture-pane -p -J -t "$p" -S -; done; fi; }
+# until_is <seconds> <want> <command...>: what the command prints, once it is that or time is up.
+until_is(){ local end=$((SECONDS+$1)) want=$2 got; shift 2; while got=$("$@"); [ "$got" != "$want" ] && [ $SECONDS -lt $end ]; do sleep .1; done; echo "$got"; }
+shown(){ X capture-pane -p -J -t "$1" -S - | grep -cF -- "$2"; }
+status(){ X show-options -pqv -t "$1" @pi_agent_status | sed 's/done-unseen/ready/'; }
+say(){ X send-keys -t "$1" -l "$2"; X send-keys -t "$1" Enter; }
+sockets(){ ls "$T/home/run" 2>/dev/null | wc -l | tr -d ' '; }
+X new-session -d -x 180 -y 50 -c "$T/one" "$B"; until_is 5 ready status %0 > /dev/null
+
+# The result of a call in a script is shown twice: for the call, and as printed.
+case $2 in
+messages)
+X new-window -d -c "$T/two" "$B"; until_is 5 ready status %1 > /dev/null
+ok "each listens" "$(until_is 5 2 sockets)" 2
+ok "only for this user" "$(ls -ld "$T/home/run" | cut -c1-10)" drwx------
+say %1 "hello there"; until_is 5 1 shown %1 LAST-LINE > /dev/null; until_is 5 ready status %1 > /dev/null
+say %0 /agents; ok "/agents lists the other" "$(until_is 3 1 shown %0 "idle · $T/two · last asked: hello there")" 1
+say %0 'lua:print(agent_send("%1", "ping from one"))'
+ok "a message wakes it" "$(until_is 5 1 shown %1 'ping from one')/$(until_is 5 2 shown %1 LAST-LINE)" 1/2
+ok "with who sent it" "$(shown %1 "not from the user (pane %0, session ")" 1
+ok "the sender knows" "$(shown %0 '  Delivered.')" 2
+until_is 5 ready status %0 > /dev/null; say %1 "slow one"; until_is 5 working status %1 > /dev/null
+say %0 'lua:print(agent_send("%1", "for later"))'
+ok "one that works gets it later" "$(until_is 5 2 shown %0 'Delivered. It is working')/$(shown %1 'for later')" 2/0
+ok "when it is done" "$(until_is 20 1 shown %1 'for later')" 1
+until_is 5 ready status %0 > /dev/null; say %0 'lua:print(pcall(agent_send, "%77", "x"))'
+ok "a wrong address" "$(until_is 5 2 shown %0 'no open agent has the address `%77`')" 2
+until_is 5 ready status %1 > /dev/null; X send-keys -t %1 C-d; ok "it is gone at the exit" "$(until_is 5 1 sockets)" 1
+;;
+reload)
+X new-window -d -c "$T/two" "$B"; until_is 5 2 sockets > /dev/null
+before=$(ls "$T/home/run"); say %1 hello; until_is 5 1 shown %1 LAST-LINE > /dev/null; until_is 5 ready status %1 > /dev/null
+say %1 /reload; say %0 'lua:for i = 1, 5 do print(agent_send("%1", "during " .. i)) bash("sleep 0.2") end'
+until_is 10 1 shown %1 'Reloading this session' > /dev/null; until_is 10 ready status %0 > /dev/null
+say %0 'lua:print(agent_send("%1", "after it"))'; ok "it is reached after a reload" "$(until_is 10 1 shown %1 'after it')" 1
+ok "at the same address" "$(ls "$T/home/run")" "$before"
+;;
+all)
+for p in 1 2 3 4 5; do X new-window -d -c "$T/two" "$B"; done; until_is 5 6 sockets > /dev/null
+for p in 1 2 3 4 5; do until_is 5 ready status %$p > /dev/null; done
+# Only a reload passes the model as an argument.
+again(){ for p in 0 1 2 3 4 5; do ps -o args= -p "$(X display -p -t %$p '#{pane_pid}')" | grep -c -- --effort; done | tr -d '\n'; }
+say %1 hello; until_is 5 1 shown %1 LAST-LINE > /dev/null
+say %3 'lua:trigger("go", {wait_for = "test -e go || exit 1", every = 1})'; until_is 5 1 shown %3 LAST-LINE > /dev/null; until_is 5 ready status %3 > /dev/null
+X send-keys -t %2 -l "a draft"; say %4 "slow one"; until_is 5 working status %4 > /dev/null
+X send-keys -t %5 -l "stashed one"; X send-keys -t %5 C-s; until_is 5 1 shown %5 "prompt stashed" > /dev/null
+say %0 "/reload-quick all"; ok "the free ones reload at once" "$(until_is 8 110101 again)" 110101
+ok "in the same session" "$(ps -o args= -p "$(X display -p -t %1 '#{pane_pid}')" | grep -c -- "--session $T/home/")" 1
+ok "the others say so" "$(shown %2 'once it is free')$(shown %4 'once it is free')" 11
+ok "a stashed prompt goes along" "$(until_is 5 1 shown %5 "› stashed one")" 1
+sleep 2; ok "and wait" "$(again)" 110101; ok "with the draft" "$(shown %2 '› a draft')" 1
+X send-keys -t %2 C-c; ok "until the draft is gone" "$(until_is 5 111101 again)" 111101
+touch "$T/two/go"; ok "a trigger goes on after it" "$(until_is 8 1 shown %3 'The trigger `go` fired')" 1
+ok "and the work is done" "$(until_is 15 111111 again)" 111111; ok "to its end" "$(cat "$T"/home/sessions/*/*.jsonl | grep -c 'word199')" 1
+ok "one quick build for all" "$(grep -c -- "--profile quick" "$T/home/builds")/$(wc -l < "$T/home/builds" | tr -d ' ')" 1/1
+say %0 "/reload all"; ok "or a full one" "$(until_is 5 1 grep -c -- "--profile release" "$T/home/builds")" 1
+;;
+child)
+say %0 'lua:print(agent("say hello"))'
+ok "a child's reply wakes its parent" "$(until_is 10 1 shown %0 'The agent you started (pane %1, session ')/$(until_is 5 3 shown %0 LAST-LINE)" 1/3
+ok "and counts as collected" "$(X show-options -pqv -t %1 @odle_seen | grep -c .)" 1
+until_is 5 ready status %0 > /dev/null; result=$(X show-options -pqv -t %1 @odle_result); say %1 /reload; until_is 5 1 shown %1 'Reloading this session' > /dev/null; sleep 1
+ok "a reload leaves its result" "$(X show-options -pqv -t %1 @odle_result)" "${result:-a result}"
+say %1 'lua:print(agent_send("parent", "a question"))'
+ok "a child can ask" "$(until_is 5 1 shown %0 'a question')" 1
+until_is 8 2 shown %0 'The agent you started (pane %1' > /dev/null; sleep .5; until_is 5 ready status %0 > /dev/null
+say %0 'lua:print("got", tmux_wait(agent("say hello again")))'; until_is 5 working status %0 > /dev/null
+until_is 10 ready status %0 > /dev/null; sleep 1.5
+ok "not twice after tmux_wait" "$(shown %0 'The agent you started (pane %2')/$(cat "$T"/home/sessions/*/*.jsonl | grep -c '"got\\t# Plan')" 0/1
+;;
+more)
+says(){ X capture-pane -p -J -t %0 -S - | grep -cE "$1"; }
+panes(){ X list-panes -a -f '#{@odle_owner}' -F '#{pane_id}' | sort -t% -k2 -n | tr '\n' ' '; }
+say %0 'lua:local id = agent("say hello") local first = tmux_wait(id).output agent_send(id, "a follow-up") print("then", #first > 50, tmux_wait(id).output)'
+ok "tmux_wait gives the answer to a follow-up" "$(until_is 10 1 says '^ *then +true +MOCK-ANSWER')" 1
+until_is 5 ready status %0 > /dev/null; sleep 1
+ok "and only it" "$(shown %0 'The agent you started')" 0
+ok "which goes back by itself" "$(shown %1 'Your last reply goes to it by itself')" 1
+say %0 'lua:agent_send("%1", "a follow-up")'
+ok "without waiting, it starts a turn" "$(until_is 10 1 shown %0 'The agent you started (pane %1')" 1
+until_is 5 2 shown %0 LAST-LINE > /dev/null; until_is 5 ready status %0 > /dev/null
+say %0 'lua:for i = 1, 5 do tmux_wait(agent("say hello")) end print("five", "done")'; until_is 25 1 says '^ *five +done' > /dev/null
+ok "all stay open" "$(panes)" "%1 %2 %3 %4 %5 %6 "
+;;
+off)
+say %0 'lua:print("is", agents, agent_send)'; until_is 5 1 shown %0 LAST-LINE > /dev/null
+ok "it can be turned off" "$(X capture-pane -p -t %0 -S - | grep -cE '^ *is\s+nil\s+nil')/$(sockets)" 1/0
+;;
+esac

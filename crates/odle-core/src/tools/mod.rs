@@ -1,0 +1,136 @@
+//! The tool interface and the built-in tools.
+
+mod ask;
+mod bash;
+mod decide;
+mod files;
+pub mod lua;
+mod mcp;
+mod session;
+pub mod tmux;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+pub use ask::Ask;
+pub use bash::Bash;
+pub use decide::Decide;
+pub use mcp::Mcp;
+pub use files::{Edit, Glob, Read, Write};
+pub use session::{Compact, History, Status};
+
+/// The most a tool result may hold. Longer output is cut, and the model is
+/// told how to get the rest: a conversation keeps every result in memory.
+pub const MAX_BYTES: usize = 50 * 1024;
+pub const MAX_LINES: usize = 2000;
+
+/// How the model gets to use the tools.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolMode {
+    /// As functions in a script, which is the only tool.
+    #[default]
+    Lua,
+    /// Each one by itself.
+    Separate,
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    /// JSON schema of the arguments.
+    pub parameters: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolOutput {
+    pub text: String,
+    /// The result as a value, for a script that gets more than `text`. An extension
+    /// that changes `text` has to change this too.
+    pub data: Option<Arc<Value>>,
+    pub is_error: bool,
+    /// Of a command run for a script, which has no note about it in `text`.
+    pub exit_code: Option<i32>,
+    /// A script's command was stopped at its timeout, as a note in `text` says.
+    pub timed_out: bool,
+    /// Complete command output when a script only got its start and end.
+    pub output_path: Option<PathBuf>,
+    /// The names of images to show to the model.
+    pub images: Vec<String>,
+}
+
+impl ToolOutput {
+    pub fn ok(text: impl Into<String>) -> Self {
+        Self { text: text.into(), data: None, is_error: false, exit_code: None, timed_out: false, output_path: None, images: Vec::new() }
+    }
+
+    pub fn error(text: impl Into<String>) -> Self {
+        Self { text: text.into(), data: None, is_error: true, exit_code: None, timed_out: false, output_path: None, images: Vec::new() }
+    }
+
+    /// `value` as JSON for the model, and as it is for a script, which would only
+    /// have to parse the JSON again.
+    pub(crate) fn json(value: &impl Serialize, whole: bool) -> anyhow::Result<Self> {
+        let data = if whole { Some(Arc::new(serde_json::to_value(value)?)) } else { None };
+        Ok(Self { data, ..Self::ok(fit(serde_json::to_string(value)?, whole)?) })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolCtx {
+    pub cwd: PathBuf,
+    /// Tools that can take long must stop when this is cancelled.
+    pub cancel: CancellationToken,
+    /// The result is for a script, not the model: give all of it, and only it.
+    pub whole: bool,
+}
+
+/// The most a script gets from one call.
+const MAX_WHOLE: usize = 16 * 1024 * 1024;
+
+impl ToolCtx {
+    /// `path` against the working directory, with a leading `~/` expanded.
+    pub fn resolve(&self, path: &str) -> PathBuf {
+        match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+            (Some(rest), Some(home)) => Path::new(&home).join(rest),
+            _ => self.cwd.join(path),
+        }
+    }
+}
+
+#[async_trait]
+pub trait Tool: Send + Sync {
+    fn spec(&self) -> ToolSpec;
+
+    /// Calls that only read may run at the same time as each other.
+    fn read_only(&self) -> bool {
+        false
+    }
+
+    async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput;
+}
+
+pub fn builtin() -> Vec<Arc<dyn Tool>> {
+    vec![Arc::new(Read), Arc::new(Write), Arc::new(Edit), Arc::new(Glob), Arc::new(Bash)]
+}
+
+/// Cut `text` as other output is, unless it is for a script.
+pub(crate) fn fit(text: String, whole: bool) -> std::io::Result<String> {
+    if whole {
+        return Ok(text);
+    }
+    let mut output = bash::Output::new(MAX_BYTES);
+    output.push(text.as_bytes())?;
+    output.finish()
+}
+
+pub(crate) fn parse<T: DeserializeOwned>(arguments: Value) -> Result<T, ToolOutput> {
+    serde_json::from_value(arguments).map_err(|error| ToolOutput::error(format!("Invalid arguments: {error}")))
+}

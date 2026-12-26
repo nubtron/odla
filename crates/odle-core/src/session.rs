@@ -1,0 +1,779 @@
+//! Conversations on disk: one JSON object per line, appended as they happen.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::cache::{CacheMiss, Previous};
+use crate::extension::woken;
+use crate::message::{Message, UserContent};
+use crate::model::{Effort, Usage};
+use crate::{paths, skills};
+
+pub const VERSION: u32 = 1;
+
+const SUMMARY: &str = "[Summary of the conversation so far]\n\n";
+
+/// The message that stands for the messages `text` sums up.
+pub fn summary_message(text: &str) -> Message {
+    Message::user(format!("{SUMMARY}{text}"))
+}
+
+const BRANCH: &str = "[Summary of a branch of this conversation that the user left to go back to this point. \
+Files changed there are still changed.]\n\n";
+
+/// The message that tells the model of a branch that was left.
+pub fn branch_message(summary: &str) -> Message {
+    Message::user(format!("{BRANCH}{summary}"))
+}
+
+/// The summary, if [`branch_message`] made this text.
+pub fn branch_summary(text: &str) -> Option<&str> {
+    text.strip_prefix(BRANCH)
+}
+
+/// Whether the text of a user message is a summary, of either kind.
+pub fn is_summary(text: &str) -> bool {
+    text.starts_with(SUMMARY) || branch_summary(text).is_some()
+}
+
+const RAN: &str = "<command-run-by-user>\n";
+const PRINTED: &str = "\n</command-run-by-user>\n<output>\n";
+
+/// The message that tells the model of a command that the user ran.
+pub fn ran_message(command: &str, output: &str) -> Message {
+    Message::user(format!("{RAN}{command}{PRINTED}{}\n</output>", output.trim_end()))
+}
+
+/// The command and its output, if [`ran_message`] made this text.
+pub fn ran(text: &str) -> Option<(&str, &str)> {
+    text.strip_prefix(RAN)?.strip_suffix("\n</output>")?.split_once(PRINTED)
+}
+
+/// What a part of a conversation was made with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Used {
+    /// `provider/model`, as in the settings.
+    pub model: String,
+    pub effort: Effort,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Entry {
+    Session { version: u32, id: String, cwd: PathBuf },
+    /// Moving without sending a message must survive a restart, too.
+    Branch { parent: Option<Uuid> },
+    Message {
+        id: Uuid,
+        parent: Option<Uuid>,
+        message: Message,
+        /// If it is not the same as for the message before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        used: Option<Used>,
+        /// What the provider counted for a reply and its request.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Box<Usage>>,
+    },
+    /// `message` sums up everything before `first_kept`, or everything so far.
+    Compaction { id: Uuid, parent: Option<Uuid>, message: Message, first_kept: Option<Uuid> },
+}
+
+/// An [`Entry`] without what the message says.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Link {
+    Session { version: u32, id: String, cwd: PathBuf },
+    Branch { parent: Option<Uuid> },
+    #[serde(alias = "compaction")]
+    Message { id: Uuid, parent: Option<Uuid> },
+}
+
+#[derive(Debug)]
+pub struct Session {
+    pub id: String,
+    pub path: PathBuf,
+    cwd: PathBuf,
+    /// Opened by the first message, so an unused session leaves no file.
+    file: Option<File>,
+    last: Option<Uuid>,
+    /// The entry of each message in use, oldest first.
+    ids: Vec<Uuid>,
+    /// What the next message is made with. After opening, what the last one was.
+    pub used: Option<Used>,
+    /// That of the last message in the file.
+    saved: Option<Used>,
+    /// The last request since the messages before it were summed up.
+    previous: Option<Box<Previous>>,
+}
+
+/// A safe continuation point. Tool calls are grouped with their results.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeNode {
+    target: Option<Uuid>,
+    pub parent: Option<usize>,
+    pub current: bool,
+    pub label: String,
+    pub prompt: Option<String>,
+}
+
+impl TreeNode {
+    pub fn select(&self, path: &Path) -> anyhow::Result<(Session, Vec<Message>)> {
+        Session::load(path, Some(self))
+    }
+
+    /// The entries of the conversation up to here.
+    pub(crate) fn entries(&self, path: &Path) -> anyhow::Result<HashSet<Uuid>> {
+        #[derive(Deserialize)]
+        struct Link { id: Uuid, parent: Option<Uuid> }
+        let mut parents = HashMap::new();
+        for line in BufReader::new(File::open(path)?).lines() {
+            // The others are no messages.
+            if let Ok(Link { id, parent }) = serde_json::from_str(&line?) {
+                parents.insert(id, parent);
+            }
+        }
+        let mut entries = HashSet::new();
+        let mut cursor = self.target;
+        while let Some(at) = cursor {
+            cursor = parents.remove(&at).context("Missing or cyclic session parent")?;
+            entries.insert(at);
+        }
+        Ok(entries)
+    }
+}
+
+/// A saved session, for choosing one to resume.
+#[derive(Clone, Debug)]
+pub struct Summary {
+    pub path: PathBuf,
+    pub modified: SystemTime,
+    pub title: String,
+}
+
+/// The directory holding the sessions started in `cwd`.
+fn directory(root: &Path, cwd: &Path) -> PathBuf {
+    let name = cwd.to_string_lossy().replace(['/', '\\', ':'], "-");
+    root.join(name.trim_start_matches('-'))
+}
+
+/// The session files of `cwd`, oldest first.
+fn files(root: &Path, cwd: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(directory(root, cwd)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "jsonl") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+/// What the user first asked, or `None` when the file holds no prompt.
+fn first_prompt(path: &Path) -> anyhow::Result<Option<String>> {
+    for line in BufReader::new(File::open(path)?).lines() {
+        let Ok(Entry::Message { message: Message::User { content }, .. }) = serde_json::from_str(&line?) else {
+            continue;
+        };
+        if let Some(UserContent::Text(text)) = content.first() {
+            return Ok(Some(match ran(&text.text) {
+                Some((command, _)) => format!("!{command}"),
+                None => skills::typed(&text.text).to_owned(),
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// All messages in the file at `path`, summed up or not, read one by one.
+/// Another process may be writing it, so a last line cut short is left alone.
+pub fn messages(path: &Path) -> anyhow::Result<impl Iterator<Item = Message>> {
+    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    Ok(BufReader::new(file).lines().map_while(Result::ok).filter_map(|line| match serde_json::from_str(&line) {
+        Ok(Entry::Message { message, .. }) => Some(message),
+        _ => None,
+    }))
+}
+
+/// The conversation in the file at `path` up to now, also what was summed up, but no
+/// branches that were left and no summaries. `each` gets the number of the line of a
+/// message, when it was made, and the message.
+pub(crate) fn conversation(path: &Path, mut each: impl FnMut(usize, Option<SystemTime>, Message)) -> anyhow::Result<()> {
+    let lines = || -> anyhow::Result<_> {
+        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        Ok(BufReader::new(file).lines().enumerate().map(|(at, line)| (at + 1, line)))
+    };
+    let mut links = HashMap::new();
+    let mut cursor = None;
+    for (at, line) in lines()? {
+        match serde_json::from_str(&line?)? {
+            Link::Session { .. } => {}
+            Link::Branch { parent } => cursor = parent,
+            Link::Message { id, parent } => {
+                links.insert(id, (parent, at));
+                cursor = Some(id);
+            }
+        }
+    }
+    let mut wanted = HashSet::new();
+    while let Some(id) = cursor {
+        let (parent, at) = links.remove(&id).context("Missing or cyclic session parent")?;
+        wanted.insert(at);
+        cursor = parent;
+    }
+    for (at, line) in lines()? {
+        let line = line?;
+        if wanted.contains(&at) && let Entry::Message { id, message, .. } = serde_json::from_str(&line)? {
+            each(at, time(id), message);
+        }
+    }
+    Ok(())
+}
+
+/// The text of the last reply in the file at `path`.
+pub fn last_reply(path: &Path) -> anyhow::Result<String> {
+    let replies = messages(path)?.filter_map(|message| match message {
+        Message::Assistant(message) => Some(message.text()),
+        _ => None,
+    });
+    Ok(replies.last().unwrap_or_default())
+}
+
+/// When the entry was made: version 7 ids say so.
+pub(crate) fn time(entry: Uuid) -> Option<SystemTime> {
+    let (seconds, nanos) = entry.get_timestamp()?.to_unix();
+    Some(SystemTime::UNIX_EPOCH + Duration::new(seconds, nanos))
+}
+
+fn private(options: &mut OpenOptions) -> &mut OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.mode(0o600)
+}
+
+impl Session {
+    pub fn create(cwd: &Path) -> Self {
+        Self::create_in(&paths::sessions(), cwd)
+    }
+
+    pub fn create_in(root: &Path, cwd: &Path) -> Self {
+        // Version 7 ids sort by creation time, so file names do too.
+        let id = Uuid::now_v7().to_string();
+        let path = directory(root, cwd).join(format!("{id}.jsonl"));
+        Self { id, path, cwd: cwd.into(), file: None, last: None, ids: Vec::new(), used: None, saved: None, previous: None }
+    }
+
+    /// The directory it was started in.
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    /// The entry of the last message.
+    pub(crate) fn last(&self) -> Option<Uuid> {
+        self.last
+    }
+
+    /// The entry of each message in use, oldest first.
+    pub(crate) fn ids(&self) -> &[Uuid] {
+        &self.ids
+    }
+
+    /// The most recently started session in `cwd`.
+    pub fn latest(cwd: &Path) -> anyhow::Result<Option<PathBuf>> {
+        Self::latest_in(&paths::sessions(), cwd)
+    }
+
+    pub fn latest_in(root: &Path, cwd: &Path) -> anyhow::Result<Option<PathBuf>> {
+        Ok(files(root, cwd)?.pop())
+    }
+
+    /// What finds the session at `path` again from `cwd`: its id if it was started
+    /// there, else the path.
+    pub fn name(cwd: &Path, path: &Path) -> PathBuf {
+        Self::name_in(&paths::sessions(), cwd, path)
+    }
+
+    fn name_in(root: &Path, cwd: &Path, path: &Path) -> PathBuf {
+        match path.file_stem() {
+            Some(id) if path.parent() == Some(&directory(root, cwd)) => id.into(),
+            _ => path.into(),
+        }
+    }
+
+    /// The file of the session with this [`name`](Self::name).
+    pub fn find(cwd: &Path, name: &Path) -> anyhow::Result<PathBuf> {
+        Self::find_in(&paths::sessions(), cwd, name)
+    }
+
+    fn find_in(root: &Path, cwd: &Path, name: &Path) -> anyhow::Result<PathBuf> {
+        if name.exists() {
+            return Ok(name.into());
+        }
+        let path = directory(root, cwd).join(name).with_extension("jsonl");
+        if !path.exists() {
+            bail!("{} is neither a file nor the id of a session started in this directory", name.display());
+        }
+        Ok(path)
+    }
+
+    /// The sessions started in `cwd`, last used first.
+    pub fn list(cwd: &Path) -> anyhow::Result<Vec<Summary>> {
+        Self::list_in(&paths::sessions(), cwd)
+    }
+
+    pub fn list_in(root: &Path, cwd: &Path) -> anyhow::Result<Vec<Summary>> {
+        let mut found = Vec::new();
+        for path in files(root, cwd)? {
+            let modified = fs::metadata(&path)?.modified()?;
+            if let Some(title) = first_prompt(&path)? {
+                found.push(Summary { path, modified, title });
+            }
+        }
+        found.sort_by_key(|summary| std::cmp::Reverse(summary.modified));
+        Ok(found)
+    }
+
+    /// Read one entry at a time; the picker needs no raw tool results.
+    pub fn tree(path: &Path) -> anyhow::Result<Vec<TreeNode>> {
+        let mut nodes: Vec<TreeNode> = Vec::new();
+        let mut positions = HashMap::new();
+        let mut tools = HashMap::new();
+        let mut groups = HashMap::new();
+        let mut last = None;
+        for line in BufReader::new(File::open(path)?).lines() {
+            let line = line?;
+            if line.is_empty() { continue; }
+            let (id, mut parent, label, prompt) = match serde_json::from_str(&line)? {
+                Entry::Session { .. } => continue,
+                Entry::Branch { parent } => {
+                    last = parent;
+                    continue;
+                }
+                Entry::Compaction { id, parent, .. } => (id, parent, "Summary".into(), None),
+                Entry::Message { id, parent, message: Message::User { content }, .. } => {
+                    if let Some(UserContent::Text(text)) = content.first() {
+                        if let Some((extension, text)) = woken(&text.text) {
+                            // Not from the user, so not theirs to edit.
+                            (id, parent, format!("{extension}: {text}"), None)
+                        } else if let Some((command, _)) = ran(&text.text) {
+                            (id, parent, format!("!{command}"), None)
+                        } else if let Some(summary) = branch_summary(&text.text) {
+                            (id, parent, format!("Summary of a branch: {summary}"), None)
+                        } else {
+                            let prompt = skills::typed(&text.text).to_owned();
+                            (id, parent, format!("You: {prompt}"), Some(prompt))
+                        }
+                    } else {
+                        (id, parent, "Tool result".into(), None)
+                    }
+                }
+                Entry::Message { id, parent, message: Message::Assistant(reply), .. } => {
+                    let calls: Vec<_> = reply.tool_calls().map(|call| call.function.name.to_string()).collect();
+                    if !calls.is_empty() {
+                        // Offer the completed call, never a dangling call.
+                        tools.insert(id, (parent, calls));
+                        continue;
+                    }
+                    (id, parent, format!("Odle: {}", reply.text()), None)
+                }
+                Entry::Message { id, parent, message: Message::System { .. }, .. } => (id, parent, "System".into(), None),
+            };
+            last = Some(id);
+            if let Some((before, calls)) = parent.and_then(|id| tools.remove(&id)) {
+                parent = before;
+                groups.insert(nodes.len(), calls);
+            }
+            let above = parent.and_then(|p| positions.get(&p).copied());
+            positions.insert(id, nodes.len());
+            let target = if prompt.is_some() { parent } else { Some(id) };
+            nodes.push(TreeNode { target, parent: above, current: false, label, prompt });
+        }
+        if let Some(at) = last.and_then(|id| positions.get(&id)) {
+            nodes[*at].current = true;
+        }
+        // A later fork may split a run of calls. Keep the last result of each run, never hiding the current entry.
+        let mut children = vec![0; nodes.len()];
+        for parent in nodes.iter().filter_map(|node| node.parent) { children[parent] += 1; }
+        let mut rows: Vec<TreeNode> = Vec::new();
+        let mut indices: Vec<usize> = Vec::new();
+        let mut counts = HashMap::<usize, indexmap::IndexMap<String, usize>>::new();
+        for (i, mut node) in nodes.into_iter().enumerate() {
+            let only_child = node.parent.is_some_and(|p| children[p] == 1);
+            node.parent = node.parent.map(|p| indices[p]);
+            if let Some(calls) = groups.remove(&i) {
+                let earlier = node.parent.filter(|p| only_child && counts.contains_key(p) && !rows[*p].current);
+                let row = earlier.unwrap_or(rows.len());
+                let names = counts.entry(row).or_default();
+                for name in calls { *names.entry(name).or_default() += 1; }
+                if earlier.is_some() {
+                    rows[row].target = node.target;
+                    rows[row].current = node.current;
+                    indices.push(row);
+                    continue;
+                }
+            }
+            indices.push(rows.len());
+            rows.push(node);
+        }
+        for (row, names) in counts {
+            let labels: Vec<_> = names.into_iter().map(|(name, n)| if n == 1 { name } else { format!("{name} ×{n}") }).collect();
+            rows[row].label = format!("Tools: {}", labels.join(", "));
+        }
+        Ok(rows)
+    }
+
+    /// Reopen a session. A last line cut short by a crash is removed.
+    pub fn open(path: &Path) -> anyhow::Result<(Self, Vec<Message>)> {
+        Self::load(path, None)
+    }
+
+    fn load(path: &Path, target: Option<&TreeNode>) -> anyhow::Result<(Self, Vec<Message>)> {
+        let mut file = OpenOptions::new().read(true).append(true).open(path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        let mut text = Vec::new();
+        file.read_to_end(&mut text)?;
+        let complete = text.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1);
+        if complete < text.len() {
+            file.set_len(complete as u64)?;
+            file.seek(SeekFrom::End(0))?;
+            text.truncate(complete);
+        }
+        // Index only links. Decode message bodies on the chosen path, never
+        // keeping tool output from sibling branches in the running session.
+        let mut header = None;
+        let mut last = None;
+        let mut links = HashMap::new();
+        for (index, line) in text.split(|byte| *byte == b'\n').enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            let link: Link = serde_json::from_slice(line)
+                .with_context(|| format!("{}:{}", path.display(), index + 1))?;
+            match link {
+                Link::Session { version, id, cwd } => {
+                    if version != VERSION {
+                        bail!("{} is session version {version}; this odle reads {VERSION}", path.display());
+                    }
+                    header = Some((id, cwd));
+                }
+                Link::Branch { parent } => last = parent,
+                Link::Message { id, parent } => {
+                    links.insert(id, (parent, line));
+                    last = Some(id);
+                }
+            }
+        }
+        let (id, cwd) = header.with_context(|| format!("{} has no session header", path.display()))?;
+        let head = target.map_or(last, |node| node.target);
+        let mut chain = Vec::new();
+        let mut cursor = head;
+        while let Some(at) = cursor {
+            let (parent, line) = links.remove(&at).context("Missing or cyclic session parent")?;
+            chain.push(line);
+            cursor = parent;
+        }
+        let mut ids = Vec::new();
+        let mut messages = Vec::new();
+        let mut last_used: Option<Used> = None;
+        let mut previous = None;
+        for line in chain.into_iter().rev() {
+            match serde_json::from_slice(line)? {
+                Entry::Message { id, message, used, usage, .. } => {
+                    last_used = used.or(last_used);
+                    if let Some(usage) = usage {
+                        let model = last_used.as_ref().map(|used| used.model.as_str());
+                        previous = Previous::new(previous.as_deref(), &usage, model, &id).map(Box::new).or(previous);
+                    }
+                    ids.push(id);
+                    messages.push(message);
+                }
+                Entry::Compaction { id, message, first_kept, .. } => {
+                    let kept = first_kept.and_then(|first| ids.iter().position(|id| *id == first)).unwrap_or(ids.len());
+                    ids.splice(..kept, [id]);
+                    messages.splice(..kept, [message]);
+                    previous = None;
+                }
+                _ => unreachable!(),
+            }
+        }
+        let mut session = Self { id, path: path.into(), cwd, file: Some(file), last: head, ids, used: last_used.clone(), saved: last_used, previous };
+        if head != last {
+            session.write(&Entry::Branch { parent: head })?;
+        }
+        Ok((session, messages))
+    }
+
+    pub fn append(&mut self, message: &Message) -> anyhow::Result<()> {
+        self.add(message, None).map(drop)
+    }
+
+    /// Append a reply of the model. Tells if its request missed the cache.
+    pub fn append_reply(&mut self, message: &Message, usage: &Usage) -> anyhow::Result<Option<CacheMiss>> {
+        let id = self.add(message, usage.input_tokens.and(Some(*usage)))?;
+        let model = self.used.as_ref().map(|used| used.model.as_str());
+        let Some(now) = Previous::new(self.previous.as_deref(), usage, model, &id) else { return Ok(None) };
+        let miss = self.previous.as_ref().and_then(|previous| previous.miss(&now, usage));
+        self.previous = Some(Box::new(now));
+        Ok(miss)
+    }
+
+    fn add(&mut self, message: &Message, usage: Option<Usage>) -> anyhow::Result<Uuid> {
+        let id = Uuid::now_v7();
+        let used = self.used.clone().filter(|used| self.saved.as_ref() != Some(used));
+        self.write(&Entry::Message { id, parent: self.last, message: message.clone(), used, usage: usage.map(Box::new) })?;
+        self.saved.clone_from(&self.used);
+        self.last = Some(id);
+        self.ids.push(id);
+        Ok(id)
+    }
+
+    /// Use `message` in place of the first `count` messages. The file keeps
+    /// them all.
+    pub fn compact(&mut self, message: &Message, count: usize) -> anyhow::Result<()> {
+        let id = Uuid::now_v7();
+        let first_kept = self.ids.get(count).copied();
+        self.write(&Entry::Compaction { id, parent: self.last, message: message.clone(), first_kept })?;
+        self.last = Some(id);
+        self.ids.splice(..count, [id]);
+        // What comes next is new to the cache, so nothing is missed.
+        self.previous = None;
+        Ok(())
+    }
+
+    fn write(&mut self, entry: &Entry) -> anyhow::Result<()> {
+        let mut line = serde_json::to_vec(entry)?;
+        line.push(b'\n');
+        if self.file.is_none() {
+            self.file = Some(self.start()?);
+        }
+        let file = self.file.as_mut().expect("just opened");
+        file.write_all(&line).with_context(|| format!("writing {}", self.path.display()))
+    }
+
+    /// Create the file with its header line.
+    fn start(&self) -> anyhow::Result<File> {
+        if let Some(directory) = self.path.parent() {
+            fs::create_dir_all(directory).with_context(|| format!("creating {}", directory.display()))?;
+        }
+        let mut file = private(OpenOptions::new().append(true).create_new(true)).open(&self.path)
+            .with_context(|| format!("creating {}", self.path.display()))?;
+        let header = Entry::Session { version: VERSION, id: self.id.clone(), cwd: self.cwd.clone() };
+        let mut line = serde_json::to_vec(&header)?;
+        line.push(b'\n');
+        file.write_all(&line)?;
+        Ok(file)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reopens_and_drops_a_torn_last_line() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/some/project");
+        let mut session = Session::create_in(root.path(), cwd);
+        assert!(Session::latest_in(root.path(), cwd).unwrap().is_none());
+        session.append(&Message::user("one")).unwrap();
+        OpenOptions::new().append(true).open(&session.path).unwrap()
+            .write_all(b"{\"type\":\"mess").unwrap();
+
+        let path = Session::latest_in(root.path(), cwd).unwrap().unwrap();
+        let (mut session, messages) = Session::open(&path).unwrap();
+        assert_eq!(messages, [Message::user("one")]);
+        session.append(&Message::assistant("two")).unwrap();
+        let (_, messages) = Session::open(&path).unwrap();
+        assert_eq!(messages, [Message::user("one"), Message::assistant("two")]);
+        assert_eq!(Session::list_in(root.path(), cwd).unwrap()[0].title, "one");
+    }
+
+    #[test]
+    fn a_session_knows_what_each_branch_used() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = Session::create_in(root.path(), Path::new("/p"));
+        let path = session.path.clone();
+        let used = |model: &str, effort| Some(Used { model: model.into(), effort });
+        session.used = used("a/one", Effort::Low);
+        session.append(&Message::user("first")).unwrap();
+        session.append(&Message::assistant("reply")).unwrap();
+        session.used = used("b/two", Effort::Max);
+        session.append(&Message::user("second")).unwrap();
+        session.compact(&summary_message("all"), 3).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap().matches("\"used\"").count(), 2);
+        assert_eq!(Session::open(&path).unwrap().0.used, used("b/two", Effort::Max));
+
+        let reply = &Session::tree(&path).unwrap()[1];
+        let (mut branch, _) = reply.select(&path).unwrap();
+        assert_eq!(branch.used, used("a/one", Effort::Low));
+        branch.append(&Message::user("other")).unwrap();
+        assert_eq!(Session::open(&path).unwrap().0.used, used("a/one", Effort::Low));
+    }
+
+    #[test]
+    fn a_reply_that_misses_the_cache_is_noticed() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = Session::create_in(root.path(), Path::new("/p"));
+        let used = |model: &str| Some(Used { model: model.into(), effort: Effort::Low });
+        let reply = |session: &mut Session, input, cached| {
+            let usage = Usage::new().input_tokens(input).cached_input_tokens(cached);
+            session.append_reply(&Message::assistant("reply"), &usage).unwrap().map(|miss| (miss.tokens, miss.model_changed))
+        };
+        session.used = used("a/one");
+        // The first has nothing to read, and this provider may not have a cache.
+        assert_eq!(reply(&mut session, 50_000, 0), None);
+        assert_eq!(reply(&mut session, 60_000, 0), None);
+        assert_eq!(reply(&mut session, 70_000, 59_000), None);
+        assert_eq!(reply(&mut session, 80_000, 10_000), Some((60_000, false)));
+        // Also after reopening, and with another model.
+        let (mut session, _) = Session::open(&session.path).unwrap();
+        session.used = used("b/two");
+        assert_eq!(reply(&mut session, 90_000, 0), Some((80_000, true)));
+        // A summary is new to the cache.
+        session.compact(&summary_message("all"), 5).unwrap();
+        let (mut reopened, _) = Session::open(&session.path).unwrap();
+        assert_eq!(reply(&mut session, 40_000, 0), None);
+        assert_eq!(reply(&mut reopened, 40_000, 0), None);
+    }
+
+    #[test]
+    fn a_compacted_session_reopens_compacted() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = Session::create_in(root.path(), Path::new("/p"));
+        for text in ["a", "b", "c"] {
+            session.append(&Message::user(text)).unwrap();
+        }
+        session.compact(&summary_message("ab"), 2).unwrap();
+        session.append(&Message::user("d")).unwrap();
+        let expected = [summary_message("ab"), Message::user("c"), Message::user("d")];
+        let (mut session, messages) = Session::open(&session.path).unwrap();
+        assert_eq!(messages, expected);
+        session.compact(&summary_message("all"), 3).unwrap();
+        assert_eq!(Session::open(&session.path).unwrap().1, [summary_message("all")]);
+        assert_eq!(first_prompt(&session.path).unwrap().as_deref(), Some("a"));
+        assert_eq!(last_reply(&session.path).unwrap(), "");
+        session.append(&Message::assistant("the reply")).unwrap();
+        session.append(&Message::user("e")).unwrap();
+        assert_eq!(last_reply(&session.path).unwrap(), "the reply");
+    }
+
+    #[test]
+    fn the_tree_groups_calls_up_to_a_fork_and_selects_the_last_result() {
+        use crate::message::{AssistantContent, AssistantMessage, ToolCall, ToolResultContent};
+        let root = tempfile::tempdir().unwrap();
+        let mut session = Session::create_in(root.path(), Path::new("/p"));
+        let path = session.path.clone();
+        session.append(&Message::user("start")).unwrap();
+        let mut fork = None;
+        for name in ["read", "bash", "read", "edit"] {
+            let function = rig_core::message::ToolFunction::new(name.try_into().unwrap(), serde_json::json!({}));
+            let call = ToolCall::from_wire("1", function);
+            let result = call.result(vec![ToolResultContent::text("ok")]);
+            session.append(&Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(call)]))).unwrap();
+            session.append(&Message::User { content: vec![UserContent::ToolResult(result)] }).unwrap();
+            if name == "bash" { fork = Session::tree(&path).unwrap().pop(); }
+        }
+        let tree = Session::tree(&path).unwrap();
+        assert_eq!(tree.len(), 2);
+        assert!(tree[1].current);
+        assert_eq!(tree[1].label, "Tools: read ×2, bash, edit");
+        assert_eq!(tree[1].select(&path).unwrap().1.len(), 9);
+        let (mut branch, history) = fork.unwrap().select(&path).unwrap();
+        assert_eq!(history.len(), 5);
+        assert!(Session::tree(&path).unwrap()[1].current);
+        branch.append(&Message::user("another way")).unwrap();
+        let tree = Session::tree(&path).unwrap();
+        assert_eq!(tree[1].label, "Tools: read, bash");
+        assert_eq!(tree[2].label, "Tools: read, edit");
+        assert_eq!((tree[2].parent, tree[3].parent), (Some(1), Some(1)));
+    }
+
+    #[test]
+    fn branches_reopen_with_only_their_own_history() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = Session::create_in(root.path(), Path::new("/p"));
+        let path = session.path.clone();
+        let start = [Message::user("start"), Message::assistant("ready")];
+        for message in &start { session.append(message).unwrap(); }
+        session.append(&Message::user("first")).unwrap();
+        session.compact(&summary_message("old"), 2).unwrap();
+        session.append(&Message::assistant("one")).unwrap();
+        let tree = Session::tree(&path).unwrap();
+        assert_eq!(tree[2].prompt.as_deref(), Some("first"));
+        let (mut branch, history) = tree[2].select(&path).unwrap();
+        assert_eq!(history, start);
+        assert_eq!(Session::open(&path).unwrap().1, start);
+        branch.append(&Message::user("second")).unwrap();
+        branch.append(&Message::assistant("two")).unwrap();
+        let tree = Session::tree(&path).unwrap();
+        assert_eq!(tree[5].parent, Some(1));
+        assert!(tree[6].current);
+        assert_eq!(Session::open(&path).unwrap().1[2..], [Message::user("second"), Message::assistant("two")]);
+        tree[4].select(&path).unwrap();
+        assert_eq!(Session::open(&path).unwrap().1,
+            [summary_message("old"), Message::user("first"), Message::assistant("one")]);
+        tree[0].select(&path).unwrap();
+        assert!(Session::open(&path).unwrap().1.is_empty());
+        assert_eq!(Session::tree(&path).unwrap().len(), 7);
+    }
+
+    #[test]
+    fn the_tree_shows_the_summary_of_a_branch_on_the_other() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = Session::create_in(root.path(), Path::new("/p"));
+        let path = session.path.clone();
+        for message in [Message::user("start"), Message::assistant("ready"), Message::user("try"), Message::assistant("tried")] {
+            session.append(&message).unwrap();
+        }
+        let ids = session.ids().to_vec();
+        let tree = Session::tree(&path).unwrap();
+        assert_eq!(tree[2].entries(&path).unwrap(), ids[..2].iter().copied().collect());
+        assert!(tree[0].entries(&path).unwrap().is_empty());
+        let (mut branch, _) = tree[2].select(&path).unwrap();
+        branch.append(&branch_message("it failed")).unwrap();
+        let tree = Session::tree(&path).unwrap();
+        assert_eq!((tree[4].label.as_str(), &tree[4].prompt, tree[4].parent), ("Summary of a branch: it failed", &None, Some(1)));
+        assert!(tree[4].current);
+        assert_eq!(tree[4].select(&path).unwrap().1[2..], [branch_message("it failed")]);
+    }
+
+    #[test]
+    fn the_tree_does_not_offer_an_extensions_message_as_a_prompt() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = Session::create_in(root.path(), Path::new("/p"));
+        session.append(&Message::user("<from extension=\"monitor\">\nCI passed\n</from>")).unwrap();
+        let tree = Session::tree(&session.path).unwrap();
+        assert_eq!((tree[0].label.as_str(), &tree[0].prompt), ("monitor: CI passed", &None));
+    }
+
+    #[test]
+    fn a_session_is_found_by_its_id_only_where_it_started() {
+        let root = tempfile::tempdir().unwrap();
+        let (here, elsewhere) = (Path::new("/x"), Path::new("/y"));
+        let mut session = Session::create_in(root.path(), here);
+        session.append(&Message::user("one")).unwrap();
+        let id = Session::name_in(root.path(), here, &session.path);
+        assert_eq!(id, Path::new(&session.id));
+        assert_eq!(Session::find_in(root.path(), here, &id).unwrap(), session.path);
+        assert!(Session::find_in(root.path(), elsewhere, &id).is_err());
+        let path = Session::name_in(root.path(), elsewhere, &session.path);
+        assert_eq!(Session::find_in(root.path(), elsewhere, &path).unwrap(), session.path);
+    }
+
+    #[test]
+    fn a_directory_without_sessions_has_no_latest() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(Session::latest_in(root.path(), Path::new("/x")).unwrap().is_none());
+    }
+}

@@ -1,0 +1,379 @@
+//! MCP servers: programs and sites that offer tools of their own.
+//!
+//! Nothing runs or connects until a tool of a server is wanted, and a server
+//! that is not used for a while is stopped: each one can take more memory than
+//! all of odle, and many odles are open at once.
+//!
+//! What other crates call returns boxed futures: otherwise all of rmcp would be
+//! compiled a second time for them, which is 2 MB.
+
+mod auth;
+mod config;
+pub(crate) mod keys;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use anyhow::{Context, anyhow, bail};
+use futures::FutureExt;
+use futures::future::BoxFuture;
+use reqwest::header::{HeaderName, HeaderValue};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, Implementation, JsonObject, ProtocolVersion, Tool,
+};
+use rmcp::service::{ClientInitializeError, ClientLifecycleMode, RunningService, ServiceError, serve_client_with_lifecycle};
+use rmcp::transport::auth::AuthClient;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
+use rmcp::RoleClient;
+use tokio::io::AsyncReadExt;
+use tokio::process::ChildStderr;
+use tokio::sync::Mutex;
+use tokio::time::{Instant, sleep_until, timeout};
+
+pub use config::ServerConfig;
+use config::expand;
+
+use crate::paths;
+
+/// How long to wait for a server to start; `npx` may have to download it.
+const STARTING: Duration = Duration::from_secs(60);
+/// A server not used for this long is stopped.
+const IDLE: Duration = Duration::from_secs(10 * 60);
+/// How much of what a program says about its problems is kept.
+const COMPLAINTS: usize = 2000;
+
+type Client = RunningService<RoleClient, ClientConfig>;
+
+/// The servers in `mcp.json`.
+#[derive(Default)]
+pub struct Servers {
+    servers: BTreeMap<String, Arc<Server>>,
+    /// What is wrong with the file.
+    pub problems: Vec<String>,
+}
+
+pub struct Server {
+    pub name: String,
+    pub config: ServerConfig,
+    cwd: PathBuf,
+    connection: Mutex<Option<Connection>>,
+    /// The last of what the program wrote to stderr.
+    complaints: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+struct Connection {
+    client: Arc<Client>,
+    tools: Arc<Vec<Tool>>,
+    used: Instant,
+}
+
+/// A server that is running, for one call.
+pub struct Connected {
+    client: Arc<Client>,
+    /// Those that the user does not hide.
+    pub tools: Arc<Vec<Tool>>,
+}
+
+impl Servers {
+    pub fn load(cwd: &Path) -> Self {
+        let (servers, problems) = config::load(&paths::mcp());
+        let server = |(name, config): (String, ServerConfig)| {
+            (name.clone(), Arc::new(Server { name, config, cwd: cwd.to_owned(), connection: Mutex::default(), complaints: Arc::default() }))
+        };
+        Self { servers: servers.into_iter().map(server).collect(), problems }
+    }
+
+    /// Take out those that are only for scouts. The others are only for those
+    /// who are not: a scout reads what strangers write, and should not have
+    /// more at hand than it needs.
+    pub fn split_scouts(&mut self) -> Self {
+        let (scouts, rest) = std::mem::take(&mut self.servers).into_iter().partition(|(_, server)| server.config.scout);
+        self.servers = rest;
+        Self { servers: scouts, problems: Vec::new() }
+    }
+
+    /// A line for each, for the model: its name and what it is for.
+    pub fn describe(&self) -> String {
+        let line = |server: &Arc<Server>| match &server.config.description {
+            Some(about) => format!("\n  {}: {about}", server.name),
+            None => format!("\n  {}", server.name),
+        };
+        self.iter().map(line).collect()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<Server>> {
+        self.servers.values()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.servers.is_empty()
+    }
+
+    /// Also finds `my-server` as `my_server`, which is easier to write in Lua.
+    pub fn get(&self, name: &str) -> anyhow::Result<&Arc<Server>> {
+        let found = self.servers.get(name).or_else(|| self.iter().find(|server| same(&server.name, name)));
+        found.with_context(|| {
+            let names: Vec<&str> = self.servers.keys().map(String::as_str).collect();
+            format!("there is no MCP server `{name}`; there is {}", if names.is_empty() { "none".into() } else { names.join(", ") })
+        })
+    }
+
+    /// Stop all that run.
+    pub fn close(&self) -> BoxFuture<'_, ()> {
+        futures::future::join_all(self.iter().map(|server| server.close())).map(|_| ()).boxed()
+    }
+}
+
+/// Whether two names differ at most in `-` and the like against `_`.
+pub fn same(a: &str, b: &str) -> bool {
+    let plain = |c: char| if c.is_alphanumeric() { c } else { '_' };
+    a.chars().map(plain).eq(b.chars().map(plain))
+}
+
+impl Server {
+    /// Where it is, to show.
+    pub fn place(&self) -> String {
+        match (&self.config.url, &self.config.command) {
+            (Some(url), _) => url.clone(),
+            (_, Some(command)) => format!("{command} {}", self.config.args.join(" ")).trim_end().to_owned(),
+            _ => String::new(),
+        }
+    }
+
+    pub fn is_signed_in(&self) -> bool {
+        self.config.url.as_ref().is_some_and(|url| auth::Store::new(&self.name, url).is_signed_in())
+    }
+
+    /// How many tools it has, if it runs.
+    pub fn running(&self) -> Option<usize> {
+        Some(self.connection.try_lock().ok()?.as_ref()?.tools.len())
+    }
+
+    /// Sign in, in the browser. See [`auth::login`].
+    pub fn login<'a>(&'a self, show: &'a mut (dyn FnMut(&str) + Send), pasted: BoxFuture<'a, String>) -> BoxFuture<'a, anyhow::Result<()>> {
+        self.sign_in(show, pasted).boxed()
+    }
+
+    async fn sign_in(&self, show: &mut (dyn FnMut(&str) + Send), pasted: BoxFuture<'_, String>) -> anyhow::Result<()> {
+        let url = self.config.url.as_ref().with_context(|| format!("`{}` runs on this computer and has no sign-in", self.name))?;
+        if self.config.has_key() {
+            bail!("`{}` signs in with the header in mcp.json", self.name);
+        }
+        auth::login(&self.name, url, &self.config.oauth, show, pasted).await?;
+        self.close().await;
+        Ok(())
+    }
+
+    /// `false` if there was no sign-in.
+    pub fn logout(self: &Arc<Self>) -> anyhow::Result<bool> {
+        let server = Arc::clone(self);
+        tokio::spawn(async move { server.close().await });
+        self.config.url.as_ref().map_or(Ok(false), |url| auth::Store::new(&self.name, url).remove())
+    }
+
+    async fn close(&self) {
+        if let Some(connection) = self.connection.lock().await.take() {
+            stop(connection.client).await;
+        }
+    }
+
+    /// The running server, started if it is not.
+    pub fn connect(self: &Arc<Self>) -> BoxFuture<'_, anyhow::Result<Connected>> {
+        self.connected().boxed()
+    }
+
+    async fn connected(self: &Arc<Self>) -> anyhow::Result<Connected> {
+        let mut held = self.connection.lock().await;
+        if held.as_ref().is_some_and(|connection| connection.client.is_closed() || connection.client.is_transport_closed()) {
+            *held = None;
+        }
+        if held.is_none() {
+            let mut started = timeout(STARTING, self.start()).await;
+            if matches!(started, Ok(Err(_))) && self.config.doubt_keys() {
+                started = timeout(STARTING, self.start()).await;
+            }
+            let (client, tools) = started
+                .unwrap_or_else(|_| Err(anyhow!("it was not ready within {} s", STARTING.as_secs())))
+                .with_context(|| format!("connecting to `{}`", self.name))?;
+            let client = Arc::new(client);
+            tokio::spawn(stop_when_idle(Arc::downgrade(self), Arc::downgrade(&client)));
+            *held = Some(Connection { client, tools: Arc::new(tools), used: Instant::now() });
+        }
+        let connection = held.as_mut().expect("just set");
+        connection.used = Instant::now();
+        Ok(Connected { client: Arc::clone(&connection.client), tools: Arc::clone(&connection.tools) })
+    }
+
+    async fn start(&self) -> anyhow::Result<(Client, Vec<Tool>)> {
+        let mut opened = self.open(ClientLifecycleMode::Initialize).await?;
+        // The protocol of 2026-07-28 has no handshake. Older servers may hang
+        // when they are asked for it, so it comes second.
+        if let Err(error) = &opened
+            && !error.is_authorization_required()
+            && (self.config.url.is_some() || matches!(error, ClientInitializeError::JsonRpcError(_)))
+        {
+            let newer = ClientLifecycleMode::Discover { preferred_versions: vec![ProtocolVersion::V_2026_07_28] };
+            if let Ok(client) = self.open(newer).await? {
+                opened = Ok(client);
+            }
+        }
+        let client = opened.map_err(|error| {
+            if error.is_authorization_required() { self.sign_in_first() } else { self.explain(error.into()) }
+        })?;
+        let mut tools = client.list_all_tools().await.map_err(|error| self.failure(error))?;
+        tools.retain(|tool| !self.config.hides(&tool.name));
+        Ok((client, tools))
+    }
+
+    async fn open(&self, mode: ClientLifecycleMode) -> anyhow::Result<Result<Client, ClientInitializeError>> {
+        let Some(url) = &self.config.url else {
+            return Ok(serve_client_with_lifecycle(about_us(), self.spawn().await?, mode).await);
+        };
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("odle/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(15))
+            .build()?;
+        let config = StreamableHttpClientTransportConfig::with_uri(url.as_str()).custom_headers(self.headers().await?);
+        // Without a sign-in, this sends requests as they are.
+        let manager = auth::manager(&self.name, url, &self.config.oauth, !self.config.has_key()).await?;
+        let transport = StreamableHttpClientTransport::with_client(AuthClient::new(http, manager), config);
+        Ok(serve_client_with_lifecycle(about_us(), transport, mode).await)
+    }
+
+    async fn headers(&self) -> anyhow::Result<HashMap<HeaderName, HeaderValue>> {
+        let headers = self.config.headers.clone();
+        // A value may come from a command.
+        tokio::task::spawn_blocking(move || {
+            let one = |(name, value): (String, String)| -> anyhow::Result<_> {
+                let mut value = HeaderValue::from_str(&expand(&value)?)?;
+                value.set_sensitive(true);
+                Ok((HeaderName::from_bytes(name.as_bytes())?, value))
+            };
+            headers.into_iter().map(|header| {
+                let name = header.0.clone();
+                one(header).with_context(|| format!("the header {name}"))
+            }).collect()
+        })
+        .await?
+    }
+
+    async fn spawn(&self) -> anyhow::Result<TokioChildProcess> {
+        let config = self.config.clone();
+        let cwd = self.cwd.clone();
+        let command = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let mut command = tokio::process::Command::new(at_home(&expand(config.command.as_deref().unwrap_or_default())?));
+            for arg in &config.args {
+                command.arg(at_home(&expand(arg)?));
+            }
+            for (name, value) in &config.env {
+                command.env(name, expand(value).with_context(|| format!("the variable {name}"))?);
+            }
+            command.current_dir(cwd.join(at_home(config.cwd.as_deref().unwrap_or_default())));
+            Ok(command)
+        })
+        .await??;
+        self.complaints.lock().unwrap().clear();
+        let (process, stderr) = TokioChildProcess::builder(command)
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("starting `{}`", self.place()))?;
+        if let Some(stderr) = stderr {
+            tokio::spawn(keep_last(stderr, Arc::clone(&self.complaints)));
+        }
+        Ok(process)
+    }
+
+    fn sign_in_first(&self) -> anyhow::Error {
+        anyhow!("the user has to sign in first: ask them to run /mcp login {}", self.name)
+    }
+
+    /// `error`, with what the program said last, which often tells the reason.
+    fn explain(&self, error: anyhow::Error) -> anyhow::Error {
+        let complaints = String::from_utf8_lossy(&self.complaints.lock().unwrap()).trim().to_owned();
+        if complaints.is_empty() { error } else { anyhow!("{error:#}\n{complaints}") }
+    }
+
+    fn failure(&self, error: ServiceError) -> anyhow::Error {
+        match error {
+            error if error.is_authorization_required() => self.sign_in_first(),
+            ServiceError::McpError(error) => anyhow!("{}", error.message),
+            ServiceError::TransportClosed => self.explain(anyhow!("the server stopped")),
+            error => error.into(),
+        }
+    }
+
+    /// Call `tool` of this server.
+    pub async fn call(&self, connected: &Connected, tool: &str, arguments: JsonObject) -> anyhow::Result<CallToolResult> {
+        let request = CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments);
+        let limit = self.config.timeout();
+        // Not tried again when it fails: the server may have done it already.
+        let result = timeout(limit, connected.client.call_tool(request)).await;
+        if let Some(connection) = &mut *self.connection.lock().await {
+            connection.used = Instant::now();
+        }
+        result
+            .map_err(|_| anyhow!("no answer within {} s; it may still have been done", limit.as_secs()))?
+            .map_err(|error| self.failure(error))
+    }
+}
+
+impl Connected {
+    /// What the server says about how to use it.
+    pub fn instructions(&self) -> Option<String> {
+        self.client.peer_info()?.instructions.clone()
+    }
+}
+
+fn about_us() -> ClientConfig {
+    ClientConfig::new(ClientCapabilities::default(), Implementation::new("odle", env!("CARGO_PKG_VERSION")))
+}
+
+/// `path` with a leading `~/` expanded.
+fn at_home(path: &str) -> PathBuf {
+    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => Path::new(&home).join(rest),
+        _ => path.into(),
+    }
+}
+
+/// Keep the end of what comes from `stderr`, which must be read in any case: a
+/// program waits when nobody does.
+async fn keep_last(mut stderr: ChildStderr, last: Arc<std::sync::Mutex<Vec<u8>>>) {
+    let mut buffer = [0; 1024];
+    while let Ok(read @ 1..) = stderr.read(&mut buffer).await {
+        let mut last = last.lock().unwrap();
+        last.extend_from_slice(&buffer[..read]);
+        let extra = last.len().saturating_sub(COMPLAINTS);
+        last.drain(..extra);
+    }
+}
+
+async fn stop_when_idle(server: Weak<Server>, client: Weak<Client>) {
+    let mut at = Instant::now() + IDLE;
+    loop {
+        sleep_until(at).await;
+        let (Some(server), Some(client)) = (server.upgrade(), client.upgrade()) else { return };
+        let mut held = server.connection.lock().await;
+        // Another one may run by now.
+        let Some(connection) = held.as_ref().filter(|connection| Arc::ptr_eq(&connection.client, &client)) else { return };
+        at = connection.used + IDLE;
+        // Two are this and the connection's own; more are calls.
+        if Arc::strong_count(&client) > 2 {
+            at = Instant::now() + IDLE;
+        } else if at <= Instant::now() {
+            *held = None;
+            return stop(client).await;
+        }
+    }
+}
+
+/// Ask the server to end, and see to it. A call that still uses it goes on.
+async fn stop(client: Arc<Client>) {
+    if let Some(client) = Arc::into_inner(client) {
+        let _ = client.cancel().await;
+    }
+}

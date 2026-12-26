@@ -1,0 +1,387 @@
+//! Decision models, such as Jev: they answer typed questions about some data
+//! with probabilities, fast and for very little, and never write text.
+//!
+//! Questions and answers are the same for every model. A provider differs in
+//! its [`Endpoint`], which `models.yaml` gives, and in one of two [`Format`]s.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use anyhow::{Context, anyhow, bail, ensure};
+use rig_core::http_client::{self, DynHttpClient, HttpClientExt, Request};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use tokio::sync::OnceCell;
+use tokio::time::{sleep, timeout};
+
+use crate::config::ModelConfig;
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+const TRIES: u32 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Format {
+    /// TypeSafe's, which OpenRouter uses for the models of all vendors.
+    SystemOne,
+    /// OpenAI's Decisions API.
+    Openai,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Endpoint {
+    pub url: String,
+    pub format: Format,
+}
+
+/// What is asked. Scripts and models write it in the same form.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum Question {
+    /// A yes or no question, in short.
+    Plain(String),
+    Full(Full),
+}
+
+/// With `options`, one of them is chosen; with `levels`, a place among them is
+/// found; with neither, the answer is yes or no.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Full {
+    pub ask: String,
+    /// What the answer means. Both or none.
+    pub yes: Option<String>,
+    pub no: Option<String>,
+    pub options: Option<Options>,
+    /// Lowest first.
+    pub levels: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum Options {
+    Names(Vec<String>),
+    /// What each one means.
+    Described(BTreeMap<String, String>),
+}
+
+impl Options {
+    fn described(&self) -> BTreeMap<String, String> {
+        match self {
+            Self::Names(names) => names.iter().map(|name| (name.clone(), name.clone())).collect(),
+            Self::Described(options) => options.clone(),
+        }
+    }
+}
+
+pub type Questions = BTreeMap<String, Question>;
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Answer {
+    /// The probability of yes.
+    YesNo(f64),
+    Choice { choice: String, probabilities: BTreeMap<String, f64> },
+    /// From 0, the first level, to the last one; between two when unsure.
+    Score { score: f64 },
+}
+
+pub type Answers = BTreeMap<String, Answer>;
+
+/// The kinds a [`Question`] comes down to.
+enum Kind {
+    YesNo(Option<(String, String)>),
+    Choice(BTreeMap<String, String>),
+    Score(Vec<String>),
+}
+
+impl Question {
+    fn parts(&self) -> anyhow::Result<(&str, Kind)> {
+        let full = match self {
+            Self::Plain(ask) => return Ok((ask, Kind::YesNo(None))),
+            Self::Full(full) => full,
+        };
+        let kind = match (&full.options, &full.levels, &full.yes, &full.no) {
+            (None, None, None, None) => Kind::YesNo(None),
+            (None, None, Some(yes), Some(no)) => Kind::YesNo(Some((yes.clone(), no.clone()))),
+            (None, None, ..) => bail!("say what both `yes` and `no` mean, or neither"),
+            (Some(options), None, None, None) => Kind::Choice(options.described()),
+            (None, Some(levels), None, None) => Kind::Score(levels.clone()),
+            _ => bail!("give only one of `options`, `levels`, or `yes` and `no`"),
+        };
+        match &kind {
+            Kind::Choice(options) => ensure!(options.len() > 1, "`options` needs two or more"),
+            Kind::Score(levels) => ensure!(levels.len() > 1, "`levels` needs two or more"),
+            Kind::YesNo(_) => {}
+        }
+        Ok((&full.ask, kind))
+    }
+}
+
+pub struct DecisionModel {
+    config: ModelConfig,
+    endpoint: Endpoint,
+    http: DynHttpClient,
+    key: OnceCell<String>,
+}
+
+impl DecisionModel {
+    pub fn new(config: ModelConfig) -> anyhow::Result<Self> {
+        let endpoint = config.decisions.clone().with_context(|| {
+            format!("no `decisions` endpoint is set for the provider {} in models.yaml", config.provider)
+        })?;
+        Ok(Self { config, endpoint, http: rig_reqwest::shared(), key: OnceCell::new() })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.config.name
+    }
+
+    /// Answer all `questions` about `state`.
+    pub async fn ask(&self, state: &Value, questions: &Questions) -> anyhow::Result<Answers> {
+        ensure!(!questions.is_empty(), "there are no questions");
+        let mut body = match self.endpoint.format {
+            Format::SystemOne => system_one::request(state, questions),
+            Format::Openai => openai::request(state, questions),
+        }?;
+        body.insert("model".into(), self.config.model.clone().into());
+        body.extend(self.config.limits.request.clone().unwrap_or_default());
+        let reply = self.send(&serde_json::to_vec(&body)?).await.with_context(|| format!("asking {}", self.name()))?;
+        let answers = match self.endpoint.format {
+            Format::SystemOne => system_one::answers(&reply, questions),
+            Format::Openai => openai::answers(&reply, questions),
+        };
+        answers.with_context(|| format!("in the reply of {}", self.name()))
+    }
+
+    async fn send(&self, body: &[u8]) -> anyhow::Result<Value> {
+        let key = self
+            .key
+            .get_or_try_init(|| async {
+                // A command that gets the key may wait for the user.
+                let config = self.config.clone();
+                tokio::task::spawn_blocking(move || config.api_key()).await?
+            })
+            .await?;
+        let mut tried = 0;
+        loop {
+            let request = Request::post(&self.endpoint.url)
+                .header("authorization", format!("Bearer {key}"))
+                .header("content-type", "application/json")
+                .body(body.to_vec().into())?;
+            let sent = async { self.http.send(request).await?.into_body().await };
+            let (error, again) = match timeout(TIMEOUT, sent).await {
+                Ok(Ok(reply)) => return Ok(serde_json::from_slice(&reply)?),
+                Ok(Err(error)) => (reason(&error), may_retry(&error)),
+                Err(_) => (anyhow!("no answer after {} s", TIMEOUT.as_secs()), true),
+            };
+            tried += 1;
+            if !again || tried == TRIES {
+                return Err(error);
+            }
+            sleep(Duration::from_millis(500 << tried)).await;
+        }
+    }
+}
+
+fn may_retry(error: &http_client::Error) -> bool {
+    match error.non_success_status() {
+        Some(status) => status.as_u16() == 429 || status.is_server_error(),
+        None => matches!(error, http_client::Error::Transient(_) | http_client::Error::StreamEnded),
+    }
+}
+
+/// The error in the provider's words, if it has any.
+fn reason(error: &http_client::Error) -> anyhow::Error {
+    if let http_client::Error::InvalidStatusCodeWithDetails { status, body, .. } = error {
+        let said = serde_json::from_str::<Value>(body).ok()
+            .and_then(|body| Some(body["error"]["message"].as_str().or(body["message"].as_str())?.to_owned()))
+            .unwrap_or_else(|| body.chars().take(300).collect());
+        return anyhow!("{status}: {said}");
+    }
+    anyhow!("{error}")
+}
+
+fn number(value: &Value) -> anyhow::Result<f64> {
+    value.as_f64().with_context(|| format!("expected a number, got {value}"))
+}
+
+/// The answer to each question, from what `find` and `read` make of the reply.
+fn read_all<'a>(
+    questions: &Questions,
+    find: impl Fn(&str) -> &'a Value,
+    read: impl Fn(&'a Value, Kind) -> anyhow::Result<Answer>,
+) -> anyhow::Result<Answers> {
+    questions
+        .iter()
+        .map(|(name, question)| {
+            let answer = read(find(name), question.parts()?.1).with_context(|| format!("the answer to `{name}`"))?;
+            Ok((name.clone(), answer))
+        })
+        .collect()
+}
+
+mod system_one {
+    use super::*;
+
+    pub fn request(state: &Value, questions: &Questions) -> anyhow::Result<Map<String, Value>> {
+        let mut wire = Map::new();
+        for (name, question) in questions {
+            let (ask, kind) = question.parts().with_context(|| format!("the question `{name}`"))?;
+            let (kind, criteria) = match kind {
+                Kind::YesNo(None) => ("noul", None),
+                Kind::YesNo(Some((yes, no))) => ("noul", Some(json!({"true": yes, "false": no}))),
+                Kind::Choice(options) => ("choice", Some(json!(options))),
+                Kind::Score(levels) => ("score", Some(json!(levels))),
+            };
+            let mut question = json!({"type": kind, "instructions": ask});
+            if let Some(criteria) = criteria {
+                question["criteria"] = criteria;
+            }
+            wire.insert(name.clone(), question);
+        }
+        Ok(Map::from_iter([("state".into(), state.clone()), ("questions".into(), wire.into())]))
+    }
+
+    pub fn answers(reply: &Value, questions: &Questions) -> anyhow::Result<Answers> {
+        read_all(questions, |name| &reply["answers"][name], |answer, kind| {
+            Ok(match kind {
+                Kind::YesNo(_) => Answer::YesNo(number(&answer["noul"])?),
+                Kind::Score(_) => Answer::Score { score: number(&answer["score"])? },
+                Kind::Choice(_) => Answer::Choice {
+                    choice: answer["choice"].as_str().context("nothing was chosen")?.into(),
+                    probabilities: answer["probabilities"].as_object().into_iter().flatten()
+                        .map(|(name, value)| Ok((name.clone(), number(value)?)))
+                        .collect::<anyhow::Result<_>>()?,
+                },
+            })
+        })
+    }
+}
+
+mod openai {
+    use super::*;
+
+    pub fn request(state: &Value, questions: &Questions) -> anyhow::Result<Map<String, Value>> {
+        let mut wire = Vec::new();
+        for (name, question) in questions {
+            let (ask, kind) = question.parts().with_context(|| format!("the question `{name}`"))?;
+            wire.push(match kind {
+                Kind::YesNo(None) => json!({"type": "predicate", "name": name, "instructions": ask}),
+                // There is no field for these.
+                Kind::YesNo(Some((yes, no))) => json!({
+                    "type": "predicate", "name": name,
+                    "instructions": format!("{ask}\n\nTrue means: {yes}\nFalse means: {no}")
+                }),
+                Kind::Choice(options) => json!({
+                    "type": "choice", "name": name, "instructions": ask,
+                    "choices": options.iter().map(|(value, about)| json!({"value": value, "description": about})).collect::<Vec<_>>()
+                }),
+                Kind::Score(levels) => json!({
+                    "type": "score", "name": name, "instructions": ask,
+                    "levels": levels.iter().map(|label| json!({"label": label})).collect::<Vec<_>>()
+                }),
+            });
+        }
+        // It takes text only.
+        let input = match state {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        Ok(Map::from_iter([("input".into(), input.into()), ("questions".into(), wire.into())]))
+    }
+
+    pub fn answers(reply: &Value, questions: &Questions) -> anyhow::Result<Answers> {
+        let find = |name: &str| {
+            reply["answers"].as_array().into_iter().flatten().find(|answer| answer["name"] == name).unwrap_or(&Value::Null)
+        };
+        read_all(questions, find, |answer, kind| {
+            ensure!(answer["type"] != "refusal", "the model refused");
+            Ok(match kind {
+                Kind::YesNo(_) => Answer::YesNo(number(&answer["probability"])?),
+                Kind::Score(_) => Answer::Score { score: number(&answer["score"])? },
+                Kind::Choice(_) => Answer::Choice {
+                    choice: answer["choice"].as_str().context("nothing was chosen")?.into(),
+                    probabilities: answer["probabilities"].as_array().into_iter().flatten()
+                        .map(|entry| Ok((entry["value"].as_str().context("a choice has no name")?.into(), number(&entry["probability"])?)))
+                        .collect::<anyhow::Result<_>>()?,
+                },
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn questions() -> Questions {
+        serde_json::from_value(json!({
+            "bug": "Is it a bug?",
+            "done": {"ask": "Is it done?", "yes": "It works", "no": "It fails"},
+            "team": {"ask": "Whose is it?", "options": {"web": "The site", "none": "Nobody's"}},
+            "size": {"ask": "How big?", "options": ["big", "small"]},
+            "haste": {"ask": "How urgent?", "levels": ["can wait", "now"]}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn both_formats_give_the_same_answers() {
+        let state = json!({"text": "it broke"});
+        let sent = system_one::request(&state, &questions()).unwrap();
+        assert_eq!(sent["state"], state);
+        assert_eq!(sent["questions"]["bug"], json!({"type": "noul", "instructions": "Is it a bug?"}));
+        assert_eq!(sent["questions"]["done"]["criteria"], json!({"true": "It works", "false": "It fails"}));
+        assert_eq!(sent["questions"]["team"]["criteria"]["web"], "The site");
+        assert_eq!(sent["questions"]["size"]["criteria"], json!({"big": "big", "small": "small"}));
+        assert_eq!(sent["questions"]["haste"]["criteria"], json!(["can wait", "now"]));
+        let one = system_one::answers(
+            &json!({"answers": {
+                "bug": {"type": "noul", "noul": 0.9}, "done": {"type": "noul", "noul": 0},
+                "team": {"choice": "web", "probabilities": {"web": 0.75, "none": 0.25}},
+                "size": {"choice": "big", "probabilities": {"big": 1, "small": 0}},
+                "haste": {"score": 0.5, "confidence": 0.1}
+            }}),
+            &questions(),
+        )
+        .unwrap();
+
+        let sent = openai::request(&state, &questions()).unwrap();
+        assert_eq!(sent["input"], r#"{"text":"it broke"}"#);
+        assert_eq!(sent["questions"][1]["instructions"], "Is it done?\n\nTrue means: It works\nFalse means: It fails");
+        assert_eq!(sent["questions"][4]["choices"][0], json!({"value": "none", "description": "Nobody's"}));
+        let other = openai::answers(
+            &json!({"answers": [
+                {"name": "haste", "type": "score", "score": 0.5}, {"name": "bug", "type": "predicate", "probability": 0.9},
+                {"name": "done", "type": "predicate", "probability": 0.0},
+                {"name": "team", "type": "choice", "choice": "web",
+                 "probabilities": [{"value": "web", "probability": 0.75}, {"value": "none", "probability": 0.25}]},
+                {"name": "size", "type": "choice", "choice": "big",
+                 "probabilities": [{"value": "big", "probability": 1}, {"value": "small", "probability": 0}]}
+            ]}),
+            &questions(),
+        )
+        .unwrap();
+        assert_eq!(one, other);
+        assert_eq!(json!(one)["bug"], 0.9);
+        assert_eq!(json!(one)["haste"], json!({"score": 0.5}));
+    }
+
+    #[test]
+    fn a_wrong_question_or_answer_is_named() {
+        for wrong in [
+            json!({"ask": "a", "yes": "b"}),
+            json!({"ask": "a", "options": ["one"]}),
+            json!({"ask": "a", "options": ["b", "c"], "levels": ["d", "e"]}),
+        ] {
+            let questions = serde_json::from_value(json!({"mine": wrong})).unwrap();
+            assert!(format!("{:#}", system_one::request(&Value::Null, &questions).unwrap_err()).contains("`mine`"));
+        }
+        let questions = serde_json::from_value(json!({"mine": "a"})).unwrap();
+        for answers in [system_one::answers, openai::answers] {
+            assert!(format!("{:#}", answers(&json!({}), &questions).unwrap_err()).contains("`mine`"));
+        }
+    }
+}

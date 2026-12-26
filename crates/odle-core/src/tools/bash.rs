@@ -1,0 +1,351 @@
+use std::fs::File;
+use std::io::Write as _;
+use std::os::fd::OwnedFd;
+use std::os::unix::process::ExitStatusExt;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use rustix::process::{Pid, Signal, kill_process_group};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
+use tokio::net::unix::pipe;
+use tokio::process::Command;
+use tokio::time::{sleep, timeout};
+
+use super::{MAX_BYTES, MAX_LINES, MAX_WHOLE, Tool, ToolCtx, ToolOutput, ToolSpec, parse};
+
+const DEFAULT_TIMEOUT: u64 = 120;
+/// How long to wait for more output after the shell exits, in case a process
+/// it left in the background still holds the pipe.
+const DRAIN: Duration = Duration::from_millis(100);
+
+pub struct Bash;
+
+#[derive(Deserialize)]
+struct BashArgs {
+    command: String,
+    timeout: Option<u64>,
+    cwd: Option<String>,
+    #[serde(default)]
+    check: bool,
+    /// For scripts: files to read stdin from, and to add stderr to.
+    stdin_from: Option<PathBuf>,
+    stderr_to: Option<PathBuf>,
+}
+
+#[async_trait]
+impl Tool for Bash {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "bash".into(),
+            description: format!(
+                "Run a bash command in the working directory. Returns stdout and stderr together, up to \
+                 {MAX_LINES} lines or {} KB; of longer output, the start and the end, and a file with all of it.",
+                MAX_BYTES / 1024
+            ),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "cwd": {"type": "string", "description": "Run in this directory instead (relative or absolute)"},
+                    "timeout": {
+                        "type": "integer", "minimum": 1,
+                        "description": format!("Seconds before the command is stopped (default {DEFAULT_TIMEOUT})")
+                    }
+                },
+                "required": ["command"]
+            }),
+        }
+    }
+
+    async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput {
+        let args: BashArgs = match parse(arguments) {
+            Ok(args) => args,
+            Err(output) => return output,
+        };
+        match run(&args, ctx).await {
+            Ok(output) => output,
+            Err(error) => ToolOutput::error(format!("Could not run the command: {error}")),
+        }
+    }
+}
+
+/// Stops the shell and everything it started, unless told it ended by itself.
+struct Group(Option<Pid>);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
+    }
+}
+
+enum End {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+    Cancelled,
+}
+
+async fn run(args: &BashArgs, ctx: &ToolCtx) -> std::io::Result<ToolOutput> {
+    let (reader, writer) = std::io::pipe()?;
+    let stdin = match &args.stdin_from {
+        Some(path) => File::open(path)?.into(),
+        None => Stdio::null(),
+    };
+    let stderr = match &args.stderr_to {
+        Some(path) => File::options().append(true).open(path)?.into(),
+        None => Stdio::from(writer.try_clone()?),
+    };
+    let mut command = Command::new("bash");
+    command
+        .arg("-c")
+        .arg(&args.command)
+        .current_dir(ctx.resolve(args.cwd.as_deref().unwrap_or(".")))
+        .stdin(stdin)
+        .stdout(writer)
+        .stderr(stderr)
+        .process_group(0);
+    let mut child = command.spawn()?;
+    // The command holds the write end too; without this the pipe never closes.
+    drop(command);
+    let mut group = Group(child.id().and_then(|id| Pid::from_raw(id as i32)));
+    let mut pipe = pipe::Receiver::from_owned_fd(OwnedFd::from(reader))?;
+
+    let seconds = args.timeout.unwrap_or(DEFAULT_TIMEOUT).max(1);
+    let deadline = sleep(Duration::from_secs(seconds));
+    tokio::pin!(deadline);
+    let mut output = Output::new(if ctx.whole { MAX_WHOLE } else { MAX_BYTES });
+    let mut buffer = vec![0; 16 * 1024];
+    let mut open = true;
+    let end = loop {
+        tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => break End::Cancelled,
+            () = &mut deadline => break End::TimedOut,
+            read = pipe.read(&mut buffer), if open => match read? {
+                0 => open = false,
+                read => output.push(&buffer[..read])?,
+            },
+            status = child.wait() => break End::Exited(status?),
+        }
+    };
+    if matches!(end, End::Exited(_)) {
+        // Leave background processes alone: the command meant to start them.
+        group.0 = None;
+        while open {
+            match timeout(DRAIN, pipe.read(&mut buffer)).await {
+                Ok(Ok(read)) if read > 0 => output.push(&buffer[..read])?,
+                _ => open = false,
+            }
+        }
+    } else {
+        drop(group);
+        let _ = child.wait().await;
+    }
+
+    // Errors can reach the model directly, without the script filtering them.
+    let to_script = match &end {
+        End::Exited(status) => status.success() || !args.check,
+        End::TimedOut => !args.check,
+        End::Cancelled => false,
+    };
+    if !to_script {
+        output.max = MAX_BYTES;
+    }
+    let (text, output_path) = output.finish_with_path()?;
+    Ok(match end {
+        End::Exited(status) if ctx.whole => {
+            // As shells do for a command ended by a signal.
+            let code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or_default());
+            if args.check && code != 0 {
+                return Ok(ToolOutput::error(format!("exit code {code}\n{text}")));
+            }
+            ToolOutput { text, data: None, is_error: code != 0, exit_code: Some(code), timed_out: false, output_path, images: Vec::new() }
+        }
+        End::Exited(status) if status.success() => {
+            ToolOutput::ok(if text.is_empty() { "[No output]".into() } else { text })
+        }
+        End::Exited(status) => ToolOutput::error(format!("{text}\n[{status}]")),
+        End::TimedOut => ToolOutput {
+            timed_out: ctx.whole && !args.check,
+            output_path,
+            ..ToolOutput::error(format!("{text}\n[Stopped after {seconds} s]"))
+        },
+        End::Cancelled => ToolOutput::error(format!("{text}\n[Cancelled]")),
+    })
+}
+
+/// The start and the end of the output, with everything in a file once it is too long.
+pub(super) struct Output {
+    max: usize,
+    /// All of it, or once that is too much, at least `max / 2` bytes from each end.
+    kept: Vec<u8>,
+    /// How much there was in all.
+    bytes: usize,
+    spill: Option<tempfile::NamedTempFile>,
+}
+
+impl Output {
+    /// Keeps `max` bytes, and unless `max` is for a script, [`MAX_LINES`] lines:
+    /// half from the start, half from the end.
+    pub(super) fn new(max: usize) -> Self {
+        Self { max, kept: Vec::new(), bytes: 0, spill: None }
+    }
+
+    pub(super) fn push(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.bytes += bytes.len();
+        self.kept.extend_from_slice(bytes);
+        if let Some(file) = &mut self.spill {
+            file.write_all(bytes)?;
+        } else if self.kept.len() > self.max {
+            self.start_spill()?;
+        }
+        if self.kept.len() > self.max * 4 {
+            self.kept.drain(self.max / 2..self.kept.len() - self.max / 2);
+        }
+        Ok(())
+    }
+
+    fn start_spill(&mut self) -> std::io::Result<()> {
+        let mut file = tempfile::Builder::new().prefix("odle-output-").suffix(".log").tempfile()?;
+        file.write_all(&self.kept)?;
+        self.spill = Some(file);
+        Ok(())
+    }
+
+    pub(super) fn finish(self) -> std::io::Result<String> {
+        Ok(self.finish_with_path()?.0)
+    }
+
+    fn finish_with_path(mut self) -> std::io::Result<(String, Option<PathBuf>)> {
+        let max_lines = if self.max == MAX_WHOLE { usize::MAX } else { MAX_LINES };
+        let lines = self.kept.iter().filter(|byte| **byte == b'\n').count();
+        if self.spill.is_none() && (lines > max_lines || self.kept.len() > self.max) {
+            self.start_spill()?;
+        }
+        let Some(file) = self.spill else {
+            return Ok((String::from_utf8_lossy(&self.kept).into_owned(), None));
+        };
+        let (_, path) = file.keep().map_err(|error| error.error)?;
+        let start = first(&self.kept, self.max / 2, max_lines / 2);
+        let end = last(&self.kept, self.max / 2, max_lines / 2);
+        let line = start.iter().filter(|byte| **byte == b'\n').count() + 1;
+        let cut = self.bytes - start.len() - end.len();
+        let start = String::from_utf8_lossy(start);
+        let text = format!(
+            "{start}{}[{} of {} KB were cut here, from line {line} on. All of it is in {}]\n{}",
+            if start.is_empty() || start.ends_with('\n') { "" } else { "\n" },
+            cut.div_ceil(1024),
+            self.bytes.div_ceil(1024),
+            path.display(),
+            String::from_utf8_lossy(end)
+        );
+        Ok((text, Some(path)))
+    }
+}
+
+/// Up to `max` bytes and `lines` lines from the start of `text`. They are whole
+/// lines, unless that would leave out more than half: one line can be very long.
+fn first(text: &[u8], max: usize, lines: usize) -> &[u8] {
+    let part = &text[..max.min(text.len())];
+    let ends = part.iter().enumerate().filter(|(_, byte)| **byte == b'\n').map(|(at, _)| at + 1);
+    let (count, end) = ends.take(lines).fold((0, 0), |(count, _), end| (count + 1, end));
+    if count == lines || end >= part.len() / 2 { &part[..end] } else { part }
+}
+
+/// The same from the end of `text`.
+fn last(text: &[u8], max: usize, lines: usize) -> &[u8] {
+    let from = text.len().saturating_sub(max);
+    let part = &text[from..];
+    // The end of the last line does not start another.
+    let inner = &part[..part.len().saturating_sub(1)];
+    let starts = inner.iter().enumerate().rev().filter(|(_, byte)| **byte == b'\n').map(|(at, _)| at + 1);
+    let (count, start) = starts.take(lines).fold((0, part.len()), |(count, _), start| (count + 1, start));
+    if count == lines || start <= part.len() / 2 { &part[start..] } else { part }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+    use tokio_util::sync::CancellationToken;
+
+    fn ctx() -> ToolCtx {
+        ToolCtx { cwd: std::env::temp_dir(), cancel: CancellationToken::new(), whole: false }
+    }
+
+    async fn bash(command: &str) -> ToolOutput {
+        Bash.run(json!({"command": command}), &ctx()).await
+    }
+
+    #[tokio::test]
+    async fn merges_streams_and_reports_failure() {
+        assert_eq!(bash("echo a; echo b >&2").await, ToolOutput::ok("a\nb\n"));
+        let out = bash("echo no; exit 3").await;
+        assert!(out.is_error && out.text.contains("no\n") && out.text.contains('3'), "{}", out.text);
+    }
+
+    #[tokio::test]
+    async fn does_not_wait_for_background_processes() {
+        let start = Instant::now();
+        assert_eq!(bash("sleep 5 & echo hi").await, ToolOutput::ok("hi\n"));
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn stops_on_timeout_and_cancel_with_its_children() {
+        let marker = tempfile::tempdir().unwrap();
+        let file = marker.path().join("late");
+        let command = format!("(sleep 2; touch {}) & wait", file.display());
+        let out = Bash.run(json!({"command": command, "timeout": 1}), &ctx()).await;
+        assert!(out.is_error && out.text.contains("Stopped after 1 s"), "{}", out.text);
+
+        let ctx = ctx();
+        ctx.cancel.cancel();
+        assert!(Bash.run(json!({"command": "sleep 9"}), &ctx).await.text.contains("Cancelled"));
+        sleep(Duration::from_millis(1500)).await;
+        assert!(!file.exists(), "the child outlived the timeout");
+    }
+
+    #[tokio::test]
+    async fn long_output_keeps_both_ends_and_saves_all() {
+        let out = bash("seq 1 300000").await;
+        assert!(out.text.len() <= MAX_BYTES + 300 && out.text.starts_with("1\n2\n") && out.text.ends_with("\n300000\n"));
+        let lines: Vec<&str> = out.text.lines().collect();
+        let note = lines.iter().position(|line| line.starts_with('[')).unwrap();
+        assert!(note == MAX_LINES / 2 && lines.len() == MAX_LINES + 1, "{note} {}", lines.len());
+        assert!(lines[note].contains("from line 1001 on"), "{}", lines[note]);
+        assert_eq!((lines[note - 1], lines[note + 1]), ("1000", "299001"));
+        let path = lines[note].rsplit(' ').next().unwrap().trim_end_matches(']');
+        assert_eq!(std::fs::read_to_string(path).unwrap().lines().count(), 300_000);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn whole_lines_are_kept_unless_one_is_very_long() {
+        assert_eq!(first(b"one\ntwo\nthree\n", 10, 9), b"one\ntwo\n");
+        assert_eq!(first(b"one\ntwo\nthree\n", 10, 1), b"one\n");
+        assert_eq!(first(b"1\naaaaaaaaaaaaaaaa", 10, 9), b"1\naaaaaaaa");
+        assert_eq!(last(b"one\ntwo\nthree\n", 11, 9), b"two\nthree\n");
+        assert_eq!(last(b"one\ntwo\nthree\n", 11, 1), b"three\n");
+        assert_eq!(last(b"aaaaaaaaaaaaaaaa\n1\n", 10, 9), b"aaaaaaa\n1\n");
+    }
+
+    /// What a script gets has a much higher limit, but not when the command failed.
+    #[tokio::test]
+    async fn a_failure_in_a_script_is_cut_as_for_the_model() {
+        let ctx = ToolCtx { whole: true, ..ctx() };
+        for (command, size) in [("seq 1 300000", 1_988_895), ("yes | head -c 70000000", 70_000_000)] {
+            let out = Bash.run(json!({"command": format!("{command}; exit 3"), "check": true}), &ctx).await;
+            assert!(out.is_error && out.text.len() <= MAX_BYTES + 300, "{}", out.text.len());
+            let note = out.text.lines().find(|line| line.contains("were cut here")).unwrap();
+            let path = note.rsplit(' ').next().unwrap().trim_end_matches(']');
+            assert_eq!(std::fs::metadata(path).unwrap().len(), size);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
