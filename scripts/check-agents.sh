@@ -79,7 +79,7 @@ child)
 say %0 'lua:print(agent("say hello"))'
 ok "a child's reply wakes its parent" "$(until_is 10 1 shown %0 'The agent you started (pane %1, session ')/$(until_is 5 3 shown %0 LAST-LINE)" 1/3
 ok "and counts as collected" "$(X show-options -pqv -t %1 @odle_seen | grep -c .)" 1
-until_is 5 ready status %0 > /dev/null; result=$(X show-options -pqv -t %1 @odle_result); say %1 /reload; until_is 5 1 shown %1 'Reloading this session' > /dev/null; sleep 1
+until_is 5 ready status %0 > /dev/null; result=$(X show-options -pqv -t %1 @odle_result); say %1 /reload; until_is 10 2 shown %1 '› say hello' > /dev/null  # shown again by the new process
 ok "a reload leaves its result" "$(X show-options -pqv -t %1 @odle_result)" "${result:-a result}"
 say %1 'lua:print(agent_send("parent", "a question"))'
 ok "a child can ask" "$(until_is 5 1 shown %0 'a question')" 1
