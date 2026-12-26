@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 
 pub use agents::restart_others;
 pub use host::{Host, JOBS, RoleModel, woken};
-pub(crate) use host::State;
+pub(crate) use host::{State, from};
 
 use crate::agent::Event;
 use crate::message::ToolCall;

@@ -21,11 +21,22 @@ use tokio::time::{Instant, sleep, timeout};
 
 use super::bash::Output;
 use super::{MAX_BYTES, MAX_WHOLE, Tool, ToolCtx, ToolOutput, ToolSpec, parse};
-use crate::extension::Host;
+use crate::extension::{Host, from};
+use crate::message::Message;
+use crate::session::Session;
 use crate::{session, trust};
 
 /// Set for an agent that another one started, to the session of that one.
 pub const CHILD: &str = "ODLE_CHILD";
+/// Set for an agent that was started with the conversation of another one, to the
+/// session of that one. Its requests start like those of the other, so that the
+/// provider has most of them in its cache. That needs the same system prompt and
+/// tools, so it is offered `agent` too, which only says that it cannot be used.
+const FORK: &str = "ODLE_FORK";
+/// What such an agent is told between that conversation and its task.
+const FORKED: &str = "You are another agent now, started by the one in the conversation above with a copy of it.\n\
+It goes on itself with what the user asked for there, and with what runs in the background. Do only the task that \
+follows. Your last reply goes to it by itself, once your scouts are done. You cannot start agents, only scouts.";
 /// What an odle last came to, on its own pane: `done` and its session's file,
 /// or `failed` and the error. Not set while it works.
 pub const RESULT: &str = "@odle_result";
@@ -73,8 +84,9 @@ pub struct Kind {
     /// The argument for the project this one is in, with the answer about
     /// trust. In another project, that one's own answer counts.
     pub trust: &'static str,
-    /// Whether it can be started in another directory.
-    pub elsewhere: bool,
+    /// Whether it is one like this, which can work in another directory and start
+    /// with this conversation.
+    pub peer: bool,
 }
 
 /// The tools for the tmux pane this process is in; none outside tmux. `interactive`
@@ -90,6 +102,11 @@ pub fn tools(agents: Vec<Kind>, host: Host, interactive: bool) -> Vec<Arc<dyn To
         Arc::new(Agent { opener: opener.clone(), kind }) as _
     }));
     tools
+}
+
+/// The session that this agent was started with a copy of, if it was.
+pub fn forked_from() -> Option<String> {
+    std::env::var(FORK).ok()
 }
 
 /// The id of the tmux pane this process is in.
@@ -143,9 +160,14 @@ fn script(owner: &str, command: &[u8], job: &Job) -> std::io::Result<PathBuf> {
             text.push(b'\n');
         }
     }
+    // Exported above when this one is a fork.
+    text.extend_from_slice(format!("unset {FORK}\n").as_bytes());
     if job.is_agent {
         text.extend_from_slice(format!("export {CHILD}=").as_bytes());
         text.extend(quote(OsStr::new(&job.session)));
+        if job.is_fork {
+            text.extend_from_slice(format!("\nexport {FORK}=\"${CHILD}\"").as_bytes());
+        }
         text.extend_from_slice(format!("\ntmux set -p -t \"$TMUX_PANE\" {AGENT} ").as_bytes());
         text.extend(quote(OsStr::new(&job.about)));
         text.push(b'\n');
@@ -173,6 +195,8 @@ struct Job {
     /// See [`about`].
     about: String,
     is_agent: bool,
+    /// It is one with this conversation; see [`FORK`].
+    is_fork: bool,
     /// Whether [`report`] tells how it ended.
     report: bool,
 }
@@ -351,9 +375,9 @@ struct Opener {
 }
 
 impl Opener {
-    async fn open(&self, cwd: &Path, command: &[u8], about: String, is_agent: bool) -> ToolOutput {
+    async fn open(&self, cwd: &Path, command: &[u8], about: String, is_agent: bool, is_fork: bool) -> ToolOutput {
         let session = self.host.session().map(|(id, _)| id).unwrap_or_default();
-        let job = Job { session, about, is_agent, report: self.interactive };
+        let job = Job { session, about, is_agent, is_fork, report: self.interactive };
         let _one = self.opening.lock().await;
         let opened = open(&self.pane, cwd, command, &job).await;
         self.host.opened().notify_one();
@@ -459,7 +483,7 @@ impl Tool for Run {
             Ok(args) => args,
             Err(output) => return output,
         };
-        self.0.open(&ctx.cwd, args.command.as_bytes(), about(COMMAND, &args.command), false).await
+        self.0.open(&ctx.cwd, args.command.as_bytes(), about(COMMAND, &args.command), false, false).await
     }
 }
 
@@ -472,17 +496,25 @@ struct Agent {
 struct AgentArgs {
     task: String,
     cwd: Option<String>,
+    #[serde(default)]
+    fork: bool,
 }
 
 #[async_trait]
 impl Tool for Agent {
     fn spec(&self) -> ToolSpec {
         let mut properties = json!({"task": {"type": "string"}});
-        let place = if self.kind.elsewhere {
+        let place = if self.kind.peer {
             properties["cwd"] = json!({
                 "type": "string",
                 "description": "The directory to work in (default here). Set it for work in another repository or \
                                 worktree: the agent then follows the AGENTS.md files and skills from there, not those from here"
+            });
+            properties["fork"] = json!({
+                "type": "boolean",
+                "description": "Start it with a copy of this conversation, up to before this reply (default false). For \
+                                work that needs much of it, such as a second look at what you did. It then reads all of \
+                                it, so for other work a task that says what is needed is cheaper"
             });
             ""
         } else {
@@ -511,7 +543,11 @@ impl Tool for Agent {
             Ok(args) => args,
             Err(output) => return output,
         };
-        let cwd = match args.cwd.filter(|_| self.kind.elsewhere).map(|cwd| ctx.resolve(&cwd)) {
+        if self.kind.peer && forked_from().is_some() {
+            return ToolOutput::error("You were started by another agent, so you cannot start agents. Do the work yourself.");
+        }
+        let fork = args.fork && self.kind.peer;
+        let cwd = match args.cwd.filter(|_| self.kind.peer).map(|cwd| ctx.resolve(&cwd)) {
             // tmux would take the home directory instead of one that is not there.
             Some(cwd) => match cwd.canonicalize() {
                 Ok(cwd) if cwd.is_dir() => cwd,
@@ -522,11 +558,32 @@ impl Tool for Agent {
         };
         let trust = (trust::root(&cwd) == trust::root(&ctx.cwd)).then_some(self.kind.trust);
         let mut command = b"exec".to_vec();
-        for word in self.kind.command.iter().map(String::as_str).chain(trust).chain(["--", &args.task]) {
-            command.push(b' ');
-            command.extend(quote(OsStr::new(word)));
+        let mut words: Vec<&OsStr> = self.kind.command.iter().map(String::as_str).chain(trust).map(OsStr::new).collect();
+        let copy = if fork { Some(self.copy(&cwd).await) } else { None };
+        match &copy {
+            Some(Ok(copy)) => words.extend([OsStr::new("--session"), copy.as_os_str()]),
+            Some(Err(error)) => return ToolOutput::error(format!("Could not copy this conversation: {error:#}")),
+            None => {}
         }
-        self.opener.open(&cwd, &command, about(self.kind.name, &args.task), true).await
+        for word in words.into_iter().chain([OsStr::new("--"), OsStr::new(&args.task)]) {
+            command.push(b' ');
+            command.extend(quote(word));
+        }
+        let output = self.opener.open(&cwd, &command, about(self.kind.name, &args.task), true, fork).await;
+        if output.is_error && let Some(Ok(copy)) = copy {
+            let _ = std::fs::remove_file(copy);
+        }
+        output
+    }
+}
+
+impl Agent {
+    /// A session in `cwd` for an agent that has this conversation. Made here, as the
+    /// conversation goes on before the agent has started.
+    async fn copy(&self, cwd: &Path) -> anyhow::Result<PathBuf> {
+        let (_, path) = self.opener.host.session().context("there is no session")?;
+        let cwd = cwd.to_owned();
+        tokio::task::spawn_blocking(move || Session::fork(&path, &cwd, &Message::user(from(NAME, FORKED)))).await?
     }
 }
 

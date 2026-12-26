@@ -68,7 +68,14 @@ pub struct Used {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Entry {
-    Session { version: u32, id: String, cwd: PathBuf },
+    Session {
+        version: u32,
+        id: String,
+        cwd: PathBuf,
+        /// The last entry that is from another session; see [`Session::fork`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forked: Option<Uuid>,
+    },
     /// Moving without sending a message must survive a restart, too.
     Branch { parent: Option<Uuid> },
     Message {
@@ -183,12 +190,24 @@ fn files(root: &Path, cwd: &Path) -> anyhow::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-/// What the user first asked, or `None` when the file holds no prompt.
+/// What the user first asked, or `None` when the file holds no prompt. Of a fork, what
+/// it was asked itself.
 fn first_prompt(path: &Path) -> anyhow::Result<Option<String>> {
+    let mut before = None;
     for line in BufReader::new(File::open(path)?).lines() {
-        let Ok(Entry::Message { message: Message::User { content }, .. }) = serde_json::from_str(&line?) else {
-            continue;
+        let (id, message) = match serde_json::from_str(&line?) {
+            Ok(Entry::Session { forked, .. }) => {
+                before = forked;
+                continue;
+            }
+            Ok(Entry::Message { id, message, .. }) => (id, message),
+            _ => continue,
         };
+        if before.is_some() {
+            before = before.filter(|last| *last != id);
+            continue;
+        }
+        let Message::User { content } = message else { continue };
         if let Some(UserContent::Text(text)) = content.first() {
             return Ok(Some(match ran(&text.text) {
                 Some((command, _)) => format!("!{command}"),
@@ -262,6 +281,62 @@ pub(crate) fn time(entry: Uuid) -> Option<SystemTime> {
 fn private(options: &mut OpenOptions) -> &mut OpenOptions {
     use std::os::unix::fs::OpenOptionsExt;
     options.mode(0o600)
+}
+
+/// The entries of a session file, not decoded.
+struct Index<'a> {
+    id: String,
+    cwd: PathBuf,
+    links: HashMap<Uuid, (Option<Uuid>, &'a [u8])>,
+    /// Where the conversation is.
+    last: Option<Uuid>,
+}
+
+impl<'a> Index<'a> {
+    /// `text` has whole lines only.
+    fn new(text: &'a [u8], path: &Path) -> anyhow::Result<Self> {
+        let (mut header, mut links, mut last) = (None, HashMap::new(), None);
+        for (index, line) in text.split(|byte| *byte == b'\n').enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            let link: Link = serde_json::from_slice(line)
+                .with_context(|| format!("{}:{}", path.display(), index + 1))?;
+            match link {
+                Link::Session { version, id, cwd } => {
+                    if version != VERSION {
+                        bail!("{} is session version {version}; this odle reads {VERSION}", path.display());
+                    }
+                    header = Some((id, cwd));
+                }
+                Link::Branch { parent } => last = parent,
+                Link::Message { id, parent } => {
+                    links.insert(id, (parent, line));
+                    last = Some(id);
+                }
+            }
+        }
+        let (id, cwd) = header.with_context(|| format!("{} has no session header", path.display()))?;
+        Ok(Self { id, cwd, links, last })
+    }
+
+    /// The lines of the entries up to `head`, oldest first.
+    fn chain(&mut self, head: Option<Uuid>) -> anyhow::Result<Vec<&'a [u8]>> {
+        let mut chain = Vec::new();
+        let mut cursor = head;
+        while let Some(at) = cursor {
+            let (parent, line) = self.links.remove(&at).context("Missing or cyclic session parent")?;
+            chain.push(line);
+            cursor = parent;
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+}
+
+/// How much of `text` is whole lines.
+fn complete(text: &[u8]) -> usize {
+    text.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1)
 }
 
 /// The session files that this process has open.
@@ -479,7 +554,7 @@ impl Session {
         file.seek(SeekFrom::Start(0))?;
         let mut text = Vec::new();
         file.read_to_end(&mut text)?;
-        let complete = text.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1);
+        let complete = complete(&text);
         if complete < text.len() {
             file.set_len(complete as u64)?;
             file.seek(SeekFrom::End(0))?;
@@ -487,43 +562,16 @@ impl Session {
         }
         // Index only links. Decode message bodies on the chosen path, never
         // keeping tool output from sibling branches in the running session.
-        let mut header = None;
-        let mut last = None;
-        let mut links = HashMap::new();
-        for (index, line) in text.split(|byte| *byte == b'\n').enumerate() {
-            if line.is_empty() {
-                continue;
-            }
-            let link: Link = serde_json::from_slice(line)
-                .with_context(|| format!("{}:{}", path.display(), index + 1))?;
-            match link {
-                Link::Session { version, id, cwd } => {
-                    if version != VERSION {
-                        bail!("{} is session version {version}; this odle reads {VERSION}", path.display());
-                    }
-                    header = Some((id, cwd));
-                }
-                Link::Branch { parent } => last = parent,
-                Link::Message { id, parent } => {
-                    links.insert(id, (parent, line));
-                    last = Some(id);
-                }
-            }
-        }
-        let (id, cwd) = header.with_context(|| format!("{} has no session header", path.display()))?;
+        let mut index = Index::new(&text, path)?;
+        let last = index.last;
         let head = target.map_or(last, |node| node.target);
-        let mut chain = Vec::new();
-        let mut cursor = head;
-        while let Some(at) = cursor {
-            let (parent, line) = links.remove(&at).context("Missing or cyclic session parent")?;
-            chain.push(line);
-            cursor = parent;
-        }
+        let chain = index.chain(head)?;
+        let Index { id, cwd, .. } = index;
         let mut ids = Vec::new();
         let mut messages = Vec::new();
         let mut last_used: Option<Used> = None;
         let mut previous = None;
-        for line in chain.into_iter().rev() {
+        for line in chain {
             match serde_json::from_slice(line)? {
                 Entry::Message { id, message, used, usage, .. } => {
                     last_used = used.or(last_used);
@@ -548,6 +596,46 @@ impl Session {
             session.write(&Entry::Branch { parent: head })?;
         }
         Ok((session, messages))
+    }
+
+    /// Start another session in `cwd` with the conversation in the file at `path`, and
+    /// then `note`. A last reply whose calls have no results yet is left out. Returns
+    /// the new file; the other one can be in use.
+    pub fn fork(path: &Path, cwd: &Path, note: &Message) -> anyhow::Result<PathBuf> {
+        Self::fork_in(&paths::sessions(), path, cwd, note)
+    }
+
+    fn fork_in(root: &Path, path: &Path, cwd: &Path, note: &Message) -> anyhow::Result<PathBuf> {
+        let mut text = fs::read(path).with_context(|| format!("opening {}", path.display()))?;
+        text.truncate(complete(&text));
+        let mut index = Index::new(&text, path)?;
+        let mut chain = index.chain(index.last)?;
+        if let Some(Entry::Message { message: Message::Assistant(reply), .. }) = chain.last().map(|line| serde_json::from_slice(line)).transpose()?
+            && reply.tool_calls().next().is_some()
+        {
+            chain.pop();
+        }
+        let parent = match chain.last().map(|line| serde_json::from_slice(line)).transpose()? {
+            Some(Link::Message { id, .. }) => Some(id),
+            _ => None,
+        };
+        let new = Self::create_in(root, cwd);
+        let id = Uuid::now_v7();
+        let header = Entry::Session { version: VERSION, id: new.id, cwd: new.cwd, forked: Some(id) };
+        let note = Entry::Message { id, parent, message: note.clone(), used: None, usage: None };
+        let (header, note) = (serde_json::to_vec(&header)?, serde_json::to_vec(&note)?);
+        if let Some(directory) = new.path.parent() {
+            fs::create_dir_all(directory).with_context(|| format!("creating {}", directory.display()))?;
+        }
+        let file = private(OpenOptions::new().append(true).create_new(true)).open(&new.path)
+            .with_context(|| format!("creating {}", new.path.display()))?;
+        let mut file = std::io::BufWriter::new(file);
+        for line in [&header[..]].into_iter().chain(chain).chain([&note[..]]) {
+            file.write_all(line)?;
+            file.write_all(b"\n")?;
+        }
+        file.flush()?;
+        Ok(new.path)
     }
 
     pub fn append(&mut self, message: &Message) -> anyhow::Result<()> {
@@ -605,7 +693,7 @@ impl Session {
         let file = private(OpenOptions::new().read(true).append(true).create_new(true)).open(&self.path)
             .with_context(|| format!("creating {}", self.path.display()))?;
         let file = lock(file)?;
-        let header = Entry::Session { version: VERSION, id: self.id.clone(), cwd: self.cwd.clone() };
+        let header = Entry::Session { version: VERSION, id: self.id.clone(), cwd: self.cwd.clone(), forked: None };
         let mut line = serde_json::to_vec(&header)?;
         line.push(b'\n');
         (&*file).write_all(&line)?;
@@ -659,6 +747,35 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), before);
         drop(lock);
         assert_eq!(Session::open(&path).unwrap().1, [Message::user("one")]);
+    }
+
+    #[test]
+    fn a_fork_has_the_conversation_without_the_reply_that_asks_for_it() {
+        use crate::message::{AssistantContent, AssistantMessage, ToolCall, ToolFunction};
+        let root = tempfile::tempdir().unwrap();
+        let mut session = Session::create_in(root.path(), Path::new("/p"));
+        let path = session.path.clone();
+        session.used = Some(Used { model: "a/one".into(), effort: Effort::Low });
+        for text in ["old", "kept"] {
+            session.append(&Message::user(text)).unwrap();
+        }
+        session.compact(&summary_message("S"), 1).unwrap();
+        let call = ToolCall::from_wire("1", ToolFunction::new("agent".try_into().unwrap(), serde_json::json!({})));
+        session.append(&Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(call)]))).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let note = Message::user("you are another");
+        let fork = Session::fork_in(root.path(), &path, Path::new("/q"), &note).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let (mut forked, messages) = Session::open(&fork).unwrap();
+        assert_eq!(messages, [summary_message("S"), Message::user("kept"), note]);
+        assert_eq!((forked.used.as_ref(), forked.cwd()), (session.used.as_ref(), Path::new("/q")));
+        assert_ne!(forked.id, session.id);
+        forked.append(&Message::user("the task")).unwrap();
+        // What was summed up can still be looked up, and the list shows its own task.
+        assert!(self::messages(&fork).unwrap().any(|message| message == Message::user("old")));
+        assert_eq!(Session::list_in(root.path(), Path::new("/q")).unwrap()[0].title, "the task");
+        assert_eq!(Session::list_in(root.path(), Path::new("/p")).unwrap()[0].title, "old");
     }
 
     #[test]

@@ -22,7 +22,7 @@ use odle_core::model::{Delta, Effort};
 use odle_core::provider::{self, ModelInfo, RigClient};
 use odle_core::session::{self, Session, Used};
 use odle_core::skills;
-use odle_core::tools::tmux::{CHILD, Kind};
+use odle_core::tools::tmux::{CHILD, Kind, forked_from};
 use odle_core::tools::{self, Tool};
 use odle_core::trust;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -284,6 +284,7 @@ impl Setup {
             effort: self.effort,
             system: self.system(),
             cwd: self.cwd.clone(),
+            cache_of: forked_from(),
             patience: self.shared.interactive.then_some(PATIENCE),
             trusted: self.trusted(),
         })
@@ -318,7 +319,8 @@ impl Setup {
     fn agents(&self) -> anyhow::Result<Vec<Kind>> {
         let program = std::env::current_exe()?.to_str().context("odle's path is not text")?.to_owned();
         let command = |more: &[&str]| [&[program.as_str(), "-i"], more].concat().into_iter().map(str::to_owned).collect();
-        let child = is_child();
+        // A fork gets the same descriptions as its parent, and is told in other ways.
+        let child = is_child() && forked_from().is_none();
         let mut agents = Vec::new();
         if !child {
             agents.push(Kind {
@@ -328,7 +330,7 @@ impl Setup {
                     .into(),
                 command: command(&["--model", &self.model.name, "--effort", self.effort.name()]),
                 trust: self.trust_argument(),
-                elsewhere: true,
+                peer: true,
             });
         }
         if !self.shared.scouts_have.is_empty() {
@@ -345,7 +347,7 @@ impl Setup {
                 // By name, as ODLE_MODEL may be set.
                 command: command(&["--scout", "--model", config::SCOUT]),
                 trust: self.trust_argument(),
-                elsewhere: false,
+                peer: false,
             });
         }
         Ok(agents)

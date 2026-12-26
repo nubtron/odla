@@ -141,6 +141,7 @@ fn config(model: Arc<Script>, cwd: &Path) -> Config {
         host: Host::new(|_| None),
         effort: Effort::Medium,
         cwd: cwd.into(),
+        cache_of: None,
         patience: None,
         trusted: true,
         system: "test".into(),

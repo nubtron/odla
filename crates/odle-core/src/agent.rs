@@ -161,6 +161,8 @@ pub struct Config {
     pub host: Host,
     pub effort: Effort,
     pub cwd: PathBuf,
+    /// The session whose provider's cache this one uses, if not its own.
+    pub cache_of: Option<String>,
     /// How long the model waits for a call, which then goes on in the background.
     /// `None` is until it ends, for when nobody would be there to get the result.
     pub patience: Option<Duration>,
@@ -1020,7 +1022,7 @@ impl Worker {
             messages,
             tools: self.specs.clone(),
             effort: self.inbox.lock().unwrap().effort,
-            session_id: self.session.id.clone(),
+            session_id: self.config.cache_of.as_ref().unwrap_or(&self.session.id).clone(),
         }
     }
 

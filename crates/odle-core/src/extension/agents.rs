@@ -512,7 +512,8 @@ struct Args {
 #[async_trait]
 impl Tool for Send {
     fn spec(&self) -> ToolSpec {
-        let parent = if self.0.parent.is_some() {
+        // A fork is told so in its conversation; see `tmux::FORK`.
+        let parent = if self.0.parent.is_some() && tmux::forked_from().is_none() {
             " Your last reply goes to your parent by itself: write to it only with a question, or what cannot wait."
         } else {
             ""

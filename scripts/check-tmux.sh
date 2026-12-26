@@ -5,7 +5,7 @@
 # Its parts do not depend on each other, so they run at the same time.
 if [ $# = 1 ]; then
     out=$(mktemp -d)
-    for part in status jobs agent scout popups separate; do "$0" "$1" $part > "$out/$part" 2>&1 & done
+    for part in status jobs agent fork scout popups separate; do "$0" "$1" $part > "$out/$part" 2>&1 & done
     wait; cat "$out"/*; rm -r "$out"; exit
 fi
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir -p "$T/work" "$T/home"
@@ -14,7 +14,7 @@ git -C "$T/work" -c user.name=x -c user.email=x@x -c commit.gpgsign=false commit
 unset TMUX TMUX_PANE ODLE_CHILD
 X(){ tmux -L "odletmux-$$" "$@"; }
 O(){ tmux -L "odleouter-$$" "$@"; }
-python3 -I "$here/mock-server.py" "$T/port" & mock=$!; disown
+MOCK_REQUESTS=$T/requests python3 -I "$here/mock-server.py" "$T/port" & mock=$!; disown
 trap '{ O kill-server; X kill-server; } 2>/dev/null; kill $mock; rm -rf "$T"; :' EXIT
 until [ -s "$T/port" ]; do sleep .1; done
 run="ODLE_HOME=$T/home OPENROUTER_API_KEY=x ONLY_HERE=\"it's here\" OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") $B -m openrouter/z-ai/glm-5.3-flash"
@@ -107,6 +107,32 @@ child=$(X list-panes -a -f '#{m:agent slow*,#{@odle_agent}}' -F '#{pane_id}'); k
 ok "one that is quit is told too" "$(until_is 10 1 shown "The agent in the pane $child (slow one) was quit before it had a reply")" 1
 once 'lua:print("reply", tmux_wait(agent("hello")).output)'
 ok "without a session that goes on, one waits for it" "$(logged '"reply\t# Plan')" 1
+;;
+fork)
+say "remember the marmot"; until_is 5 1 shown LAST-LINE >/dev/null; until_is 5 ready status >/dev/null
+say 'lua:print(agent("look again", {fork = true}))'
+ok "an agent with the conversation replies" "$(until_is 10 1 shown 'The agent you started')" 1; until_is 5 ready status >/dev/null
+child=$(X list-panes -a -f '#{==:#{@odle_owner},%0}' -F '#{pane_id}')
+its(){ X capture-pane -p -J -t "$child" -S - | grep -cF -- "$1"; }
+ok "it shows that, who it is and its task" "$(its '› remember the marmot')/$(its 'You are another agent now')/$(its '› look again')" 1/1/1
+# Its first request against the one before in which the parent asked for it.
+same=$(python3 -I - "$T/requests" <<'END'
+import json,sys
+all=[json.loads(line) for line in open(sys.argv[1])]
+at=next(i for i,q in enumerate(all) if 'look again' in str(q['messages'][-1]) and 'another agent now' in str(q['messages']))
+fork=all[at]; parent=next(q for q in all if 'lua:print(agent(' in str(q['messages'][-1]))
+# The last one has the note and the task too, as prompts in a row are one message.
+*start,last=parent['messages']; *same,joined=fork['messages']
+print(fork['tools']==parent['tools'], same==start, joined['content'][0]['text'].startswith(last['content']), fork.get('session_id')==parent.get('session_id')!=None)
+END
+)
+ok "its request starts like its parent's, for the cache" "$same" "True True True True"
+X send-keys -t "$child" -l 'lua:pcall(agent, "more")'; X send-keys -t "$child" Enter
+ok "it starts no others" "$(until_is 5 1 its 'you cannot start agents. Do the work')" 1
+for _ in $(seq 50); do [ "$(X show-options -pqv -t "$child" @odle_status)" = ready ] && break; sleep .1; done
+X send-keys -t "$child" -l 'lua:tmux_run("echo fork=${ODLE_FORK-none}; sleep 20")'; X send-keys -t "$child" Enter
+all(){ for p in $(X list-panes -a -F '#{pane_id}'); do X capture-pane -p -t "$p"; done | grep -c '^fork=none'; }
+ok "what it starts is not taken for one" "$(until_is 5 1 all)" 1
 ;;
 scout)
 lines(){ X capture-pane -p -J -t %0 -S - | grep -cE "$1"; }

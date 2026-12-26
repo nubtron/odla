@@ -174,6 +174,9 @@ tmux pane, the model gets two more tools, and `scout` once [set up](#scouts):
   With `cwd`, it works in another directory, such as another repository, and uses the
   instructions and skills from there besides your own, if you
   [trust](#trusting-a-project) that project.
+  With `fork`, it starts with a copy of the conversation so far, for work that needs
+  much of it, such as a second look. The copy is a session of its own. In the same
+  directory and with the same model, most of it comes from the provider's cache.
 
 `odle "..."` has no later turn to be told anything in. There, `tmux_wait` waits for a
 pane and returns its output and exit code, or the reply of the agent in it.

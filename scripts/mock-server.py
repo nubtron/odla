@@ -1,4 +1,4 @@
-import base64,http.server,json,struct,sys,time
+import base64,http.server,json,os,struct,sys,time
 MD="# Plan\n\nThis is a **fairly long** paragraph that has to wrap when the pane is narrow, with `code` in it.\n\n- first item that is also long enough to wrap in a narrow pane\n- second\n\n```rust\nfn main() {}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nLAST-LINE\n"
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version='HTTP/1.0'
@@ -6,6 +6,7 @@ class H(http.server.BaseHTTPRequestHandler):
         q=json.loads(s.rfile.read(int(s.headers['content-length'])))
         if s.path.endswith('/decisions'): return s.decide(q)
         last=q['messages'][-1]; t=json.dumps(last)
+        if 'MOCK_REQUESTS' in os.environ: open(os.environ['MOCK_REQUESTS'],'a').write(json.dumps(q)+'\n')
         s.send_response(200);s.send_header('content-type','text/event-stream');s.end_headers()
         # Through a script when that is the only tool.
         lua=[x['function']['name'] for x in q.get('tools',[])]==['lua']
@@ -14,12 +15,15 @@ class H(http.server.BaseHTTPRequestHandler):
             s.wfile.write(('data: '+json.dumps({"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":d,"finish_reason":f}],**k})+'\n\n').encode());s.wfile.flush()
         # `lua:<code>` runs a script and `call:<tool> <arguments>` one tool.
         said=last.get('content') or ''; said=said if isinstance(said,str) else ''.join(x.get('text','') for x in said)
+        # Prompts in a row come as one message: the last one counts.
+        texts=[x['text'] for x in last['content'] if x.get('type')=='text'] if isinstance(last.get('content'),list) else []
+        does=texts[-1] if texts else said
         asked=None
         # What it sees of images, or that it sees none.
         seen=[x['image_url']['url'] for x in last['content'] if x.get('type')=='image_url'] if isinstance(last.get('content'),list) else []
         size=lambda url: "%dx%d"%struct.unpack('>II',base64.b64decode(url.split(',')[1])[16:24])
-        if last['role']!='tool' and said.startswith('lua:'): asked={"name":"lua","arguments":json.dumps({"code":said[4:]})}
-        if last['role']!='tool' and said.startswith('call:'): asked=dict(zip(("name","arguments"),said[5:].split(' ',1)))
+        if last['role']!='tool' and does.startswith('lua:'): asked={"name":"lua","arguments":json.dumps({"code":does[4:]})}
+        if last['role']!='tool' and does.startswith('call:'): asked=dict(zip(("name","arguments"),does[5:].split(' ',1)))
         if last['role']=='user' and said.endswith('please reload Odle'):
             if lua and 'reload({quick=})' in q['tools'][0]['function']['description']:
                 asked={"name":"lua","arguments":json.dumps({"code":"print(reload({quick=true}))"})}

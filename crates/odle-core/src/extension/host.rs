@@ -351,7 +351,7 @@ fn role_model(config: &Config, role: &str, info: InfoSource) -> anyhow::Result<R
     Ok(RoleModel { client: Arc::new(RigClient::from_config(&model, info(&model))?), effort })
 }
 
-fn from(name: &str, text: &str) -> String {
+pub(crate) fn from(name: &str, text: &str) -> String {
     format!("<from extension=\"{name}\">\n{}\n</from>", text.trim())
 }
 
