@@ -1,16 +1,22 @@
 //! One tool in place of the others: a Lua script that calls them as functions.
 //!
-//! The script runs on its own thread and asks for each call through a channel,
+//! Scripts run on a thread of their own and ask for each call through a channel,
 //! so the calls run where all others do, and a script that never ends cannot
-//! hold up the agent. This is not a sandbox: `bash` can do anything.
+//! hold up the agent. All share one Lua state, where each is a coroutine: a call
+//! pauses the script that made it, and others go on meanwhile. This is not a
+//! sandbox: `bash` can do anything.
 
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::Read;
-use std::path::Path;
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc as blocking};
+use std::time::{Duration, Instant};
 
-use mlua::{HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Table, Value as LuaValue, Variadic, VmState};
+use mlua::{HookTriggers, Lua, LuaOptions, LuaSerdeExt, MultiValue, ObjectLike, StdLib, Table, Value as LuaValue, VmState};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -23,21 +29,20 @@ use super::{MAX_BYTES, Tool, ToolOutput, ToolSpec, parse};
 pub const NAME: &str = "lua";
 /// The longest a script may compute between two calls.
 const MAX_COMPUTING: Duration = Duration::from_secs(30);
+/// How often to look whether it does.
+const LOOK: Duration = Duration::from_secs(5);
 /// How long a script told to stop gets to do so.
 const STOPPING: Duration = Duration::from_secs(1);
 /// The most images a script can show.
 const MAX_IMAGES: usize = 20;
 const MAX_MEMORY: usize = 256 * 1024 * 1024;
+/// With more in use after a script, Lua starts anew.
+const MAX_KEPT: usize = 8 * 1024 * 1024;
 /// How many instructions run between two looks at whether to stop.
 const CHECK_EVERY: u32 = 10_000;
 
 /// A tool's name and arguments.
 pub type Call = (String, Value);
-
-struct Batch {
-    calls: Vec<Call>,
-    reply: oneshot::Sender<Vec<ToolOutput>>,
-}
 
 #[derive(Deserialize)]
 struct Args {
@@ -56,7 +61,7 @@ pub fn spec(tools: &[ToolSpec]) -> ToolSpec {
              them. Returns a list of what each returns.\n\
              - workspace(dir): returns read, write, edit, glob and bash scoped to dir, e.g. workspace(dir).read(\"a\").\n\
              - Lua globals (including functions and tables) persist across calls in this live session, not after reload or resume. \
-             Use local for scratch data. Interruptions or retaining over 8 MiB reset Lua.\n\
+             Use local for scratch data. Retaining over 8 MiB resets Lua.\n\
              - json.decode(text), json.encode(value)\n\n\
              Standard library available. Quote code with [=[...]=], as ]] ends [[. Tables print as JSON. Of output over {} KB you get the start and the end, and a file with all of it. Failed calls raise errors.",
             functions.join("\n"),
@@ -185,36 +190,102 @@ fn whole_numbers(value: &mut Value) {
     }
 }
 
-/// Each agent starts one Lua thread on first use. Taking the sender out while
-/// busy means an interrupted script can never hold up the next one.
+/// The Lua thread of an agent, started on first use.
 #[derive(Default)]
-pub struct Runtime(tokio::sync::Mutex<Option<std::sync::mpsc::Sender<Job>>>);
+pub struct Runtime(Mutex<Option<Engine>>);
 
-struct Job {
-    code: String,
-    output: std::path::PathBuf,
-    batches: mpsc::UnboundedSender<Batch>,
-    stop: CancellationToken,
-    end: oneshot::Sender<(Result<(), String>, bool)>,
+#[derive(Clone)]
+struct Engine {
+    messages: blocking::Sender<Message>,
+    computing: Computing,
 }
 
-fn start(tools: Vec<ToolSpec>, cwd: std::path::PathBuf) -> std::io::Result<std::sync::mpsc::Sender<Job>> {
-    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+/// The script that computes now, and since when. None while all of them wait.
+type Computing = Arc<Mutex<Option<(u64, Instant)>>>;
+
+enum Message {
+    Start(Job),
+    /// What the calls of a script came to.
+    Results(u64, Vec<ToolOutput>),
+    Stop(u64),
+}
+
+struct Job {
+    id: u64,
+    code: String,
+    output: PathBuf,
+    /// Calls to run together. Closed when the script ends.
+    calls: mpsc::UnboundedSender<Vec<Call>>,
+    stop: CancellationToken,
+    end: oneshot::Sender<End>,
+}
+
+/// How a script ended, and whether its globals are gone.
+type End = (Result<(), String>, bool);
+
+impl Runtime {
+    fn engine(&self, tools: &[Arc<dyn Tool>], cwd: &Path) -> std::io::Result<Engine> {
+        let mut engine = self.0.lock().unwrap();
+        if engine.is_none() {
+            *engine = Some(start(tools.iter().map(|tool| tool.spec()).collect(), cwd.to_owned())?);
+        }
+        Ok(engine.clone().expect("it was just set"))
+    }
+
+    /// Leave a thread that hangs behind, so that the next script gets another.
+    fn forget(&self, engine: &Engine) {
+        self.0.lock().unwrap().take_if(|kept| Arc::ptr_eq(&kept.computing, &engine.computing));
+    }
+}
+
+impl Engine {
+    /// For how long the script `id` has computed without a call.
+    fn computes(&self, id: u64) -> Option<Duration> {
+        self.computing.lock().unwrap().filter(|(at, _)| *at == id).map(|(_, since)| since.elapsed())
+    }
+}
+
+/// Stops a script, also when the future that waits for it is dropped.
+struct Stop {
+    id: u64,
+    token: CancellationToken,
+    messages: blocking::Sender<Message>,
+}
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        // The first is for a script that computes, the other for one that waits.
+        self.token.cancel();
+        let _ = self.messages.send(Message::Stop(self.id));
+    }
+}
+
+fn start(tools: Vec<ToolSpec>, cwd: PathBuf) -> std::io::Result<Engine> {
+    let (messages, inbox) = blocking::channel();
+    let computing = Computing::default();
+    let engine = Engine { messages, computing: Arc::clone(&computing) };
     std::thread::Builder::new().name(NAME.into()).spawn(move || {
-        let state = initialize(&tools, &cwd);
-        for job in rx {
-            let (result, reset) = match &state {
-                Err(error) => (Err(message(error)), true),
-                Ok((lua, host, redirect)) => {
-                    let result = execute(lua, host, redirect, &tools, &job).map_err(|error| message(&error));
-                    let reset = lua.gc_collect().is_err() || lua.used_memory() > 8 * 1024 * 1024;
-                    (result, reset)
-                }
-            };
-            if job.end.send((result, reset)).is_err() || reset { break; }
+        let scripts = Rc::new(Scripts {
+            tools,
+            inbox,
+            later: RefCell::default(),
+            waiting: RefCell::default(),
+            now: RefCell::default(),
+            computing,
+        });
+        loop {
+            match State::new(&scripts, &cwd) {
+                Ok(state) if state.serve() => {}
+                Ok(_) => break,
+                Err(error) => match scripts.next() {
+                    Some(Message::Start(job)) => drop(job.end.send((Err(message(&error)), true))),
+                    Some(_) => {}
+                    None => break,
+                },
+            }
         }
     })?;
-    Ok(tx)
+    Ok(engine)
 }
 
 /// Run the script in `arguments`. `call` runs tools, together, and returns
@@ -240,40 +311,42 @@ where
         Ok(file) => file,
         Err(error) => return ToolOutput::error(format!("Could not start the script: {error}")),
     };
-    let stop = CancellationToken::new();
-    // Stops the thread also when this future is dropped.
-    let _guard = stop.clone().drop_guard();
-    let (batch_tx, mut batches) = mpsc::unbounded_channel();
-    let (end_tx, mut end) = oneshot::channel();
-    let mut idle = runtime.0.lock().await;
-    let thread = match idle.take() {
-        Some(thread) => thread,
-        None => match start(tools.iter().map(|tool| tool.spec()).collect(), cwd.to_owned()) {
-            Ok(thread) => thread,
-            Err(error) => return ToolOutput::error(format!("Could not start the script: {error}")),
-        },
+    let engine = match runtime.engine(tools, cwd) {
+        Ok(engine) => engine,
+        Err(error) => return ToolOutput::error(format!("Could not start the script: {error}")),
     };
-    let job = Job { code: args.code, output: output.path().to_owned(), batches: batch_tx, stop: stop.clone(), end: end_tx };
-    if thread.send(job).is_err() { return ToolOutput::error("Lua thread stopped; globals reset"); }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let stop = Stop { id, token: CancellationToken::new(), messages: engine.messages.clone() };
+    let (calls_tx, mut batches) = mpsc::unbounded_channel();
+    let (end_tx, mut end) = oneshot::channel();
+    let job = Job { id, code: args.code, output: output.path().to_owned(), calls: calls_tx, stop: stop.token.clone(), end: end_tx };
+    if engine.messages.send(Message::Start(job)).is_err() {
+        runtime.forget(&engine);
+        return ToolOutput::error("Lua thread stopped; globals reset");
+    }
 
     // What has been changed, for a script that fails halfway.
     let mut done = Vec::new();
     let mut shown = Vec::new();
     let mut images = Vec::new();
-    let mut ended = false;
+    let mut reset = None;
     let failure = loop {
         tokio::select! {
             biased;
             () = cancel.cancelled() => break Some("Cancelled".to_owned()),
-            batch = batches.recv() => {
-                let Some(Batch { calls, reply }) = batch else {
-                    ended = true;
+            calls = batches.recv() => {
+                let Some(calls) = calls else {
                     break match (&mut end).await {
-                        Ok((result, reset)) => {
-                            if !reset { *idle = Some(thread); }
+                        Ok((result, full)) => {
+                            reset = full.then_some("[Lua globals reset: retained memory exceeded 8 MiB]\n");
                             result.err()
                         }
-                        Err(_) => Some("The script's thread crashed".into()),
+                        Err(_) => {
+                            runtime.forget(&engine);
+                            reset = Some("[Lua globals reset]\n");
+                            Some("The script's thread crashed".into())
+                        }
                     };
                 };
                 let labels: Vec<String> = calls.iter().map(label).collect();
@@ -288,26 +361,29 @@ where
                     shown.push(result.text.clone());
                     images.extend(result.images.iter().cloned());
                 }
-                let _ = reply.send(results);
+                let _ = engine.messages.send(Message::Results(id, results));
             }
-            () = sleep(MAX_COMPUTING) => {
-                break Some(format!("Stopped: the script computed for {} s without a call", MAX_COMPUTING.as_secs()));
+            () = sleep(LOOK) => {
+                if engine.computes(id).is_some_and(|time| time >= MAX_COMPUTING) {
+                    break Some(format!("Stopped: the script computed for {} s without a call", MAX_COMPUTING.as_secs()));
+                }
             }
         }
     };
-    if !ended {
-        // A thread stuck inside a library function is left behind.
-        stop.cancel();
-        let _ = timeout(STOPPING, end).await;
+    drop(stop);
+    // Not when it ended by itself, as `end` was read then.
+    if failure.is_some() && !end.is_terminated() {
+        // Another script may keep the thread busy, and then this one stops later.
+        // But a thread stuck inside a library function is left behind.
+        if timeout(STOPPING, &mut end).await.is_err() && engine.computes(id).is_some() {
+            runtime.forget(&engine);
+            reset = Some("[Lua globals reset]\n");
+        }
     }
     let mut text = printed(output.path()).unwrap_or_else(|error| format!("[Could not get the output: {error}]"));
-    if idle.is_none() {
+    if let Some(reset) = reset {
         if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
-        text += if ended && failure.is_none() {
-            "[Lua globals reset: retained memory exceeded 8 MiB]\n"
-        } else {
-            "[Lua globals reset]\n"
-        };
+        text += reset;
     }
     if images.len() > MAX_IMAGES {
         images.truncate(MAX_IMAGES);
@@ -376,99 +452,263 @@ fn decode(lua: &Lua, value: &Value) -> mlua::Result<LuaValue> {
     lua.to_value_with(value, mlua::serde::SerializeOptions::new().serialize_none_to_null(false).serialize_unit_to_null(false))
 }
 
-fn initialize(tools: &[ToolSpec], cwd: &Path) -> mlua::Result<(Lua, Table, mlua::Function)> {
-    // SAFETY: none. Scripts get all of `debug` and can load C modules, and a
-    // wrong use of either can crash the process. That is the price of a Lua
-    // that works as models know it.
-    let lua = unsafe { Lua::unsafe_new_with(StdLib::ALL, LuaOptions::default()) };
-    lua.set_memory_limit(MAX_MEMORY)?;
-    let globals = lua.globals();
-    let json = lua.create_table()?;
-    json.set("decode", lua.create_function(|lua, text: String| {
-        let value: Value = serde_json::from_str(&text).map_err(|error| mlua::Error::runtime(format!("json.decode: {error}")))?;
-        decode(lua, &value)
-    })?)?;
-    json.set("encode", lua.create_function(|lua, value: LuaValue| to_json(lua, value).map(|value| value.to_string()))?)?;
-    globals.set("json", json)?;
-
-    let host = lua.create_table()?;
-    host.set("names", tools.iter().map(|tool| tool.name.clone()).collect::<Vec<_>>())?;
-    if std::env::current_dir().ok().as_deref() != Some(cwd) {
-        host.set("cwd", cwd)?;
-    }
-    host.set("show", lua.create_function(|lua, value: LuaValue| show(lua, &value))?)?;
-    let redirect = lua.load(include_str!("prelude.lua")).set_name("=odle").call(host.clone())?;
-    Ok((lua, host, redirect))
+/// What the thread knows of its scripts, whichever Lua state they are in.
+struct Scripts {
+    tools: Vec<ToolSpec>,
+    inbox: blocking::Receiver<Message>,
+    /// What came while a call held up the thread.
+    later: RefCell<VecDeque<Message>>,
+    /// The scripts that are paused in a call.
+    waiting: RefCell<HashMap<u64, Script>>,
+    /// The one that runs.
+    now: RefCell<Option<Rc<Running>>>,
+    computing: Computing,
 }
 
-fn execute(lua: &Lua, host: &Table, redirect: &mlua::Function, tools: &[ToolSpec], job: &Job) -> mlua::Result<()> {
-    // Set by os.exit.
-    let exit = Arc::new(OnceLock::new());
-    let check = {
-        let (stop, exit) = (job.stop.clone(), Arc::clone(&exit));
-        move || if stop.is_cancelled() || exit.get().is_some() { Err(mlua::Error::runtime("stopped")) } else { Ok(()) }
-    };
-    let hook = check.clone();
-    lua.set_global_hook(HookTriggers::new().every_nth_instruction(CHECK_EVERY), move |_, _| {
-        hook().map(|()| VmState::Continue)
-    })?;
+struct Running {
+    id: u64,
+    calls: mpsc::UnboundedSender<Vec<Call>>,
+    stop: CancellationToken,
+    /// Set by os.exit.
+    exit: Cell<Option<i32>>,
+}
 
-    host.set("check", lua.create_function(move |_, ()| check())?)?;
-    host.set("exit", {
-        let exit = Arc::clone(&exit);
-        lua.create_function(move |_, code: i32| {
-            let _ = exit.set(code);
-            Ok(())
-        })?
-    })?;
-    let stdout: mlua::AnyUserData = redirect.call(job.output.as_path())?;
-    // Saved functions use the current script's channel, never a previous one.
-    let result = lua.scope(|scope| {
-        host.set("call", scope.create_function(|lua, jobs: Vec<Table>| call(lua, tools, &job.batches, jobs))?)?;
-        let returned: Variadic<LuaValue> = lua.load(&job.code).set_name("=script").set_mode(mlua::chunk::ChunkMode::Text).call(())?;
-        if returned.iter().any(|value| !value.is_nil()) {
-            lua.globals().get::<mlua::Function>("print")?.call::<()>(returned)?;
-        }
-        Ok(())
-    });
-    use mlua::ObjectLike;
-    let _ = stdout.call_method::<()>("close", ());
-    match exit.get() {
-        Some(0) => Ok(()),
-        Some(code) => Err(mlua::Error::runtime(format!("The script ended with os.exit({code})"))),
-        None => result.map_err(|error| match error {
-            // Easily missed in quoted code, such as `a[b[0]]`.
-            mlua::Error::SyntaxError { message, .. } if job.code.contains("[[") && job.code.contains("]]") => {
-                mlua::Error::runtime(format!("{message}\nA [[ string ends at the first ]]. Quote text that has ]] with [=[...]=]"))
+struct Script {
+    running: Rc<Running>,
+    coroutine: mlua::Thread,
+    /// Its standard output and the like, for prelude.lua.
+    place: Table,
+    end: oneshot::Sender<End>,
+}
+
+fn stopped() -> mlua::Error {
+    mlua::Error::runtime("stopped")
+}
+
+impl Scripts {
+    fn next(&self) -> Option<Message> {
+        let later = self.later.borrow_mut().pop_front();
+        later.or_else(|| self.inbox.recv().ok())
+    }
+
+    /// Saved functions act for the script that runs, never for the one that made them.
+    fn now(&self) -> mlua::Result<Rc<Running>> {
+        self.now.borrow().clone().ok_or_else(stopped)
+    }
+
+    /// Let `running` compute, or none.
+    fn set_now(&self, running: Option<&Rc<Running>>) {
+        *self.now.borrow_mut() = running.cloned();
+        self.set_computing(running.map(|running| running.id));
+    }
+
+    fn set_computing(&self, id: Option<u64>) {
+        *self.computing.lock().unwrap() = id.map(|id| (id, Instant::now()));
+    }
+
+    fn check(&self) -> mlua::Result<()> {
+        let now = self.now()?;
+        if now.stop.is_cancelled() || now.exit.get().is_some() { Err(stopped()) } else { Ok(()) }
+    }
+
+    /// Ask for `jobs` to be run. `false` if there are none.
+    fn call(&self, lua: &Lua, jobs: Vec<Table>) -> mlua::Result<bool> {
+        let fail = |name: &str, error: String| mlua::Error::runtime(format!("{name}: {error}"));
+        let mut calls = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let name: String = job.get("name")?;
+            let tool = self.tools.iter().find(|tool| tool.name == name).ok_or_else(|| fail(&name, "there is no such function".into()))?;
+            let packed: Table = job.get("args")?;
+            let mut given = Vec::new();
+            for at in 1..=packed.get::<i64>("n")? {
+                given.push(to_json(lua, packed.get(at)?)?);
             }
-            error => error,
-        }),
+            calls.push((name.clone(), arguments(tool, given).map_err(|error| fail(&name, error))?));
+        }
+        if calls.is_empty() {
+            return Ok(false);
+        }
+        self.now()?.calls.send(calls).map_err(|_| stopped())?;
+        Ok(true)
+    }
+
+    /// Hold up the thread until the results are there, for a script that Lua
+    /// cannot pause where it is, such as in the function given to `table.sort`.
+    fn wait(&self) -> mlua::Result<Vec<ToolOutput>> {
+        let id = self.now()?.id;
+        self.set_computing(None);
+        let results = loop {
+            match self.inbox.recv() {
+                Ok(Message::Results(of, results)) if of == id => break Ok(results),
+                Ok(Message::Stop(of)) if of == id => break Err(stopped()),
+                Ok(Message::Stop(of)) if self.waiting.borrow().contains_key(&of) => {
+                    let script = self.waiting.borrow_mut().remove(&of);
+                    if let Some(script) = script {
+                        let _ = script.end.send((Err("stopped".into()), false));
+                    }
+                }
+                Ok(message) => self.later.borrow_mut().push_back(message),
+                Err(_) => break Err(stopped()),
+            }
+        };
+        self.set_computing(Some(id));
+        results
     }
 }
 
-/// Ask for `jobs` to be run and wait for them.
-fn call(lua: &Lua, tools: &[ToolSpec], batches: &mpsc::UnboundedSender<Batch>, jobs: Vec<Table>) -> mlua::Result<Vec<Table>> {
-    let fail = |name: &str, error: String| mlua::Error::runtime(format!("{name}: {error}"));
-    let mut calls = Vec::with_capacity(jobs.len());
-    for job in jobs {
-        let name: String = job.get("name")?;
-        let tool = tools.iter().find(|tool| tool.name == name).ok_or_else(|| fail(&name, "there is no such function".into()))?;
-        let packed: Table = job.get("args")?;
-        let mut given = Vec::new();
-        for at in 1..=packed.get::<i64>("n")? {
-            given.push(to_json(lua, packed.get(at)?)?);
+/// A Lua state, which lasts until too much is kept in it.
+struct State {
+    scripts: Rc<Scripts>,
+    lua: Lua,
+    /// Makes the output and input those of a script.
+    enter: mlua::Function,
+    /// What a script yields when it waits for the results of its calls.
+    pause: Table,
+}
+
+impl State {
+    fn new(scripts: &Rc<Scripts>, cwd: &Path) -> mlua::Result<Self> {
+        // SAFETY: none. Scripts get all of `debug` and can load C modules, and a
+        // wrong use of either can crash the process. That is the price of a Lua
+        // that works as models know it.
+        let lua = unsafe { Lua::unsafe_new_with(StdLib::ALL, LuaOptions::default()) };
+        lua.set_memory_limit(MAX_MEMORY)?;
+        let globals = lua.globals();
+        let json = lua.create_table()?;
+        json.set("decode", lua.create_function(|lua, text: String| {
+            let value: Value = serde_json::from_str(&text).map_err(|error| mlua::Error::runtime(format!("json.decode: {error}")))?;
+            decode(lua, &value)
+        })?)?;
+        json.set("encode", lua.create_function(|lua, value: LuaValue| to_json(lua, value).map(|value| value.to_string()))?)?;
+        globals.set("json", json)?;
+
+        let host = lua.create_table()?;
+        host.set("names", scripts.tools.iter().map(|tool| tool.name.clone()).collect::<Vec<_>>())?;
+        if std::env::current_dir().ok().as_deref() != Some(cwd) {
+            host.set("cwd", cwd)?;
         }
-        calls.push((name.clone(), arguments(tool, given).map_err(|error| fail(&name, error))?));
+        host.set("show", lua.create_function(|lua, value: LuaValue| show(lua, &value))?)?;
+        let pause = lua.create_table()?;
+        host.set("pause", &pause)?;
+        let of = Rc::clone(scripts);
+        host.set("call", lua.create_function(move |lua, jobs: Vec<Table>| of.call(lua, jobs))?)?;
+        let of = Rc::clone(scripts);
+        host.set("wait", lua.create_function(move |lua, ()| tables(lua, of.wait()?))?)?;
+        let of = Rc::clone(scripts);
+        host.set("check", lua.create_function(move |_, ()| of.check())?)?;
+        let of = Rc::clone(scripts);
+        host.set("exit", lua.create_function(move |_, code: i32| {
+            let now = of.now()?;
+            now.exit.set(now.exit.get().or(Some(code)));
+            Ok(())
+        })?)?;
+        let enter = lua.load(include_str!("prelude.lua")).set_name("=odle").call(host)?;
+        let of = Rc::clone(scripts);
+        lua.set_global_hook(HookTriggers::new().every_nth_instruction(CHECK_EVERY), move |_, _| {
+            of.check().map(|()| VmState::Continue)
+        })?;
+        Ok(Self { scripts: Rc::clone(scripts), lua, enter, pause })
     }
-    if calls.is_empty() {
-        return Ok(Vec::new());
+
+    /// Run scripts until Lua has to start anew. `false` when no more can come.
+    fn serve(&self) -> bool {
+        while let Some(message) = self.scripts.next() {
+            let full = match message {
+                Message::Start(job) => self.start(job),
+                Message::Results(id, results) => {
+                    let script = self.scripts.waiting.borrow_mut().remove(&id);
+                    script.is_some_and(|script| self.go_on(script, Some(results)))
+                }
+                Message::Stop(id) => {
+                    let script = self.scripts.waiting.borrow_mut().remove(&id);
+                    script.is_some_and(|script| self.end(script, Err("stopped".into())))
+                }
+            };
+            if full {
+                return true;
+            }
+        }
+        // They refer to the state that goes now.
+        self.scripts.waiting.borrow_mut().clear();
+        false
     }
-    let stopped = |_| mlua::Error::runtime("stopped");
-    let (reply, results) = oneshot::channel();
-    batches.send(Batch { calls, reply }).map_err(|_| mlua::Error::runtime("stopped"))?;
+
+    /// This and the next two say whether Lua has to start anew.
+    fn start(&self, job: Job) -> bool {
+        let load = || {
+            let main = self.lua.load(&job.code).set_name("=script").set_mode(mlua::chunk::ChunkMode::Text).into_function()?;
+            let place = self.lua.create_table()?;
+            place.set("path", job.output.as_path())?;
+            Ok((self.lua.create_thread(main)?, place))
+        };
+        match load() {
+            Ok((coroutine, place)) => {
+                let running = Rc::new(Running { id: job.id, calls: job.calls, stop: job.stop, exit: Cell::new(None) });
+                self.go_on(Script { running, coroutine, place, end: job.end }, None)
+            }
+            Err(error) => {
+                let mut text = message(&error);
+                // Easily missed in quoted code, such as `a[b[0]]`.
+                if matches!(error, mlua::Error::SyntaxError { .. }) && job.code.contains("[[") && job.code.contains("]]") {
+                    text += "\nA [[ string ends at the first ]]. Quote text that has ]] with [=[...]=]";
+                }
+                let _ = job.end.send((Err(text), false));
+                false
+            }
+        }
+    }
+
+    /// Run a script until its next call, or its end.
+    fn go_on(&self, script: Script, results: Option<Vec<ToolOutput>>) -> bool {
+        self.scripts.set_now(Some(&script.running));
+        let paused = self.resume(&script, results);
+        self.scripts.set_now(None);
+        let result = match (script.running.exit.get(), paused) {
+            (Some(0), _) => Ok(()),
+            (Some(code), _) => Err(format!("The script ended with os.exit({code})")),
+            (None, Ok(true)) => {
+                self.scripts.waiting.borrow_mut().insert(script.running.id, script);
+                return false;
+            }
+            (None, Ok(false)) => Ok(()),
+            (None, Err(error)) => Err(message(&error)),
+        };
+        self.end(script, result)
+    }
+
+    /// Whether it waits for a call now.
+    fn resume(&self, script: &Script, results: Option<Vec<ToolOutput>>) -> mlua::Result<bool> {
+        self.enter.call::<()>(&script.place)?;
+        let results = results.map(|results| tables(&self.lua, results)).transpose()?;
+        let returned: MultiValue = script.coroutine.resume(results)?;
+        if script.coroutine.is_resumable() {
+            return match returned.front() {
+                Some(LuaValue::Table(table)) if *table == self.pause => Ok(true),
+                _ => Err(mlua::Error::runtime("attempt to yield from outside a coroutine")),
+            };
+        }
+        if returned.iter().any(|value| !value.is_nil()) {
+            self.lua.globals().get::<mlua::Function>("print")?.call::<()>(returned)?;
+        }
+        Ok(false)
+    }
+
+    fn end(&self, script: Script, result: Result<(), String>) -> bool {
+        let Script { running, coroutine, place, end } = script;
+        if let Ok(stdout) = place.get::<mlua::AnyUserData>("stdout") {
+            let _ = stdout.call_method::<()>("close", ());
+        }
+        drop((running, coroutine, place));
+        // Others that are paused would lose more than their globals.
+        let full = (self.lua.gc_collect().is_err() || self.lua.used_memory() > MAX_KEPT) && self.scripts.waiting.borrow().is_empty();
+        let _ = end.send((result, full));
+        full
+    }
+}
+
+/// The results of calls as prelude.lua takes them.
+fn tables(lua: &Lua, results: Vec<ToolOutput>) -> mlua::Result<Vec<Table>> {
     results
-        .blocking_recv()
-        .map_err(stopped)?
         .into_iter()
         .map(|result| {
             let table = lua.create_table()?;
@@ -506,8 +746,6 @@ fn show(lua: &Lua, value: &LuaValue) -> mlua::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use super::*;
     use crate::tools::{ToolCtx, builtin};
 
@@ -574,6 +812,67 @@ mod tests {
         assert_eq!(run("local tmp = ('x'):rep(9*1024*1024); return t").await.text, "[2]\n");
         assert!(run("big = ('x'):rep(9*1024*1024)").await.text.contains("globals reset"));
         assert_eq!(run("print(t, big)").await.text, "nil\tnil\n");
+    }
+
+    #[tokio::test]
+    async fn a_call_pauses_only_its_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, cancel) = (Runtime::default(), CancellationToken::new());
+        let until = "bash('until [ -e go ]; do sleep .01; done')";
+        let first = format!("count = 1 local mine = 'a' io.output('a.txt') print('before') {until} print(mine, count) io.write('kept') io.close()");
+        // Also from within a coroutine, which itself yields to the script.
+        let second = format!("for v in coroutine.wrap(function() coroutine.yield(1) {until} coroutine.yield(2) end) do print(v) end");
+        let third = async {
+            // Until the others wait.
+            while in_session(&runtime, dir.path(), "return count", &cancel).await.text != "1\n" {}
+            in_session(&runtime, dir.path(), "count = count + 1 write('go', '') print('third')", &cancel).await
+        };
+        let (first, second, third) = tokio::join!(
+            in_session(&runtime, dir.path(), &first, &cancel),
+            in_session(&runtime, dir.path(), &second, &cancel),
+            third
+        );
+        assert_eq!((first.text.as_str(), second.text.as_str(), third.text.as_str()), ("before\na\t2\n", "1\n2\n", "third\n"));
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "kept");
+    }
+
+    #[tokio::test]
+    async fn stopping_a_script_leaves_the_others_and_the_globals() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, cancel, never) = (Runtime::default(), CancellationToken::new(), CancellationToken::new());
+        let other = in_session(&runtime, dir.path(), "kept = 1 bash('until [ -e go ]; do sleep .01; done') return kept", &never);
+        let rest = async {
+            for code in ["bash('sleep 30')", "while true do end", "table.sort({2, 1}, function() bash('sleep 30') end)"] {
+                let cancel = CancellationToken::new();
+                let stop = async {
+                    sleep(Duration::from_millis(100)).await;
+                    cancel.cancel();
+                };
+                let (output, ()) = tokio::join!(in_session(&runtime, dir.path(), code, &cancel), stop);
+                assert_eq!(output.text, "[Cancelled]", "{code}");
+            }
+            in_session(&runtime, dir.path(), "kept = kept + 1 write('go', '')", &cancel).await
+        };
+        let (other, rest) = tokio::join!(other, rest);
+        assert_eq!((other.text.as_str(), rest.is_error), ("2\n", false));
+    }
+
+    #[tokio::test]
+    async fn calls_work_where_lua_cannot_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = r#"
+            print((("a b"):gsub("%a", function(c) return bash("printf " .. c .. c).output end)))
+            local list = {3, 1, 2}
+            table.sort(list, function(a, b) return bash("test " .. a .. " -lt " .. b).code == 0 end)
+            print(list)
+            -- A coroutine that can pause, run from where the script cannot.
+            print((("x"):gsub("x", function() return coroutine.wrap(function() return bash("printf y").output end)() end)))
+            print(pcall(coroutine.wrap(function() error("oops", 0) end)))
+            local co = coroutine.create(function(a) local b = coroutine.yield(a + 1) return b * 2 end)
+            print(coroutine.resume(co, 1)) print(coroutine.resume(co, 5)) print(coroutine.resume(co))
+        "#;
+        assert_eq!(ok(dir.path(), code).await, "aa bb\n[1,2,3]\ny\nfalse\toops\ntrue\t2\ntrue\t10\nfalse\tcannot resume dead coroutine\n");
+        assert!(error(dir.path(), "coroutine.yield(1)").await.contains("outside a coroutine"));
     }
 
     #[tokio::test]

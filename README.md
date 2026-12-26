@@ -531,8 +531,13 @@ Lua globals, including functions and tables, last between scripts in the live
 session. The next script can use `sources` above, but not the local `repo`.
 Use `local` for temporary data and `sources = nil` to release a saved value.
 Nothing is saved to disk. Reopening a session or reloading starts fresh.
-Odle resets Lua if a script is interrupted or more than 8 MiB of Lua memory
-remains after garbage collection.
+Odle resets Lua if more than 8 MiB of Lua memory remains after garbage collection, or
+if a script hangs where it cannot be stopped. Stopping a script otherwise keeps them.
+
+All scripts share these globals. A call pauses only the script that made it, so another
+one can run meanwhile and change them. `local` variables are safe from that. A call
+from a function given to `table.sort`, `string.gsub` or another C function holds up
+the other scripts too, as Lua cannot pause there.
 
 `tools: separate` gives a model each tool by itself instead, including `glob`
 and `bash` with `cwd`, but not the Lua helpers.

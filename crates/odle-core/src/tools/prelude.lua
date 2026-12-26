@@ -1,6 +1,8 @@
 -- Turns the tools into functions, and fits the standard library to a script
 -- that shares its process with the agent. `host` is what lua.rs provides:
---   call(jobs)  runs a list of { name, args } at the same time
+--   call(jobs)  starts a list of { name, args } at the same time; false if it is empty
+--   wait()      holds up all scripts until the results are there, and returns them
+--   pause       yielded to lua.rs, it goes on with other scripts until then
 --   check()     raises an error once the script has to stop
 --   exit(code)  makes `check` do that
 --   show(value) is a value as `print` shows it
@@ -10,6 +12,47 @@ local error, ipairs, type, select, tostring = error, ipairs, type, select, tostr
 local setmetatable, getmetatable = setmetatable, getmetatable
 local pack, unpack, concat = table.pack, table.unpack, table.concat
 local open, tmpfile, tmpname, remove = io.open, io.tmpfile, os.tmpname, os.remove
+
+local output, input = io.output, io.input
+local create, resume, yield, yieldable = coroutine.create, coroutine.resume, coroutine.yield, coroutine.isyieldable
+
+-- Waiting: a call pauses its script, and others run meanwhile.
+
+local function results()
+  -- Not everywhere: C functions such as table.sort cannot be paused.
+  if yieldable() then return yield(host.pause) end
+  return host.wait()
+end
+
+local function call(jobs)
+  if not host.call(jobs) then return {} end
+  return results()
+end
+
+-- A pause within a script's own coroutine is for lua.rs, not for the script.
+local paused = setmetatable({}, { __mode = "k" })
+function coroutine.resume(co, ...)
+  -- By another script, as it looks suspended to Lua.
+  if paused[co] then return false, "cannot resume non-suspended coroutine" end
+  local got = pack(resume(co, ...))
+  while got[1] and rawequal(got[2], host.pause) do
+    paused[co] = true
+    local found = results()
+    paused[co] = nil
+    got = pack(resume(co, found))
+  end
+  host.check()
+  return unpack(got, 1, got.n)
+end
+
+function coroutine.wrap(run)
+  local co = create(run)
+  return function(...)
+    local got = pack(coroutine.resume(co, ...))
+    if not got[1] then error(got[2], 2) end
+    return unpack(got, 2, got.n)
+  end
+end
 
 -- Tools
 
@@ -38,7 +81,7 @@ end
 local name_of = {}
 for _, name in ipairs(host.names) do
   local run = function(...)
-    local result = host.call({ { name = name, args = pack(...) } })[1]
+    local result = call({ { name = name, args = pack(...) } })[1]
     if not result.ok then error(name .. ": " .. result.text, 2) end
     return value(name, result)
   end
@@ -103,7 +146,7 @@ function parallel(...)
     if tool then calls[i] = { name = "mcp", args = pack({ server = tool.server, tool = tool.tool, arguments = job[2] }) } end
   end
   local values = {}
-  for i, result in ipairs(host.call(calls)) do
+  for i, result in ipairs(call(calls)) do
     if not result.ok then error(calls[i].name .. ": " .. result.text, 2) end
     values[i] = value(calls[i].name, result)
   end
@@ -120,10 +163,9 @@ local function checked(...)
   host.check()
   return ...
 end
-local try, xtry, resume = pcall, xpcall, coroutine.resume
+local try, xtry = pcall, xpcall
 function pcall(...) return checked(try(...)) end
 function xpcall(...) return checked(xtry(...)) end
-function coroutine.resume(...) return checked(resume(...)) end
 
 function os.exit(code)
   host.exit((code == nil or code == true) and 0 or code or 1)
@@ -132,16 +174,28 @@ end
 
 -- Input and output: the terminal belongs to the agent.
 
-local stdout
-local function redirect(path)
-  host.output = path
-  stdout = assert(open(path, "a"))
-  stdout:setvbuf("no")
-  io.stdout, io.stderr = stdout, stdout
-  io.output(stdout)
-  io.stdin = open("/dev/null")
-  io.input(io.stdin)
-  return stdout
+-- What a script prints goes to a file of its own. Its place has that, and what
+-- it made of the standard files, for when it goes on after a pause.
+local stdout, now
+local function enter(place)
+  if now == place then return end
+  if now then
+    now.output, now.input = output(), input()
+    now.files = { stdout = io.stdout, stderr = io.stderr, stdin = io.stdin }
+  end
+  now = place
+  if not place.stdout then
+    local none = open("/dev/null")
+    place.stdout = assert(open(place.path, "a"))
+    place.stdout:setvbuf("no")
+    place.output, place.input = place.stdout, none
+    place.files = { stdout = place.stdout, stderr = place.stdout, stdin = none }
+  end
+  stdout = place.stdout
+  for name, file in pairs(place.files) do io[name] = file end
+  -- Lua takes no file that was closed.
+  if not try(output, place.output) then output(stdout) end
+  if not try(input, place.input) then input(open("/dev/null")) end
 end
 
 function print(...)
@@ -154,7 +208,7 @@ end
 
 local function shell(cmd, options)
   options.command, options.timeout = cmd, 3600
-  local result = host.call({ { name = "bash", args = pack(options) } })[1]
+  local result = call({ { name = "bash", args = pack(options) } })[1]
   -- Standard Lua has no way to tell of a timeout.
   if not result.ok or result.timed_out then error("bash: " .. result.text, 3) end
   return result.text, result.code
@@ -198,7 +252,7 @@ function io.popen(cmd, mode)
     end
     return file
   end
-  local text, code = shell(cmd, { stderr_to = host.output })
+  local text, code = shell(cmd, { stderr_to = now.path })
   local file = tmpfile()
   file:write(text)
   file:seek("set")
@@ -233,4 +287,4 @@ if host.cwd then
   package.cpath = at("?.so") .. ";" .. package.cpath
 end
 
-return redirect
+return enter
