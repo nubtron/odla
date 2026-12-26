@@ -114,8 +114,8 @@ fn describe(tool: &ToolSpec) -> String {
         ),
         "tmux_wait" => "- tmux_wait(pane, {timeout=}): wait until the command in a pane from tmux_run ends. Returns a \
                         table like that of bash. For a pane with an agent, wait until it is done; output is its reply. \
-                        The timeout is in seconds, 600 if not given; reaching it raises an error, and the command goes \
-                        on."
+                        The timeout is in seconds, none if not given; reaching it raises an error, and the command \
+                        goes on."
             .into(),
         _ => {
             let (required, optional) = parameters(tool);

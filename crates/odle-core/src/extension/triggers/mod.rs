@@ -2,7 +2,7 @@
 //! belong to a session, run while it is open, and are kept in its [`journal`].
 //!
 //! Each has a task that waits, looks with a script, and hands over what it
-//! found. One at a time gets a turn of the agent.
+//! found. The agent gets it with its next request, or as a turn.
 
 mod journal;
 mod when;
@@ -58,7 +58,8 @@ struct Settings {
     check_timeout: u64,
     /// Seconds a command may take that is run instead of telling the agent.
     run_timeout: u64,
-    /// Turns that triggers may start in an hour, as one can set itself off.
+    /// How often triggers may tell the agent something in an hour, as one can set
+    /// itself off.
     limit: usize,
 }
 
@@ -75,14 +76,13 @@ struct Task {
     stop: CancellationToken,
 }
 
-/// The trigger whose turn it is.
-struct Turn {
+/// What the agent was told, until it is done with it.
+struct Told {
     id: u64,
     name: String,
     due: Due,
-    /// What the agent was told, once it was.
-    told: Option<String>,
-    /// Whether the agent took it up.
+    text: String,
+    /// Whether the agent started a turn for it.
     begun: bool,
 }
 
@@ -103,8 +103,8 @@ struct Now {
     /// When each one last looked, and in a few words what it got if that was not it.
     looked: BTreeMap<String, (Timestamp, String)>,
     working: bool,
-    turn: Option<Turn>,
-    /// When triggers started the turns of the last hour.
+    told: Vec<Told>,
+    /// When triggers told the agent something in the last hour.
     turns: VecDeque<Timestamp>,
 }
 
@@ -161,48 +161,48 @@ impl Extension for Triggers {
 
     fn on_event(&self, event: &Event, host: &Host) {
         // Parts of a reply come often.
-        if !matches!(event, Event::Prompt { .. } | Event::Compacting | Event::PromptsCancelled(_) | Event::Idle(_)) {
+        if !matches!(event, Event::Prompt { .. } | Event::PromptsCancelled(_) | Event::Idle(_)) {
             return;
         }
         let mut now = self.0.now.lock().unwrap();
-        let is_told = |now: &Now, text: &str| {
-            now.turn.as_ref().is_some_and(|turn| turn.told.as_deref().is_some_and(|told| woken(text) == Some((NAME, told))))
-        };
         let mut failure = None;
-        let result = match event {
+        let (over, result): (Vec<Told>, _) = match event {
             Event::Prompt { kind, text } => {
-                now.working = true;
-                if *kind == PromptKind::Wake && is_told(&now, text) {
-                    now.turn.as_mut().unwrap().begun = true;
+                let is_first = !std::mem::replace(&mut now.working, true);
+                let told = now.told.iter().position(|told| *kind == PromptKind::Wake && woken(text) == Some((NAME, &told.text)));
+                let Some(at) = told else { return };
+                if is_first {
+                    return now.told[at].begun = true;
                 }
-                return;
+                // It is part of other work, whose end may be far. Look on.
+                (vec![now.told.remove(at)], What::Done)
             }
-            Event::PromptsCancelled(prompts) if prompts.iter().any(|(_, text)| is_told(&now, text)) => What::Cancelled,
+            Event::PromptsCancelled(prompts) => {
+                let dropped = |told: &mut Told| prompts.iter().any(|(_, text)| woken(text) == Some((NAME, &told.text)));
+                (now.told.extract_if(.., dropped).collect(), What::Cancelled)
+            }
             Event::Idle(outcome) => {
                 now.working = false;
-                self.0.changed.send_replace(());
-                if !now.turn.as_ref().is_some_and(|turn| turn.begun) {
-                    return;
-                }
-                match outcome {
+                let result = match outcome {
                     Outcome::Done => What::Done,
                     Outcome::Aborted => What::Cancelled,
                     Outcome::Failed(why) => {
                         failure = Some(why.clone());
                         What::Failed { why: why.clone() }
                     }
-                }
+                };
+                (now.told.extract_if(.., |told| told.begun).collect(), result)
             }
-            Event::Compacting => return now.working = true,
             _ => return,
         };
-        let turn = now.turn.take().unwrap();
-        let ended = match failure {
-            Some(why) => self.0.turn_failed(&mut now, &turn, &why, host),
-            None => self.0.finish(&mut now, &turn.name, turn.id, result),
-        };
+        for told in over {
+            let ended = match &failure {
+                Some(why) => self.0.turn_failed(&mut now, &told, why, host),
+                None => self.0.finish(&mut now, &told.name, told.id, result.clone()),
+            };
+            note(host, ended);
+        }
         self.0.show(&now, host);
-        note(host, ended);
     }
 }
 
@@ -225,13 +225,12 @@ impl State {
         now.working = false;
         if now.session == session_id && !now.left.is_cancelled() {
             // Only the agent is another. What the last one did not take up is lost.
-            if now.turn.as_ref().is_some_and(|turn| turn.told.is_some()) {
-                let turn = now.turn.take().unwrap();
-                if self.is(&now, &turn.name, turn.id) {
-                    note(host, self.record(&mut now, &turn.name, What::Due(turn.due)));
+            for told in std::mem::take(&mut now.told) {
+                if self.is(&now, &told.name, told.id) {
+                    note(host, self.record(&mut now, &told.name, What::Due(told.due)));
                 }
             }
-            return self.changed.send_replace(());
+            return;
         }
         let path = journal::beside(&file);
         // This closes the journal there was, which may be the same.
@@ -297,7 +296,7 @@ impl State {
 
     /// Tell the agent again later, as what was found is known by now and would not
     /// come again. The conversation has what it was told, and what it did.
-    fn turn_failed(&self, now: &mut Now, turn: &Turn, why: &str, host: &Host) -> anyhow::Result<()> {
+    fn turn_failed(&self, now: &mut Now, turn: &Told, why: &str, host: &Host) -> anyhow::Result<()> {
         let failed = What::Failed { why: why.into() };
         if !self.is(now, &turn.name, turn.id) {
             return Ok(());
@@ -588,19 +587,6 @@ struct Tend {
     failing: bool,
 }
 
-/// Gives the turn back, unless the agent was told.
-struct Reserved<'a>(&'a Tend);
-
-impl Drop for Reserved<'_> {
-    fn drop(&mut self) {
-        let mut now = self.0.state.now.lock().unwrap();
-        if now.turn.as_ref().is_some_and(|turn| turn.id == self.0.id && turn.told.is_none()) {
-            now.turn = None;
-            self.0.state.changed.send_replace(());
-        }
-    }
-}
-
 impl Tend {
     async fn run(mut self) {
         let mut changes = self.state.changed.subscribe();
@@ -709,8 +695,8 @@ impl Tend {
         }
     }
 
-    /// Run the command, or tell the agent once it has nothing else to do.
-    async fn deliver(&self, trigger: &Trigger, mut due: Due, mut fresh: bool) -> anyhow::Result<()> {
+    /// Run the command, or tell the agent.
+    async fn deliver(&self, trigger: &Trigger, mut due: Due, fresh: bool) -> anyhow::Result<()> {
         while let Some(after) = due.after {
             let left = after.duration_since(Timestamp::now());
             if left <= SignedDuration::ZERO {
@@ -719,23 +705,6 @@ impl Tend {
             sleep(left.unsigned_abs().min(NAP)).await;
         }
         let command = trigger.spec.run.as_ref().filter(|_| due.kind != Kind::Report);
-        let mut reserved = None;
-        if command.is_none() {
-            let mut changes = self.state.changed.subscribe();
-            loop {
-                changes.borrow_and_update();
-                {
-                    let mut now = self.state.now.lock().unwrap();
-                    if !now.working && now.turn.is_none() {
-                        now.turn = Some(Turn { id: self.id, name: self.name.clone(), due: due.clone(), told: None, begun: false });
-                        reserved = Some(Reserved(self));
-                        break;
-                    }
-                }
-                fresh = false;
-                changes.changed().await?;
-            }
-        }
         if due.kind == Kind::Look && !fresh {
             match self.look(trigger).await {
                 Look::Yes(newer) => due = newer,
@@ -747,9 +716,7 @@ impl Tend {
         if let Some(command) = command {
             return self.run_command(command, due).await;
         }
-        self.tell(&trigger.spec, due)?;
-        drop(reserved);
-        Ok(())
+        self.tell(&trigger.spec, due)
     }
 
     fn tell(&self, spec: &Spec, due: Due) -> anyhow::Result<()> {
@@ -768,7 +735,7 @@ impl Tend {
                     self.state.set_paused(&mut now, true, &name, &self.host)?;
                 }
             }
-            self.host.note(format!("Triggers started {limit} turns within an hour, so all are paused. Go on with /triggers resume."));
+            self.host.note(format!("Triggers fired {limit} times within an hour, so all are paused. Go on with /triggers resume."));
             self.state.show(&now, &self.host);
             return Ok(());
         }
@@ -776,7 +743,7 @@ impl Tend {
         // Before the agent is told, so that nothing is done twice.
         self.state.record(&mut now, &self.name, What::Started { seen: due.seen.clone() })?;
         now.turns.push_back(time);
-        now.turn = Some(Turn { id: self.id, name: self.name.clone(), due, told: Some(text.clone()), begun: false });
+        now.told.push(Told { id: self.id, name: self.name.clone(), due, text: text.clone(), begun: false });
         self.state.show(&now, &self.host);
         self.host.wake(&text);
         Ok(())
@@ -900,8 +867,8 @@ impl Tool for Create {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "trigger".into(),
-            description: "Start a new turn for you, or run a command, at a time or when something happens outside, such \
-                          as CI ending or a new comment. Use it rather than wait or look again and again. Give one of \
+            description: "Tell you something, or run a command, at a time or when something happens outside, such as CI \
+                          ending or a new comment. It reaches you during other work, or starts a new turn. Use it rather than wait or look again and again. Give one of \
                           `at`, `wait_for` and `watch`. Returns at once: end your turn when there is nothing else to do. \
                           Triggers stay with the session, also when it is closed and resumed, but fire only while it is \
                           open. The same name again replaces one."

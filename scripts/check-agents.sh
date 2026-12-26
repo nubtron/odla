@@ -84,22 +84,15 @@ ok "a reload leaves its result" "$(X show-options -pqv -t %1 @odle_result)" "${r
 say %1 'lua:print(agent_send("parent", "a question"))'
 ok "a child can ask" "$(until_is 5 1 shown %0 'a question')" 1
 until_is 8 2 shown %0 'The agent you started (pane %1' > /dev/null; sleep .5; until_is 5 ready status %0 > /dev/null
-say %0 'lua:print("got", tmux_wait(agent("say hello again")))'; until_is 5 working status %0 > /dev/null
-until_is 10 ready status %0 > /dev/null; sleep 1.5
-ok "not twice after tmux_wait" "$(shown %0 'The agent you started (pane %2')/$(cat "$T"/home/sessions/*/*.jsonl | grep -c '"got\\t# Plan')" 0/1
 ;;
 more)
-says(){ X capture-pane -p -J -t %0 -S - | grep -cE "$1"; }
 panes(){ X list-panes -a -f '#{@odle_owner}' -F '#{pane_id}' | sort -t% -k2 -n | tr '\n' ' '; }
-say %0 'lua:local id = agent("say hello") local first = tmux_wait(id).output agent_send(id, "a follow-up") print("then", #first > 50, tmux_wait(id).output)'
-ok "tmux_wait gives the answer to a follow-up" "$(until_is 10 1 says '^ *then +true +MOCK-ANSWER')" 1
-until_is 5 ready status %0 > /dev/null; sleep 1
-ok "and only it" "$(shown %0 'The agent you started')" 0
-ok "which goes back by itself" "$(shown %1 'Your last reply goes to it by itself')" 1
+say %0 'lua:agent("say hello")'; until_is 10 1 shown %0 'The agent you started (pane %1' > /dev/null
 say %0 'lua:agent_send("%1", "a follow-up")'
-ok "without waiting, it starts a turn" "$(until_is 10 1 shown %0 'The agent you started (pane %1')" 1
-until_is 5 2 shown %0 LAST-LINE > /dev/null; until_is 5 ready status %0 > /dev/null
-say %0 'lua:for i = 1, 5 do tmux_wait(agent("say hello")) end print("five", "done")'; until_is 25 1 says '^ *five +done' > /dev/null
+ok "the answer to a follow-up comes the same way" "$(until_is 10 2 shown %0 'The agent you started (pane %1')/$(shown %0 'MOCK-ANSWER')" 2/1
+ok "which goes back by itself" "$(shown %1 'Your last reply goes to it by itself')" 1
+until_is 5 ready status %0 > /dev/null
+say %0 'lua:for i = 1, 5 do agent("say hello") end'; ok "several report" "$(until_is 25 7 shown %0 'The agent you started')" 7
 ok "all stay open" "$(panes)" "%1 %2 %3 %4 %5 %6 "
 ;;
 off)

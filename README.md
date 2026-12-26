@@ -154,24 +154,29 @@ code you trust: Cargo can run build scripts from that checkout.
 ## In tmux
 
 odle leaves to tmux what would otherwise need code and memory of its own. In a
-tmux pane, the model gets three more tools, and `scout` once [set up](#scouts):
+tmux pane, the model gets two more tools, and `scout` once [set up](#scouts):
 
-- `tmux_run` starts a command in a pane and does not wait, for servers and long
-  builds. The panes are in a window named `<this window>/jobs`. They go on when
-  odle stops or exits, and you can type into them. Other panes in that window
-  keep their place.
-- `tmux_wait` waits for such a command and returns its output and exit code. A
-  pane that ended stays open, and is closed after its result was collected, when
-  the next one opens. Agents stay for more questions until the model closes them;
-  beyond 50 with a collected reply, the oldest are closed. Nothing that you are
-  looking at is closed.
-- `agent` gives a task to another odle in a pane, where you can follow and steer
-  it. `tmux_wait` returns its last reply, and without that the reply [starts a new
-  turn](#extensions) in its parent. It has the model and effort its parent's
-  session was opened with, and starts no agents itself, only [scouts](#scouts).
+- `tmux_run` starts a command in a pane, for servers and long builds. The model does
+  not wait: when the command ends, it is told the exit code and the output, during
+  other work or as a new turn. The panes are in a window named `<this window>/jobs`.
+  They go on when odle stops or exits, and what ended meanwhile is told when the
+  session is open again. You can type into them. Other panes in that window keep
+  their place. If a pane is closed before its command ends, nothing is told.
+- A pane that ended stays open, and is closed after its result was told, when the
+  next one opens. Agents stay for more questions until the model closes them; beyond
+  50 with a collected reply, the oldest are closed. Nothing that you are looking at
+  is closed.
+- `agent` gives a task to another odle in a pane, where you can follow and steer it. Its
+  last reply reaches its parent [by itself](#extensions), once its own scouts are done.
+  If something else that it started still runs, the reply says so, and another follows.
+  An agent that is quit before that is told too. It has the model and effort its
+  parent's session was opened with, and starts no agents itself, only [scouts](#scouts).
   With `cwd`, it works in another directory, such as another repository, and uses the
-  instructions and skills from there besides your own, if you [trust](#trusting-a-project)
-  that project.
+  instructions and skills from there besides your own, if you
+  [trust](#trusting-a-project) that project.
+
+`odle "..."` has no later turn to be told anything in. There, `tmux_wait` waits for a
+pane and returns its output and exit code, or the reply of the agent in it.
 
 While agents or scouts work, a tree above the prompt shows them, each below the one
 that started it, with its pane, its status and its task:
@@ -352,7 +357,7 @@ extensions:
 A mistake turns off only the extension it is about, and is shown at the start.
 Odle never reads this file from a project.
 
-- `triggers` start a turn at a time or when something happens outside, without spending
+- `triggers` tell the model at a time or when something happens outside, without spending
   turns on looking. Ask for them in plain words: "every weekday at 9, sum up my open
   PRs", "tell me when CI is done", "handle new comments on PR 42". The model sets one of
   three kinds with `trigger`:
@@ -367,9 +372,10 @@ Odle never reads this file from a project.
   Triggers belong to the session and fire while it is open in the interface. They
   survive `/reload`, and closing and resuming the session; `/new` leaves them with the
   old one. A time that was missed, also while the computer slept, fires once when it is
-  back. What comes during other work waits for its end, and the script looks again
-  before the model is told. Esc drops what waits. If a turn fails, as when the provider
-  is down, the model is told again after 1, 5 and 15 minutes.
+  back. During other work, the model is told with its next request, and does not finish
+  a [long call](#long-calls) first. Esc drops what waits. If a turn that a trigger
+  started fails, as when the provider is down, the model is told again after 1, 5 and 15
+  minutes.
 
   The status shows what is waited for and the next time. `/triggers` lists them with
   what the last look got, and
@@ -378,20 +384,20 @@ Odle never reads this file from a project.
   in a journal next to the session's file, ending in `.triggers`.
 
   Scripts look every 30 seconds (`every`) for at most a minute (`check_timeout`), and a
-  command may `run` for an hour (`run_timeout`). After 20 turns by triggers within an
-  hour (`limit`) all are paused, as one can set itself off. There is no sandbox: what a
-  script prints, such as a stranger's comment, goes to a model that can run commands.
+  command may `run` for an hour (`run_timeout`). After triggers told the model 20 things
+  within an hour (`limit`) all are paused, as one can set itself off. There is no
+  sandbox: what a script prints, such as a stranger's comment, goes to a model that can
+  run commands.
 
 - `agents` lets open odles send each other messages, in tmux or not. `agents` and
-  `/agents` list them, and `agent_send` writes to one by its tmux pane, its session,
-  or as `parent`. A message starts a new turn once the other has nothing else to do,
-  and is marked as not from you. An agent that odle started reports to its parent
-  after each turn, unless `tmux_wait` got the reply. The model can send 20 messages
-  (`limit`) until you say something, so that two agents do not go on for ever.
-  Messages are not kept: one that waits is lost when its receiver ends, changes the
-  session or is stopped with Esc. They go through a socket for each odle in
-  `~/.odle/run`, which only you can use. It works on macOS and Linux, WSL included,
-  between odles with the same `ODLE_HOME`.
+  `/agents` list them, and `agent_send` writes to one by its tmux pane, its session, or
+  as `parent`. A message reaches the other with its next request, or starts a new turn,
+  and is marked as not from you. An agent that odle started reports to its parent after
+  each turn. The model can send 20 messages (`limit`) until you say something, so that
+  two agents do not go on for ever. Messages are not kept: one that waits is lost when
+  its receiver ends, changes the session or is stopped with Esc. They go through a
+  socket for each odle in `~/.odle/run`, which only you can use. It works on macOS and
+  Linux, WSL included, between odles with the same `ODLE_HOME`.
 
 To add one, implement `Extension` in a module of `crates/odle-core/src/extension`
 and add it to the list there. It can offer tools and commands, see what the agent
@@ -493,8 +499,8 @@ sessions see only the names and descriptions of these, and never start them:
 ```
 
 With at least one such server, and in tmux, the model gets `scout(task)`. Like
-`agent`, it opens a pane that you can follow, and the report comes with `tmux_wait`
-or as a new turn. Several can run at once. An agent can start scouts too, and gets
+`agent`, it opens a pane that you can follow, and the report comes by itself, during
+other work or as a new turn. Several can run at once. An agent can start scouts too, and gets
 their reports itself.
 
 The model can ask a scout or another agent more with `agent_send`. It still knows what

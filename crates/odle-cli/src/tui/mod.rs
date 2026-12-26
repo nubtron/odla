@@ -42,7 +42,7 @@ use odle_core::extension::{JOBS, restart_others, woken};
 use odle_core::session::{Session, TreeNode, branch_message, branch_summary, is_summary, ran};
 use odle_core::skills;
 use odle_core::tools::ToolOutput;
-use odle_core::tools::tmux::quote;
+use odle_core::tools::tmux::{self, quote};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
@@ -1033,10 +1033,9 @@ impl App {
                     self.note("Reload request cancelled.", dim());
                 }
                 let result = match outcome {
-                    Outcome::Done => {
-                        // With jobs, there will be another reply.
-                        (!self.setup.shared.host.has_jobs()).then(|| format!("done {}", self.session.display()))
-                    },
+                    // With these, there will be another reply.
+                    Outcome::Done if self.setup.shared.host.has_jobs() || self.pane.is_awaited() => None,
+                    Outcome::Done => Some(format!("done {}", self.session.display())),
                     Outcome::Aborted => {
                         self.note("Stopped.", Style::new().fg(Color::Yellow));
                         // The user takes over; there will be a result later.
@@ -1568,9 +1567,13 @@ impl App {
 }
 
 /// What to show of a message that [`woken`] took apart. The result of a job is
-/// shown with its call.
+/// shown with its call, and that of a command in its pane.
 fn told<'a>((name, text): (&'a str, &'a str)) -> &'a str {
-    if name == JOBS { text.lines().next().unwrap_or_default().trim_end_matches(" Its result:") } else { text }
+    if ![JOBS, tmux::NAME].contains(&name) {
+        return text;
+    }
+    let line = text.lines().next().unwrap_or_default();
+    line.trim_end_matches(" Its result:").trim_end_matches(" Its output:").trim_end_matches(" Its screen:")
 }
 
 /// The first row of `line`, marked when there is more.

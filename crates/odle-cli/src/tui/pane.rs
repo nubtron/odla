@@ -63,6 +63,12 @@ impl Pane {
         });
     }
 
+    /// Whether an agent that was started here works. Then there will be another
+    /// reply, which matters only when someone waits for it.
+    pub fn is_awaited(&self) -> bool {
+        std::env::var_os(CHILD).is_some() && self.0.as_deref().is_some_and(tmux::agents_work)
+    }
+
     /// The work ended, with a result if there is one for who waits for it.
     pub fn idle(&self, result: Option<&str>) {
         // One line, and a last `;` would end the tmux command.

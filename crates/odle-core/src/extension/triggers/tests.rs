@@ -177,7 +177,7 @@ async fn it_fires_again_only_once_it_was_gone() {
 }
 
 #[tokio::test]
-async fn new_lines_that_come_during_work_are_one_turn() {
+async fn new_lines_are_told_during_work() {
     let dir = tempfile::tempdir().unwrap();
     let list = dir.path().join("list");
     fs::write(&list, "a\nb\n").unwrap();
@@ -188,23 +188,33 @@ async fn new_lines_that_come_during_work_are_one_turn() {
 
     one.event(user_prompt());
     fs::write(&list, "a\nb\nc\n").unwrap();
-    sleep(Duration::from_millis(1500)).await;
-    assert!(one.command("").await.contains("due: there is a new line"));
-    fs::write(&list, "b\nd\nc\n").unwrap();
+    let text = one.told().await;
+    assert!(text.contains("there is a new line") && text.contains("c\n</from>"), "{text}");
+    // More comes once the agent has read that, all at once.
+    fs::write(&list, "b\nd\ne\nc\n").unwrap();
     one.quiet().await;
-    one.event(Event::Idle(Outcome::Done));
-    let text = one.turn().await;
-    assert!(text.contains("there are 2 new lines") && text.contains("d\nc\n</from>"), "{text}");
+    one.begin(&text);
+    let text = one.told().await;
+    assert!(text.contains("there are 2 new lines") && text.contains("d\ne\n</from>"), "{text}");
+    one.begin(&text);
+    // It was no turn of its own, so it is not told again.
+    one.event(Event::Idle(Outcome::Failed("no network".into())));
     one.quiet().await;
+}
 
-    // What is gone when its turn comes is not told.
-    one.event(user_prompt());
-    fs::write(&list, "e\n").unwrap();
-    sleep(Duration::from_millis(1500)).await;
-    fs::write(&list, "a\n").unwrap();
+#[tokio::test]
+async fn several_can_be_told_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut one = one(dir.path());
+    one.set(json!({"name": "a", "at": "+0s", "prompt": "First"})).await;
+    let first = one.told().await;
+    one.set(json!({"name": "b", "at": "+0s", "prompt": "Second"})).await;
+    let second = one.told().await;
+    one.begin(&first);
+    one.begin(&second);
+    assert!(one.command("").await.starts_with("a · ") && one.command("").await.lines().count() == 1);
     one.event(Event::Idle(Outcome::Done));
-    one.quiet().await;
-    assert!(one.command("log").await.contains("is not there any more"));
+    assert_eq!(one.command("").await, "There are no triggers in this session.");
 }
 
 #[tokio::test]
@@ -244,10 +254,8 @@ async fn it_goes_on_when_the_session_is_opened_again() {
     assert!(second.set(json!({"name": "x", "at": "+1s", "prompt": "y"})).await.is_error);
     assert!(second.commands.try_recv().is_err());
 
-    first.event(user_prompt());
-    sleep(Duration::from_millis(1500)).await;
-    assert!(first.command("").await.contains("time · once · Drink · due"));
     first.close().await;
+    sleep(Duration::from_millis(1500)).await;
     fs::write(&list, "a\nb\n").unwrap();
 
     let mut again = one(dir.path());

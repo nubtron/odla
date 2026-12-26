@@ -302,7 +302,7 @@ impl Setup {
             tools.push(Arc::new(tools::Status(host())));
             tools.push(Arc::new(tools::Ask(host())));
             tools.push(Arc::new(tools::Compact(host())));
-            tools.extend(tools::tmux::tools(self.agents()?, self.shared.host.clone()));
+            tools.extend(tools::tmux::tools(self.agents()?, self.shared.host.clone(), self.shared.interactive));
         }
         if let Some(model) = &self.decisions {
             tools.push(Arc::new(tools::Decide(Arc::clone(model))));
@@ -332,8 +332,8 @@ impl Setup {
             });
         }
         if !self.shared.scouts_have.is_empty() {
-            // Its reply goes to its parent when its turn ends.
-            let first = if child { " Wait for it before you give your final reply." } else { "" };
+            // Its reply goes to its parent when its turn ends and no scout works.
+            let first = if child { " Your last reply goes to who started you only once your scouts are done." } else { "" };
             agents.push(Kind {
                 name: "scout",
                 about: format!(

@@ -118,9 +118,6 @@ struct Now {
     listening: bool,
     /// Messages sent since the user last said something.
     sent: u32,
-    /// Reports that came during other work. The model may still collect the
-    /// same with `tmux_wait`, and should not get it twice.
-    held: Vec<Report>,
     /// Whether there was a turn; the first of a child is its task.
     started: bool,
     /// The turn there is, and whether the user started it after the first one.
@@ -211,14 +208,11 @@ impl Extension for Agents {
             Event::Compacting => now.me.working = true,
             Event::Idle(outcome) => {
                 now.me.working = false;
-                for report in std::mem::take(&mut now.held) {
-                    host.spawn(pass_on(report, host.clone()));
-                }
                 if let (Some(parent), Some(by_user)) = (&self.0.parent, now.turn.take()) {
                     let state = Arc::clone(&self.0);
-                    let file = host.session().map(|(_, file)| file);
                     let jobs = host.has_jobs().then(|| host.list_jobs());
-                    host.spawn(tell_parent(state, parent.clone(), outcome.clone(), file, by_user, jobs));
+                    let session = host.session();
+                    host.spawn(tell_parent(state, parent.clone(), outcome.clone(), session, by_user, jobs));
                 }
             }
             _ => {}
@@ -271,10 +265,7 @@ async fn serve(listening: Listening, state: Arc<State>, host: Host) {
                     let key = tokio::task::spawn_blocking(move || keys::get(&command, wrong.as_deref())).await?;
                     Reply::Key(key.map_err(|error| format!("{error:#}")))
                 }
-                Ok(request) => {
-                    state.make_way(&request).await;
-                    state.receive(request, &host)
-                }
+                Ok(request) => state.receive(request, &host),
                 Err(error) => Reply::Refused(format!("not understood: {error}")),
             };
             timeout(PATIENCE, write_line(stream.get_mut(), &reply)).await?
@@ -319,29 +310,36 @@ async fn key_from(dir: &Path, own: u32, session: &str, command: &str, wrong: Opt
     }
 }
 
-/// Give the model what the agent `from` came to, unless it has it already.
+/// Give the model what the agent `from` came to.
 async fn pass_on(report: Report, host: Host) {
     let Report { from, text, keep, .. } = report;
-    if let Some(pane) = &from.pane {
-        if tmux::is_seen(pane).await {
-            return;
-        }
-        if !keep {
-            tmux::set_seen(pane).await;
-        }
+    if let Some(pane) = from.pane.as_ref().filter(|_| !keep) {
+        tmux::set_seen(pane).await;
     }
-    host.wake(&format!("The agent you started ({}) {text}", from.describe()));
+    host.report(&format!("The agent you started ({}) {text}", from.describe()));
 }
 
 /// `jobs` is what still runs in the background, and starts another turn later.
-async fn tell_parent(state: Arc<State>, parent: String, outcome: Outcome, file: Option<PathBuf>, keep: bool, jobs: Option<String>) {
+async fn tell_parent(state: Arc<State>, parent: String, outcome: Outcome, session: Option<(String, PathBuf)>, keep: bool, jobs: Option<String>) {
+    let mut jobs: Vec<String> = jobs.into_iter().collect();
+    if let Some(pane) = state.me().pane && outcome == Outcome::Done {
+        // It goes on with their reports, and then there is more to tell.
+        if tmux::working_agents(&pane).await.is_ok_and(|agents| !agents.is_empty()) {
+            return;
+        }
+        if let Some((id, _)) = &session {
+            jobs.extend(tmux::running(id).await);
+        }
+    }
     let text = match outcome {
         Outcome::Done => {
-            let reply = tokio::task::spawn_blocking(move || fit(session::last_reply(&file?).ok()?, false).ok()).await;
+            let reply = tokio::task::spawn_blocking(move || fit(session::last_reply(&session?.1).ok()?, false).ok()).await;
             let Ok(Some(reply)) = reply else { return };
-            match &jobs {
-                None => format!("is done. Its reply:\n\n{reply}"),
-                Some(jobs) => format!("is not done yet. It goes on when this ends, and reports again:\n{jobs}\n\nIts reply so far:\n\n{reply}"),
+            if jobs.is_empty() {
+                format!("is done. Its reply:\n\n{reply}")
+            } else {
+                let jobs = jobs.join("\n");
+                format!("ended its turn, but this still runs. When it ends, the agent goes on and reports again:\n{jobs}\n\nIts reply so far:\n\n{reply}")
             }
         }
         Outcome::Failed(error) => format!("failed: {error}"),
@@ -349,7 +347,7 @@ async fn tell_parent(state: Arc<State>, parent: String, outcome: Outcome, file: 
         Outcome::Aborted => return,
     };
     // Its pane must stay for what it runs.
-    let keep = keep || jobs.is_some();
+    let keep = keep || !jobs.is_empty();
     // Without its parent, there is nobody to tell.
     let _ = state.send(&parent, |to, from| Request::Report(Report { to, from, text: text.clone(), keep })).await;
 }
@@ -359,22 +357,12 @@ impl State {
         self.now.lock().unwrap().me.clone()
     }
 
-    /// Before the parent knows that its message is here, so that `tmux_wait`
-    /// does not give it the last reply again.
-    async fn make_way(&self, request: &Request) {
-        let Request::Send { to, from, .. } = request else { return };
-        let me = self.me();
-        if let Some(pane) = me.pane.filter(|_| *to == me.session && !me.working && self.is_parent(from)) {
-            tmux::clear_result(&pane).await;
-        }
-    }
-
     fn is_parent(&self, peer: &Peer) -> bool {
         self.parent.as_ref() == Some(&peer.session)
     }
 
     fn receive(&self, request: Request, host: &Host) -> Reply {
-        let mut now = self.now.lock().unwrap();
+        let now = self.now.lock().unwrap();
         match request {
             Request::Who => return Reply::Peer(now.me.clone()),
             Request::Send { ref to, .. } | Request::Report(Report { ref to, .. }) if *to != now.me.session => {
@@ -387,7 +375,6 @@ impl State {
                 "A message from another agent, not from the user ({}). Answer with agent_send if it needs an answer.\n\n{text}",
                 from.describe()
             )),
-            Request::Report(report) if now.me.working => now.held.push(report),
             Request::Report(report) => host.spawn(pass_on(report, host.clone())),
             Request::Restart { binary } => host.restart(binary),
             // This may take long, so `serve` does it.
@@ -533,10 +520,10 @@ impl Tool for Send {
         ToolSpec {
             name: "agent_send".into(),
             description: format!(
-                "Send a message to another agent that is open. It gets it as a new turn once it has nothing else to \
-                 do, and an answer reaches you the same way: end your turn rather than wait for it. An agent you \
-                 started reports to you by itself when it is done, or through tmux_wait. It still knows its work \
-                 then: ask it more this way, and get the answer like the first.{parent}"
+                "Send a message to another agent that is open. It gets it with its next step, or as a new turn, and an \
+                 answer reaches you the same way: do other work or end your turn rather than wait for it. An agent \
+                 you started reports to you by itself when it is done. It still knows its work then: ask it more this \
+                 way, and get the answer like the first.{parent}"
             ),
             parameters: json!({
                 "type": "object",
@@ -577,7 +564,7 @@ impl Tool for Send {
         tokio::select! {
             () = ctx.cancel.cancelled() => ToolOutput::error("[Cancelled. The message may have arrived]"),
             sent = sent => match sent {
-                Ok(peer) if peer.working => ToolOutput::ok("Delivered. It is working, and gets to it after that."),
+                Ok(peer) if peer.working => ToolOutput::ok("Delivered. It is working, and gets it with its next step."),
                 Ok(_) => ToolOutput::ok("Delivered."),
                 Err(error) => ToolOutput::error(format!("Not sent: {error:#}")),
             },
@@ -632,7 +619,7 @@ mod tests {
 
         async fn woken(&mut self) -> String {
             match timeout(Duration::from_secs(5), self.commands.recv()).await.expect("nothing came") {
-                Some(Command::Wake(text)) => woken(&text).unwrap().1.to_owned(),
+                Some(Command::Wake(text) | Command::JobEnded { text, .. }) => woken(&text).unwrap().1.to_owned(),
                 other => panic!("{other:?}"),
             }
         }
@@ -679,7 +666,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_child_reports_and_a_busy_parent_gets_it_later() {
+    async fn a_child_reports_also_to_a_busy_parent() {
         let dir = tempfile::tempdir().unwrap();
         let mut parent = one(dir.path(), pids().0, "a", None);
         let child = one(dir.path(), pids().1, "b", Some("a"));
@@ -691,11 +678,6 @@ mod tests {
         // Such as /compact.
         child.event(Event::Compacting);
         child.event(Event::Idle(Outcome::Failed("no summary".into())));
-        while parent.agents.0.now.lock().unwrap().held.is_empty() {
-            sleep(Duration::from_millis(5)).await;
-        }
-        assert!(parent.commands.try_recv().is_err());
-        parent.event(Event::Idle(Outcome::Done));
         assert!(parent.woken().await.ends_with("failed: no quota"));
         assert!(!child.send("parent", "a question").await.is_error);
         assert!(parent.woken().await.ends_with("a question"));

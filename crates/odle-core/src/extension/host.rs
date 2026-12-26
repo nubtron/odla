@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{WeakUnboundedSender, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -32,6 +33,8 @@ struct Shared {
     idle: TaskTracker,
     info: InfoSource,
     jobs: Mutex<Jobs>,
+    /// A command or an agent was started in a tmux pane.
+    opened: Notify,
 }
 
 /// The calls that go on in the background.
@@ -99,10 +102,10 @@ pub struct RoleModel {
 
 impl Host {
     pub fn new(info: InfoSource) -> Self {
-        Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), info, jobs: Mutex::default() }) }
+        Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), info, jobs: Mutex::default(), opened: Notify::new() }) }
     }
 
-    pub(super) fn named(&self, name: &'static str) -> Self {
+    pub(crate) fn named(&self, name: &'static str) -> Self {
         Self { name, shared: Arc::clone(&self.shared) }
     }
 
@@ -290,6 +293,16 @@ impl Host {
     /// with other work, and is told that it is not from the user.
     pub fn wake(&self, text: &str) {
         self.command(Command::Wake(from(self.name, text)));
+    }
+
+    /// The same for the result of something that the agent started. It is not lost
+    /// when the user stops the work.
+    pub(crate) fn report(&self, text: &str) {
+        self.command(Command::JobEnded { text: from(self.name, text), images: Vec::new() });
+    }
+
+    pub(crate) fn opened(&self) -> &Notify {
+        &self.shared.opened
     }
 
     /// Show a few words for as long as they hold. Each extension has one place.
