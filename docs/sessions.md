@@ -1,0 +1,111 @@
+# Sessions and instructions
+
+A session goes on with the model and effort of its last message, also when it is
+opened with `/resume`. `--model`, `ODLE_MODEL` and `--effort` come first. When that
+model cannot be used, such as without its key, odle says so and uses the default,
+or for `/resume` the current one.
+
+A session can be open in one odle at a time, as two would each go on without what the
+other adds. Another one that is to open it says so and leaves it alone. The lock goes
+with the process, so a crash leaves none behind.
+
+Odle reads both `AGENTS.md` and `CLAUDE.md` in `~/.odle`, `~/.agents` and
+`~/.claude`. In a trusted project it then reads both in each directory from the
+repository's root down to the current one, followed in each by `.claude/CLAUDE.md`
+and `CLAUDE.local.md`. An `AGENTS.override.md` replaces that directory's `AGENTS.md`.
+
+Links and identical instructions count once. A line like `@AGENTS.md` or
+`@~/.agents/AGENTS.md` is dropped if that file is already loaded. The rest of
+`CLAUDE.md` stays. Odle doesn't open additional files through imports.
+
+Skills are directories with a `SKILL.md`. Odle looks in `.agents/skills` then
+`.claude/skills` from the current directory up to the trusted repository's root,
+then in `~/.odle/skills`, `~/.agents/skills` and `~/.claude/skills`. The first
+skill with a given name wins, and links to the same file count once. The model sees their names and descriptions
+and reads one when a task calls for it. `/<skill> <what to do>` uses one directly;
+Tab completes its name, and `/skills` lists them. One with
+`disable-model-invocation: true` is only for you.
+
+## Summing up
+
+When fewer than 16,384 tokens of the context are left, or beyond the model's
+`compact_at`, older messages are replaced with a summary; `/compact` does that at any
+time. The latest 20,000 tokens or so stay as they are, except when `/compact` has to
+write a new summary. The session file keeps everything, and the summary tells the model
+to look up details there with [`history`](scripts.md#the-session-itself). The model can also
+ask for a summary itself, with `compact`.
+
+The last six messages, yours and the final replies of the agent, are also never
+reworded: those that are among the older ones are quoted after the summary, with about
+4,000 tokens for all. A long one is quoted without its middle.
+
+If the conversation is too long for the model that sums it up, as after a change to one
+with a smaller context, that model gets long tool results without their middle, and if
+need be only the later part of the conversation. The summary then says so.
+
+To save you the wait, the summary is written ahead of time, in the background, and
+used later. From 60,000 tokens on, or a quarter of the limit if that is less:
+
+| It is written | It is used |
+|---|---|
+| at 85% of the limit | at the limit |
+| when you are away for 5/6 of `cache_minutes` | when you are back after `cache_minutes` |
+| when the decision model finds the task done | when it finds that your next prompt starts another |
+
+`/compact` also uses one that is written. A summary that is not used costs a request
+for nothing. One that waits is kept beside the session file, in `.summary`, so it
+survives `/reload`. A session that is opened again after a finished reply is judged
+then, if it has no summary yet, and the time you were away goes on counting.
+
+After `cache_minutes` without a request, the provider has forgotten the conversation,
+and reading all of it again costs full price. It is set to 30 for recent OpenAI
+models: what OpenAI's API promises, and a guess for a ChatGPT plan. For others it is
+not known, and breaks do nothing until you set it; 0 turns it off.
+
+The last row needs a `decision_model`. After a reply it is sent the start of your last
+five messages, the end of the reply and the start of the last 20 tool calls, and with
+a summary at hand, also your next prompt, which waits up to 1.5 seconds for it.
+`compact_at_checkpoints = false` in `init.lua` turns this off.
+
+`~/.odle/compactions.jsonl` notes each judgment with its probabilities, what was
+done, and how much the provider still knew after a break. It names messages of the
+session files and does not repeat them, and is there to tune this by.
+
+There is no approval prompt or sandbox: the model runs commands as you.
+
+## Trusting a project
+
+A project's `AGENTS.md`, `CLAUDE.md` and skills tell the model what to do. The first
+time you open odle in a project that has any, it asks whether you trust the
+project, before it uses them. Without trust, it works with only your own
+instructions and skills. The answer is for the whole repository, or for the
+current directory outside one, and you can give it for all of the directory
+above. `/trust` changes it.
+
+Answers are kept in `~/.odle/trust.json`; the closest directory's counts. With a
+prompt as argument or on stdin, odle cannot ask, and leaves those files out
+unless there is an answer. `--approve` and `--no-approve` decide for one run. An
+agent that odle starts in the same project gets the same answer. In another one,
+the answer kept for that counts. Without any, the agent does not ask, as you may not
+be looking: it leaves the files out and is told to say so in its reply. To have all
+your repositories covered, answer once for the directory above them.
+
+This is not a sandbox: the model can still read such a file by itself, and what
+its tools do is not limited.
+
+The login and sessions are kept in `~/.odle` (`ODLE_HOME` changes that).
+
+## Secrets
+
+`odle login` and sign-ins to MCP servers are saved encrypted. The key is in the
+system's keychain: the login keychain of macOS, or on Linux what `secret-tool` (of
+libsecret) uses. So a program that searches your files for tokens finds none. One that
+runs as you can still ask the keychain for the key. Sessions are not encrypted.
+
+Over SSH the keychain may be locked; `security unlock-keychain` opens it. Where there is
+none, set this in `~/.odle/init.lua` and sign in again. Sign-ins are then in files
+that only you can read:
+
+```lua
+secrets = "plain" -- the default is `keychain`
+```

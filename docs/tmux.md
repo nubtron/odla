@@ -1,0 +1,49 @@
+# odle in tmux
+
+odle leaves to tmux what would otherwise need code and memory of its own. In a
+tmux pane, the model gets two more tools, and `scout` once [set up](mcp.md#scouts):
+
+- `tmux_run` starts a command in a pane, for servers and long builds. The model does
+  not wait: when the command ends, it is told the exit code and the output, during
+  other work or as a new turn. The panes are in a window named `<this window>/jobs`.
+  They go on when odle stops or exits, and what ended meanwhile is told when the
+  session is open again. You can type into them. Other panes in that window keep
+  their place. If a pane is closed before its command ends, nothing is told.
+- A pane that ended is closed after its result was told, at the end of the turn. If it
+  ended after you quit odle, it stays until the session is open again. Agents that
+  reported are closed too, but for the last 3, and those as well when you quit odle. One
+  is opened again when the model [asks it more](extensions.md). Nothing is closed that you
+  are looking at, nor an agent that you wrote to yourself or that still runs something.
+- `agent` gives a task to another odle in a pane, where you can follow and steer it. Its
+  last reply reaches its parent [by itself](extensions.md), once its own scouts are done.
+  If something else that it started still runs, the reply says so, and another follows.
+  An agent that is quit before that is told too. It has the model and effort its
+  parent's session was opened with, and starts no agents itself, only [scouts](mcp.md#scouts).
+  With `cwd`, it works in another directory, such as another repository, and uses the
+  instructions and skills from there besides your own, if you
+  [trust](sessions.md#trusting-a-project) that project.
+  With `fork`, it starts with a copy of the conversation so far, for work that needs
+  much of it, such as a second look. The copy is a session of its own. In the same
+  directory and with the same model, most of it comes from the provider's cache.
+
+`odle "..."` has no later turn to be told anything in. There, `tmux_wait` waits for a
+pane and returns its output and exit code, or the reply of the agent in it.
+
+While agents or scouts work, a tree above the prompt shows them, each below the one
+that started it, with its pane, its status and its task:
+
+```
+├─ agent %5 working · Port the parser to the new API
+│  └─ scout %7 working · When was tmux 3.6 released?
+└─ scout %6 starting · Which crates read EXIF data?
+```
+
+`/diff` shows the uncommitted changes in a popup, and `/log` the whole session with
+all that the tools returned; `q` closes it. The agent goes on meanwhile.
+
+For status bars, sidebars and tmux-resurrect, odle sets options on its pane:
+
+- `@pi_agent_status`: `ready`, `working`, or `done-unseen` when it finished out of
+  view. The name is that of pi's extension, so that the same tools show both.
+- `@odle_result`: `done <session file>` or `failed <error>` after each turn
+- `@odle_session_resurrect_v1`: the session to reopen, in base64url of JSON

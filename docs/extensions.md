@@ -1,0 +1,93 @@
+# Extensions
+
+These are parts of odle that can be turned off, or set up in
+`~/.odle/init.lua`:
+
+```lua
+extensions.triggers = {every = 60} -- seconds; `extensions.triggers = false` turns it off
+extensions.agents = {limit = 50}   -- messages; see below
+extensions["pr-guard"] = {allowed = {"me/my-project"}} -- off unless set; see below
+```
+
+A mistake in one of these turns off only the extension it is about, and is shown at the start
+(`pr-guard` stays on, and refuses all).
+
+- `triggers` tell the model at a time or when something happens outside, without spending
+  turns on looking. Ask for them in plain words: "every weekday at 9, sum up my open
+  PRs", "tell me when CI is done", "handle new comments on PR 42". The model sets one of
+  three kinds with `trigger`:
+  - `at`: once, or on a schedule in the five fields of cron, in local time
+  - `wait_for`: when a script exits with 0. 1 is "not yet", and other codes a failure.
+    `within` gives up after some seconds, and `again` goes on after it fired. The model
+    sees what the first look printed, as many commands exit with 1 on errors too.
+  - `watch`: when a script prints lines that it did not print before
+
+  Instead of a turn, one can `run` a command; the model is told only if it fails.
+
+  Triggers belong to the session and fire while it is open in the interface. They
+  survive `/reload`, and closing and resuming the session; `/new` leaves them with the
+  old one. A time that was missed, also while the computer slept, fires once when it is
+  back. During other work, the model is told with its next request, and does not finish
+  a [long call](usage.md#long-calls) first. Esc drops what waits. If a turn that a trigger
+  started fails, as when the provider is down, the model is told again after 1, 5 and 15
+  minutes.
+
+  Those of the session are shown above the prompt: what each waits for or its next time,
+  what the last look got, and what it is for. `/triggers` lists them in full, and
+  `/triggers pause`, `resume`, `run` or `delete` with a name change one; `pause` and
+  `resume` without a name are for all. `/triggers log` shows what happened. It is kept
+  in a journal next to the session's file, ending in `.triggers`.
+
+  Scripts look every 30 seconds (`every`) for at most a minute (`check_timeout`), and a
+  command may `run` for an hour (`run_timeout`). After triggers told the model 20 things
+  within an hour (`limit`) all are paused, as one can set itself off. There is no
+  sandbox: what a script prints, such as a stranger's comment, goes to a model that can
+  run commands.
+
+- `agents` lets open odles send each other messages, in tmux or not. `agents` and
+  `/agents` list them, and `agent_send` writes to one by its tmux pane, its session, or
+  as `parent`. An agent that odle started can be closed: a message to its session opens
+  it again in a new pane, with all it knew, its model and its directory. A message reaches the other with its next request, or starts a new turn,
+  and is marked as not from you. An agent that odle started reports to its parent after
+  each turn. The model can send 20 messages (`limit`) until you say something, so that
+  two agents do not go on for ever. Messages are not kept: one that waits is lost when
+  its receiver ends, changes the session or is stopped with Esc. They go through a
+  socket for each odle in `~/.odle/run`, which only you can use. It works on macOS and
+  Linux, WSL included, between odles with the same `ODLE_HOME`.
+
+- `pr-guard` keeps pull requests to the repositories in `allowed`. The model opens them
+  with `create_pull_request`, which runs `gh`. For any other repository, a dialog shows
+  what would be opened where, and you allow it once or deny it, with a reason if you
+  like. Commands that open a pull request, and anything that makes a repository or a
+  fork, are refused. With a mistake in its settings, or in `init.lua` as a whole, it
+  refuses all pull requests. It goes by the text of a call, against accidents: a
+  command put together from pieces, or in a file that is run, gets past it. What you run with `!` is up to you.
+
+To add one, implement `Extension` in a module of `crates/odle-core/src/extension`
+and add it to the list there. In a fork, use the directory `local` there, which odle
+itself never changes, so that merges have no conflicts. It can offer tools and commands, see what the agent
+does, change or block calls, work in the background, and wake the agent.
+
+What it shows is data, a `View` of `crates/odle-core/src/view.rs`: styled lines, code
+and Markdown. The interface draws it, so an extension needs no change there.
+`host.panel(key, place, view)` keeps one above or below the prompt until
+`close_panel(key)`, such as a summary or the state of a monitor. Spinners and the
+time since something started move by themselves.
+`host.status(line)` puts a few words in the status bar, and `host.title(title)` names the
+terminal's window or tab. A `Span` can be a `link` to a web page, in terminals that
+support that; tmux passes it on with `set -as terminal-features ",*:hyperlinks"`.
+
+`host.set_env(env)` changes the environment of all commands of the session, also in tmux
+panes and with `!`, such as to use a project's virtual environment. `user_command` can
+refuse what the user runs with `!`.
+
+A tool says with `show` how its calls look, and can give its result a `view`, as `edit`
+does with what it changed. `tool_result` can set that for the tools of others, too.
+
+`host.ask(view, choices)` asks the user for one of some choices. For anything else,
+`host.dialog()` gives an extension the place of the prompt and all keys, until it
+drops it: it shows a `View`, waits for the next input, and shows another. In
+`crates/odle-core/src/dialog.rs` are buttons, lists, a text field and a canvas for
+diagrams to use there. Ctrl+C always closes a dialog, and `odle "..."` has nobody to
+ask, so an extension must know what to do without an answer. Keys count only after a
+short pause in typing, so that what is meant for the prompt does not answer.

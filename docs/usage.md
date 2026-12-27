@@ -1,0 +1,76 @@
+# Using odle
+
+In the interactive prompt:
+
+- **Enter** sends a prompt. While the agent is working, it steers the next model request, which does not wait for a [long call](#long-calls).
+- **Shift+Enter** inserts a newline without sending. **Ctrl+J** also works.
+- **Alt+Enter** queues a follow-up that starts after the current turn finishes.
+- **Alt+Up** brings pending steering back to the editor without stopping the current turn or clearing follow-ups.
+- **Shift+Tab** cycles how much the model thinks, through the levels it takes, for subsequent requests.
+- **`/m` then Tab or Enter**, **Ctrl+L** or **`/model`** opens the model picker when idle. ✓ marks the current model. Use ↑/↓ right away or type to fuzzy-search the provider and model ID (`gptsol` matches `codex/gpt-6.2-sol`). Enter switches, Esc cancels. `/model sol` opens it with that search, unless it names a [role](models.md#roles).
+- **Ctrl+V** pastes an image from the clipboard, as the path of a file. You can also drag one into the terminal, or name it. See [Images](scripts.md#images).
+- **Ctrl+S** stashes what you typed, so you can send something else first, such as `/model`. It comes back after that, or with **Ctrl+S** in the empty editor or **`/unstash`**.
+- **`!git status`** runs a command and shows the model its output, with your next prompt or during the current turn. **`!!git status`** keeps it from the model. It runs at once, also while the agent works, for as long as it takes; **Esc** stops it. A prompt sent meanwhile to an idle agent waits for the output of a `!` command.
+- **`/reply`** answers the last reply part by part, also while the agent works. It shows the paragraphs and list items of that reply: type below the marked one, and go to others with ↑/↓, Tab or Page Up/Down. **Enter** sends all answers as one prompt, each below a quote of its part, and **Alt+Enter** queues them. **Esc** moves them to the prompt, to add to them there; Ctrl+C drops them.
+- **`/new`** or **`/clear`** starts a new session when idle. Use `/resume` to return to a previous session.
+- **Ctrl+C** twice, **Ctrl+D** in the empty editor or **`/quit`** exits, and prints the command that resumes the session: `odle --session <id>`, for the same directory.
+- **Esc** stops the work, but not [jobs](#long-calls); `/help` lists the commands.
+- **Esc Esc** with an empty editor or **`/tree`** opens the current session's tree when idle.
+
+The bar at the bottom shows how full the context is and, inside it, what the replies
+cost since the session was opened, at list prices, also with a ChatGPT plan. That has
+the replies the model [asked for](scripts.md#the-session-itself), too. Next to
+it are the model, the effort, the output speed (an estimate in green during a reply),
+the tokens in use, how much of the last request came from the provider's cache, what
+extensions show, and the directory with its Git branch. When 20k tokens or more that
+should have come from the cache did not, a line says so, and why if that is known.
+The session file keeps the token counts of each reply, as `usage`.
+
+In the tree, `●` marks the current entry. Type to filter, move with ↑/↓ or
+Page Up/Down, then press Enter to select or Esc to cancel. Choose a prompt to
+edit and resend it, or a reply to continue after it. Consecutive tool calls share
+one row up to the next fork. Select it to continue after the last result.
+**Alt+Enter** instead of Enter also sums up what you leave, from where the branches
+part, so that the model knows what was tried there. Esc stops that, and you stay
+where you are. Branches stay in the same session file. Switching branches changes the
+conversation, not files on disk.
+Use the updated Odle to reopen branched sessions; older versions don't know
+how to read branch markers.
+
+Shift+Enter needs a terminal that reports modified Enter keys. In tmux, use
+`set -s extended-keys on` and `set -s extended-keys-format csi-u`.
+
+Tables that are too wide wrap inside their cells. Where the columns would get too
+narrow to read, each row is shown as lines of `header: value` instead.
+When the terminal or tmux pane gets wider or narrower, the conversation is wrapped
+again. This clears the scrollback, also of what was there before odle started.
+When stdin is not a terminal, each line of it is a prompt.
+
+When the provider or the network is down, odle tries again after 2, 4, 8, 16 and 32
+seconds and then each minute, for 15 minutes. It waits longer if the provider says so,
+but fails at once if that is beyond the 15 minutes, as with a plan that is used up.
+**Esc** stops it.
+
+A model that makes the same call again and again is told so from the third on, and
+the 20th ends the turn. Calls that take ten seconds or more do not count, as they
+probably wait for something.
+
+If odle is killed or crashes during a call, opening the session says so, and the
+model is told that the call may have done its work or not, and to check first.
+
+`--model` takes `codex/<model>`, or `<provider>/<model>` with `<PROVIDER>_API_KEY`
+set, such as `openrouter/...` with `OPENROUTER_API_KEY`. `<PROVIDER>_BASE_URL`
+sends either one elsewhere, such as to an AI gateway.
+
+## Long calls
+
+The model does not wait for a call that takes more than 30 seconds, or during which
+you, a trigger or another agent write something. It is told that the call goes on as a
+job, and does something else or ends its turn. The result reaches it by itself, with
+its next request or as a new turn, however long that takes. Until then the job may
+still change files.
+
+The status shows how many jobs there are, `/jobs` lists them and `/jobs stop 3` stops
+one; the model can do the same. Jobs are a part of odle: they end when it exits or
+the session is left, and `/reload` waits for them. For what should outlive it, there
+is [tmux](tmux.md). `odle "..."`, which does one thing and exits, waits for each call.

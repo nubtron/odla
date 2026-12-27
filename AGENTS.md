@@ -1,7 +1,8 @@
 # Working on odle
 
-odle is a small coding agent in Rust. `README.md` says what it does and how the
-code is laid out. You may well be running in odle while you change it.
+odle is a small coding agent in Rust. `README.md` says what it does, and
+`docs/layout.md` how the code is laid out. You may well be running in odle while
+you change it.
 
 ## What matters
 
@@ -108,5 +109,6 @@ the first build in a new worktree may need one.
   change only. Look at what else the push would send, too.
 - A commit is one change that builds and passes the tests, with a message like
   those in `git log`.
-- Update `README.md` when behaviour changes.
+- Update the page in `docs/` when behaviour changes. Keep `README.md` short: a start,
+  and links to those pages.
 - Comments say why, or what is not obvious, in plain words.

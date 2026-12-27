@@ -1,0 +1,82 @@
+# Scripts and tools
+
+## Scripts instead of tools
+
+The model gets one tool, which runs a Lua 5.4 script. It can combine calls and
+filter their results before printing or returning just what it needs. Each tool
+call in a script is shown and passes the extensions, like any other. The script
+is shown in colour, as are shell commands, and `lua` and `bash` code blocks in
+replies. Lua's standard library is there too, and `os.execute`
+and `io.popen` count as calls of `bash`; files changed through `io` and `os` are
+not shown and do not pass the extensions.
+
+`workspace(dir)` gives the script `read`, `write`, `edit`, `glob` and `bash`
+relative to that directory, without changing where other calls run:
+
+```lua
+local repo = workspace("../another checkout")
+sources = repo.glob("crates/**/*.rs")
+repo.bash("cargo check", {check = true})
+return #sources
+```
+
+`glob(pattern, {cwd = dir})` returns sorted file names relative to `dir`.
+`**` searches recursively. Name hidden directories explicitly; `.gitignore`
+doesn't apply. `bash` also takes `cwd`. Nonzero exits return a `code` as usual
+unless `check = true` asks to raise an error instead. So does a command stopped at its
+`timeout`: `timed_out` is true, `code` is 124, and `output` has what it printed until then.
+
+A command can return up to 16 MiB to Lua. If the output is longer, `result.truncated`
+is true and `result.path` names a temporary file with the whole output. The script's
+own output to the model is limited to 50 KiB or 2,000 lines. Of longer output, either
+kind, the start and the end are kept, half of the limit each. A line between them says
+how much was cut, from which line on, and which file has all of it.
+
+Lua globals, including functions and tables, last between scripts in the live
+session. The next script can use `sources` above, but not the local `repo`.
+Use `local` for temporary data and `sources = nil` to release a saved value.
+Nothing is saved to disk. Reopening a session or reloading starts fresh.
+Odle resets Lua if more than 8 MiB of Lua memory remains after garbage collection, or
+if a script hangs where it cannot be stopped. Stopping a script otherwise keeps them.
+
+All scripts share these globals. A call pauses only the script that made it, so another
+one can run meanwhile and change them. `local` variables are safe from that. A call
+from a function given to `table.sort`, `string.gsub` or another C function holds up
+the other scripts too, as Lua cannot pause there.
+
+`tools: separate` gives a model each tool by itself instead, including `glob`
+and `bash` with `cwd`, but not the Lua helpers.
+
+## The session itself
+
+The model also has tools about its own session:
+
+```lua
+for _, found in ipairs(history("cargo error")) do print(found.entry, found.who, found.text) end
+print(history(12))                       -- all of an entry
+local s = status()                       -- model, effort, context, limit, cost, session
+local notes = ask("List the errors, a line for each.", read("build.log"))
+local each = ask("Sum this up in a line.", {read("a.md"), read("b.md")}, {each = true})
+compact()
+```
+
+- `history` searches what was said and done, also what was [summed up](sessions.md#summing-up), but
+  not branches that were left. It reads the session's file each time and holds nothing.
+- `ask` gets one reply from the model with the [role](models.md#roles) `flash`, or with
+  `{model = "worker"}` from that one, which sees only the instruction and the text, and
+  has no tools. With `each`, 16 run at the same time, and one that failed is
+  `{error=}`. The text goes to that model's provider. If you set no such role, it can be
+  your main model, at its price. There are at most 2,000 replies until your next prompt.
+- `compact` has older messages summed up before the next request, as the model may know
+  best when it is done with a part of the work. It is refused while the conversation is
+  too small for that to help: under 60,000 tokens, or a quarter of the limit.
+
+A scout has only `history`.
+
+## Images
+
+`read` shows the model an image: PNG, JPEG, GIF or WebP. One with more than 2000
+pixels on a side, or larger than 3.5 MB, is first made smaller, with `sips` on macOS
+and ImageMagick elsewhere. Copies are kept in `~/.odle/images`, which sessions
+refer to: without them, an old conversation goes on without its images. A model that
+does not see images gets a note in their place. The interface does not draw them.

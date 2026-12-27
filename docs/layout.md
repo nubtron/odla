@@ -1,0 +1,29 @@
+# Layout of the code
+
+- `crates/odle-core`: the agent, without any user interface
+  - `agent`: the loop; front ends use only its `Command` and `Event`
+  - `model`: what the agent needs from a model
+  - `provider`: that, on top of [rig](https://github.com/0xPlaygrounds/rig):
+    a protocol, an endpoint and a way to authenticate
+  - `decision`: decision models
+  - `mcp`: MCP servers and signing in to them, on top of
+    [rmcp](https://github.com/modelcontextprotocol/rust-sdk)
+  - `init`: running `init.lua`
+  - `config`: what it and `models.lua` say about models
+  - `context`: instruction files
+  - `skills`: finding skills, and adding one to a prompt
+  - `trust`: which projects may bring instructions and skills
+  - `images`: those that the model is shown
+  - `tools`: read, write, edit, glob, bash, `tmux`, `decide`, `ask`, `mcp`,
+    those about the session, and `lua` to call them from a script
+  - `extension`: what extensions can do, and those there are; all are compiled in
+  - `settings`: the rest of `init.lua`
+  - `secrets`: encrypting sign-ins, with a key in the system's keychain
+  - `session`: conversations as JSON lines
+- `crates/odle-cli`: the `odle` command, and in `tui` its terminal interface,
+  which prints finished lines to the terminal's own scrollback, and all of them again
+  when the width changes. On Linux with glibc the interface asks the allocator
+  to return unused heap pages when the session goes idle.
+  - `memory`: on macOS, map large buffers directly so freeing them returns the
+    pages to the system between turns
+- `scripts`: checks of the built program: the interface in tmux, and memory use
