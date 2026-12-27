@@ -10,7 +10,7 @@ use serde_json::json;
 use odle_core::agent::{Agent, CallKind, Command, CompactionModel, Config, Event, Outcome, PromptKind, Why};
 use odle_core::decision::DecisionModel;
 use odle_core::dialog::{Area, Choices, Input, Key, Step as DialogStep};
-use odle_core::extension::{CommandSpec, Decision, Extension, Host, SessionState, woken};
+use odle_core::extension::{CommandSpec, Decision, Extension, Host, RunningCall, SessionState, woken};
 use odle_core::message::{AssistantContent, AssistantMessage, Message, ToolCall, UserContent};
 use odle_core::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage};
 use odle_core::session::{self, Session};
@@ -1437,6 +1437,33 @@ async fn what_runs_can_be_read_until_it_ends() {
         std::fs::write(t.dir.path().join("go"), "").unwrap();
         assert_eq!(t.until_idle().await.1, Outcome::Done);
         assert!(host.calls().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_extension_can_stop_any_call() {
+    // One of a script, which goes on, or a call of the model, also as a job.
+    let script = "local ok, why = pcall(bash, 'echo hi; sleep 60') print(ok, why) print(bash('echo on').output)";
+    for (tool_mode, patience) in [(ToolMode::Lua, LONG), (ToolMode::Separate, LONG), (ToolMode::Separate, SHORT)] {
+        let call = match tool_mode {
+            ToolMode::Lua => Step::Call("lua", json!({"code": script})),
+            ToolMode::Separate => Step::Call("bash", json!({"command": "echo hi; sleep 60"})),
+        };
+        let (t, host) = impatient(tool_mode, patience, vec![call, Step::Say("one"), Step::Say("two")]);
+        t.agent.send(Command::Prompt("go".into()));
+        let call = loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let prints = |call: &RunningCall| call.output.as_ref().is_some_and(|output| output.bytes > 0);
+            if let Some(call) = host.calls().into_iter().find(prints).filter(|call| call.job.is_some() == (patience == SHORT)) {
+                break call;
+            }
+        };
+        assert!(call.stop("too slow") && !call.stop("again"));
+        t.until_saved("too slow").await;
+        let saved = format!("{:?}", t.saved());
+        assert!(saved.contains("hi\\n\\n[Cancelled]\\n[Stopped by the extension : too slow]"), "{saved}");
+        assert_eq!(saved.contains("false") && saved.contains("\\non\\n"), tool_mode == ToolMode::Lua, "{saved}");
+        assert!(host.calls().is_empty() && !call.stop("late"));
     }
 }
 

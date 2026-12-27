@@ -1235,6 +1235,7 @@ impl Caller {
         let this = &running.call;
         let output = running.during(async {
             let mut output = self.tool_output(call, truncated, this).await;
+            this.say_why_stopped(&mut output);
             tokio::select! {
                 biased;
                 () = self.hooks.tool_result(call, &mut output) => {}

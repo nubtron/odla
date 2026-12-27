@@ -28,6 +28,8 @@ pub(crate) struct Call {
     script: Option<Arc<Call>>,
     /// Also cancelled with that of the script.
     pub stop: CancellationToken,
+    /// Which extension stopped it, and why.
+    stopped: OnceLock<String>,
     /// What it waits for outside this terminal.
     waits: Mutex<Vec<Arc<str>>>,
     pub printed: Live,
@@ -56,6 +58,14 @@ impl Call {
     /// It, or the script it is in, if that is a job.
     fn job(&self) -> Option<&Job> {
         successors(Some(self), |call| call.script.as_deref()).find_map(|call| call.job.get())
+    }
+
+    /// Tell the model, as it would else take the user to have stopped it.
+    pub fn say_why_stopped(&self, output: &mut ToolOutput) {
+        // It may have ended by itself just before.
+        if let Some(why) = self.stopped.get().filter(|_| output.is_error) {
+            output.text.push_str(&format!("\n[{why}]"));
+        }
     }
 
     fn is_part_of(&self, other: &Self) -> bool {
@@ -97,7 +107,7 @@ impl Drop for Waiting {
     }
 }
 
-/// How a call is doing, from [`Host::calls`].
+/// A call and how it is doing, from [`Host::calls`].
 #[derive(Clone, Debug)]
 pub struct RunningCall {
     /// As in [`Event::ToolStart`]. For a call in a script, `<id of the script>/<number>`.
@@ -107,10 +117,25 @@ pub struct RunningCall {
     pub about: String,
     /// Before any extension looked at it.
     pub since: Instant,
-    /// Its number for [`Host::stop_job`] once it is a job, or the script that it is in.
+    /// Its number once it is a job, or the script that it is in.
     pub job: Option<u32>,
     /// `None` for a tool that does not say, such as a script itself, and before it runs.
     pub output: Option<Printed>,
+    /// The name of the extension that asked.
+    by: &'static str,
+    call: Weak<Call>,
+}
+
+impl RunningCall {
+    /// Stop it, and tell the model `why`. For a script, this stops all in it; a script
+    /// whose call is stopped gets an error from that, and can go on. `false` if it
+    /// already ended.
+    pub fn stop(&self, why: &str) -> bool {
+        let Some(call) = self.call.upgrade().filter(|call| !call.stop.is_cancelled()) else { return false };
+        let _ = call.stopped.set(format!("Stopped by the extension {}: {why}", self.by));
+        call.stop.cancel();
+        true
+    }
 }
 
 impl Host {
@@ -124,6 +149,7 @@ impl Host {
             tool,
             since: Instant::now(),
             stop: script.as_ref().map_or_else(|| self.left(), |script| script.stop.clone()).child_token(),
+            stopped: OnceLock::new(),
             script,
             waits: Mutex::default(),
             printed: Live::default(),
@@ -165,6 +191,8 @@ impl Host {
             since: call.since,
             job: call.job().map(|job| job.number),
             output: call.printed.read(),
+            by: self.name,
+            call: Arc::downgrade(call),
         }).collect()
     }
 
