@@ -427,8 +427,14 @@ impl Setup {
     }
 }
 
+fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    memory::spare();
+    odle()
+}
+
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> anyhow::Result<()> {
+async fn odle() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.action {
         Some(Action::Login) => {

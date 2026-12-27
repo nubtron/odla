@@ -1,6 +1,31 @@
 //! On macOS malloc keeps large request buffers resident long after a turn.
 //! Map them directly so idle sessions give those pages back to the OS.
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::os::unix::process::CommandExt;
+
+/// Has malloc give back the pages of small buffers, too, instead of keeping more
+/// of them than an idle session uses. Nothing that can be called later does that:
+/// `malloc_zone_pressure_relief` gives back nothing. Apple doesn't document it.
+const SPARING: &str = "MallocSpaceEfficient";
+
+/// Start this process again with [`SPARING`], as malloc reads it only at the start.
+/// Call it first: there must be no other threads yet.
+pub fn spare() {
+    if std::env::var_os(SPARING).is_some() {
+        // Not for the commands that we run.
+        // SAFETY: there are no other threads.
+        unsafe { std::env::remove_var(SPARING) };
+        return;
+    }
+    let Ok(binary) = std::env::current_exe() else { return };
+    let mut arguments = std::env::args_os();
+    let mut command = std::process::Command::new(binary);
+    if let Some(name) = arguments.next() {
+        command.arg0(name);
+    }
+    // This returns only if it fails. Then it just takes more memory.
+    let _ = command.args(arguments).env(SPARING, "1").exec();
+}
 
 #[global_allocator]
 static ALLOCATOR: Allocator = Allocator;

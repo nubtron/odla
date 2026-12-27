@@ -25,5 +25,6 @@
   when the width changes. On Linux with glibc the interface asks the allocator
   to return unused heap pages when the session goes idle.
   - `memory`: on macOS, map large buffers directly so freeing them returns the
-    pages to the system between turns
+    pages to the system between turns, and start odle again at once with
+    `MallocSpaceEfficient` set, which does the same for small ones
 - `scripts`: checks of the built program: the interface in tmux, and memory use

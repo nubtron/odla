@@ -148,6 +148,7 @@ shell(){
     ok "and tells the model" 'logged "<command-run-by-user>"' 1
     keys '!!echo not-to-the-model' Enter; ok "!! runs one too" 'n "● !! echo not-to-the-model" "  not-to-the-model"' 1/1
     ok "without telling the model" 'logged not-to-the-model' 0
+    keys '!!echo sparing-$(env | grep -c MallocSpace)' Enter; ok "the setting for malloc is only ours" 'n "  sparing-0"' 1
     keys '!sleep 61' Enter; await 'n "  Running"' 1; keys '!other' Enter
     ok "one runs at a time" 'n "Another command is running" "› !other"' 1/1; keys C-c '/new' Enter; ok "it is not left behind" 'n "Stop the work first"' 1
     keys 'hello' Enter; ok "a prompt waits for it" 'n "[steering] hello"' 1
