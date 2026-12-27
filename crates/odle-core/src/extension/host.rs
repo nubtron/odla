@@ -174,6 +174,11 @@ impl Host {
         Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), info, jobs: Mutex::default(), opened: Notify::new(), agents: Notify::new(), dialogs: Mutex::default(), dialog_turn: Arc::default(), asking: watch::Sender::new(0) }) }
     }
 
+    /// Of the extension that has this.
+    pub(super) fn name(&self) -> &'static str {
+        self.name
+    }
+
     pub(crate) fn named(&self, name: &'static str) -> Self {
         Self { name, shared: Arc::clone(&self.shared) }
     }

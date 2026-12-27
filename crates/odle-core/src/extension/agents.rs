@@ -3,6 +3,7 @@
 //! that the message arrived. Nothing is kept in files, and nothing looks from
 //! time to time. tmux is not needed, but the id of a pane is an address.
 
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::DirBuilderExt;
@@ -42,6 +43,10 @@ const START: Duration = Duration::from_secs(20);
 /// How long the one that started this one may take to get a key: the user may
 /// have to allow it.
 const KEY: Duration = Duration::from_secs(180);
+/// How many messages an extension may send in [`WINDOW`]. Only one that sends in an
+/// endless loop gets there.
+const RUNAWAY: u32 = 1000;
+const WINDOW: Duration = Duration::from_secs(3600);
 /// How much of the last prompt others see, in characters.
 const ABOUT: usize = 80;
 
@@ -73,13 +78,17 @@ pub enum Delivery {
 /// What others are told about an odle.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
-struct Peer {
-    session: String,
-    pane: Option<String>,
-    cwd: PathBuf,
-    working: bool,
+pub struct Peer {
+    pub session: String,
+    /// Of tmux.
+    pub pane: Option<String>,
+    pub cwd: PathBuf,
+    pub working: bool,
     /// The start of the last prompt.
-    about: String,
+    pub about: String,
+    /// Whether it started this one.
+    #[serde(skip)]
+    pub parent: bool,
 }
 
 impl Peer {
@@ -99,13 +108,16 @@ impl Peer {
 enum Request {
     Who,
     /// `to` is a session, as another may be open there by now.
-    /// One of an older version does not know `delivery`, and steers.
+    /// `by` is the extension that sends this, if it is not the model. One of an
+    /// older version does not know that or `delivery`, and steers.
     Send {
         to: String,
         from: Peer,
         text: String,
         #[serde(default)]
         delivery: Delivery,
+        #[serde(default)]
+        by: Option<String>,
     },
     Report(Report),
     /// Go on in this binary, once free.
@@ -140,6 +152,8 @@ struct Now {
     listening: bool,
     /// Messages sent since the user last said something.
     sent: u32,
+    /// By each extension, and since when.
+    sent_by: BTreeMap<&'static str, (Instant, u32)>,
     /// Whether there was a turn; the first of a child is its task.
     started: bool,
     /// The turn there is, and whether the user started it after the first one.
@@ -147,6 +161,23 @@ struct Now {
     turn: Option<bool>,
     /// The user went on in the pane of this child, so it stays open.
     by_user: bool,
+}
+
+impl Now {
+    fn count(&mut self, by: Option<&'static str>, limit: u32) -> anyhow::Result<()> {
+        let Some(by) = by else {
+            ensure!(self.sent < limit, "{limit} messages were sent since the user last said something; ask the user before you send more");
+            self.sent += 1;
+            return Ok(());
+        };
+        let (since, sent) = self.sent_by.entry(by).or_insert((Instant::now(), 0));
+        if since.elapsed() >= WINDOW {
+            (*since, *sent) = (Instant::now(), 0);
+        }
+        ensure!(*sent < RUNAWAY, "the extension {by} sent {RUNAWAY} messages within an hour, so it seems to be in a loop");
+        *sent += 1;
+        Ok(())
+    }
 }
 
 struct State {
@@ -161,7 +192,26 @@ struct State {
     opening: tokio::sync::Mutex<()>,
 }
 
-struct Agents(Arc<State>);
+/// For other extensions, from [`Host::extension`].
+pub struct Agents(Arc<State>);
+
+impl Agents {
+    /// The other odles that are open. This asks each of them, so do not call it all
+    /// the time.
+    pub async fn peers(&self) -> Vec<Peer> {
+        self.0.peers().await
+    }
+
+    /// Send `text` to the agent at `to`: its pane, its session, or `parent`. One that
+    /// this session started and that was closed is opened again by its session, in tmux.
+    /// `host` is that of the extension that sends this, which the other is told. Gives
+    /// what the other was doing when it got this.
+    pub async fn send(&self, host: &Host, to: &str, text: &str, delivery: Delivery) -> anyhow::Result<Peer> {
+        let peer = self.0.message(Some(host.name()), host, to, text, delivery).await?;
+        host.look_for_agents();
+        Ok(peer)
+    }
+}
 
 pub fn load(loader: &Loader) -> anyhow::Result<Option<Arc<dyn Extension>>> {
     let settings: Settings = loader.settings()?;
@@ -402,6 +452,14 @@ impl State {
             Request::Send { ref to, .. } | Request::Report(Report { ref to, .. }) if *to != now.me.session => {
                 return Reply::Refused("it has left that session".into());
             }
+            Request::Send { from, text, delivery, by: Some(by), .. } => {
+                let (whose, reply) = if self.is_parent(&from) {
+                    ("the agent that started you".into(), "Your last reply goes to that agent by itself.")
+                } else {
+                    (format!("another agent ({})", from.describe()), "It needs no answer.")
+                };
+                give(delivery, &format!("A message from the extension `{by}` of {whose}, not from the user. {reply}\n\n{text}"));
+            }
             Request::Send { from, text, delivery, .. } if self.is_parent(&from) => give(delivery, &format!(
                 "A message from the agent that started you, not from the user. Your last reply goes to it by itself.\n\n{text}"
             )),
@@ -472,13 +530,34 @@ impl State {
         }
     }
 
-    async fn list(&self) -> String {
+    /// `by` is the extension that sends this, or `None` for the model.
+    async fn message(&self, by: Option<&'static str>, host: &Host, to: &str, text: &str, delivery: Delivery) -> anyhow::Result<Peer> {
+        let text = text.trim();
+        ensure!(!text.is_empty(), "the message is empty");
+        ensure!(text.len() <= MAX_TEXT, "the message is over {MAX_TEXT} bytes; put it in a file and send the path");
+        let to = match to.trim() {
+            "parent" => self.parent.as_deref().context("no agent started this one")?,
+            to => to,
+        };
+        // Counted before it is sent, as a script can send many at once.
+        self.now.lock().unwrap().count(by, self.settings.limit)?;
+        self.ensure_open(to, text, host).await?;
+        let by = by.map(str::to_owned);
+        self.send(to, |to, from| Request::Send { to, from, text: text.into(), delivery, by: by.clone() }).await
+    }
+
+    async fn peers(&self) -> Vec<Peer> {
         let (others, _) = others(&self.dir, self.pid).await;
-        if others.is_empty() {
+        others.into_iter().map(|(_, peer)| Peer { parent: self.is_parent(&peer), ..peer }).collect()
+    }
+
+    async fn list(&self) -> String {
+        let peers = self.peers().await;
+        if peers.is_empty() {
             return "No other agent is open.".into();
         }
-        let line = |(_, peer): &(PathBuf, Peer)| {
-            let parent = if self.is_parent(peer) { " · your parent" } else { "" };
+        let line = |peer: &Peer| {
+            let parent = if peer.parent { " · your parent" } else { "" };
             let about = if peer.about.is_empty() { String::new() } else { format!(" · last asked: {}", peer.about) };
             format!(
                 "{} · {} · {} · {}{parent}{about}",
@@ -488,7 +567,7 @@ impl State {
                 peer.cwd.display()
             )
         };
-        others.iter().map(line).collect::<Vec<_>>().join("\n")
+        peers.iter().map(line).collect::<Vec<_>>().join("\n")
     }
 }
 
@@ -622,27 +701,9 @@ impl Tool for Send {
             Ok(args) => args,
             Err(output) => return output,
         };
-        let sent = async {
-            let text = args.message.trim();
-            ensure!(!text.is_empty(), "the message is empty");
-            ensure!(text.len() <= MAX_TEXT, "the message is over {MAX_TEXT} bytes; put it in a file and send the path");
-            let to = match args.to.trim() {
-                "parent" => self.0.parent.as_deref().context("no agent started this one")?,
-                to => to,
-            };
-            let limit = self.0.settings.limit;
-            {
-                // Counted before it is sent, as a script can send many at once.
-                let mut now = self.0.now.lock().unwrap();
-                ensure!(now.sent < limit, "{limit} messages were sent since the user last said something; ask the user before you send more");
-                now.sent += 1;
-            }
-            self.0.ensure_open(to, text, &self.1).await?;
-            self.0.send(to, |to, from| Request::Send { to, from, text: text.into(), delivery: args.delivery }).await
-        };
         tokio::select! {
             () = ctx.cancel.cancelled() => ToolOutput::error("[Cancelled. The message may have arrived]"),
-            sent = sent => match sent {
+            sent = self.0.message(None, &self.1, &args.to, &args.message, args.delivery) => match sent {
                 Ok(peer) if peer.working && args.delivery == Delivery::FollowUp => {
                     ToolOutput::ok("Delivered. It is working, and gets it once that is done.")
                 }
@@ -736,7 +797,7 @@ mod tests {
 
         b.agents.session_start("c", dir.path(), &b.host);
         assert!(a.send("b", "hello").await.text.contains("no open agent has the address `b`"));
-        let old = Request::Send { to: "b".into(), from: Peer::default(), text: "late".into(), delivery: Delivery::Steer };
+        let old = Request::Send { to: "b".into(), from: Peer::default(), text: "late".into(), delivery: Delivery::Steer, by: None };
         assert!(matches!(ask(&socket(&dir.path().join("run"), pids().1), &old).await, Ok(Reply::Refused(_))));
         assert!(b.commands.try_recv().is_err());
     }
@@ -765,6 +826,35 @@ mod tests {
         assert!(a.send("b", "again").await.text.contains("ask the user"));
         a.event(prompt(PromptKind::Steering));
         assert!(!a.send("b", "again").await.is_error);
+    }
+
+    #[tokio::test]
+    async fn an_extension_can_list_and_message_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut parent = one(dir.path(), pids().0, "a", None);
+        let mut child = one(dir.path(), pids().1, "b", Some("a"));
+        let peers = child.agents.peers().await;
+        assert!(peers.len() == 1 && peers[0].session == "a" && peers[0].parent, "{peers:?}");
+        assert!(!parent.agents.peers().await[0].parent);
+
+        let watcher = parent.host.named("watcher");
+        let send = |delivery| parent.agents.send(&watcher, "b", "look", delivery);
+        assert_eq!(send(Delivery::FollowUp).await.unwrap().session, "b");
+        assert!(matches!(child.commands.recv().await, Some(Command::WakeLater(text))
+            if text.contains("from the extension `watcher` of the agent that started you, not from the user")));
+        // The model's limit is 2.
+        for _ in 0..5 {
+            send(Delivery::Steer).await.unwrap();
+        }
+        assert!(child.woken().await.ends_with("\n\nlook"));
+        assert!(!parent.send("b", "from the model").await.is_error);
+        parent.agents.0.now.lock().unwrap().sent_by.get_mut("watcher").unwrap().1 = RUNAWAY;
+        assert!(send(Delivery::Steer).await.unwrap_err().to_string().contains("in a loop"));
+        parent.agents.send(&parent.host.named("other"), "b", "look", Delivery::Steer).await.unwrap();
+
+        child.agents.send(&child.host.named("watcher"), "parent", "news", Delivery::Steer).await.unwrap();
+        let text = parent.woken().await;
+        assert!(text.contains("of another agent (session b, in ") && text.contains("It needs no answer."), "{text}");
     }
 
     #[tokio::test]

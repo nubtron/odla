@@ -95,7 +95,12 @@ context and from where on that is summed up, what it cost, and whether the proje
 trusted. It is a copy to read: changing it changes nothing.
 
 `host.extension::<T>()` gives another extension by its type, to use what it offers, or
-`None` when it is off.
+`None` when it is off. `Agents` lists the other odles that are open with `peers()`, and
+`send(host, to, text, delivery)` writes to one like `agent_send`, and also opens again an
+agent that the session started and that was closed. The other is told which extension it
+is from. The model's `limit` does not count these: an extension can send 1000 messages an
+hour, which only stops one that is in a loop. `peers()` asks each odle, so do not call it
+all the time.
 
 `host.set_env(env)` changes the environment of all commands of the session, also in tmux
 panes and with `!`, such as to use a project's virtual environment. `user_command` can

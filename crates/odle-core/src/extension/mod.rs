@@ -18,7 +18,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
-pub use agents::restart_others;
+pub use agents::{Agents, Delivery, Peer, restart_others};
 pub use host::{Host, JOBS, RoleModel, State as SessionState, woken};
 pub(crate) use host::{State, from};
 
