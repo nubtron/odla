@@ -395,7 +395,12 @@ impl Host {
         self.command(Command::Wake(from(self.name, text)));
     }
 
-    /// The same for the result of something that the agent started. It is not lost
+    /// The same, but in a turn of its own once the work in progress is done.
+    pub fn queue(&self, text: &str) {
+        self.command(Command::WakeLater(from(self.name, text)));
+    }
+
+    /// Like [`Self::wake`], for the result of something that the agent started. It is not lost
     /// when the user stops the work.
     pub(crate) fn report(&self, text: &str) {
         self.command(Command::JobEnded { text: from(self.name, text), images: Vec::new() });

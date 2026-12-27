@@ -1275,6 +1275,31 @@ async fn a_long_call_goes_on_and_its_result_starts_a_turn() {
 }
 
 #[tokio::test]
+async fn what_an_extension_queues_waits_for_the_end_of_the_work() {
+    let steps = vec![Step::Call("bash", json!({"command": UNTIL_GO})), Step::Say("done"), Step::Say("one"), Step::Say("two")];
+    let (mut t, host) = impatient(ToolMode::Separate, LONG, steps);
+    t.agent.send(Command::Prompt("go".into()));
+    while !matches!(t.agent.next().await.unwrap(), Event::ToolStart(_)) {}
+    host.queue("first");
+    host.queue("second");
+    // Longer than a call still gets once a message came in.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!host.has_jobs());
+    std::fs::write(t.dir.path().join("go"), "").unwrap();
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    assert!(result(&t.saved()[2]).0.contains("finished"));
+    for expected in ["first", "second"] {
+        let (events, _) = t.until_idle().await;
+        // Not a follow-up, which would count as the user's.
+        let prompts: Vec<_> = events.iter().filter_map(|event| match event {
+            Event::Prompt { kind, text } => Some((*kind, odle_core::extension::woken(text).unwrap().1)),
+            _ => None,
+        }).collect();
+        assert_eq!(prompts, [(PromptKind::Wake, expected)]);
+    }
+}
+
+#[tokio::test]
 async fn a_message_does_not_wait_for_a_call() {
     for tool_mode in [ToolMode::Separate, ToolMode::Lua] {
         let (name, arguments) = match tool_mode {
@@ -1289,6 +1314,7 @@ async fn a_message_does_not_wait_for_a_call() {
         t.agent.send(Command::Prompt("go".into()));
         while !matches!(t.agent.next().await.unwrap(), Event::ToolStart(_)) {}
         t.agent.send(Command::Queue("later".into()));
+        t.agent.send(Command::WakeLater("later news".into()));
         t.agent.send(Command::Wake("news".into()));
         t.agent.send(Command::Prompt("look".into()));
         // Not for the queued prompt, which has a turn of its own.

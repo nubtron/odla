@@ -51,8 +51,10 @@ pub enum Command {
     Queue(String),
     /// Give back steering prompts that have not been taken up yet.
     CancelSteering,
-    /// Like `Queue`, but from an extension; see [`Host::wake`].
+    /// Like `Prompt`, but from an extension; see [`Host::wake`].
     Wake(String),
+    /// Like `Queue`, but from an extension; see [`Host::queue`].
+    WakeLater(String),
     /// A call that went on in the background has this result, in the same form.
     JobEnded { text: String, images: Vec<String> },
     /// Run an extension's command, one of [`Agent::commands`], at once.
@@ -318,11 +320,13 @@ struct Waiting {
     images: Vec<String>,
     /// The result of a job, which the model has to get in any case.
     is_result: bool,
+    /// Until the work in progress is done, for a turn of its own.
+    waits: bool,
 }
 
 impl Waiting {
     fn new(kind: PromptKind, text: String) -> Self {
-        Self { kind, text, images: Vec::new(), is_result: false }
+        Self { waits: kind == PromptKind::FollowUp, kind, text, images: Vec::new(), is_result: false }
     }
 
     fn message(text: String, images: &[String]) -> Message {
@@ -347,8 +351,11 @@ impl Inbox {
             Command::Prompt(text) => self.prompts.push_back(Waiting::new(PromptKind::Steering, text)),
             Command::Queue(text) => self.prompts.push_back(Waiting::new(PromptKind::FollowUp, text)),
             Command::Wake(text) => self.prompts.push_back(Waiting::new(PromptKind::Wake, text)),
+            Command::WakeLater(text) => {
+                self.prompts.push_back(Waiting { waits: true, ..Waiting::new(PromptKind::Wake, text) });
+            }
             Command::JobEnded { text, images } => {
-                self.prompts.push_back(Waiting { kind: PromptKind::Wake, text, images, is_result: true });
+                self.prompts.push_back(Waiting { images, is_result: true, ..Waiting::new(PromptKind::Wake, text) });
             }
             Command::Run { name, arguments } => hooks.command(name, arguments),
             Command::Dialog { id, input } => hooks.host.dialog_input(id, input),
@@ -397,7 +404,7 @@ impl Inbox {
 
     /// Where the first is that does not wait for the end of the turn.
     fn news(&self) -> Option<usize> {
-        self.prompts.iter().position(|waiting| waiting.kind != PromptKind::FollowUp)
+        self.prompts.iter().position(|waiting| !waiting.waits)
     }
 }
 
