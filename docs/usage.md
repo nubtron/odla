@@ -105,11 +105,11 @@ status bar then says `asleep`, and all else stays as it is. The first key brings
 in a moment and is not lost, and so does a message from another agent or `/reload all`.
 Meanwhile no other odle can open the session, and `/agents` still lists it.
 
-`/sleep` does that at once. To have it after some minutes without anything happening, set
-this in `~/.odle/init.lua`:
+That happens after 30 minutes without anything happening, and `/sleep` does it at once.
+For another time, set this in `~/.odle/init.lua`:
 
 ```lua
-sleep_after = 30
+sleep_after = 10 -- minutes; 0 is never
 ```
 
 A session stays awake while there is something that only it knows or looks after: a draft

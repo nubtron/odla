@@ -32,6 +32,8 @@ const TAKEN: [&str; 13] =
     [MAIN, "agent", "command", "coroutine", "debug", "io", "json", "math", "os", "package", "string", "table", "utf8"];
 /// Also a role, but its model does not chat.
 const DECISION: &str = "decision";
+/// In minutes.
+const SLEEP_AFTER: f64 = 30.0;
 
 /// One file. A misspelled key is an error, not ignored.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -43,7 +45,7 @@ struct File {
     compaction_model: Option<String>,
     decision_model: Option<String>,
     compact_at_checkpoints: Option<bool>,
-    /// In minutes.
+    /// In minutes; 0 is never.
     sleep_after: Option<f64>,
     /// Models by what they are for. These names go wherever a model is named.
     roles: BTreeMap<String, Role>,
@@ -361,7 +363,7 @@ impl Config {
 
     /// How long an odle is idle before a smaller program waits in its place, if ever.
     pub fn sleep_after(&self) -> Option<Duration> {
-        let minutes = self.files.iter().rev().find_map(|file| file.sleep_after)?;
+        let minutes = self.files.iter().rev().find_map(|file| file.sleep_after).unwrap_or(SLEEP_AFTER);
         Duration::try_from_secs_f64(minutes * 60.0).ok().filter(|time| !time.is_zero())
     }
 
@@ -529,9 +531,10 @@ mod tests {
     }
 
     #[test]
-    fn odle_sleeps_only_when_told_to() {
+    fn odle_sleeps_unless_told_not_to() {
         let after = |text: &str| config(text).unwrap().sleep_after();
-        assert_eq!((after(""), after("sleep_after = 0"), after("sleep_after = -1")), (None, None, None));
+        assert_eq!(after(""), Some(Duration::from_secs(1800)));
+        assert_eq!((after("sleep_after = 0"), after("sleep_after = -1")), (None, None));
         assert_eq!(after("sleep_after = 1.5"), Some(Duration::from_secs(90)));
     }
 
