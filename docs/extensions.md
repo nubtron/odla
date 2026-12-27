@@ -22,6 +22,15 @@ A mistake in one of these turns off only the extension it is about, and is shown
     sees what the first look printed, as many commands exit with 1 on errors too.
   - `watch`: when a script prints lines that it did not print before
 
+  With `only_if`, a yes or no question about what a script printed, a
+  [decision model](models.md#a-decision-model) looks first: at each new line of a `watch`,
+  or at all that a `wait_for` printed. "Handle new comments on PR 42 that ask for a change"
+  then takes no turn for a "thanks!". Only a sure no, a probability of yes under 25%, is
+  left out. How many were is shown above the prompt and told at the next turn, and
+  `/triggers log` has what they said. Without an answer within 30 seconds, or with more than
+  100 new lines at once, the model is told anyway. The text goes to the provider of the
+  decision model. It is no protection against text that is written to mislead.
+
   Instead of a turn, one can `run` a command; the model is told only if it fails.
 
   Triggers belong to the session and fire while it is open in the interface. They

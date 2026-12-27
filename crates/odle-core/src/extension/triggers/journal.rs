@@ -21,6 +21,8 @@ use super::when::Schedule;
 /// Longer files are cut to the last [`KEEP`] lines when they are opened.
 const LONG: usize = 400;
 const KEEP: usize = 100;
+/// So many judgments from before those stay too, to try another question on them.
+const JUDGED: usize = 200;
 /// How many lines of what is watched are remembered, at least.
 const KNOWN: usize = 5000;
 
@@ -37,6 +39,9 @@ pub enum When {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Spec {
     pub when: When,
+    /// A question about what the script printed. A sure no leaves that out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_if: Option<String>,
     /// What the agent is told to do.
     pub prompt: Option<String>,
     /// What is run instead of telling the agent.
@@ -108,7 +113,11 @@ pub struct Trigger {
     /// Whether a `WaitFor` was seen not to be there since it last fired.
     pub armed: bool,
     /// The lines that a `Watch` has seen, as [`hash`]es. `None` before the first look.
+    /// Of a `WaitFor`, the outputs that were left out since it was last not there.
     pub known: Option<Vec<u64>>,
+    /// How much was left out since it last fired.
+    #[serde(default)]
+    pub left_out: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -121,6 +130,17 @@ pub enum What {
     Seen { lines: Vec<u64> },
     /// What was waited for is not there any more, so it can come again.
     Armed,
+    /// What the decision model said to `only_if` about `text`.
+    Judged {
+        question: String,
+        text: String,
+        model: String,
+        /// The probability of yes.
+        yes: f64,
+        left_out: bool,
+        /// Of the whole line or output.
+        hash: u64,
+    },
     Due(Due),
     /// Told to the agent, or its command runs. It will not be repeated.
     Started { seen: Vec<u64> },
@@ -151,7 +171,7 @@ pub fn apply(all: &mut All, record: &Record) {
     let Record { at, name, what } = record;
     match what {
         What::Created { spec } => {
-            all.insert(name.clone(), Trigger { spec: spec.clone(), phase: Phase::Waiting, since: *at, armed: true, known: None });
+            all.insert(name.clone(), Trigger { spec: spec.clone(), phase: Phase::Waiting, since: *at, armed: true, known: None, left_out: 0 });
             return;
         }
         What::Kept { state } => {
@@ -167,7 +187,14 @@ pub fn apply(all: &mut All, record: &Record) {
     let Some(trigger) = all.get_mut(name) else { return };
     match what {
         What::Seen { lines } => learn(trigger, lines),
-        What::Armed => trigger.armed = true,
+        What::Armed => {
+            trigger.armed = true;
+            trigger.known = None;
+        }
+        What::Judged { left_out, hash, .. } => if *left_out {
+            learn(trigger, &[*hash]);
+            trigger.left_out += 1;
+        },
         What::Due(due) => trigger.phase = Phase::Due(due.clone()),
         What::Started { seen } => {
             if !seen.is_empty() {
@@ -176,6 +203,7 @@ pub fn apply(all: &mut All, record: &Record) {
             let last = matches!(&trigger.phase, Phase::Due(due) if due.last) || trigger.spec.is_once();
             trigger.phase = Phase::Running { last };
             trigger.armed = !matches!(trigger.spec.when, When::WaitFor { .. });
+            trigger.left_out = 0;
         }
         What::Done | What::Failed { .. } | What::Cancelled | What::Gone => {
             trigger.phase = Phase::Waiting;
@@ -266,7 +294,9 @@ impl Journal {
             let _ = fs::remove_file(&new);
             let Some(cut) = lock(&new)? else { return Ok(Opened::Elsewhere(all)) };
             let mut journal = Self(cut);
-            for record in &records[records.len() - KEEP..] {
+            let (old, last) = records.split_at(records.len() - KEEP);
+            let judged: Vec<_> = old.iter().filter(|record| matches!(record.what, What::Judged { .. })).collect();
+            for record in judged[judged.len().saturating_sub(JUDGED)..].iter().copied().chain(last) {
                 journal.write(record)?;
             }
             for (name, state) in &all {
@@ -298,7 +328,7 @@ mod tests {
     }
 
     fn watch() -> What {
-        What::Created { spec: Spec { when: When::Watch { script: "ls".into(), every: 5 }, prompt: None, run: None } }
+        What::Created { spec: Spec { when: When::Watch { script: "ls".into(), every: 5 }, only_if: None, prompt: None, run: None } }
     }
 
     fn due() -> What {
@@ -350,6 +380,23 @@ mod tests {
         // The new file is locked, too.
         assert!(matches!(Journal::open(&path).unwrap(), Opened::Elsewhere(others) if others == all));
         drop(journal);
+        assert_eq!(open(&path).1, all);
+    }
+
+    #[test]
+    fn judgments_stay_longer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.triggers");
+        let (mut journal, _) = open(&path);
+        journal.write(&record("w", watch())).unwrap();
+        for hash in 0..LONG as u64 {
+            let what = What::Judged { question: "q".into(), text: "t".into(), model: "m".into(), yes: 0.1, left_out: true, hash };
+            journal.write(&record("w", what)).unwrap();
+        }
+        drop(journal);
+        let (_, all) = open(&path);
+        assert_eq!((all["w"].left_out, all["w"].known.as_ref().unwrap().len()), (LONG, LONG));
+        assert_eq!(read(&path, LONG).unwrap().0.len(), JUDGED + KEEP + 1);
         assert_eq!(open(&path).1, all);
     }
 

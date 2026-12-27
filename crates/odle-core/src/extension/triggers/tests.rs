@@ -1,10 +1,14 @@
 use std::fs;
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::time::timeout;
 
 use super::*;
 use crate::agent::Command;
+use crate::config::Config;
+use crate::decision::{Endpoint, Format};
 use crate::view::{Block, Content};
 
 struct One {
@@ -19,12 +23,17 @@ struct One {
 
 /// An odle with the session `s` in `dir`.
 fn one(dir: &Path) -> One {
+    let one = one_without_session(dir);
+    one.triggers.session_start("s", dir, &one.host);
+    one
+}
+
+fn one_without_session(dir: &Path) -> One {
     let (command_tx, commands) = mpsc::unbounded_channel();
     let (event_tx, events) = mpsc::unbounded_channel();
     let host = Host::new(|_| None).named(NAME);
     host.attach(&command_tx, &event_tx, "s", &dir.join("s.jsonl"));
     let triggers = Triggers(State::new(Settings { every: 1, limit: 3, ..Settings::default() }));
-    triggers.session_start("s", dir, &host);
     One { triggers, host, commands, _links: (command_tx, event_tx), events, dir: dir.into() }
 }
 
@@ -352,6 +361,7 @@ fn mistakes_in_the_arguments_are_named() {
         (json!({"name": "a", "at": "+1m", "prompt": "x", "every": 5}), "cron"),
         (json!({"name": "a", "watch": "ls", "within": 5}), "are for `wait_for`"),
         (json!({"name": "a", "watch": "ls", "prompt": "x", "run": "y"}), "only one of"),
+        (json!({"name": "a", "at": "+1m", "prompt": "x", "only_if": "y"}), "`at` has none"),
     ] {
         let args: Args = serde_json::from_value(arguments).unwrap();
         let error = args.spec(&Settings::default()).unwrap_err().to_string();
@@ -402,4 +412,119 @@ async fn a_panel_shows_them_while_there_are_any() {
     one.command("delete new").await;
     assert_eq!(panel(&mut one), None);
     one.close().await;
+}
+
+/// Let `one` ask a stand-in: a yes to what has "yes" in it, no answer to what has
+/// "broken", else a no. Gives how often it was asked.
+async fn judged_by_a_mock(one: &One) -> Arc<AtomicU64> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::built_in().model("openrouter/typesafe/jev-1.16").unwrap();
+    config.api_key_env = "PATH".into();
+    config.decisions = Some(Endpoint { url: format!("http://{}", listener.local_addr().unwrap()), format: Format::SystemOne });
+    assert!(one.triggers.0.judge.set(DecisionModel::new(config).unwrap()).is_ok());
+    let asked = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&asked);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let body: Value = loop {
+                let mut part = [0; 4096];
+                let length = stream.read(&mut part).await.unwrap();
+                request.extend_from_slice(&part[..length]);
+                let text = String::from_utf8_lossy(&request);
+                if let Some(body) = text.split_once("\r\n\r\n").and_then(|(_, body)| serde_json::from_str(body).ok()) {
+                    break body;
+                }
+                assert!(length > 0, "cut short: {text}");
+            };
+            count.fetch_add(1, Ordering::SeqCst);
+            let event = body["state"]["event"].as_str().unwrap();
+            let (status, answer) = if event.contains("broken") {
+                ("400 Bad Request", json!({"error": {"message": "out of order"}}))
+            } else {
+                ("200 OK", json!({"answers": {"yes": {"noul": if event.contains("yes") { 0.9 } else { 0.1 }}}}))
+            };
+            let answer = answer.to_string();
+            let reply = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len());
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    asked
+}
+
+#[tokio::test]
+async fn lines_that_are_surely_not_meant_are_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("list");
+    fs::write(&list, "old yes\n").unwrap();
+    let mut one = one(dir.path());
+    let asked = judged_by_a_mock(&one).await;
+    let set = one.set(json!({"name": "list", "watch": "cat list", "only_if": "Is it?", "prompt": "Do it"})).await;
+    assert!(!set.is_error, "{}", set.text);
+    fs::write(&list, "old yes\nno 1\nno 2\n").unwrap();
+    one.quiet().await;
+    // Each is asked about once.
+    one.quiet().await;
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    assert!(one.command("").await.contains("only if: Is it? · Do it") && one.command("").await.ends_with(" · 2 left out"));
+    assert!(one.command("log").await.contains("left out, as a yes is 10% likely: no 1"));
+    assert_eq!(panel(&mut one).unwrap(), ["• list  watching · 2 left out · Do it"]);
+
+    fs::write(&list, "old yes\nno 1\nno 2\nno 3\nyes 4\n").unwrap();
+    let text = one.turn().await;
+    assert!(text.contains("there is a new line.") && text.contains("instructions:\nyes 4\n\n[3 events were left out"), "{text}");
+    fs::write(&list, "yes 5\n").unwrap();
+    assert!(!one.turn().await.contains("left out"));
+
+    // Without an answer the agent is told, and why.
+    fs::write(&list, "no 6\nbroken 7\n").unwrap();
+    let text = one.turn().await;
+    assert!(text.contains("`only_if` was not judged for 1 of 1 (") && text.contains("out of order"), "{text}");
+    assert!(text.contains("instructions:\nbroken 7\n\n[1 event was left out"), "{text}");
+}
+
+#[tokio::test]
+async fn what_waits_is_judged_only_where_it_is_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("list");
+    fs::write(&list, "").unwrap();
+    let first = one(dir.path());
+    let asked = judged_by_a_mock(&first).await;
+    first.set(json!({"name": "list", "watch": "cat list", "only_if": "Is it?"})).await;
+    // It is due, but odle ends before the agent is told.
+    let due = Due { text: "yes 1".into(), seen: vec![hash("yes 1")], ..Due::new(Kind::Look, "there is a new line") };
+    first.triggers.0.record(&mut first.triggers.0.now.lock().unwrap(), "list", What::Due(due)).unwrap();
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    first.close().await;
+    fs::write(&list, "yes 1\nno 2\nyes 3\n").unwrap();
+
+    // The model is set before the session, as the task starts at once.
+    let mut second = one_without_session(dir.path());
+    let asked = judged_by_a_mock(&second).await;
+    second.triggers.session_start("s", dir.path(), &second.host);
+    let text = second.turn().await;
+    assert!(text.contains("there are 2 new lines") && text.contains("instructions:\nyes 1\nyes 3\n\n[1 event"), "{text}");
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn an_output_is_judged_again_once_it_changed_or_was_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    fs::write(&state, "no\n").unwrap();
+    let mut one = one(dir.path());
+    let asked = judged_by_a_mock(&one).await;
+    one.set(json!({"name": "ci", "wait_for": "cat state 2>/dev/null || exit 1", "only_if": "Is it?"})).await;
+    one.quiet().await;
+    one.quiet().await;
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    fs::remove_file(&state).unwrap();
+    one.quiet().await;
+    fs::write(&state, "no\n").unwrap();
+    one.quiet().await;
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    fs::write(&state, "yes\n").unwrap();
+    let text = one.turn().await;
+    assert!(text.contains("instructions:\nyes\n\n[2 events were left out"), "{text}");
+    assert_eq!(one.command("").await, "There are no triggers in this session.");
 }

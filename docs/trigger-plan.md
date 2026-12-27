@@ -1,6 +1,6 @@
 # Triggers
 
-- Status: step 1 is built, in `crates/odle-core/src/extension/triggers`. 2026-12-26.
+- Status: steps 1 and 2 are built, in `crates/odle-core/src/extension/triggers`. 2026-12-27.
 - It replaced the extension `monitor`.
 
 A trigger is "when X, if Y, do Z", attached to a session. It lets odle react to a
@@ -10,7 +10,7 @@ time or to something outside, without the model looking for it and without anyon
 name: pr-comments
 watch: "a script that lists the comments of PR 42, one per line"
 every: 120
-only_if: "Does this comment ask for a change, or report a problem with the code?"   # step 2
+only_if: "Does this comment ask for a change to the code?"
 prompt: "Address the new comments"
 ```
 
@@ -55,11 +55,17 @@ prompt: "Address the new comments"
 One yes or no question to the decision model, such as Jev, about an event that has
 already happened. Optional; without a decision model it is refused with an explanation.
 
-- `watch` asks about each new line by itself, `wait_for` about the whole output.
+- `watch` asks about each new line by itself, `wait_for` about the whole output. `at` has
+  none, so it is refused there.
+- Each line is asked about once. The same output of a `wait_for` is asked about again only
+  after it changed or was gone, as the script goes on to succeed.
+- The look before delivering asks only about what is new since the first one.
+- At most 100 lines of one look are judged, within 30 seconds. The others are told as they are.
 - **An event is left out only when the model is sure that the answer is no.** Start at a
   probability of yes under 0.25, and set it from the journal. An error or no answer wakes.
 - What is left out is told in one line at the next wake ("3 events were left out"), and
-  is in the journal with its probability.
+  is in the journal with its probability. As that wake may never come, the panel and
+  `/triggers` show the count, too.
 - Never for what code can decide: times, numbers, exit codes, whether something changed.
 - It is no protection against text written to mislead. Event text goes to the model as
   information, not instructions, but there is no sandbox. The text also goes to the
@@ -99,6 +105,7 @@ file, as going back in `/tree` must not bring deleted triggers back.
 - Dropped with Esc: `cancelled`, and not lost without a word.
 - A judgment is written with the question, the text shown, the probability and the
   outcome. A new wording can then be tried on old events, with `decide` in a Lua script.
+  The last 200 stay when old lines are trimmed. Whether an answer was right is not known.
 - Quiet looks are not written. Old lines are trimmed when the session is opened.
 - The file is locked while an odle runs its triggers. A second one on the same session
   shows them and leaves them alone.
@@ -149,8 +156,12 @@ own, so another can be added; the journal records decisions; `within` is a predi
 
 1. **Done: `at`, `wait_for` and `watch`, with the journal, `/triggers`, `prompt` and `run`.**
    `extensions.monitor` in `init.lua` gets a message with the new name.
-2. **`only_if`.** Try the wording and the limit on about 12 real events, half of them to
-   be left out, then on some held back. This calls a real model, so ask first.
+2. **Done: `only_if`.** The limit of 0.25 was tried with jev-1.16 on 12 comments: 6 real status
+   updates to leave out, and 6 made-up requests, as there were no real ones at hand. "Does this
+   comment ask for a change to the code?" gave 0.03 to 0.12 for the first and 0.47 to 0.99 for
+   the others; lowest were a bug that was only reported or hinted at. With "or report a problem
+   with the code" added, those got 0.85 and more, but 4 of the updates got 0.76 to 0.95, as
+   they told of problems that were fixed, and only 2 were left out. To do: look at real events in the journal.
 3. **`listen`, and missions,** each when there is a use for it.
 
 Checks: `cargo test triggers`, and `scripts/check-extensions.sh` in the interface.

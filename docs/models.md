@@ -172,4 +172,5 @@ providers["my-box"] = {
 ```
 
 None is set at first, because what it judges is sent to its provider. Odle also
-asks it where to [sum up](sessions.md#summing-up) the conversation.
+asks it where to [sum up](sessions.md#summing-up) the conversation, and what a
+[trigger](extensions.md) with `only_if` should leave out.

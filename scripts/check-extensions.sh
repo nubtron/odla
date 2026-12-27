@@ -1,10 +1,10 @@
 #!/bin/bash
 # Checks extensions and their settings in the interface, against a mock server.
-# Usage: scripts/check-extensions.sh path/to/odle [section...]   (all: fire keep settings guard)
+# Usage: scripts/check-extensions.sh path/to/odle [section...]   (all: fire keep judge settings guard)
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); shift
 # Each section has a home of its own, as they count what is in the sessions there.
 if [ $# != 1 ]; then
-  out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; sections=${*:-fire keep settings guard}
+  out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; sections=${*:-fire keep judge settings guard}
   for section in $sections; do "$here/check-extensions.sh" "$B" "$section" > "$out/$section" 2>&1 & done; wait
   for section in $sections; do cat "$out/$section"; done; exit
 fi
@@ -68,6 +68,19 @@ key /reload Enter; sleep .5; echo c >> list; ok "and after a reload that fails" 
 key "/triggers pause" Enter; ok "they can be paused" "$(until_ 3 '• old  paused')$(n '• list  paused')" 11; echo d >> list; sleep 1.5; ok "and are quiet then" "$(journal '"event":"started"')" 2
 key "/triggers resume" Enter; for _ in $(seq 50); do [ "$(journal '"event":"started"')" = 3 ] && break; sleep .1; done; ok "until they go on" "$(journal '"event":"started"')" 3
 sleep .5; key "/triggers delete old" Enter; key C-d; ok "the exit stops the scripts" "$(left 77.2$$)" 0
+}
+
+# With a mock of the decision model, which says yes to what has "yes" in it.
+judge(){
+quick; touch list; open
+key 'lua:print(pcall(trigger, "x", {watch = "cat list", only_if = "Is it?"}))' Enter; ok "without a decision model it is refused" "$(until_ 5 'needs a decision model: no `decision_model` is set' > /dev/null; sleep .1; n '• x ')" 0
+ok "and says so" "$([ "$(n 'needs a decision model: no `decision_model` is set')" -gt 0 ] && echo yes)" yes
+set_up "extensions.triggers = {every = 1} decision_model = 'jev/typesafe/jev-1.16' providers.jev = {api_key_command = 'echo the-key', decisions = {url = '$OPENROUTER_BASE_URL/decisions', format = 'system_one'}}"; open
+key 'lua:trigger("list", {watch = "cat list", only_if = "Is it?", prompt = "Do it"})' Enter; until_ 5 '• list  watching' > /dev/null; until_ 5 LAST-LINE > /dev/null
+echo "nope 1" >> list; ok "a sure no is left out, and counted" "$(until_ 5 '• list  watching · 1 left out')/$(n 'fired')" 1/0
+echo "yes 2" >> list; ok "another wakes the agent" "$(until_ 5 'The trigger `list` fired: there is a new line.')" 1
+ok "with what was left out before" "$(until_ 3 '[1 event was left out')/$(shot | grep -c '^nope 1')" 1/0
+ok "the journal has both answers" "$(journal '"event":"judged"')" 2
 }
 
 # With a `gh` that only notes what it is asked.
