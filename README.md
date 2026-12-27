@@ -411,8 +411,8 @@ A mistake in one of these turns off only the extension it is about, and is shown
   started fails, as when the provider is down, the model is told again after 1, 5 and 15
   minutes.
 
-  The status shows what is waited for and the next time. `/triggers` lists them with
-  what the last look got, and
+  Those of the session are shown above the prompt: what each waits for or its next time,
+  what the last look got, and what it is for. `/triggers` lists them in full, and
   `/triggers pause`, `resume`, `run` or `delete` with a name change one; `pause` and
   `resume` without a name are for all. `/triggers log` shows what happened. It is kept
   in a journal next to the session's file, ending in `.triggers`.

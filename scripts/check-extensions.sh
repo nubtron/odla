@@ -33,22 +33,22 @@ fire(){
 quick; open
 key 'lua:print(trigger("ci", {wait_for = "echo look >> looks; test -e there && echo it is green || exit 1", prompt = "Merge it"}))' Enter
 ok "it returns at once" "$(until_ 5 'The trigger `ci` is set.' > /dev/null; sleep .1; n 'The trigger `ci` is set.')" 2
-ok "the status shows it" "$(until_ 3 ' · waiting for ci')" 1
+ok "a panel shows it" "$(until_ 3 '• ci  waiting')" 1
 until_ 3 LAST-LINE > /dev/null; key /triggers Enter; ok "/triggers lists it" "$(until_ 3 'ci · waits for `echo look')" 1
 sleep 1.5; ok "it looks more than once" "$([ "$(wc -l < looks)" -gt 1 ] && echo yes)" yes; ok "without the model" "$(n LAST-LINE)" 1
 key "/model flash" Enter; ok "a role is a model" "$(until_ 5 'small · ')" 1
-sleep .3; ok "it goes on with another model" "$(n ' · waiting for ci')" 1
+sleep .3; ok "it goes on with another model" "$(n '• ci  waiting')" 1
 touch there; ok "the agent is woken" "$(until_ 5 'The trigger `ci` fired: it is there (exit code 0).')" 1
 ok "with what to do and what was printed" "$(shot | grep -c '^Merge it')$(shot | grep -c '^it is green')" 11
-ok "and the status is gone" "$(gone 3 ' · waiting for ci')" 0
+ok "and the panel is gone" "$(gone 3 '• ci  waiting')" 0
 sleep .5; ok "the model answers" "$(n LAST-LINE)" 2
 ok "the session says who spoke" "$(cat "$T"/home/sessions/*/*.jsonl | grep -c '<from extension=')" 1
 key 'lua:print(trigger("bad", {wait_for = "echo oops; exit 3"}))' Enter; ok "a script that fails is refused" "$(until_ 5 'the script failed (exit code 3): oops' > /dev/null; sleep .3; n 'the script failed (exit code 3): oops')/$(n 'The trigger `bad`')" 2/0
 sleep .5; key 'lua:trigger("soon", {at = "+1s", prompt = "Stretch"})' Enter; ok "a time" "$(until_ 6 '^Stretch' > /dev/null; until_ 6 'The trigger `soon` fired: it is ')" 1
 sleep .5; key 'lua:trigger("copy", {at = "+1s", run = "touch ran"})' Enter; for _ in $(seq 50); do [ -e ran ] && break; sleep .1; done; ok "a command" "$(ls ran)/$(n 'he trigger `copy` fired')" ran/0
-sleep .5; key 'lua:trigger("long", {wait_for = "sleep 77.1'$$'; exit 1"})' Enter; until_ 9 ' · waiting for long' > /dev/null; sleep .5
+sleep .5; key 'lua:trigger("long", {wait_for = "sleep 77.1'$$'; exit 1"})' Enter; until_ 9 '• long  waiting' > /dev/null; sleep .5
 key "/triggers delete lng" Enter; ok "a wrong name" "$(until_ 3 'There is no trigger `lng`; there is long')" 1
-key "/triggers delete long" Enter; ok "one can be deleted" "$(gone 3 ' · waiting for long')" 0
+key "/triggers delete long" Enter; ok "one can be deleted" "$(gone 3 '• long  waiting')" 0
 ok "with its script" "$(left 77.1$$)" 0; ok "and the model is left alone" "$(n 'he trigger `long` fired')" 0
 key "/triggers log" Enter; ok "the log" "$(until_ 3 ' long ended')" 1
 }
@@ -56,16 +56,16 @@ key "/triggers log" Enter; ok "the log" "$(until_ 3 ' long ended')" 1
 keep(){
 quick; echo a > list; open
 key 'lua:print(trigger("list", {watch = "cat list"}))' Enter; ok "what is there is known" "$(until_ 5 'It prints 1 line now' > /dev/null; sleep .1; n 'It prints 1 line now')" 2; until_ 5 LAST-LINE > /dev/null; sleep .3
-key 'lua:trigger("old", {wait_for = "sleep 77.2'$$'; exit 1"})' Enter; until_ 9 ' · waiting for list, old' > /dev/null
+key 'lua:trigger("old", {wait_for = "sleep 77.2'$$'; exit 1"})' Enter; until_ 9 '• old  waiting' > /dev/null
 for _ in $(seq 100); do [ "$(n LAST-LINE)" = 2 ] && break; sleep .1; done; sleep .5; key /new Enter  # not while it still answers
-ok "a new session leaves them" "$(gone 3 ' · waiting for')" 0; ok "and stops the scripts" "$(left 77.2$$)" 0
+ok "a new session leaves them" "$(gone 3 '• list  watching')$(n '• old  waiting')" 00; ok "and stops the scripts" "$(left 77.2$$)" 0
 echo b >> list; sleep 1.5; ok "nothing fires there" "$(journal '"event":"due"')" 0
 S=$(ls "$T"/home/sessions/*/*.jsonl); open --session "$S"
-ok "they go on in their session" "$(until_ 5 'The trigger `list` fired: there is a new line.')" 1; until_ 5 ' · waiting for list, old' > /dev/null
+ok "they go on in their session" "$(until_ 5 'The trigger `list` fired: there is a new line.')" 1; until_ 5 '• old  waiting' > /dev/null
 X new-session -d -s two -x 150 -y 50 "'$B' --session '$S'; sleep 60"; for _ in $(seq 50); do X capture-pane -p -t two | grep -q 'Another odle has' && break; sleep .1; done
 ok "but in one odle at a time" "$(X capture-pane -p -J -t two | grep -c 'Another odle has this session open')" 1; X kill-session -t two
 key /reload Enter; sleep .5; echo c >> list; ok "and after a reload that fails" "$(until_ 8 'printed, which' > /dev/null; sleep 2; journal '"event":"started"')" 2
-key "/triggers pause" Enter; ok "they can be paused" "$(until_ 3 ' · 2 paused')" 1; echo d >> list; sleep 1.5; ok "and are quiet then" "$(journal '"event":"started"')" 2
+key "/triggers pause" Enter; ok "they can be paused" "$(until_ 3 '• old  paused')$(n '• list  paused')" 11; echo d >> list; sleep 1.5; ok "and are quiet then" "$(journal '"event":"started"')" 2
 key "/triggers resume" Enter; for _ in $(seq 50); do [ "$(journal '"event":"started"')" = 3 ] && break; sleep .1; done; ok "until they go on" "$(journal '"event":"started"')" 3
 sleep .5; key "/triggers delete old" Enter; key C-d; ok "the exit stops the scripts" "$(left 77.2$$)" 0
 }

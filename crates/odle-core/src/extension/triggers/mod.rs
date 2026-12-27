@@ -28,7 +28,7 @@ use super::host::until;
 use super::{CommandSpec, Extension, Host, Loader, woken};
 use crate::agent::{Event, Outcome, PromptKind};
 use crate::tools::{Bash, Env, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument};
-use crate::view::View;
+use crate::view::{Line, Place, Span, Style, View};
 use journal::{All, Due, Journal, Kind, Opened, Phase, Record, Spec, Trigger, What, When, apply, hash};
 use when::Schedule;
 
@@ -330,26 +330,13 @@ impl State {
         now.looked.remove(name);
     }
 
-    /// Show what is waited for.
+    /// Show the triggers above the prompt, unless another odle does.
     fn show(&self, now: &Now, host: &Host) {
-        let mut parts = Vec::new();
-        if !now.elsewhere {
-            let waiting = |trigger: &Trigger| matches!(trigger.phase, Phase::Waiting | Phase::Due(_));
-            let scripts: Vec<&str> = now.all.iter()
-                .filter(|(_, trigger)| waiting(trigger) && !matches!(trigger.spec.when, When::At(_)))
-                .map(|(name, _)| name.as_str()).collect();
-            if !scripts.is_empty() {
-                parts.push(if scripts.len() > 3 { format!("waiting for {} things", scripts.len()) } else { format!("waiting for {}", scripts.join(", ")) });
-            }
-            let next = now.all.iter().filter(|(_, trigger)| waiting(trigger))
-                .filter_map(|(name, trigger)| Some((next(trigger)?, name))).min();
-            parts.extend(next.map(|(time, name)| format!("{name} {}", local(time))));
-            let paused = now.all.values().filter(|trigger| trigger.phase == Phase::Paused).count();
-            if paused > 0 {
-                parts.push(format!("{paused} paused"));
-            }
+        if now.elsewhere || now.all.is_empty() {
+            return host.close_panel("");
         }
-        host.status((!parts.is_empty()).then(|| parts.join(", ").into()));
+        let got = |name| now.looked.get(name).map_or("", |(_, got)| got);
+        host.panel("", Place::Above, View::drawing(now.all.iter().map(|(name, trigger)| line(name, trigger, got(name))).collect()));
     }
 
     fn list(&self) -> String {
@@ -465,6 +452,36 @@ fn next(trigger: &Trigger) -> Option<Timestamp> {
         When::At(schedule) => schedule.next(trigger.since, &TimeZone::system()),
         _ => None,
     }
+}
+
+/// A trigger in the panel: how it is, what the last look `got`, and what it is for.
+/// When it looked is left out, as each look would then draw it again.
+fn line(name: &str, trigger: &Trigger, got: &str) -> Line {
+    let (style, state) = match &trigger.phase {
+        Phase::Waiting => (Style::ACCENT, match (&trigger.spec.when, next(trigger)) {
+            (_, Some(time)) => format!("next {}", local(time)),
+            (When::Watch { .. }, _) => "watching".into(),
+            _ => "waiting".into(),
+        }),
+        Phase::Due(_) => (Style::WARN, next(trigger).map_or("due".into(), |time| format!("again {}", local(time)))),
+        Phase::Running { .. } => (Style::GOOD, "is worked on".into()),
+        Phase::Paused => (Style::DIM, "paused".into()),
+    };
+    let mut spans = vec![Span::new("• ", style), Span::new(name, Style::STRONG), Span::new(format!("  {state}"), style)];
+    if trigger.phase == Phase::Waiting && !got.is_empty() {
+        spans.push(format!(" · {got}").into());
+    }
+    let Spec { when, prompt, run, .. } = &trigger.spec;
+    let about = prompt.as_ref().or(run.as_ref()).or(match when {
+        When::WaitFor { script, .. } | When::Watch { script, .. } => Some(script),
+        When::At(_) => None,
+    });
+    if let Some(about) = about {
+        // No terminal shows all of a long one in a line.
+        let about: String = about.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
+        spans.push(Span::new(format!(" · {about}"), Style::DIM));
+    }
+    Line(spans)
 }
 
 /// One line about what a trigger waits for and does.
@@ -637,7 +654,12 @@ impl Tend {
     async fn look(&self, trigger: &Trigger) -> Look {
         let cwd = self.state.now.lock().unwrap().cwd.clone();
         let look = look(&trigger.spec.when, trigger.known.as_deref(), &cwd, self.host.env(), self.state.settings.check_timeout).await;
-        self.state.now.lock().unwrap().looked.insert(self.name.clone(), (Timestamp::now(), look.got()));
+        let mut now = self.state.now.lock().unwrap();
+        let got = look.got();
+        let before = now.looked.insert(self.name.clone(), (Timestamp::now(), got.clone()));
+        if before.map_or(String::new(), |(_, got)| got) != got {
+            self.state.show(&now, &self.host);
+        }
         look
     }
 

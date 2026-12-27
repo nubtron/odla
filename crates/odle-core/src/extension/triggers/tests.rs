@@ -5,6 +5,7 @@ use tokio::time::timeout;
 
 use super::*;
 use crate::agent::Command;
+use crate::view::{Block, Content};
 
 struct One {
     triggers: Triggers,
@@ -363,4 +364,42 @@ fn a_long_output_keeps_its_end() {
     let text = "é line\n".repeat(TAIL);
     assert!(tail(&text).len() <= TAIL && tail(&text).starts_with("é line\n"));
     assert_eq!(tail("  short\n"), "short");
+}
+
+/// The last panel that was shown, as text.
+fn panel(one: &mut One) -> Option<Vec<String>> {
+    let mut last = None;
+    while let Ok(event) = one.events.try_recv() {
+        if let Event::Panel { panel, .. } = event {
+            last = panel;
+        }
+    }
+    let Block::Lines { lines, wraps: false } = last?.view.0.remove(0) else { panic!("not lines that are cut") };
+    let text = |span: &Span| if let Content::Text(text) = &span.content { text.clone() } else { panic!("it moves") };
+    Some(lines.iter().map(|line| line.0.iter().map(text).collect()).collect())
+}
+
+#[tokio::test]
+async fn a_panel_shows_them_while_there_are_any() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut one = one(dir.path());
+    assert_eq!(panel(&mut one), None);
+    one.set(json!({"name": "ci", "wait_for": "cat state; test -e there", "prompt": "Merge\n  it"})).await;
+    one.set(json!({"name": "new", "watch": "cat list || true"})).await;
+    fs::write(dir.path().join("state"), "2 of 5").unwrap();
+    sleep(Duration::from_millis(1600)).await;
+    assert_eq!(panel(&mut one).unwrap(), ["• ci  waiting · 2 of 5 · Merge it", "• new  watching · cat list || true"]);
+    sleep(Duration::from_millis(1600)).await;
+    assert!(one.events.try_recv().is_err(), "it was drawn again though nothing changed");
+
+    fs::write(dir.path().join("there"), "").unwrap();
+    let text = one.told().await;
+    assert_eq!(panel(&mut one).unwrap()[0], "• ci  is worked on · Merge it");
+    one.begin(&text);
+    one.event(Event::Idle(Outcome::Done));
+    one.command("pause").await;
+    assert_eq!(panel(&mut one).unwrap(), ["• new  paused · cat list || true"]);
+    one.command("delete new").await;
+    assert_eq!(panel(&mut one), None);
+    one.close().await;
 }
