@@ -129,6 +129,13 @@ roles = {
 }
 ```
 
+The same model can have another [effort](#effort) in each role:
+
+```lua
+roles.worker = {model = "codex/gpt-6.2-sol", effort = "high"}
+roles.title = {model = "codex/gpt-6.2-sol", effort = "low"}
+```
+
 `main` is always `default_model`. The first two lines are what you get without
 setting anything when that is a Codex model; a provider's `roles` say this for its
 own. A `worker` or `flash` that is not set is `main`.
@@ -141,7 +148,8 @@ for one that is in neither, `low`, `medium` and `high`. When a default or `--eff
 is not among them, the next one up is used, or else the highest.
 
 Codex Sol models default to `high`; other models fall back to the top-level
-`default_effort` (`medium` unless changed). `--effort` overrides the default at
+`default_effort` (`medium` unless changed). A model that is named by its [role](#roles)
+has the `effort` of the role instead, if set. `--effort` overrides the default at
 startup. `/model` uses the selected model's configured default, and `/effort`
 or Shift+Tab can change it for subsequent requests.
 
@@ -168,7 +176,8 @@ To use a different model for summaries, add this to `~/.odle/init.lua`:
 compaction_model = "codex/gpt-6.1-terra"
 ```
 
-A separate model uses its own `default_effort`, not the active session's effort.
+A separate model uses its own `default_effort`, or the `effort` of the role it is named
+by, not the active session's effort.
 If the configured model is already active, Odle uses the current session effort.
 A smaller context window can make Odle compact earlier to give the summary room.
 It receives the older text of your conversation, including tool calls and

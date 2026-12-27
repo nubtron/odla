@@ -22,7 +22,8 @@
 --  "openrouter/z-ai/glm-5.3-flash",
 --}
 
--- Models by what they are for. The names work wherever a model is named.
+-- Models by what they are for. The names work wherever a model is named. To set the
+-- effort, too: {model = "codex/gpt-6.2-sol", effort = "high"}
 --roles.worker = "codex/gpt-6.2-sol" -- parts of the work
 --roles.flash = "codex/gpt-6-luna"   -- small things, fast
 --roles.scout = "codex/gpt-6-luna"   -- looks things up; `flash` if not set

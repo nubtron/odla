@@ -6,8 +6,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, bail, ensure};
-use serde::Deserialize;
-use serde::de::IgnoredAny;
+use serde::de::{Error as _, IgnoredAny};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 use crate::decision::Endpoint;
@@ -37,7 +37,7 @@ struct File {
     decision_model: Option<String>,
     compact_at_checkpoints: Option<bool>,
     /// Models by what they are for. These names go wherever a model is named.
-    roles: BTreeMap<String, String>,
+    roles: BTreeMap<String, Role>,
     providers: BTreeMap<String, Provider>,
     /// For all models.
     defaults: Limits,
@@ -46,6 +46,25 @@ struct File {
     _extensions: IgnoredAny,
     #[serde(rename = "secrets")]
     _secrets: IgnoredAny,
+}
+
+/// The model for a role: `"provider/model"`, or a table to set its effort, too.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, remote = "Self")]
+struct Role {
+    model: String,
+    /// Instead of the model's `default_effort`.
+    effort: Option<Effort>,
+}
+
+// By hand, as an untagged enum would not say what is wrong with a table.
+impl<'de> Deserialize<'de> for Role {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        match Value::deserialize(from)? {
+            Value::String(model) => Ok(Self { model, effort: None }),
+            table => Self::deserialize(table).map_err(D::Error::custom),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -70,7 +89,7 @@ struct Provider {
     /// Where decision models are asked.
     decisions: Option<Endpoint>,
     /// Roles, unless set at the top, when the main model is from here.
-    roles: BTreeMap<String, String>,
+    roles: BTreeMap<String, Role>,
     /// For all its models, over the `defaults` at the top.
     defaults: Limits,
     /// By name, without the provider.
@@ -241,7 +260,7 @@ impl Config {
 
     /// The model for quick judgments, if one is set.
     pub fn decision_model(&self) -> anyhow::Result<Option<ModelConfig>> {
-        let set = |file: &File| file.roles.get(DECISION).or(file.decision_model.as_ref()).cloned();
+        let set = |file: &File| file.roles.get(DECISION).map(|role| &role.model).or(file.decision_model.as_ref()).cloned();
         self.files.iter().rev().find_map(set).map(|name| self.model(&name)).transpose()
     }
 
@@ -252,19 +271,19 @@ impl Config {
 
     /// The model that has `role`: the user's choice, else the one that goes with
     /// the main model, else the main model.
-    fn role(&self, role: &str) -> anyhow::Result<String> {
+    fn role(&self, role: &str) -> anyhow::Result<Role> {
         ensure!(role != DECISION, "a decision model answers questions and cannot chat");
         let main = self.default_model();
         let set = self.files.iter().rev().find_map(|file| file.roles.get(role)).cloned();
         let set = set.or_else(|| self.provider(main.split_once('/')?.0).roles.remove(role));
-        let name = match set {
-            Some(name) => name,
+        let set = match set {
+            Some(set) => set,
             None if role == SCOUT => return self.role("flash"),
-            None if ROLES.contains(&role) => main.to_owned(),
+            None if ROLES.contains(&role) => Role { model: main.to_owned(), effort: None },
             None => bail!("expected `provider/model` or a role, such as {}, got `{role}`", ROLES.join(", ")),
         };
-        ensure!(name.contains('/'), "the model for {role} has to be `provider/model`, not `{name}`");
-        Ok(name)
+        ensure!(set.model.contains('/'), "the model for {role} has to be `provider/model`, not `{}`", set.model);
+        Ok(set)
     }
 
     fn provider(&self, name: &str) -> Provider {
@@ -275,9 +294,10 @@ impl Config {
         set
     }
 
-    /// `name` is `provider/model`, or a role.
+    /// `name` is `provider/model`, or a role, whose effort is then the model's default.
     pub fn model(&self, name: &str) -> anyhow::Result<ModelConfig> {
-        let name = &if name.contains('/') { name.to_owned() } else { self.role(name)? };
+        let named = if name.contains('/') { Role { model: name.to_owned(), effort: None } } else { self.role(name)? };
+        let name = &named.model;
         let (provider, model) = name.split_once('/').context("a model has a provider")?;
         let set = self.provider(provider);
         let mut limits = Limits::default();
@@ -286,6 +306,7 @@ impl Config {
         for entry in general.chain([&set.defaults]).chain(set.models.get(model)) {
             limits.apply(entry);
         }
+        limits.default_effort = named.effort.or(limits.default_effort);
         let own = if provider == "codex" { "chatgpt" } else { provider };
         Ok(ModelConfig {
             name: name.into(),
@@ -485,6 +506,52 @@ mod tests {
     }
 
     #[test]
+    fn a_role_can_have_an_effort_of_its_own() {
+        let config = config(
+            "roles.worker = {model = 'box/big', effort = 'high'}\n\
+             roles.title = {model = 'box/big', effort = 'max'}\n\
+             roles.flash = {model = 'box/small', effort = 'off'}\n\
+             roles.review = {model = 'box/big'}\n\
+             roles.decision = {model = 'box/judge'}\n\
+             compaction_model = 'title'\n\
+             providers.box = {models = {big = {default_effort = 'low'}}}\n\
+             providers.codex = {roles = {check = {model = 'codex/gpt-6-luna', effort = 'xhigh'}}}",
+        )
+        .unwrap();
+        let found = |name: &str| {
+            let model = config.model(name).unwrap();
+            (model.name.clone(), config.default_effort(&model))
+        };
+        for (name, model, effort) in [
+            ("worker", "box/big", Effort::High),
+            ("title", "box/big", Effort::Max),
+            ("review", "box/big", Effort::Low),
+            ("box/big", "box/big", Effort::Low),
+            // It is `flash`, so also with that effort.
+            ("scout", "box/small", Effort::Off),
+            ("check", "codex/gpt-6-luna", Effort::XHigh),
+        ] {
+            assert_eq!(found(name), (model.into(), effort), "{name}");
+        }
+        assert_eq!(config.decision_model().unwrap().unwrap().model, "judge");
+        let summary = config.compaction_model(&config.model("main").unwrap()).unwrap().unwrap();
+        assert_eq!(config.default_effort(&summary), Effort::Max);
+    }
+
+    #[test]
+    fn a_mistake_in_a_role_is_named() {
+        for (role, said) in [
+            ("{model = 'a/b', efort = 'high'}", "efort"),
+            ("{model = 'a/b', effort = 'hihg'}", "hihg"),
+            ("{effort = 'high'}", "missing field `model`"),
+            ("5", "5"),
+        ] {
+            let error = format!("{:#}", config(&format!("roles.worker = {role}")).unwrap_err());
+            assert!(error.contains(said), "{role}: {error}");
+        }
+    }
+
+    #[test]
     fn a_short_name_is_set_or_the_end_of_the_full_one() {
         let short = |config: &Config, name: &str| config.model(name).unwrap().short_name().to_owned();
         let built_in = Config::built_in();
@@ -528,7 +595,7 @@ mod tests {
         assert_eq!(unchanged.files[1].default_model, None);
         let [built_in, example] = &used.files[..] else { panic!() };
         assert_eq!((&example.default_model, example.default_effort), (&built_in.default_model, built_in.default_effort));
-        for name in example.selectable_models.iter().flatten().chain(example.roles.values()) {
+        for name in example.selectable_models.iter().flatten().chain(example.roles.values().map(|role| &role.model)) {
             used.model(name).unwrap();
         }
         assert!(used.decision_model().unwrap().is_some() && used.model("my-gateway/some-model").unwrap().base_url.is_some());
