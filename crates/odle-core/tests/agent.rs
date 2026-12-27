@@ -20,6 +20,7 @@ use odle_core::view::View;
 enum Step {
     Say(&'static str),
     Call(&'static str, serde_json::Value),
+    Calls(Vec<(&'static str, serde_json::Value)>),
     Fail(bool),
     /// The provider asks to wait so many seconds.
     Busy(u64),
@@ -75,6 +76,14 @@ impl ModelClient for Script {
             Step::Call(name, arguments) => {
                 let function = rig_core::message::ToolFunction::new(name.try_into().unwrap(), arguments);
                 AssistantContent::ToolCall(ToolCall::from_wire("call_1", function))
+            }
+            Step::Calls(calls) => {
+                let calls = calls.into_iter().zip(1..).map(|((name, arguments), at)| {
+                    let function = rig_core::message::ToolFunction::new(name.try_into().unwrap(), arguments);
+                    AssistantContent::ToolCall(ToolCall::from_wire(format!("call_{at}"), function))
+                });
+                let message = Message::Assistant(AssistantMessage::new(calls.collect()));
+                return Ok(Turn { message, usage, time: Duration::ZERO, truncated: false });
             }
             Step::Fail(retryable) => return Err(ModelError { message: "boom".into(), retryable, overflow: false, wait: None, usage: None }),
             Step::Busy(wait) => {
@@ -1470,6 +1479,32 @@ async fn a_message_does_not_wait_for_a_call() {
         // In Lua, it went on with the same globals as the other script.
         let end = if tool_mode == ToolMode::Lua { "finished\\n2" } else { "\\nfinished" };
         t.until_saved(end).await;
+        assert!(!host.has_jobs());
+    }
+}
+
+#[tokio::test]
+async fn the_model_can_choose_not_to_wait() {
+    // What comes after it in the same reply still runs. In Lua, the whole script goes on.
+    for tool_mode in [ToolMode::Separate, ToolMode::Lua] {
+        let calls = match tool_mode {
+            ToolMode::Separate => vec![
+                ("bash", json!({"command": UNTIL_GO, "background": true})),
+                ("bash", json!({"command": "echo second"})),
+            ],
+            ToolMode::Lua => vec![
+                ("lua", json!({"code": format!("local r = parallel({{bash, '{UNTIL_GO}', {{background=true}}}}) print(r[1].output)")})),
+                ("lua", json!({"code": "print(bash('echo second').output)"})),
+            ],
+        };
+        let (mut t, host) = impatient(tool_mode, LONG, vec![Step::Calls(calls), Step::Say("meanwhile"), Step::Say("got it")]);
+        t.agent.send(Command::Prompt("go".into()));
+        assert_eq!(t.until_idle().await.1, Outcome::Done);
+        let saved = format!("{:?}", t.saved());
+        assert!(saved.contains("as job 1, as you asked") && saved.contains("second\\n") && !saved.contains("Not run"), "{saved}");
+        assert!(host.has_jobs());
+        std::fs::write(t.dir.path().join("go"), "").unwrap();
+        t.until_saved("finished\\n").await;
         assert!(!host.has_jobs());
     }
 }

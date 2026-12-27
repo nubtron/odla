@@ -16,6 +16,7 @@ use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 
 use super::{MAX_BYTES, MAX_LINES, MAX_WHOLE, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, in_cwd};
+use crate::extension::go_to_background;
 use crate::view::View;
 
 const DEFAULT_TIMEOUT: u64 = 120;
@@ -23,10 +24,13 @@ const DEFAULT_TIMEOUT: u64 = 120;
 /// it left in the background still holds the pipe.
 const DRAIN: Duration = Duration::from_millis(100);
 
+const BACKGROUND: &str = "Do not wait: you go on at once and get the result by itself when it ends. For a server, or when \
+                          you have other work meanwhile; else just wait, which costs nothing";
+
 #[derive(Default)]
 pub struct Bash {
-    /// Stop a command only after the time that the call gives, if any. The agent
-    /// does not wait for it.
+    /// Stop a command only after the time that the call gives, if any, and let the
+    /// model choose not to wait for it.
     pub patient: bool,
 }
 
@@ -37,6 +41,8 @@ struct BashArgs {
     cwd: Option<String>,
     #[serde(default)]
     check: bool,
+    #[serde(default)]
+    background: bool,
     /// For scripts: files to read stdin from, and to add stderr to.
     stdin_from: Option<PathBuf>,
     stderr_to: Option<PathBuf>,
@@ -45,7 +51,7 @@ struct BashArgs {
 #[async_trait]
 impl Tool for Bash {
     fn spec(&self) -> ToolSpec {
-        ToolSpec {
+        let mut spec = ToolSpec {
             name: "bash".into(),
             description: format!(
                 "Run a bash command in the working directory. Returns stdout and stderr together, up to \
@@ -68,7 +74,11 @@ impl Tool for Bash {
                 },
                 "required": ["command"]
             }),
+        };
+        if self.patient {
+            spec.parameters["properties"]["background"] = json!({"type": "boolean", "description": BACKGROUND});
         }
+        spec
     }
 
     fn show(&self, arguments: &Map<String, Value>) -> View {
@@ -82,6 +92,8 @@ impl Tool for Bash {
         };
         if !self.patient {
             args.timeout.get_or_insert(DEFAULT_TIMEOUT);
+        } else if args.background {
+            go_to_background();
         }
         match run(&args, ctx).await {
             Ok(output) => output,

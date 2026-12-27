@@ -162,11 +162,12 @@ at the start and changes nothing else. After a change, use `/reload`.
 
 ## Long calls
 
-The model does not wait for a call that takes more than 30 seconds, or during which
-you, a trigger or another agent write something. It is told that the call goes on as a
-job, and does something else or ends its turn. The result reaches it by itself, with
-its next request or as a new turn, however long that takes. Until then the job may
-still change files.
+The model waits for its calls, which costs nothing. But a call goes on without it, as a
+job, when you, a trigger or another agent write something meanwhile, when the model
+asked for that (`background` of `bash`, for a server or when it has other work), or after
+10 minutes. The model is told so, and does something else or ends its turn. The result
+reaches it by itself, with its next request or as a new turn, however long that takes.
+Until then the job may still change files.
 
 The status shows how many jobs there are, `/jobs` lists them with the last line that
 each printed, and `/jobs stop 3` stops one; the model can do the same. Jobs are a part of

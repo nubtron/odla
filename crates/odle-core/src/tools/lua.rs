@@ -76,6 +76,7 @@ pub fn spec(tools: &[ToolSpec]) -> ToolSpec {
 }
 
 fn describe(tool: &ToolSpec) -> String {
+    let background = tool.parameters["properties"]["background"]["description"].as_str();
     // What these return to a script differs from what they return to the model.
     match tool.name.as_str() {
         "read" => "- read(path, {offset=, limit=}): the text of a file, all of it unless given a first line and a \
@@ -89,10 +90,12 @@ fn describe(tool: &ToolSpec) -> String {
             .into(),
         "glob" => "- glob(pattern, {cwd=}): sorted relative file names, e.g. crates/**/*.rs. Dot names must be explicit; includes gitignored files.".into(),
         "bash" => format!(
-            "- bash(command, {{cwd=, timeout=, check=}}): run in cwd (default here). timeout: {}. Returns output (stdout and stderr), code (exit status), truncated, and path to full output if cut. \
+            "- bash(command, {{cwd=, timeout=, check={}}}): run in cwd (default here). timeout: {}. Returns output (stdout and stderr), code (exit status), truncated, and path to full output if cut. \
                    At the timeout, output ends with a note, timed_out is true and code is 124. \
-                   Nonzero exit and timeout raise only with check=true.",
-            tool.parameters["properties"]["timeout"]["description"].as_str().unwrap_or_default()
+                   Nonzero exit and timeout raise only with check=true.{}",
+            if background.is_some() { ", background=" } else { "" },
+            tool.parameters["properties"]["timeout"]["description"].as_str().unwrap_or_default(),
+            background.map(|about| format!(" background, of the whole script: {about}.")).unwrap_or_default()
         ),
         "decide" => format!(
             "- decide(state, questions, {{each=}}): {} state is a text or a table. questions has, by names of your \

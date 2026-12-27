@@ -126,8 +126,10 @@ enum McpAction {
     Logout { server: String },
 }
 
-/// How long the model waits for a call before it can do something else.
-const PATIENCE: Duration = Duration::from_secs(30);
+/// How long the model waits for a call before it is told that it goes on. Telling it
+/// takes a request, while waiting costs nothing and ends when a message comes. So this
+/// is only for what may never end, such as a server.
+const PATIENCE: Duration = Duration::from_secs(600);
 
 /// What stays the same when the model changes.
 #[derive(Clone)]

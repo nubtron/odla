@@ -28,6 +28,8 @@ pub(crate) struct Call {
     script: Option<Arc<Call>>,
     /// Also cancelled with that of the script.
     pub stop: CancellationToken,
+    /// Cancelled when the model asked not to wait for it.
+    pub background: CancellationToken,
     /// Which extension stopped it, and why.
     stopped: OnceLock<String>,
     /// What it waits for outside this terminal.
@@ -71,6 +73,14 @@ impl Call {
     fn is_part_of(&self, other: &Self) -> bool {
         successors(Some(self), |call| call.script.as_deref()).any(|call| std::ptr::eq(call, other))
     }
+}
+
+/// The model does not wait for the current call, or for the script that makes it.
+pub(crate) fn go_to_background() {
+    let _ = CALL.try_with(|call| {
+        let outermost = successors(Some(call), |call| call.script.as_ref()).last();
+        outermost.unwrap_or(call).background.cancel();
+    });
 }
 
 /// The call runs until this is dropped.
@@ -149,6 +159,7 @@ impl Host {
             tool,
             since: Instant::now(),
             stop: script.as_ref().map_or_else(|| self.left(), |script| script.stop.clone()).child_token(),
+            background: CancellationToken::new(),
             stopped: OnceLock::new(),
             script,
             waits: Mutex::default(),

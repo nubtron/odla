@@ -19,8 +19,8 @@ impl Tool for Jobs {
         ToolSpec {
             name: "jobs".into(),
             description: "List the calls of yours that still run in the background, with the last line each printed, or stop one. \
-                          A call that takes long, or during which a message comes, becomes such a job. You get its \
-                          result by itself when it ends, so do not call this to wait for one."
+                          A call that takes very long, that you ask not to wait for, or during which a message comes, \
+                          becomes such a job. You get its result by itself when it ends, so do not call this to wait for one."
                 .into(),
             parameters: json!({
                 "type": "object",

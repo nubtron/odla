@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 
 pub use agents::{Agents, Delivery, Peer, restart_others};
 pub use host::{Host, JOBS, ModelCall, RoleModel, RunningCall, State as SessionState, Waiting, woken};
-pub(crate) use host::{Call, Running, State, from};
+pub(crate) use host::{Call, Running, State, from, go_to_background};
 
 use crate::agent::Event;
 use crate::message::ToolCall;

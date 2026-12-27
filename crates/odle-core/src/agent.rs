@@ -1145,7 +1145,7 @@ impl Worker {
     }
 
     /// Run a call of the model, for as long as it is worth waiting. Says whether
-    /// it goes on in the background, as a job of [`Host`].
+    /// it goes on in the background, as a job of [`Host`], without having been asked to.
     async fn run_call(&self, call: &ToolCall, truncated: bool) -> (ToolOutput, bool) {
         let host = &self.config.host;
         let started = Instant::now();
@@ -1165,14 +1165,14 @@ impl Worker {
             }
         });
         let crashed = |_| ToolOutput::error("[The call crashed]");
-        let came = tokio::select! {
+        let away = tokio::select! {
             biased;
             output = &mut result => return (output.unwrap_or_else(crashed), false),
             () = self.cancel.cancelled() => {
                 this.stop.cancel();
                 return (result.await.unwrap_or_else(crashed), false);
             }
-            came = self.called_away() => came,
+            away = self.called_away(&this) => away,
         };
         // Before the result is refused, as that is then the job's.
         let job = host.make_job(&this);
@@ -1182,7 +1182,11 @@ impl Worker {
             return (output, false);
         }
         guard.disarm();
-        let why = if came { "as a message came in, which follows".into() } else { format!("after {} s", started.elapsed().as_secs()) };
+        let why = match away {
+            Away::Asked => "as you asked".into(),
+            Away::News => "as a message came in, which follows".into(),
+            Away::Long => format!("after {} s", started.elapsed().as_secs()),
+        };
         let waits = host.waits(&this).map(|about| format!(" It waits for {about}.")).unwrap_or_default();
         let output = ToolOutput::ok(format!(
             "[Not done yet: this goes on in the background as job {job}, {why}.{waits} You get its result by itself when it ends, \
@@ -1190,12 +1194,11 @@ impl Worker {
              Do what does not depend on it, or end your turn. jobs with stop={job} stops it.]"
         ));
         self.emit(Event::BecameJob { call: call.clone(), job, output: output.clone() });
-        (output, true)
+        (output, away != Away::Asked)
     }
 
-    /// Wait until there is something better to do than to wait for a call. `true`
-    /// if a message is there.
-    async fn called_away(&self) -> bool {
+    /// Wait until there is something better to do than to wait for `call`.
+    async fn called_away(&self, call: &Call) -> Away {
         let Some(patience) = self.config.patience else { return std::future::pending().await };
         let news = async {
             loop {
@@ -1215,12 +1218,21 @@ impl Worker {
             // The user may take long to answer, and the call cannot go on before.
             let _ = asking.wait_for(|count| *count == 0).await;
             tokio::select! {
-                () = &mut news => return true,
-                () = tokio::time::sleep(patience) => return false,
+                () = call.background.cancelled() => return Away::Asked,
+                () = &mut news => return Away::News,
+                () = tokio::time::sleep(patience) => return Away::Long,
                 Ok(_) = asking.wait_for(|count| *count > 0) => {}
             }
         }
     }
+}
+
+/// Why the model no longer waits for a call.
+#[derive(Clone, Copy, PartialEq)]
+enum Away {
+    Asked,
+    News,
+    Long,
 }
 
 /// Runs calls, also after the turn or the agent that they are from.
