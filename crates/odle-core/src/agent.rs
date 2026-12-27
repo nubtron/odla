@@ -587,6 +587,7 @@ impl Worker {
     fn push(&mut self, message: Message) -> anyhow::Result<()> {
         self.set_used();
         self.session.append(&message)?;
+        self.hooks.host.save_name();
         self.messages.push(Arc::new(message));
         self.share_state();
         Ok(())

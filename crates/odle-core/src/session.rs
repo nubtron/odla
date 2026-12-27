@@ -133,6 +133,9 @@ enum Entry {
     Compaction { id: Uuid, parent: Option<Uuid>, message: Message, first_kept: Option<Uuid> },
     /// A call of a model that made no message, for the cost.
     Spent { kind: CallKind, model: String, usage: Box<Usage> },
+    /// What the session is called from now on, on all branches. `None`: by its first
+    /// prompt again.
+    Name { title: Option<String> },
 }
 
 /// An [`Entry`] without what the message says.
@@ -144,6 +147,7 @@ enum Link {
     #[serde(alias = "compaction")]
     Message { id: Uuid, parent: Option<Uuid>, usage: Option<Paid> },
     Spent { usage: Paid },
+    Name {},
 }
 
 /// What is needed of a [`Usage`] to add up the cost.
@@ -220,6 +224,7 @@ impl TreeNode {
 pub struct Summary {
     pub path: PathBuf,
     pub modified: SystemTime,
+    /// The name it was given, or else what the user first asked.
     pub title: String,
 }
 
@@ -247,12 +252,21 @@ fn files(root: &Path, cwd: &Path) -> anyhow::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-/// What the user first asked, or `None` when the file holds no prompt. Of a fork, what
-/// it was asked itself.
-fn first_prompt(path: &Path) -> anyhow::Result<Option<String>> {
-    let mut before = None;
+/// The name of the session, or else what the user first asked. `None` when the file holds
+/// no prompt. Of a fork, only what it was asked itself counts.
+fn title(path: &Path) -> anyhow::Result<Option<String>> {
+    let (mut before, mut prompt, mut name) = (None, None, None);
     for line in BufReader::new(File::open(path)?).lines() {
-        let (id, message) = match serde_json::from_str(&line?) {
+        let line = line?;
+        // The last name counts, so all lines are read, but few are decoded.
+        if prompt.is_some() && !line.starts_with(NAME) {
+            continue;
+        }
+        let (id, message) = match serde_json::from_str(&line) {
+            Ok(Entry::Name { title }) => {
+                name = title;
+                continue;
+            }
             Ok(Entry::Session { forked, .. }) => {
                 before = forked;
                 continue;
@@ -266,14 +280,17 @@ fn first_prompt(path: &Path) -> anyhow::Result<Option<String>> {
         }
         let Message::User { content } = message else { continue };
         if let Some(UserContent::Text(text)) = content.first() {
-            return Ok(Some(match ran(&text.text) {
+            prompt = Some(match ran(&text.text) {
                 Some((command, _)) => format!("!{command}"),
                 None => skills::typed(&text.text).to_owned(),
-            }));
+            });
         }
     }
-    Ok(None)
+    Ok(prompt.map(|prompt| name.unwrap_or(prompt)))
 }
+
+/// How the line of an [`Entry::Name`] starts.
+const NAME: &str = r#"{"type":"name""#;
 
 /// All messages in the file at `path`, summed up or not, read one by one.
 /// Another process may be writing it, so a last line cut short is left alone.
@@ -297,7 +314,7 @@ pub(crate) fn conversation(path: &Path, mut each: impl FnMut(usize, Option<Syste
     let mut cursor = None;
     for (at, line) in lines()? {
         match serde_json::from_str(&line?)? {
-            Link::Session { .. } | Link::Spent { .. } => {}
+            Link::Session { .. } | Link::Spent { .. } | Link::Name {} => {}
             Link::Branch { parent } => cursor = parent,
             Link::Message { id, parent, .. } => {
                 links.insert(id, (parent, at));
@@ -349,13 +366,15 @@ struct Index<'a> {
     last: Option<Uuid>,
     /// See [`Session::cost`].
     cost: Option<f64>,
+    /// The line of the last [`Entry::Name`].
+    name: Option<&'a [u8]>,
 }
 
 impl<'a> Index<'a> {
     /// `text` has whole lines only.
     fn new(text: &'a [u8], path: &Path) -> anyhow::Result<Self> {
         let (mut header, mut links, mut last) = (None, HashMap::new(), None);
-        let (mut before, mut cost) = (None, None);
+        let (mut before, mut cost, mut name) = (None, None, None);
         let mut pay = |paid: Paid| if let Some(paid) = paid.cost { *cost.get_or_insert(0.0) += paid.total };
         for (index, line) in text.split(|byte| *byte == b'\n').enumerate() {
             if line.is_empty() {
@@ -382,10 +401,11 @@ impl<'a> Index<'a> {
                     }
                 }
                 Link::Spent { usage } => pay(usage),
+                Link::Name {} => name = Some(line),
             }
         }
         let (id, cwd) = header.with_context(|| format!("{} has no session header", path.display()))?;
-        Ok(Self { id, cwd, links, last, cost })
+        Ok(Self { id, cwd, links, last, cost, name })
     }
 
     /// The lines of the entries up to `head`, oldest first.
@@ -565,7 +585,7 @@ impl Session {
         let mut found = Vec::new();
         for path in files(root, cwd)? {
             let modified = fs::metadata(&path)?.modified()?;
-            if let Some(title) = first_prompt(&path)? {
+            if let Some(title) = title(&path)? {
                 found.push(Summary { path, modified, title });
             }
         }
@@ -584,7 +604,7 @@ impl Session {
             let line = line?;
             if line.is_empty() { continue; }
             let (id, mut parent, label, prompt) = match serde_json::from_str(&line)? {
-                Entry::Session { .. } | Entry::Spent { .. } => continue,
+                Entry::Session { .. } | Entry::Spent { .. } | Entry::Name { .. } => continue,
                 Entry::Branch { parent } => {
                     last = parent;
                     continue;
@@ -767,7 +787,7 @@ impl Session {
         let file = private(OpenOptions::new().append(true).create_new(true)).open(&new.path)
             .with_context(|| format!("creating {}", new.path.display()))?;
         let mut file = std::io::BufWriter::new(file);
-        for line in [&header[..]].into_iter().chain(chain).chain([&note[..]]) {
+        for line in [&header[..]].into_iter().chain(chain).chain(index.name).chain([&note[..]]) {
             file.write_all(line)?;
             file.write_all(b"\n")?;
         }
@@ -815,14 +835,30 @@ impl Session {
     /// Save a call that made no message in the file at `path`, for the next time it is
     /// opened. It is one that this process has open: see [`lock`].
     pub(crate) fn spent(path: &Path, kind: CallKind, model: &str, usage: &Usage) -> anyhow::Result<()> {
+        Self::write_beside(path, &Entry::Spent { kind, model: model.into(), usage: Box::new(*usage) }).map(drop)
+    }
+
+    /// Call the session in the file at `path` this in the list, or `None` for its first
+    /// prompt. `false` if there is no file yet. This process has it open: see [`lock`].
+    pub(crate) fn set_name(path: &Path, name: Option<&str>) -> anyhow::Result<bool> {
+        Self::write_beside(path, &Entry::Name { title: name.map(str::to_owned) })
+    }
+
+    /// Add an entry that is no part of the conversation, without the [`Session`]. `false`
+    /// if there is no file, which comes with the first message.
+    fn write_beside(path: &Path, entry: &Entry) -> anyhow::Result<bool> {
         let mut file = match OpenOptions::new().append(true).open(path) {
-            // It gets one with the first message.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             file => file.with_context(|| format!("opening {}", path.display()))?,
         };
-        let mut line = serde_json::to_vec(&Entry::Spent { kind, model: model.into(), usage: Box::new(*usage) })?;
+        // It is just being made, and the header has to be first.
+        if file.metadata()?.len() == 0 {
+            return Ok(false);
+        }
+        let mut line = serde_json::to_vec(entry)?;
         line.push(b'\n');
-        file.write_all(&line).with_context(|| format!("writing {}", path.display()))
+        file.write_all(&line).with_context(|| format!("writing {}", path.display()))?;
+        Ok(true)
     }
 
     fn write(&mut self, entry: &Entry) -> anyhow::Result<()> {
@@ -973,6 +1009,38 @@ mod tests {
     }
 
     #[test]
+    fn a_name_comes_before_the_first_prompt_and_goes_along_with_a_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/p");
+        let mut session = Session::create_in(root.path(), cwd);
+        let path = session.path.clone();
+        assert!(!Session::set_name(&path, Some("early")).unwrap() && !path.exists());
+        session.append(&Message::user("one")).unwrap();
+        let title = |path: &Path| {
+            let all = Session::list_in(root.path(), cwd).unwrap();
+            all.into_iter().find(|summary| summary.path == path).map(|summary| summary.title)
+        };
+        for name in ["first", "second"] {
+            assert!(Session::set_name(&path, Some(name)).unwrap());
+            assert_eq!(title(&path).as_deref(), Some(name));
+        }
+        session.append(&Message::assistant("two")).unwrap();
+        // It is no part of the conversation.
+        let (session, messages) = Session::open(&path).unwrap();
+        assert_eq!(messages, [Message::user("one"), Message::assistant("two")]);
+        assert_eq!(Session::tree(&path).unwrap().len(), 2);
+        conversation(&path, |_, _, message| assert!(messages.contains(&message))).unwrap();
+
+        let copy = Session::fork_in(root.path(), &path, cwd, None).unwrap();
+        let (mut copied, _) = Session::open(&copy).unwrap();
+        copied.append(&Message::user("three")).unwrap();
+        assert_eq!(title(&copy).as_deref(), Some("second"));
+        // Each has its own from then on.
+        Session::set_name(&copy, None).unwrap();
+        assert_eq!((title(&copy).as_deref(), title(&session.path).as_deref()), (Some("three"), Some("second")));
+    }
+
+    #[test]
     fn a_session_knows_what_each_branch_used() {
         let root = tempfile::tempdir().unwrap();
         let mut session = Session::create_in(root.path(), Path::new("/p"));
@@ -1071,7 +1139,7 @@ mod tests {
         assert_eq!(messages, expected);
         session.compact(&summary_message("all"), 3).unwrap();
         assert_eq!(Session::open(&session.path).unwrap().1, [summary_message("all")]);
-        assert_eq!(first_prompt(&session.path).unwrap().as_deref(), Some("a"));
+        assert_eq!(title(&session.path).unwrap().as_deref(), Some("a"));
         assert_eq!(last_reply(&session.path).unwrap(), "");
         session.append(&Message::assistant("the reply")).unwrap();
         session.append(&Message::user("e")).unwrap();

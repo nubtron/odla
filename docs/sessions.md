@@ -16,6 +16,9 @@ session is not changed, and keeps its triggers and what it runs in the backgroun
 work on the same files, which the model is told. `/resume` lists a fork by the first
 prompt you gave it, so not before there is one.
 
+An [extension](extensions.md) can name a session. `/resume` then shows the name in place of
+the first prompt, also for forks made after that.
+
 Odle reads both `AGENTS.md` and `CLAUDE.md` in `~/.odle`, `~/.agents` and
 `~/.claude`. In a trusted project it then reads both in each directory from the
 repository's root down to the current one, followed in each by `.claude/CLAUDE.md`

@@ -1790,3 +1790,24 @@ async fn an_agent_that_was_replaced_leaves_the_state_alone() {
     while !matches!(new.next().await.unwrap(), Event::ShellEnd { .. }) {}
     assert_eq!(host.state().effort, Effort::Low);
 }
+
+struct Names;
+
+#[async_trait]
+impl Extension for Names {
+    fn name(&self) -> &'static str {
+        "names"
+    }
+
+    fn session_start(&self, _: &str, _: &Path, host: &Host) {
+        host.name_session(Some("mine"));
+    }
+}
+
+#[tokio::test]
+async fn a_name_given_at_the_start_is_saved_with_the_first_message() {
+    let mut t = start(vec![Step::Say("done")], vec![Arc::new(Names)]);
+    t.turn("go").await;
+    let list = Session::list_in(&t.dir.path().join("sessions"), Path::new("/p")).unwrap();
+    assert_eq!(list[0].title, "mine");
+}

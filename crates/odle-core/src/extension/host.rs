@@ -87,6 +87,8 @@ struct Link {
     extensions: Option<Weak<Loaded>>,
     /// The id and the file of the session it works on.
     session: Option<(String, PathBuf)>,
+    /// Of [`Host::name_session`], until that session has a file.
+    unsaved_name: Option<Option<String>>,
     cwd: Option<PathBuf>,
     /// The id of the one that extensions were told of, until it is left.
     started: Option<String>,
@@ -189,7 +191,9 @@ impl Host {
         let mut link = self.shared.link.lock().unwrap();
         link.agent = Some((commands.downgrade(), events.downgrade()));
         // Another agent goes on with the same session after a change of the model or branch.
-        let cost = link.state.cost.filter(|_| link.session.as_ref().is_some_and(|(id, _)| id == session_id));
+        let same = link.session.as_ref().is_some_and(|(id, _)| id == session_id);
+        let cost = link.state.cost.filter(|_| same);
+        link.unsaved_name.take_if(|_| !same);
         link.session = Some((session_id.into(), file.into()));
         link.cwd = Some(cwd.into());
         (link.state, link.compact) = (State { cost, ..State::default() }, false);
@@ -423,6 +427,25 @@ impl Host {
     /// extension to set it wins.
     pub fn title(&self, title: Option<String>) {
         self.emit(Event::Title { extension: self.name, title });
+    }
+
+    /// Name this session in `/resume`; `None` goes back to its first prompt. Unlike
+    /// [`Self::title`], this stays, and a fork gets it too. There is one, so the last
+    /// extension to set it wins. Before the first message, it is saved with that.
+    pub fn name_session(&self, name: Option<&str>) {
+        let name = name.map(str::trim).filter(|name| !name.is_empty());
+        self.shared.link.lock().unwrap().unsaved_name = Some(name.map(str::to_owned));
+        self.save_name();
+    }
+
+    /// Write down the name if there is a new one and the session has a file by now.
+    pub(crate) fn save_name(&self) {
+        let mut link = self.shared.link.lock().unwrap();
+        let (Some(name), Some((_, path))) = (&link.unsaved_name, &link.session) else { return };
+        // After an error, the next message fails as well, and tells why.
+        if Session::set_name(path, name.as_deref()).unwrap_or(false) {
+            link.unsaved_name = None;
+        }
     }
 
     /// Change the environment of each command from now on, until the session is left:
@@ -682,6 +705,35 @@ mod tests {
         assert_eq!(host.state().cost, Some(0.25));
         host.attach(&commands, &events, "t", file, Path::new("/"));
         assert_eq!(host.state().cost, None);
+    }
+
+    #[test]
+    fn a_name_waits_for_the_first_message_of_its_session() {
+        let (host, (commands, _c), (events, _e)) = (Host::new(|_| None), unbounded_channel(), unbounded_channel());
+        let (root, cwd) = (tempfile::tempdir().unwrap(), Path::new("/p"));
+        let attach = |session: &Session| host.attach(&commands, &events, &session.id, &session.path, cwd);
+        let say = |session: &mut Session| {
+            session.append(&crate::message::Message::user("prompt")).unwrap();
+            host.save_name();
+        };
+        let titles = || Session::list_in(root.path(), cwd).unwrap().into_iter().map(|one| one.title).collect::<Vec<_>>();
+        let mut one = Session::create_in(root.path(), cwd);
+        attach(&one);
+        host.name_session(Some(" mine "));
+        assert!(!one.path.exists());
+        // Another model goes on with the session.
+        attach(&one);
+        say(&mut one);
+        assert_eq!(titles(), ["mine"]);
+        host.name_session(Some(" "));
+        assert_eq!(titles(), ["prompt"]);
+        // One for a session that was left unused is not for the next.
+        attach(&Session::create_in(root.path(), cwd));
+        host.name_session(Some("unused"));
+        let mut two = Session::create_in(root.path(), cwd);
+        attach(&two);
+        say(&mut two);
+        assert_eq!(titles(), ["prompt", "prompt"]);
     }
 
     /// Replies once, then has nothing to say.

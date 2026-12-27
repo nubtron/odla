@@ -105,7 +105,8 @@ and Markdown. The interface draws it, so an extension needs no change there.
 `close_panel(key)`, such as a summary or the state of a monitor. Spinners and the
 time since something started move by themselves.
 `host.status(line)` puts a few words in the status bar, and `host.title(title)` names the
-terminal's window or tab. A `Span` can be a `link` to a web page, in terminals that
+terminal's window or tab. `host.name_session(name)` names the session in `/resume`, for good
+or until it is changed; `None` goes back to the first prompt. A `Span` can be a `link` to a web page, in terminals that
 support that; tmux passes it on with `set -as terminal-features ",*:hyperlinks"`.
 
 `host.state()` gives what the session uses now: its model and effort, the size of its
