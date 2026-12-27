@@ -33,7 +33,10 @@ use crate::skills;
 pub(crate) const PATIENT: Duration = Duration::MAX;
 /// The same for what nobody waits for or sees.
 pub(crate) const BRIEF: Duration = Duration::from_secs(40);
-/// How often to try again after an error, and before each of those when no reply had begun.
+/// How often to try again after an error, and how often before that when no reply had
+/// begun. The two budgets are spent once each, so one call costs at most this many
+/// retries however the errors alternate, as a provider that keeps saying no must
+/// not be asked again and again.
 const TRIES: u32 = 5;
 const QUICK: u32 = 4;
 /// The longest pause without a connection. A longer one asked for is told in minutes.
@@ -290,7 +293,6 @@ pub(crate) async fn call(
     on_delta: &mut (dyn FnMut(Delta) + Send),
     on_retry: OnRetry<'_>,
 ) -> Result<Turn, ModelError> {
-    // The quick tries come anew with each of the others.
     let (mut quick, mut tries, mut offline) = (0, 0, 0);
     let mut down = None;
     loop {
@@ -308,7 +310,7 @@ pub(crate) async fn call(
             Retry::Never => None,
             _ if silent => {
                 quick += 1;
-                Some(error.wait.unwrap_or_else(|| backoff(quick)))
+                Some(error.wait.map_or_else(|| backoff(quick), |wait| asked(wait, quick)))
             }
             Retry::Online => {
                 offline += 1;
@@ -318,7 +320,7 @@ pub(crate) async fn call(
             _ if tries == TRIES => None,
             _ => {
                 tries += 1;
-                Some(error.wait.unwrap_or_else(|| backoff(tries)))
+                Some(error.wait.map_or_else(|| backoff(tries), |wait| asked(wait, tries)))
             }
         };
         let Some(pause) = pause.filter(|pause| down.elapsed().saturating_add(*pause) <= patience) else {
@@ -327,9 +329,6 @@ pub(crate) async fn call(
             }
             return Err(error);
         };
-        if !silent {
-            quick = 0;
-        }
         // Nothing was shown of a reply before a quick one, and it is soon over.
         if !silent || error.wait.is_some() {
             on_retry(tries + offline + u32::from(silent), pause, error.message);
@@ -361,6 +360,14 @@ pub(crate) type OnRetry<'a> = &'a mut (dyn FnMut(u32, Duration, String) + Send);
 fn backoff(attempt: u32) -> Duration {
     let vary = RandomState::new().hash_one(attempt) % 201;
     Duration::from_micros((200 << (attempt - 1)) * (900 + vary))
+}
+
+/// How long to wait when the provider asks for a wait: that wait, and up to a fifth
+/// more, as many sessions may be told to retry at the same moment and must not all
+/// do so. Never less than asked.
+pub(crate) fn asked(wait: Duration, attempt: u32) -> Duration {
+    let vary = RandomState::new().hash_one(attempt) % 201;
+    wait + wait.mul_f64(vary as f64 / 1000.0)
 }
 
 /// The same while there is no connection: 5 seconds and longer, up to a minute.

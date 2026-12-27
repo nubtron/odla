@@ -22,6 +22,8 @@ enum Step {
     Call(&'static str, serde_json::Value),
     Calls(Vec<(&'static str, serde_json::Value)>),
     Fail(Retry),
+    /// Fails before any reply began, so it may be tried again quickly.
+    Quick,
     /// The provider asks to wait so many seconds.
     Busy(Option<u64>),
     Overflow,
@@ -86,6 +88,7 @@ impl ModelClient for Script {
                 return Ok(Turn { message, usage, time: Duration::ZERO, truncated: false });
             }
             Step::Fail(retry) => return Err(ModelError { retry, ..ModelError::fatal("boom") }),
+            Step::Quick => return Err(ModelError { retry: Retry::Soon, quick: true, ..ModelError::fatal("boom") }),
             Step::Busy(wait) => {
                 return Err(ModelError { retry: Retry::IfTold, wait: wait.map(Duration::from_secs), ..ModelError::fatal("busy") });
             }
@@ -427,6 +430,20 @@ async fn a_model_that_fails_is_tried_five_more_times() {
     t.agent.send(Command::Prompt("go".into()));
     let (events, outcome) = t.until_idle().await;
     assert_eq!(outcome, Outcome::Failed("boom".into()));
+    assert_eq!(events.iter().filter(|e| matches!(e, Event::Retry { .. })).count(), 5);
+}
+
+#[tokio::test]
+async fn quick_tries_are_spent_once_not_before_each_try() {
+    // Four quick tries, then five more: however they alternate, ten requests in all,
+    // not four quick ones before each of the five.
+    let mut steps: Vec<Step> = (0..10).map(|_| Step::Quick).collect();
+    steps.push(Step::Say("too late"));
+    let mut t = start(steps, vec![]);
+    t.agent.send(Command::Prompt("go".into()));
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Failed("boom".into()));
+    assert_eq!(t.model.requests.lock().unwrap().len(), 10);
     assert_eq!(events.iter().filter(|e| matches!(e, Event::Retry { .. })).count(), 5);
 }
 
