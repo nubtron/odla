@@ -289,7 +289,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
             let (paste, mut pasted) = mpsc::unbounded_channel::<String>();
             let mut show = move |page: &str| drop(page_tx.send(page.to_owned()));
             let mut login = server.login(&mut show, Box::pin(async move { pasted.recv().await.unwrap_or_default() }));
-            app.note(&format!("Signing in to {} · Esc to cancel", server.name), dim());
+            app.note(&format!("Signing in to {}", server.name), dim());
             let result = loop {
                 app.draw(&mut screen)?;
                 tokio::select! {
@@ -859,7 +859,7 @@ impl App {
             let elapsed = since.elapsed();
             let frame = SPINNER[(elapsed.as_millis() / SPIN.as_millis()) as usize % SPINNER.len()];
             if self.building.is_some() {
-                let text = format!("{frame} Reloading Odle · {}s · Esc to cancel", elapsed.as_secs());
+                let text = format!("{frame} Reloading Odle · {}s", elapsed.as_secs());
                 lines.push(cut(Line::styled(text, Style::new().fg(Color::Yellow)), width));
                 return lines;
             }
@@ -871,7 +871,7 @@ impl App {
             lines.push(Line::default());
         }
         if self.reload.as_ref().is_some_and(|reload| !reload.by_model || self.working.is_none()) {
-            lines.push(cut(Line::styled("Reloads when this session is free · Esc to cancel", dim()), width));
+            lines.push(cut(Line::styled("Reloads when this session is free", dim()), width));
         } else if self.restart.is_some() && !self.can_restart() {
             lines.push(cut(Line::styled("New Odle installed · reloads when this session is free", dim()), width));
         }

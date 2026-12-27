@@ -282,7 +282,7 @@ reload(){
     configure; keys "hello" Enter; idle 1; keys "usetool" Enter; idle 2
     if [ -x "$T/bin/cargo" ]; then
         touch "$T/hold-build"; keys "$reload" Enter
-        ok "reload shows elapsed time and how to cancel" 'n "Reloading Odle · 1s · Esc to cancel"' 1
+        ok "reload shows elapsed time" 'n "Reloading Odle · 1s"' 1
         keys Escape; ok "cancel clears the indicator" 'n "Reload cancelled." "Reloading Odle ·"' 1/0
         rm "$T/hold-build"
     fi
