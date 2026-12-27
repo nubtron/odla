@@ -600,7 +600,7 @@ async fn run(agent: &mut Agent, prompt: String) -> anyhow::Result<Outcome> {
                 write!(stdout, "{text}")?;
                 stdout.flush()?;
             }
-            Event::Prompt { .. } | Event::PromptsCancelled(_) | Event::ShellEnd { .. } | Event::Status { .. } | Event::Panel { .. } | Event::Restart(_) | Event::Delta(_) | Event::Spent(_) => {}
+            Event::Prompt { .. } | Event::PromptsCancelled(_) | Event::ShellEnd { .. } | Event::Status { .. } | Event::Title { .. } | Event::Panel { .. } | Event::Restart(_) | Event::Delta(_) | Event::Spent(_) => {}
             // Nobody is there to ask.
             Event::Dialog { id, step } => if step == Step::Open {
                 agent.send(Command::Dialog { id, input: Input::Closed });

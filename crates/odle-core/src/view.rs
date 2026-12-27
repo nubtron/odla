@@ -57,19 +57,26 @@ pub enum Content {
 pub struct Span {
     pub content: Content,
     pub style: Style,
+    /// The web page that a click opens, in a terminal that can do that.
+    pub link: Option<String>,
 }
 
 impl Span {
     pub fn new(text: impl Into<String>, style: Style) -> Self {
-        Self { content: Content::Text(text.into()), style }
+        Self { content: Content::Text(text.into()), style, link: None }
     }
 
     pub fn spinner(style: Style) -> Self {
-        Self { content: Content::Spinner, style }
+        Self { content: Content::Spinner, style, link: None }
     }
 
     pub fn since(time: SystemTime, style: Style) -> Self {
-        Self { content: Content::Since(time), style }
+        Self { content: Content::Since(time), style, link: None }
+    }
+
+    /// Make it a link to `page`, which starts with `https://` or `http://`.
+    pub fn link(self, page: impl Into<String>) -> Self {
+        Self { link: Some(page.into()), ..self }
     }
 }
 
@@ -175,7 +182,10 @@ impl View {
 
     /// About how many bytes it holds.
     pub fn size(&self) -> usize {
-        let span = |span: &Span| size_of::<Span>() + if let Content::Text(text) = &span.content { text.len() } else { 0 };
+        let span = |span: &Span| {
+            let text = if let Content::Text(text) = &span.content { text.len() } else { 0 };
+            size_of::<Span>() + text + span.link.as_ref().map_or(0, String::len)
+        };
         self.0.iter().map(|block| size_of::<Block>() + match block {
             Block::Code { text, .. } | Block::Markdown(text) => text.len(),
             Block::Lines { lines, .. } => lines.iter().map(|line| size_of::<Line>() + line.0.iter().map(span).sum::<usize>()).sum(),

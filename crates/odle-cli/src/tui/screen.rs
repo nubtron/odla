@@ -5,6 +5,7 @@
 //! terminal gets narrower, so this does the placement itself.
 
 use std::io::{self, Write};
+use std::sync::Mutex;
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
@@ -15,11 +16,51 @@ pub struct Screen<W: Write> {
     /// the last one.
     live: Vec<usize>,
     clear: bool,
+    title: Option<String>,
+}
+
+/// The pages of all links so far.
+static PAGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Make what has this style a link. A style has no place for a page, but it is what
+/// stays with a text that is cut or wrapped. So the number of the page goes where the
+/// color of an underline would, which is not used otherwise.
+pub fn link(style: Style, page: &str) -> Style {
+    let safe = ["https://", "http://"].iter().any(|start| page.starts_with(start)) && page.bytes().all(|byte| byte.is_ascii_graphic());
+    if !safe {
+        return style;
+    }
+    let mut pages = PAGES.lock().unwrap();
+    let at = pages.iter().position(|known| known == page).unwrap_or_else(|| {
+        pages.push(page.to_owned());
+        pages.len() - 1
+    });
+    style.underline_color(Color::from_u32(at as u32))
+}
+
+fn page(style: Style) -> Option<String> {
+    let Some(Color::Rgb(high, middle, low)) = style.underline_color else { return None };
+    PAGES.lock().unwrap().get(u32::from_be_bytes([0, high, middle, low]) as usize).cloned()
 }
 
 impl<W: Write> Screen<W> {
     pub fn new(out: W) -> Self {
-        Self { out, live: Vec::new(), clear: false }
+        Self { out, live: Vec::new(), clear: false, title: None }
+    }
+
+    /// Set the title of the window. `None` puts back the one from before: the terminal
+    /// keeps that, as it cannot be asked for it in all of them.
+    pub fn title(&mut self, title: Option<&str>) -> io::Result<()> {
+        if self.title.as_deref() == title {
+            return Ok(());
+        }
+        match (&self.title, title) {
+            (None, Some(new)) => write!(self.out, "\x1b[22;2t\x1b]2;{new}\x1b\\")?,
+            (_, Some(new)) => write!(self.out, "\x1b]2;{new}\x1b\\")?,
+            (_, None) => write!(self.out, "\x1b[23;2t")?,
+        }
+        self.title = title.map(str::to_owned);
+        self.out.flush()
     }
 
     /// Empty the terminal and its scrollback on the next draw. That also takes
@@ -74,13 +115,27 @@ impl<W: Write> Screen<W> {
     }
 }
 
+impl<W: Write> Drop for Screen<W> {
+    fn drop(&mut self) {
+        let _ = self.title(None);
+    }
+}
+
 fn print(out: &mut String, line: &Line) {
     for span in &line.spans {
-        let codes = codes(line.style.patch(span.style));
+        let style = line.style.patch(span.style);
+        let page = page(style);
+        if let Some(page) = &page {
+            out.push_str(&format!("\x1b]8;;{page}\x1b\\"));
+        }
+        let codes = codes(style);
         if codes.is_empty() {
             out.push_str(&span.content);
         } else {
             out.push_str(&format!("\x1b[{codes}m{}\x1b[0m", span.content));
+        }
+        if page.is_some() {
+            out.push_str("\x1b]8;;\x1b\\");
         }
     }
 }
@@ -142,6 +197,33 @@ mod tests {
         // 10 columns in 4 take 3 rows, and the empty row still takes one.
         screen.draw((4, 20), &[], &[]).unwrap();
         assert!(String::from_utf8_lossy(&screen.out).contains("\r\x1b[4A\x1b[J"));
+    }
+
+    #[test]
+    fn links_stay_with_their_text() {
+        let printed = |line: &Line| {
+            let mut out = String::new();
+            print(&mut out, line);
+            out
+        };
+        let line = Line::from(vec!["see ".into(), ratatui::text::Span::styled("PR 1", link(Style::new(), "https://a.test/1"))]);
+        assert_eq!(printed(&line), "see \x1b]8;;https://a.test/1\x1b\\PR 1\x1b]8;;\x1b\\");
+        assert_eq!(printed(&super::super::text::truncate(&line, 6)), "see \x1b]8;;https://a.test/1\x1b\\PR\x1b]8;;\x1b\\");
+        assert_ne!(link(Style::new(), "https://a.test/2"), link(Style::new(), "https://a.test/1"));
+        for page in ["file:///etc/passwd", "https://a\x1b\\b", "https://a b"] {
+            assert_eq!(link(Style::new(), page), Style::new());
+        }
+    }
+
+    #[test]
+    fn the_title_from_before_comes_back() {
+        let mut out = Vec::new();
+        let mut screen = Screen::new(&mut out);
+        for title in ["a", "a", "b"] {
+            screen.title(Some(title)).unwrap();
+        }
+        drop(screen);
+        assert_eq!(String::from_utf8(out).unwrap(), "\x1b[22;2t\x1b]2;a\x1b\\\x1b]2;b\x1b\\\x1b[23;2t");
     }
 
     #[test]

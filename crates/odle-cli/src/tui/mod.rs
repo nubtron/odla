@@ -349,6 +349,8 @@ async fn restart(raw: RawMode, app: &mut App, screen: &mut Screen<Stdout>, binar
     app.keep_answers();
     app.unstash();
     screen.draw(terminal::size()?, &app.take_done(), &[])?;
+    // The new process would take ours for the one from before.
+    screen.title(None)?;
     drop(raw);
     app.setup.shared.host.close().await;
     app.setup.shared.mcp.close().await;
@@ -461,7 +463,9 @@ struct App {
     speed: Speed,
     branch: Option<String>,
     /// What extensions show.
-    statuses: BTreeMap<&'static str, String>,
+    statuses: BTreeMap<&'static str, odle_core::view::Line>,
+    /// What an extension wants the window to be called, and which one.
+    title: Option<(&'static str, String)>,
     panels: Panels,
     quit_asked: bool,
     quit: bool,
@@ -521,6 +525,7 @@ impl App {
             speed: Speed::default(),
             branch,
             statuses: BTreeMap::new(),
+            title: None,
             panels: Panels::default(),
             quit_asked: false,
             quit: false,
@@ -537,6 +542,7 @@ impl App {
         // What extensions do belongs to the session that is left.
         self.setup.shared.host.stop();
         self.statuses.clear();
+        self.title = None;
         self.panels.clear();
         self.dialog = None;
         self.replay(&history);
@@ -813,13 +819,16 @@ impl App {
                 done = self.printed.lines(size.0.max(1).into());
             }
         }
+        screen.title(self.title.as_ref().map(|(_, title)| title.as_str()))?;
         screen.draw(size, &done, &self.live(size.0.max(1).into(), size.1.into()))?;
         Ok(())
     }
 
     /// How soon something of an extension looks different by itself.
     fn moves(&self) -> Option<Duration> {
-        self.panels.moves().into_iter().chain(self.dialog.as_ref().and_then(|open| view::moves(&open.view))).min()
+        let statuses = self.statuses.values().flat_map(|line| &line.0).filter_map(|span| view::turns(&span.content));
+        let dialog = self.dialog.as_ref().and_then(|open| view::moves(&open.view));
+        statuses.chain(self.panels.moves()).chain(dialog).min()
     }
 
     /// The rows below what is printed for good.
@@ -911,33 +920,33 @@ impl App {
         if self.quit_asked {
             return Line::styled("Press Ctrl+C again to exit", dim());
         }
-        let mut parts = vec![status::model(self.setup.model.short_name())];
+        let mut parts = vec![vec![status::model(self.setup.model.short_name())]];
         if !self.setup.efforts.is_empty() {
-            parts.push(Span::styled(self.setup.effort.name(), dim()));
+            parts.push(vec![Span::styled(self.setup.effort.name(), dim())]);
         }
         if self.stash.is_some() {
-            parts.push(Span::styled("prompt stashed", dim()));
+            parts.push(vec![Span::styled("prompt stashed", dim())]);
         }
-        parts.extend(self.speed.span());
+        parts.extend(self.speed.span().map(|span| vec![span]));
         match self.context {
             Some((used, Some(window))) => {
-                parts.push(Span::styled(format!("{}/{}", status::tokens(used), status::tokens(window)), dim()));
+                parts.push(vec![Span::styled(format!("{}/{}", status::tokens(used), status::tokens(window)), dim())]);
             }
-            Some((used, None)) => parts.push(Span::styled(status::tokens(used), dim())),
+            Some((used, None)) => parts.push(vec![Span::styled(status::tokens(used), dim())]),
             None => {}
         }
-        parts.extend(self.cached.map(|percent| Span::styled(format!("cache {percent}%"), dim())));
+        parts.extend(self.cached.map(|percent| vec![Span::styled(format!("cache {percent}%"), dim())]));
         // Before what may be cut off in a narrow pane.
-        parts.extend(self.statuses.values().map(|text| Span::styled(text.clone(), dim())));
+        parts.extend(self.statuses.values().map(|line| view::status(line).collect()));
         let mut place = home_relative(&self.setup.cwd);
         if let Some(branch) = &self.branch {
             place += &format!(" ({})", clean(branch));
         }
-        parts.push(Span::styled(place, dim()));
+        parts.push(vec![Span::styled(place, dim())]);
         let mut spans = status::bar(self.context, self.cost);
         for (at, part) in parts.into_iter().enumerate() {
             spans.push(if at == 0 { Span::raw(" ") } else { Span::styled(" · ", dim()) });
-            spans.push(part);
+            spans.extend(part);
         }
         Line::from(spans)
     }
@@ -1053,8 +1062,10 @@ impl App {
                 }
                 self.restart = Some((binary, false));
             }
-            Event::Status { extension, text: Some(text) } => drop(self.statuses.insert(extension, clean(&text))),
+            Event::Status { extension, text: Some(text) } => drop(self.statuses.insert(extension, text)),
             Event::Status { extension, text: None } => drop(self.statuses.remove(extension)),
+            Event::Title { extension, title: Some(title) } => self.title = Some((extension, clean(&title).replace('\n', " "))),
+            Event::Title { extension, title: None } => drop(self.title.take_if(|(from, _)| *from == extension)),
             Event::Dialog { id, step: Step::Open } => {
                 let (width, height) = terminal::size().unwrap_or((80, 24));
                 let area = dialog::area(width, height);
@@ -1595,6 +1606,7 @@ impl App {
         // What extensions do belongs to the branch that is left.
         self.setup.shared.host.stop();
         self.statuses.clear();
+        self.title = None;
         self.panels.clear();
         self.dialog = None;
         self.context = None;

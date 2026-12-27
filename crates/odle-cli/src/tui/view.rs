@@ -10,7 +10,7 @@ use ratatui::text::{Line, Span};
 
 use super::code::Code;
 use super::text::{clean, wrap};
-use super::{SPIN, SPINNER, cut, dim, markdown};
+use super::{SPIN, SPINNER, cut, dim, markdown, screen};
 
 /// The most rows of one panel.
 const ROWS: usize = 10;
@@ -27,8 +27,7 @@ pub fn parts(view: &View, width: usize) -> Vec<(Line<'static>, bool)> {
     for block in &view.0 {
         match block {
             Block::Lines { lines, wraps } => {
-                let line = |line: &view::Line| line.0.iter().map(|part| span(part, now)).collect::<Vec<_>>();
-                out.extend(lines.iter().map(|one| (Line::from(line(one)), *wraps)));
+                out.extend(lines.iter().map(|line| (Line::from_iter(line.0.iter().map(|part| span(part, now))), *wraps)));
             }
             Block::Code { language, text } => {
                 let mut colors = Code::new(language);
@@ -43,6 +42,15 @@ pub fn parts(view: &View, width: usize) -> Vec<(Line<'static>, bool)> {
     out
 }
 
+/// For the status bar, where what has no style is dim.
+pub fn status(line: &view::Line) -> impl Iterator<Item = Span<'static>> {
+    let now = SystemTime::now();
+    line.0.iter().map(move |part| {
+        let drawn = span(part, now);
+        if part.style == view::Style::PLAIN { drawn.patch_style(dim()) } else { drawn }
+    })
+}
+
 fn span(span: &view::Span, now: SystemTime) -> Span<'static> {
     let text = match &span.content {
         // A break would move all rows below it.
@@ -53,7 +61,8 @@ fn span(span: &view::Span, now: SystemTime) -> Span<'static> {
         }
         Content::Since(start) => lasted(now.duration_since(*start).unwrap_or_default()),
     };
-    Span::styled(text, style(span.style))
+    let style = style(span.style);
+    Span::styled(text, span.link.as_deref().map_or(style, |page| screen::link(style, page)))
 }
 
 fn lasted(time: Duration) -> String {
@@ -120,7 +129,16 @@ impl Panels {
 }
 
 pub fn moves(view: &View) -> Option<Duration> {
-    view.moving().map(|content| if *content == Content::Spinner { SPIN } else { Duration::from_secs(1) }).min()
+    view.moving().filter_map(turns).min()
+}
+
+/// How soon this looks different by itself.
+pub fn turns(content: &Content) -> Option<Duration> {
+    match content {
+        Content::Text(_) => None,
+        Content::Spinner => Some(SPIN),
+        Content::Since(_) => Some(Duration::from_secs(1)),
+    }
 }
 
 /// The first of `lines`, at most `most` with the one that says how many are left out.
@@ -155,6 +173,13 @@ mod tests {
     fn nothing_in_a_view_reaches_the_terminal_raw() {
         let view = View::drawing(vec!["a\x1b[2Jb\nc".into()]).and(View::code("sh", "ls\x1b[H")).and(View::markdown("x\x1b[1Ay"));
         assert_eq!(text(&lines(&view, 20)), ["ab c", "ls", "xy"]);
+    }
+
+    #[test]
+    fn plain_text_in_the_status_bar_is_dim() {
+        let line = view::Line(vec!["PR ".into(), view::Span::new("ok", view::Style::GOOD)]);
+        let colors: Vec<_> = status(&line).map(|span| span.style.fg).collect();
+        assert_eq!(colors, [dim().fg, Some(Color::Green)]);
     }
 
     #[test]

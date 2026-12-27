@@ -16,7 +16,7 @@ use crate::dialog::{Choices, Dialog, Input, Step};
 use crate::model::{Effort, ModelClient, Usage};
 use crate::provider::{ModelInfo, RigClient};
 use crate::tools::ToolOutput;
-use crate::view::{Panel, Place, View};
+use crate::view::{Line, Panel, Place, View};
 
 /// How an extension acts on the session that is open, from anywhere and at any
 /// time. A front end makes one and gives it to each agent it starts, so what
@@ -283,7 +283,7 @@ impl Host {
         let text = match self.shared.jobs.lock().unwrap().running.len() {
             0 => None,
             1 => Some("1 job".into()),
-            count => Some(format!("{count} jobs")),
+            count => Some(format!("{count} jobs").into()),
         };
         self.emit(Event::Status { extension: JOBS, text });
     }
@@ -331,9 +331,17 @@ impl Host {
         self.shared.agents.notify_one();
     }
 
-    /// Show a few words for as long as they hold. Each extension has one place.
-    pub fn status(&self, text: Option<String>) {
+    /// Show a few words in the status bar for as long as they hold. Each extension has
+    /// one place. What has no style is as dim as the rest there.
+    pub fn status(&self, text: Option<Line>) {
         self.emit(Event::Status { extension: self.name, text });
+    }
+
+    /// Name the terminal's window or tab, or the tmux pane, until this is `None` or the
+    /// session is left. Then the title from before is back. There is one, so the last
+    /// extension to set it wins.
+    pub fn title(&self, title: Option<String>) {
+        self.emit(Event::Title { extension: self.name, title });
     }
 
     /// Show `view` near the prompt until [`Self::close_panel`], or until the session is

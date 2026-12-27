@@ -24,7 +24,7 @@ use crate::message::{Message, ToolCall, ToolFunction, ToolResultContent, UserCon
 use crate::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage, compaction_limit};
 use crate::session::{Session, TreeNode, Used, ran_message};
 use crate::skills;
-use crate::view::{Panel, View};
+use crate::view::{Line, Panel, View};
 use crate::tools::{self, Bash, Tool, ToolCtx, ToolMode, ToolOutput, ToolSpec, lua, tmux, tree};
 
 /// How much longer a call gets once something came in. Most end within that, and
@@ -109,7 +109,9 @@ pub enum Event {
     /// by that; see [`Host::is_busy`].
     Restart(PathBuf),
     /// What to show of an extension from now on; one text for each.
-    Status { extension: &'static str, text: Option<String> },
+    Status { extension: &'static str, text: Option<Line> },
+    /// The title that an extension wants for the window, or `None` for the one before.
+    Title { extension: &'static str, title: Option<String> },
     /// Show this near the prompt from now on, instead of what the extension had there
     /// under the same key. `None` takes it away.
     Panel { extension: &'static str, key: String, panel: Option<Panel> },

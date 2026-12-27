@@ -349,7 +349,7 @@ impl State {
                 parts.push(format!("{paused} paused"));
             }
         }
-        host.status((!parts.is_empty()).then(|| parts.join(", ")));
+        host.status((!parts.is_empty()).then(|| parts.join(", ").into()));
     }
 
     fn list(&self) -> String {
