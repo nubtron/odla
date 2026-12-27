@@ -543,8 +543,9 @@ files, but no skills, and has none of your other servers. It gets no tools to ed
 files or to start agents. That is not a sandbox: it still has `bash`, and is only
 told to change nothing.
 
-`odle --scout "when was tmux 3.6 released?"` does the same from a shell. `/mcp` shows
-such a server only in a scout; `odle mcp` tries it and `odle mcp login` signs in.
+`odle --scout "when was tmux 3.6 released?"` does the same from a shell. A scout
+lists such a server in `/mcp` like any other, and other sessions mark it `scouts
+only`; `odle mcp` tries it and `odle mcp login` signs in.
 
 ### Scripts instead of tools
 

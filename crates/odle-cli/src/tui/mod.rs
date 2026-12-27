@@ -606,14 +606,17 @@ impl App {
     }
 
     fn list_servers(&mut self) {
-        if self.setup.shared.mcp.is_empty() {
+        let shared = &self.setup.shared;
+        if shared.mcp.is_empty() && shared.scout_mcp.is_empty() {
             return self.note(&format!("There are no MCP servers in {}", odle_core::paths::mcp().display()), dim());
         }
         let mut text = String::from("They start when they are used. /mcp login <server> signs in.");
-        for server in self.setup.shared.mcp.iter() {
+        let own = shared.mcp.iter().map(|server| (server, ""));
+        let scouts = shared.scout_mcp.iter().map(|server| (server, " · scouts only"));
+        for (server, only) in own.chain(scouts) {
             let running = server.running().map(|tools| format!(" · running, {tools} tools")).unwrap_or_default();
             let signed_in = if server.is_signed_in() { " · signed in" } else { "" };
-            text += &format!("\n{}  {}{signed_in}{running}", server.name, server.place());
+            text += &format!("\n{}  {}{signed_in}{running}{only}", server.name, server.place());
         }
         self.note(&text, dim());
     }
@@ -1371,9 +1374,9 @@ impl App {
             }
             "skills" => self.list_skills(),
             "mcp" => match argument.split_once(char::is_whitespace) {
-                Some(("login", server)) => self.login = Some(Arc::clone(self.setup.shared.mcp.get(server.trim())?)),
+                Some(("login", server)) => self.login = Some(Arc::clone(self.setup.shared.server(server.trim())?)),
                 Some(("logout", server)) => {
-                    let was = self.setup.shared.mcp.get(server.trim())?.logout()?;
+                    let was = self.setup.shared.server(server.trim())?.logout()?;
                     self.note(if was { "Signed out." } else { "There was no sign-in." }, dim());
                 }
                 _ if argument.is_empty() => self.list_servers(),

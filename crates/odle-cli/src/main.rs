@@ -17,7 +17,7 @@ use odle_core::context;
 use odle_core::extension::{self, Extension, Host};
 use odle_core::settings::Settings;
 use odle_core::decision::DecisionModel;
-use odle_core::mcp::Servers;
+use odle_core::mcp::{Server, Servers};
 use odle_core::model::{Delta, Effort};
 use odle_core::provider::{self, ModelInfo, RigClient};
 use odle_core::session::{self, Session, Starter, Used};
@@ -102,14 +102,16 @@ const PATIENCE: Duration = Duration::from_secs(30);
 /// What stays the same when the model changes.
 #[derive(Clone)]
 struct Shared {
+    /// Those for this session: the ones that are not only for scouts, or in a
+    /// scout the ones that are.
     mcp: Arc<Servers>,
+    /// Those only for scouts, which `/mcp` shows. Empty in a scout, which has
+    /// them as its own.
+    scout_mcp: Arc<Servers>,
     /// Whether the session goes on between prompts.
     interactive: bool,
     /// Whether this one is a scout.
     scout: bool,
-    /// What the scouts that it starts have, a line for each server; empty if
-    /// there is nothing for them.
-    scouts_have: String,
     extensions: Vec<Arc<dyn Extension>>,
     host: Host,
     /// What is wrong with the settings of these.
@@ -120,11 +122,28 @@ impl Shared {
     fn new(cwd: &Path, interactive: bool, scout: bool) -> Self {
         let mut mcp = Servers::load(cwd);
         let scouts = mcp.split_scouts();
-        let scouts_have = scouts.describe();
         let (extensions, more) = extension::load(&Settings::load(), interactive);
         let problems = mcp.problems.iter().cloned().chain(more).collect();
-        let mcp = Arc::new(if scout { scouts } else { mcp });
-        Self { mcp, interactive, scout, scouts_have, extensions, host: Host::new(model_info), problems }
+        let (mcp, scout_mcp) = if scout { (scouts, Servers::default()) } else { (mcp, scouts) };
+        let (mcp, scout_mcp) = (Arc::new(mcp), Arc::new(scout_mcp));
+        Self { mcp, scout_mcp, interactive, scout, extensions, host: Host::new(model_info), problems }
+    }
+
+    /// What the scouts that it starts have, a line for each server; empty if
+    /// there is nothing for them.
+    fn scouts_have(&self) -> String {
+        self.scout_mcp.describe()
+    }
+
+    /// The server called `name`, of those here or of those only for scouts.
+    fn server(&self, name: &str) -> anyhow::Result<&Arc<Server>> {
+        self.mcp.get(name).or_else(|_| self.scout_mcp.get(name)).map_err(|_| {
+            let names: Vec<&str> = self.mcp.iter().chain(self.scout_mcp.iter()).map(|server| server.name.as_str()).collect();
+            anyhow::anyhow!(
+                "there is no MCP server `{name}`; there is {}",
+                if names.is_empty() { "none".into() } else { names.join(", ") }
+            )
+        })
     }
 }
 
@@ -339,7 +358,8 @@ impl Setup {
                 peer: true,
             });
         }
-        if !self.shared.scouts_have.is_empty() {
+        let scouts_have = self.shared.scouts_have();
+        if !scouts_have.is_empty() {
             // Its reply goes to its parent when its turn ends and no scout works.
             let first = if child { " Your last reply goes to who started you only once your scouts are done." } else { "" };
             agents.push(Kind {
@@ -348,7 +368,7 @@ impl Setup {
                     "Have a small, cheap model look something up and report the facts with their sources, so that the \
                      searches do not fill your context. Ask for facts and decide yourself. Start several at once for \
                      separate questions. It changes no files.{first} Its MCP servers, which you do not have:{}\n ",
-                    self.shared.scouts_have
+                    scouts_have
                 ),
                 // By name, as ODLE_MODEL may be set.
                 command: command(&["--scout", "--model", config::SCOUT]),
