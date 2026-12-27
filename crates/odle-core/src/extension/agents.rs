@@ -59,6 +59,17 @@ impl Default for Settings {
     }
 }
 
+/// When a message reaches an agent that works. One that is idle starts on it at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Delivery {
+    /// With its next step.
+    #[default]
+    Steer,
+    /// In a turn of its own, once the work in progress is done.
+    FollowUp,
+}
+
 /// What others are told about an odle.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -88,7 +99,14 @@ impl Peer {
 enum Request {
     Who,
     /// `to` is a session, as another may be open there by now.
-    Send { to: String, from: Peer, text: String },
+    /// One of an older version does not know `delivery`, and steers.
+    Send {
+        to: String,
+        from: Peer,
+        text: String,
+        #[serde(default)]
+        delivery: Delivery,
+    },
     Report(Report),
     /// Go on in this binary, once free.
     Restart { binary: PathBuf },
@@ -375,15 +393,19 @@ impl State {
 
     fn receive(&self, request: Request, host: &Host) -> Reply {
         let now = self.now.lock().unwrap();
+        let give = |delivery, text: &str| match delivery {
+            Delivery::Steer => host.wake(text),
+            Delivery::FollowUp => host.queue(text),
+        };
         match request {
             Request::Who => return Reply::Peer(now.me.clone()),
             Request::Send { ref to, .. } | Request::Report(Report { ref to, .. }) if *to != now.me.session => {
                 return Reply::Refused("it has left that session".into());
             }
-            Request::Send { from, text, .. } if self.is_parent(&from) => host.wake(&format!(
+            Request::Send { from, text, delivery, .. } if self.is_parent(&from) => give(delivery, &format!(
                 "A message from the agent that started you, not from the user. Your last reply goes to it by itself.\n\n{text}"
             )),
-            Request::Send { from, text, .. } => host.wake(&format!(
+            Request::Send { from, text, delivery, .. } => give(delivery, &format!(
                 "A message from another agent, not from the user ({}). Answer with agent_send if it needs an answer.\n\n{text}",
                 from.describe()
             )),
@@ -549,6 +571,8 @@ struct Send(Arc<State>, Host);
 struct Args {
     to: String,
     message: String,
+    #[serde(default)]
+    delivery: Delivery,
 }
 
 #[async_trait]
@@ -576,7 +600,12 @@ impl Tool for Send {
                         "type": "string",
                         "description": "Its tmux pane, such as %5, its session, or `parent` for the agent that started you. One that was closed only has its session"
                     },
-                    "message": {"type": "string", "description": "It knows nothing of your conversation"}
+                    "message": {"type": "string", "description": "It knows nothing of your conversation"},
+                    "delivery": {
+                        "type": "string",
+                        "enum": ["steer", "followUp"],
+                        "description": "When it gets this if it is working: `steer`, the default, with its next step; `followUp` once it is done with that, for what can wait"
+                    }
                 },
                 "required": ["to", "message"]
             }),
@@ -584,7 +613,8 @@ impl Tool for Send {
     }
 
     fn show(&self, arguments: &Map<String, Value>) -> View {
-        format!("{}: {}", argument(arguments, "to"), argument(arguments, "message")).into()
+        let when = if argument(arguments, "delivery") == "followUp" { ", once it is done" } else { "" };
+        format!("{}{when}: {}", argument(arguments, "to"), argument(arguments, "message")).into()
     }
 
     async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -608,11 +638,14 @@ impl Tool for Send {
                 now.sent += 1;
             }
             self.0.ensure_open(to, text, &self.1).await?;
-            self.0.send(to, |to, from| Request::Send { to, from, text: text.into() }).await
+            self.0.send(to, |to, from| Request::Send { to, from, text: text.into(), delivery: args.delivery }).await
         };
         tokio::select! {
             () = ctx.cancel.cancelled() => ToolOutput::error("[Cancelled. The message may have arrived]"),
             sent = sent => match sent {
+                Ok(peer) if peer.working && args.delivery == Delivery::FollowUp => {
+                    ToolOutput::ok("Delivered. It is working, and gets it once that is done.")
+                }
                 Ok(peer) if peer.working => ToolOutput::ok("Delivered. It is working, and gets it with its next step."),
                 Ok(_) => ToolOutput::ok("Delivered."),
                 Err(error) => ToolOutput::error(format!("Not sent: {error:#}")),
@@ -663,6 +696,12 @@ mod tests {
             Send(Arc::clone(&self.agents.0), self.host.clone()).run(json!({"to": to, "message": message}), &ctx).await
         }
 
+        async fn follow_up(&self, to: &str, message: &str) -> ToolOutput {
+            let ctx = ToolCtx { cwd: "/".into(), env: Default::default(), cancel: CancellationToken::new(), whole: false };
+            let arguments = json!({"to": to, "message": message, "delivery": "followUp"});
+            Send(Arc::clone(&self.agents.0), self.host.clone()).run(arguments, &ctx).await
+        }
+
         fn event(&self, event: Event) {
             self.agents.on_event(&event, &self.host);
         }
@@ -697,9 +736,22 @@ mod tests {
 
         b.agents.session_start("c", dir.path(), &b.host);
         assert!(a.send("b", "hello").await.text.contains("no open agent has the address `b`"));
-        let old = Request::Send { to: "b".into(), from: Peer::default(), text: "late".into() };
+        let old = Request::Send { to: "b".into(), from: Peer::default(), text: "late".into(), delivery: Delivery::Steer };
         assert!(matches!(ask(&socket(&dir.path().join("run"), pids().1), &old).await, Ok(Reply::Refused(_))));
         assert!(b.commands.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_message_can_wait_for_the_end_of_the_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, mut b) = (one(dir.path(), pids().0, "a", None), one(dir.path(), pids().1, "b", None));
+        b.event(prompt(PromptKind::Steering));
+        assert!(a.follow_up("b", "then this").await.text.ends_with("once that is done."));
+        assert!(matches!(b.commands.recv().await, Some(Command::WakeLater(text)) if text.contains("then this")));
+        // From an older version.
+        let old = json!({"send": {"to": "b", "from": {}, "text": "old"}});
+        assert!(matches!(ask(&socket(&dir.path().join("run"), pids().1), &serde_json::from_value(old).unwrap()).await, Ok(Reply::Taken)));
+        assert!(matches!(b.commands.recv().await, Some(Command::Wake(_))));
     }
 
     #[tokio::test]

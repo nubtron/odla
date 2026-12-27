@@ -57,7 +57,8 @@ A mistake in one of these turns off only the extension it is about, and is shown
   `/agents` list them, and `agent_send` writes to one by its tmux pane, its session, or
   as `parent`. An agent that odle started can be closed: a message to its session opens
   it again in a new pane, with all it knew, its model and its directory. A message reaches the other with its next request, or starts a new turn,
-  and is marked as not from you. An agent that odle started reports to its parent after
+  and is marked as not from you. With `delivery = "followUp"` it waits until the other is
+  done with its work. An agent that odle started reports to its parent after
   each turn. The model can send 20 messages (`limit`) until you say something, so that
   two agents do not go on for ever. Messages are not kept: one that waits is lost when
   its receiver ends, changes the session or is stopped with Esc. They go through a

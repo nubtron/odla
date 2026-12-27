@@ -43,6 +43,10 @@ until_is 5 ready status %0 > /dev/null; say %1 "slow one"; until_is 5 working st
 say %0 'lua:print(agent_send("%1", "for later"))'
 ok "one that works gets it later" "$(until_is 5 2 shown %0 'Delivered. It is working')/$(shown %1 'for later')" 2/0
 ok "when it is done" "$(until_is 20 1 shown %1 'for later')" 1
+until_is 5 ready status %0 > /dev/null; until_is 5 ready status %1 > /dev/null; say %1 "slow two"; until_is 5 working status %1 > /dev/null
+say %0 'lua:print(agent_send("%1", "after that", {delivery = "followUp"}))'
+ok "or after its work" "$(until_is 5 2 shown %0 'gets it once that is done')/$(shown %1 'after that')" 2/0
+ok "in a turn of its own" "$(until_is 20 1 shown %1 'after that')" 1
 until_is 5 ready status %0 > /dev/null; say %0 'lua:print(pcall(agent_send, "%77", "x"))'
 ok "a wrong address" "$(until_is 5 2 shown %0 'no open agent has the address `%77`')" 2
 until_is 5 ready status %1 > /dev/null; X send-keys -t %1 C-d; ok "it is gone at the exit" "$(until_is 5 1 sockets)" 1
