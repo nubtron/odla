@@ -21,7 +21,7 @@ use odle_core::decision::DecisionModel;
 use odle_core::mcp::{Server, Servers};
 use odle_core::model::{Delta, Effort};
 use odle_core::provider::{self, ModelInfo, RigClient};
-use odle_core::session::{self, Session, Starter, Used};
+use odle_core::session::{self, InUse, Session, Starter, Used};
 use odle_core::skills;
 use odle_core::tools::tmux::{CHILD, Kind, forked_from};
 use odle_core::tools::{self, Tool};
@@ -51,6 +51,10 @@ struct Cli {
     /// Continue the last session started in this directory
     #[arg(short, long)]
     r#continue: bool,
+    /// With --continue or --session: go on in a copy with an id of its own, also
+    /// while another odle has the session open
+    #[arg(long, conflicts_with = "resume")]
+    fork: bool,
     /// Choose a session started in this directory to continue
     #[arg(short, long, conflicts_with_all = ["continue", "session", "prompt"])]
     resume: bool,
@@ -414,7 +418,14 @@ async fn main() -> anyhow::Result<()> {
         None if cli.r#continue => Some(Session::latest(&cwd)?.context("no session to continue in this directory")?),
         None => None,
     };
-    let opened = path.map(|path| Session::open(&path)).transpose()?;
+    let path = match path {
+        Some(path) if cli.fork => Some(Session::copy(&path, &cwd)?),
+        None if cli.fork => anyhow::bail!("--fork needs --continue or --session"),
+        path => path,
+    };
+    let opened = path.map(|path| Session::open(&path)).transpose().map_err(|error| {
+        if error.is::<InUse>() { anyhow::anyhow!("{error} With --fork, you go on in a copy.") } else { error }
+    })?;
     let config = config::Config::load()?;
     let asked = Asked { model: cli.model, effort: cli.effort };
     let used = opened.as_ref().and_then(|(session, _)| session.used.as_ref());

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::cache::{CacheMiss, Previous};
-use crate::extension::woken;
+use crate::extension::{from, woken};
 use crate::message::{Message, UserContent};
 use crate::model::{Effort, Usage};
 use crate::{paths, skills};
@@ -363,6 +363,18 @@ fn complete(text: &[u8]) -> usize {
     text.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1)
 }
 
+/// Why a session cannot be opened, for those who can offer a [`Session::copy`].
+#[derive(Debug)]
+pub struct InUse;
+
+impl std::fmt::Display for InUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Another odle has this session open. Go on there, or close it first.")
+    }
+}
+
+impl std::error::Error for InUse {}
+
 /// The session files that this process has open.
 static OPEN: Mutex<Vec<Weak<File>>> = Mutex::new(Vec::new());
 
@@ -383,7 +395,7 @@ fn lock(file: File) -> anyhow::Result<Arc<File>> {
         match file.try_lock() {
             // A program that is just being started has all files open for a moment.
             Err(TryLockError::WouldBlock) if attempt < 20 => std::thread::sleep(Duration::from_millis(10)),
-            Err(TryLockError::WouldBlock) => bail!("Another odle has this session open. Go on there, or close it first."),
+            Err(TryLockError::WouldBlock) => return Err(InUse.into()),
             // Some file systems have no locks. The session is worth more than this.
             Ok(()) | Err(TryLockError::Error(_)) => break,
         }
@@ -650,10 +662,16 @@ impl Session {
     /// then `note`. A last reply whose calls have no results yet is left out. Returns
     /// the new file; the other one can be in use.
     pub fn fork(path: &Path, cwd: &Path, note: &Message) -> anyhow::Result<PathBuf> {
-        Self::fork_in(&paths::sessions(), path, cwd, note)
+        Self::fork_in(&paths::sessions(), path, cwd, Some(note))
     }
 
-    fn fork_in(root: &Path, path: &Path, cwd: &Path, note: &Message) -> anyhow::Result<PathBuf> {
+    /// The same for the user to go on in, so nobody started it.
+    pub fn copy(path: &Path, cwd: &Path) -> anyhow::Result<PathBuf> {
+        Self::fork_in(&paths::sessions(), path, cwd, None)
+    }
+
+    /// `note` is for an agent that the session at `path` starts.
+    fn fork_in(root: &Path, path: &Path, cwd: &Path, note: Option<&Message>) -> anyhow::Result<PathBuf> {
         let mut text = fs::read(path).with_context(|| format!("opening {}", path.display()))?;
         text.truncate(complete(&text));
         let mut index = Index::new(&text, path)?;
@@ -669,9 +687,14 @@ impl Session {
         };
         let new = Self::create_in(root, cwd);
         let id = Uuid::now_v7();
-        let starter = Some(Box::new(Starter { session: index.id, scout: false }));
+        let copied = || Message::user(from("fork", &format!(
+            "This session is a copy of {} up to here. That one may still be at work, also on the same files: leave what \
+             it was doing to it, unless the user says otherwise. What it started in the background and its triggers stay \
+             with it, and nothing of that is reported here.", index.id)));
+        let message = note.cloned().unwrap_or_else(copied);
+        let starter = note.map(|_| Box::new(Starter { session: index.id, scout: false }));
         let header = Entry::Session { version: VERSION, id: new.id, cwd: new.cwd, forked: Some(id), starter };
-        let note = Entry::Message { id, parent, message: note.clone(), used: None, usage: None };
+        let note = Entry::Message { id, parent, message, used: None, usage: None };
         let (header, note) = (serde_json::to_vec(&header)?, serde_json::to_vec(&note)?);
         if let Some(directory) = new.path.parent() {
             fs::create_dir_all(directory).with_context(|| format!("creating {}", directory.display()))?;
@@ -781,7 +804,7 @@ mod tests {
         let mut scout = Session::create_in(root.path(), Path::new("/other"));
         scout.starter = Some(Box::new(Starter { session: one.id.clone(), scout: true }));
         scout.append(&Message::user("two")).unwrap();
-        let fork = Session::fork_in(root.path(), &one.path, Path::new("/p"), &Message::user("note")).unwrap();
+        let fork = Session::fork_in(root.path(), &one.path, Path::new("/p"), Some(&Message::user("note"))).unwrap();
 
         let find = |starter: &str, id: &str| Session::started_by_in(root.path(), starter, id).unwrap();
         let found = AgentSession { path: scout.path.clone(), cwd: "/other".into(), scout: true, fork: false };
@@ -832,7 +855,7 @@ mod tests {
         let before = fs::read(&path).unwrap();
 
         let note = Message::user("you are another");
-        let fork = Session::fork_in(root.path(), &path, Path::new("/q"), &note).unwrap();
+        let fork = Session::fork_in(root.path(), &path, Path::new("/q"), Some(&note)).unwrap();
         assert_eq!(fs::read(&path).unwrap(), before);
         let (mut forked, messages) = Session::open(&fork).unwrap();
         assert_eq!(messages, [summary_message("S"), Message::user("kept"), note]);
@@ -843,6 +866,28 @@ mod tests {
         assert!(self::messages(&fork).unwrap().any(|message| message == Message::user("old")));
         assert_eq!(Session::list_in(root.path(), Path::new("/q")).unwrap()[0].title, "the task");
         assert_eq!(Session::list_in(root.path(), Path::new("/p")).unwrap()[0].title, "old");
+    }
+
+    #[test]
+    fn a_copy_of_a_session_in_use_is_nobodys_agent() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = Session::create_in(root.path(), Path::new("/p"));
+        session.append(&Message::user("one")).unwrap();
+        let lock = File::open(&session.path).unwrap();
+        let (id, path) = (session.id.clone(), session.path.clone());
+        drop(session);
+        lock.try_lock().unwrap();
+        assert!(Session::open(&path).unwrap_err().is::<InUse>());
+
+        let copy = Session::fork_in(root.path(), &path, Path::new("/p"), None).unwrap();
+        let (session, messages) = Session::open(&copy).unwrap();
+        assert_ne!(session.id, id);
+        assert_eq!(messages[0], Message::user("one"));
+        let Message::User { content } = &messages[1] else { panic!("{messages:?}") };
+        let Some(UserContent::Text(note)) = content.first() else { panic!("{content:?}") };
+        let (name, text) = woken(&note.text).unwrap();
+        assert!(name == "fork" && text.contains(&id), "{text}");
+        assert_eq!(Session::started_by_in(root.path(), &id, &session.id).unwrap(), None);
     }
 
     #[test]

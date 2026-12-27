@@ -5,7 +5,7 @@
 # Its parts do not depend on each other, so they run at the same time.
 if [ $# = 1 ]; then
     out=$(mktemp -d)
-    for part in status jobs agent fork scout popups separate; do "$0" "$1" $part > "$out/$part" 2>&1 & done
+    for part in status jobs agent fork fork-tmux scout popups separate; do "$0" "$1" $part > "$out/$part" 2>&1 & done
     wait; cat "$out"/*; rm -r "$out"; exit
 fi
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir -p "$T/work" "$T/home"
@@ -184,6 +184,23 @@ until_is 5 ready status >/dev/null
 say 'lua:agent([==[lua:scout("slow one")]==])'
 ok "who works is shown below who started it" "$(until_is 10 1 lines '^└─ agent %[0-9]+ [a-z]+ · lua:scout')/$(until_is 10 1 lines '^   └─ scout %[0-9]+ working · slow one$')" 1/1
 ok "until the work is done" "$(until_is 25 0 lines '^ *└─ ')" 0
+;;
+fork-tmux)
+say "/fork-tmux"; ok "an empty session is not forked" "$(until_is 5 1 shown 'There is nothing in this session yet.')" 1
+say "remember the marmot"; until_is 5 1 shown LAST-LINE >/dev/null; until_is 5 ready status >/dev/null
+say "slow one"; until_is 5 working status >/dev/null; say "/fork-tmux"
+panes(){ X list-panes -t main -F x | wc -l | tr -d ' '; }
+ok "a pane opens in the same window" "$(until_is 5 2 panes)" 2
+new=$(X display -p -t main '#{pane_id}'); its(){ X capture-pane -p -J -t "$new" -S - | grep -cF -- "$1"; }
+ok "with the conversation" "$(until_is 5 1 its 'This session is a copy of')/$(its '› remember the marmot')" 1/1
+ok "and the keys go there" "$([ "$new" != %0 ] && echo yes)" yes
+ok "the work goes on here" "$(status)" working
+ok "it is no agent of this one" "$(jobs_)$(opt "$new" @odle_agent)" ""
+X send-keys -t "$new" -l "in the copy"; X send-keys -t "$new" Enter
+ok "it answers" "$(until_is 5 working opt "$new" @pi_agent_status)" working; X send-keys -t "$new" Escape
+ok "in a session of its own" "$(grep -lF 'in the copy' "$T"/home/sessions/*/*.jsonl | wc -l | tr -d ' ')/$(ls "$T"/home/sessions/*/*.jsonl | wc -l | tr -d ' ')/$(shown 'in the copy')" 1/2/0
+until_is 5 ready opt "$new" @pi_agent_status >/dev/null; X send-keys -t "$new" C-d
+ok "the pane closes when it is quit" "$(until_is 5 1 panes)" 1
 ;;
 popups)
 say "hello"; until_is 5 working status >/dev/null; until_is 5 ready status >/dev/null

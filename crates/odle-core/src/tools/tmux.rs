@@ -71,6 +71,8 @@ const TOLD: &str = " You get its exit code and output by themselves when it ends
 /// How many agents stay open after their reply was collected, for the user to look
 /// at. The others can be opened again; see [`reopen`].
 const KEEP: usize = 3;
+/// How to split a pane: next to each other where it is wide.
+const DIRECTION: &str = "#{?#{e|>:#{pane_width},#{e|*:#{pane_height},4}},-h,-v}";
 const FIRST_LOOK: Duration = Duration::from_millis(50);
 const LAST_LOOK: Duration = Duration::from_secs(1);
 /// Between two looks at what runs for long.
@@ -142,13 +144,14 @@ async fn tmux(args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim_end_matches('\n').to_owned())
 }
 
-/// Write a script that runs `command` as `bash` here would, with the changes of `env`. A new pane has the
-/// environment tmux was started with, not this process's, and passing ours as
-/// arguments would show any keys in it to other users.
-fn script(owner: &str, command: &[u8], job: &Job) -> std::io::Result<PathBuf> {
+/// The start of a script for a new pane: it removes itself, and exports what `bash`
+/// here has, with the changes of `env`. A new pane has the environment tmux was
+/// started with, not this process's, and passing ours as arguments would show any
+/// keys in it to other users.
+fn exports(env: &Env) -> Vec<u8> {
     let mut text = b"rm -f \"$0\"\n".to_vec();
     let mut all: BTreeMap<OsString, Option<OsString>> = std::env::vars_os().map(|(name, value)| (name, Some(value))).collect();
-    all.extend(job.env.iter().map(|(name, value)| (name.into(), value.as_ref().map(OsString::from))));
+    all.extend(env.iter().map(|(name, value)| (name.into(), value.as_ref().map(OsString::from))));
     for (name, value) in all {
         let bytes = name.as_bytes();
         let valid = bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
@@ -166,6 +169,42 @@ fn script(owner: &str, command: &[u8], job: &Job) -> std::io::Result<PathBuf> {
             text.push(b'\n');
         }
     }
+    text
+}
+
+/// Only the user can read the file.
+fn save(script: &[u8]) -> std::io::Result<PathBuf> {
+    let mut file = tempfile::Builder::new().prefix("odle-pane-").tempfile()?;
+    file.write_all(script)?;
+    Ok(file.keep().map_err(|error| error.error)?.1)
+}
+
+/// Run `command` in a pane next to `beside`, and go there. It is the user's own: it is
+/// not in the way of those opened for the model, and closes when the command ends.
+pub fn split(beside: &str, cwd: &Path, command: &[u8]) -> anyhow::Result<()> {
+    let tmux = |args: &[&OsStr]| -> anyhow::Result<String> {
+        let output = std::process::Command::new("tmux").args(args).output().context("running tmux")?;
+        ensure!(output.status.success(), "tmux: {}", String::from_utf8_lossy(&output.stderr).trim());
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    };
+    let direction = tmux(&["display-message", "-p", "-t", beside, DIRECTION].map(OsStr::new))?;
+    // The user's, also when this odle is the agent of another.
+    let mut text = exports(&Env::new());
+    text.extend_from_slice(format!("unset {FORK} {CHILD}\nexec ").as_bytes());
+    text.extend_from_slice(command);
+    text.push(b'\n');
+    let script = save(&text)?;
+    let words = ["split-window", &direction, "-t", beside, "-c"].map(OsStr::new);
+    let result = tmux(&[&words[..], &[cwd.as_os_str(), OsStr::new("bash"), script.as_os_str()]].concat());
+    if result.is_err() {
+        let _ = std::fs::remove_file(&script);
+    }
+    result.map(drop)
+}
+
+/// Write a script that runs `command` as `bash` here would, for `job`.
+fn script(owner: &str, command: &[u8], job: &Job) -> std::io::Result<PathBuf> {
+    let mut text = exports(&job.env);
     // Exported above when this one is a fork.
     text.extend_from_slice(format!("unset {FORK}\n").as_bytes());
     if job.is_agent {
@@ -188,10 +227,7 @@ fn script(owner: &str, command: &[u8], job: &Job) -> std::io::Result<PathBuf> {
     );
     text.extend(quote(OsStr::from_bytes(command)));
     text.push(b'\n');
-    // Only the user can read it.
-    let mut file = tempfile::Builder::new().prefix("odle-pane-").tempfile()?;
-    file.write_all(&text)?;
-    Ok(file.keep().map_err(|error| error.error)?.1)
+    save(&text)
 }
 
 /// What is started in a pane.
@@ -279,8 +315,8 @@ async fn place(owner: &str, cwd: &Path, script: &Path) -> anyhow::Result<String>
     let ours = format!("#{{==:#{{{OWNER}}},{owner}}}");
     // Split the largest rather than set a layout, which would also move panes
     // that are not from here.
-    let format = "#{e|*:#{pane_width},#{pane_height}} #{?#{e|>:#{pane_width},#{e|*:#{pane_height},4}},-h,-v} #{pane_id}";
-    let panes = tmux(&["list-panes", "-s", "-t", owner, "-f", &ours, "-F", format]).await?;
+    let format = format!("#{{e|*:#{{pane_width}},#{{pane_height}}}} {DIRECTION} #{{pane_id}}");
+    let panes = tmux(&["list-panes", "-s", "-t", owner, "-f", &ours, "-F", &format]).await?;
     let largest = panes.lines().filter_map(|line| {
         let (area, rest) = line.split_once(' ')?;
         Some((area.parse::<u32>().ok()?, rest.split_once(' ')?))

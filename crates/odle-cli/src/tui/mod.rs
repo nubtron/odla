@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, Event as Input, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags, poll, read,
@@ -40,7 +41,7 @@ use odle_core::config::{Config, ModelConfig};
 use odle_core::context;
 use odle_core::dialog::{Input as DialogInput, Step};
 use odle_core::extension::{JOBS, restart_others, woken};
-use odle_core::session::{Session, TreeNode, branch_message, branch_summary, is_summary, ran};
+use odle_core::session::{InUse, Session, TreeNode, branch_message, branch_summary, is_summary, ran};
 use odle_core::skills;
 use odle_core::tools::ToolOutput;
 use odle_core::tools::tmux::{self, quote};
@@ -87,6 +88,7 @@ Ctrl+V pastes an image, as the path of a file that the model can look at.\n\
 Ctrl+S stashes what you typed until you have sent something else; Ctrl+S or /unstash brings it back.\n\
 /reply answers the last reply part by part, with each part quoted above its answer.\n\
 /new (or /clear)  /resume  /compact  /reload [all|force]  /reload-quick [all|force]  /model [provider/model or role]  /effort <level>  /skills  /mcp  /trust  /quit\n\
+/fork-tmux goes on in a copy of this session too, in a new tmux pane.\n\
 /diff and /log show the uncommitted changes and the whole session, in a tmux popup.\n\
 /<skill> <what to do> uses a skill. Tab completes a name after /.";
 
@@ -1477,6 +1479,10 @@ impl App {
                 _ => anyhow::bail!("Use /jobs or /jobs stop <number>."),
             },
             "diff" => self.pane.diff(&self.setup.cwd)?,
+            "fork-tmux" => {
+                anyhow::ensure!(argument.is_empty(), "Use /fork-tmux alone, and type in the new pane.");
+                self.fork_tmux()?;
+            }
             "log" => self.pane.log(&self.setup.cwd, &self.session)?,
             "compact" => {
                 self.agent.send(Command::Compact);
@@ -1516,6 +1522,24 @@ impl App {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// Open a copy of this session in a new pane. The work here goes on.
+    fn fork_tmux(&self) -> anyhow::Result<()> {
+        let pane = tmux::pane().context("This opens a tmux pane, and odle is not in tmux.")?;
+        anyhow::ensure!(self.session.exists(), "There is nothing in this session yet.");
+        let program = std::env::current_exe()?;
+        let copy = Session::copy(&self.session, &self.setup.cwd)?;
+        let command = reload::arguments(&self.setup, &copy).iter().fold(quote(program.as_os_str()), |mut command, word| {
+            command.push(b' ');
+            command.extend(quote(word));
+            command
+        });
+        let opened = tmux::split(&pane, &self.setup.cwd, &command);
+        if opened.is_err() {
+            let _ = std::fs::remove_file(&copy);
+        }
+        opened
     }
 
     fn trust_key(&mut self, key: KeyEvent) {
@@ -1573,9 +1597,17 @@ impl App {
                 let Some(choice) = picker.selected() else { return };
                 self.picker = None;
                 let result = match choice {
-                    Choice::Session(session) => {
-                        Session::open(&session.path).and_then(|(session, history)| self.resume(session, history))
-                    }
+                    Choice::Session(chosen) => match Session::open(&chosen.path) {
+                        Err(error) if error.is::<InUse>() => {
+                            self.picker = Some(Picker::in_use(chosen));
+                            Ok(())
+                        }
+                        opened => opened.and_then(|(session, history)| self.resume(session, history)),
+                    },
+                    Choice::Leave => Ok(()),
+                    Choice::Fork(session) => Session::copy(&session.path, &self.setup.cwd)
+                        .and_then(|copy| Session::open(&copy))
+                        .and_then(|(session, history)| self.resume(session, history)),
                     Choice::Model { name, .. } => self.switch_model(&name),
                     Choice::Node(node, _) => self.go_to(node, None),
                 };

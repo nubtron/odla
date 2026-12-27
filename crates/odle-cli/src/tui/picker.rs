@@ -14,6 +14,9 @@ pub enum Choice {
     Session(Summary),
     Model { name: String, current: bool, default: bool },
     Node(TreeNode, String),
+    /// Of a session that another odle has open: leave it alone, or go on in a copy.
+    Leave,
+    Fork(Summary),
 }
 
 pub struct Picker {
@@ -93,6 +96,11 @@ impl Picker {
         }
     }
 
+    /// What to do about a session that another odle has open.
+    pub fn in_use(session: Summary) -> Self {
+        Self::new(vec![Choice::Leave, Choice::Fork(session)], 0, None)
+    }
+
     pub fn selected(&self) -> Option<Choice> {
         Some(self.choices[*self.visible.get(self.at)?].clone())
     }
@@ -149,6 +157,9 @@ impl Picker {
             ]),
             Some(query) if query.is_empty() => Line::styled("Session tree · ● current · type to filter · Enter selects · Esc cancels", dim()),
             Some(query) => Line::styled(format!("Session tree: {}", clean(query)), dim()),
+            None if matches!(self.choices.first(), Some(Choice::Leave)) => {
+                Line::styled("Another odle has this session open (Enter chooses, Esc cancels)", dim())
+            }
             None => Line::styled("Resume a session (Enter opens, Esc cancels)", dim()),
         };
         let mut lines = vec![cut(title, width)];
@@ -175,6 +186,8 @@ impl Picker {
                     continue;
                 }
                 Choice::Node(_, label) => label.clone(),
+                Choice::Leave => "  Leave it alone".into(),
+                Choice::Fork(_) => "  Fork it: go on in a copy with an id of its own".into(),
                 Choice::Session(session) => {
                     let title = clean(&session.title).split_whitespace().collect::<Vec<_>>().join(" ");
                     format!("{:>8}  {title}", age(session.modified))

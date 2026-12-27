@@ -38,6 +38,10 @@ that started it, with its pane, its status and its task:
 └─ scout %6 starting · Which crates read EXIF data?
 ```
 
+`/fork-tmux` opens a [fork](sessions.md) of the session in a new pane of the same window,
+also while the agent works, and goes there. It has the same model and effort. It is
+yours, not an agent of this one: nothing is reported, and the pane closes when you quit.
+
 `/diff` shows the uncommitted changes in a popup, and `/log` the whole session with
 all that the tools returned; `q` closes it. The agent goes on meanwhile.
 

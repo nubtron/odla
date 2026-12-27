@@ -1,5 +1,6 @@
 //! Install from a trusted checkout and replace the interactive process.
 
+use std::ffi::OsString;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -88,21 +89,26 @@ pub async fn install(source: &Path, quick: bool) -> anyhow::Result<PathBuf> {
         .context("Cargo did not report an Odle executable")
 }
 
+/// What starts another odle with `session` as it is in this one.
+pub fn arguments(setup: &Setup, session: &Path) -> Vec<OsString> {
+    let mut arguments: Vec<OsString> = ["--model", &setup.model.name, "--effort", setup.effort.name()].map(Into::into).into();
+    // A session that hasn't received a prompt yet doesn't have a file.
+    if session.exists() {
+        arguments.extend(["--session".into(), session.into()]);
+    }
+    if setup.shared.scout {
+        arguments.push("--scout".into());
+    }
+    if setup.trust.is_some() {
+        arguments.push(setup.trust_argument().into());
+    }
+    arguments
+}
+
 /// Returns only if replacing the process fails.
 pub fn exec(binary: &Path, setup: &Setup, session: &Path, draft: &str) -> std::io::Error {
     let mut command = std::process::Command::new(binary);
-    command.current_dir(&setup.cwd)
-        .args(["--model", &setup.model.name, "--effort", setup.effort.name()]);
-    // A session that hasn't received a prompt yet doesn't have a file.
-    if session.exists() {
-        command.arg("--session").arg(session);
-    }
-    if setup.shared.scout {
-        command.arg("--scout");
-    }
-    if setup.trust.is_some() {
-        command.arg(setup.trust_argument());
-    }
+    command.current_dir(&setup.cwd).args(arguments(setup, session));
     if !draft.is_empty() {
         // In one argument, as a draft may start with a dash.
         command.arg(format!("--draft={draft}"));

@@ -6,8 +6,15 @@ model cannot be used, such as without its key, odle says so and uses the default
 or for `/resume` the current one.
 
 A session can be open in one odle at a time, as two would each go on without what the
-other adds. Another one that is to open it says so and leaves it alone. The lock goes
-with the process, so a crash leaves none behind.
+other adds. The lock goes with the process, so a crash leaves none behind. For a session
+that is open elsewhere, `/resume` and `--resume` offer to fork it, and `--continue` and
+`--session` do so with `--fork`: you go on in a copy with an id of its own. `--fork` also
+works when the session is not open, and [`/fork-tmux`](tmux.md) forks the current one.
+
+A fork has the conversation up to then, without a reply whose calls still run. The other
+session is not changed, and keeps its triggers and what it runs in the background. Both
+work on the same files, which the model is told. `/resume` lists a fork by the first
+prompt you gave it, so not before there is one.
 
 Odle reads both `AGENTS.md` and `CLAUDE.md` in `~/.odle`, `~/.agents` and
 `~/.claude`. In a trusted project it then reads both in each directory from the

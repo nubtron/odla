@@ -1,12 +1,12 @@
 #!/bin/bash
 # Drives the interface in tmux against a mock server, resizing as it works.
 # Usage: scripts/check-tui.sh path/to/odle [separate] [section...]
-# Sections: basics shell images stash reply models compaction reload reload-tool reload-late tree. All run unless some are named,
+# Sections: basics shell images stash reply models compaction reload reload-tool reload-late tree fork. All run unless some are named,
 # side by side, each with its own tmux, home and mock server.
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1") || exit 1; shift
 mode=; [ "$1" != separate ] || { mode=separate; shift; }
-sections=${*:-basics shell jobs images stash reply models compaction reload reload-tool reload-late tree}
-for s in $sections; do case $s in basics|shell|jobs|images|stash|reply|models|compaction|reload|reload-tool|reload-late|tree) ;; *) echo "FAIL no section $s"; exit 1;; esac; done
+sections=${*:-basics shell jobs images stash reply models compaction reload reload-tool reload-late tree fork}
+for s in $sections; do case $s in basics|shell|jobs|images|stash|reply|models|compaction|reload|reload-tool|reload-late|tree|fork) ;; *) echo "FAIL no section $s"; exit 1;; esac; done
 unset ODLE_RELOAD_FROM
 reload=/reload-quick; [[ $B != */release/* ]] || reload=/reload
 
@@ -338,6 +338,23 @@ reload-late(){
     touch "$T/slow-build"; before=$(pid); keys "$reload" Enter; await 'n "Reloading Odle ·"' 1
     ok "a turn that starts during the build is not cut off" 'n "New Odle installed · reloads when"; spin; resumed --session' $'1\n1\n0'
     LIMIT=20 ok "and the reload follows it" 'resumed "--session $T/home/"; logged word199' $'1\n1'
+}
+
+fork(){
+    keys "hello" Enter; idle 1; leave
+    local id=$(all | sed -n 's/^odle --session //p') held='$X capture-pane -p -t other | grep -c "glm-5.3-flash · "'
+    # Another odle, which has the session open.
+    $X new-window -d -n other "$run --session $id"; await "$held" 1
+    keys "clear; $run --session $id" Enter; ok "a session is open in one odle at a time" 'n "With --fork, you go on in a copy."' 1
+    keys "clear" Enter; sleep .3; $X clear-history; keys "$run --resume" Enter; await 'n "Resume a session"' 1; keys Enter
+    ok "/resume offers a fork of it" 'n "Another odle has this session open" "Fork it"' 1/1
+    keys Enter; ok "Enter leaves it alone" 'n "Fork it" "› hello"' 0/0
+    keys "/resume" Enter; await 'n "Resume a session"' 1; keys Enter; await 'n "Fork it"' 1; keys Down Enter
+    ok "the fork has the conversation" 'n "› hello" "This session is a copy of $id"' 1/1
+    keys "in the fork" Enter; ok "and goes on in its own file" 'log | grep -cF "in the fork"; grep -cF "in the fork" "$T"/home/sessions/*/$id.jsonl' $'1\n0'
+    # The fork has the first reply too.
+    idle 3; leave; keys "clear" Enter; sleep .3; $X clear-history; start "" "--session $id --fork"
+    ok "--fork does so at once" 'n "› hello" "This session is a copy of $id" "in the fork"' 1/1/0
 }
 
 tree(){
