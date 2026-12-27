@@ -62,12 +62,14 @@ scripts/check-tui.sh target/debug/odle tree         # or: separate tree
 When asked to reload, only reload: call `reload` at once, without running tests,
 clippy or the check scripts first. The build of the reload shows whether it compiles.
 
-Otherwise, run these once, before saying that a change is done:
+While you edit, run only clippy: it compiles nothing to machine code and links
+nothing, which is what takes long on some machines. Then run these once, before
+saying that a change is done:
 
 ```sh
-cargo test
 cargo clippy --all-targets --message-format=short   # no warnings
-cargo build
+cargo test
+cargo build                                   # `cargo test` does not build the program
 scripts/check-tui.sh target/debug/odle        # the interface, in its own tmux
 scripts/check-tui.sh target/debug/odle separate   # when tools are concerned
 scripts/check-tmux.sh target/debug/odle       # when tmux is concerned
