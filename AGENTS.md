@@ -50,8 +50,9 @@ has another branch: install only from the main checkout.
 
 Do not make release builds (`cargo build --release`, `cargo publish-local`): they
 take minutes, more when several sessions build at once. They are for `/reload`,
-and for when the user asks for a release. The debug build takes seconds after an
-edit and is enough for the checks. Name sections to run only those:
+and for when the user asks for a release. The debug build is enough for the
+checks: after an edit it takes seconds on a fast machine, the first in a slot
+longer. Name sections to run only those:
 
 ```sh
 cargo build && scripts/check-tui.sh target/debug/odle
@@ -65,7 +66,7 @@ Otherwise, run these once, before saying that a change is done:
 
 ```sh
 cargo test
-cargo clippy --all-targets                      # no warnings
+cargo clippy --all-targets --message-format=short   # no warnings
 cargo build
 scripts/check-tui.sh target/debug/odle        # the interface, in its own tmux
 scripts/check-tui.sh target/debug/odle separate   # when tools are concerned
@@ -87,6 +88,10 @@ scripts/check-tui.sh target/quick/odle reload reload-tool   # when reloading is 
 scripts/measure-memory.sh target/quick/odle   # when memory may change; its limits are
                                                 # loose, so compare with the same profile
 ```
+
+Clippy gives all warnings at once, one per line in that format. Read the whole list,
+without `head` or `tail`, fix everything on it, and only then run it again. Errors can
+hide those of the crates that depend on the broken one, so then a second list may come.
 
 The scripts can run at the same time. They print PASS or FAIL for each
 check and always exit with the same status, so read their output. With a debug
