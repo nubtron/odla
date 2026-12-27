@@ -351,6 +351,25 @@ async fn too_many_turns_pause_them_all() {
     assert!(one.command("run loop").await.contains("no trigger `loop`; there is none"));
 }
 
+#[tokio::test]
+async fn a_schedule_is_shown_in_its_timezone() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = one(dir.path());
+    // Never today, so that the day is shown.
+    let day = (Timestamp::now().to_zoned_datetime(TimeZone::get("Asia/Tokyo").unwrap()).date() + SignedDuration::from_hours(72)).day();
+    let set = first.set(json!({"name": "far", "at": format!("0 9 {day} * *"), "tz": "Asia/Tokyo", "prompt": "Go"})).await;
+    assert!(set.text.contains(" at 09:00 Asia/Tokyo."), "{}", set.text);
+    let once = first.set(json!({"name": "once", "at": "09:00", "tz": "Asia/Tokyo", "prompt": "Go"})).await;
+    assert!(once.text.contains(" at 09:00 Asia/Tokyo."), "{}", once.text);
+    first.command("delete once").await;
+    let list = first.command("").await;
+    assert!(list.contains(&format!("at 0 9 {day} * * Asia/Tokyo · Go · next ")) && list.ends_with(" 09:00 Asia/Tokyo"), "{list}");
+    first.close().await;
+    let mut again = one(dir.path());
+    assert_eq!(again.command("").await, list);
+    assert!(panel(&mut again).unwrap()[0].contains(" 09:00 Asia/Tokyo · Go"));
+}
+
 #[test]
 fn mistakes_in_the_arguments_are_named() {
     for (arguments, said) in [
@@ -359,6 +378,8 @@ fn mistakes_in_the_arguments_are_named() {
         (json!({"name": "a", "at": "+1m"}), "say what to do"),
         (json!({"name": "a", "at": "+1m", "prompt": "x", "every": 5}), "cron"),
         (json!({"name": "a", "watch": "ls", "within": 5}), "are for `wait_for`"),
+        (json!({"name": "a", "watch": "ls", "tz": "Europe/Rome"}), "`tz` is for `at`"),
+        (json!({"name": "a", "at": "09:00", "prompt": "x", "tz": "Rome"}), "not a timezone"),
         (json!({"name": "a", "watch": "ls", "prompt": "x", "run": "y"}), "only one of"),
         (json!({"name": "a", "at": "+1m", "prompt": "x", "only_if": "y"}), "`at` has none"),
     ] {

@@ -16,7 +16,8 @@ A mistake in one of these turns off only the extension it is about, and is shown
   turns on looking. Ask for them in plain words: "every weekday at 9, sum up my open
   PRs", "tell me when CI is done", "handle new comments on PR 42". The model sets one of
   three kinds with `trigger`:
-  - `at`: once, or on a schedule in the five fields of cron, in local time
+  - `at`: once, or on a schedule in the five fields of cron, in local time,
+    or in another timezone if you name one, such as "weekdays at 9, Rome time"
   - `wait_for`: when a script exits with 0. 1 is "not yet", and other codes a failure.
     `within` gives up after some seconds, and `again` goes on after it fired. The model
     sees what the first look printed, as many commands exit with 1 on errors too.

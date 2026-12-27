@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 pub enum Schedule {
     Once(Timestamp),
     Cron(String),
+    /// The same, in the timezone `tz` and not that of the machine.
+    Zoned { cron: String, tz: String },
 }
 
 impl Schedule {
@@ -39,11 +41,29 @@ impl Schedule {
         Ok(Self::Once(if first > now { first } else { at(today.tomorrow()?)? }))
     }
 
-    /// The first time after `since`, which may be in the past.
+    /// The same in the timezone `tz`, such as `Europe/Rome`.
+    pub fn parse_in(text: &str, now: Timestamp, tz: &str) -> anyhow::Result<Self> {
+        let zone = TimeZone::get(tz).ok().with_context(|| format!("`{tz}` is not a timezone: use a name such as `Europe/Rome`"))?;
+        Ok(match Self::parse(text, now, &zone)? {
+            Self::Cron(cron) => Self::Zoned { cron, tz: zone.iana_name().unwrap_or(tz).into() },
+            other => other,
+        })
+    }
+
+    /// The timezone, if it has one of its own.
+    pub fn tz(&self) -> Option<&str> {
+        match self {
+            Self::Zoned { tz, .. } => Some(tz),
+            Self::Once(_) | Self::Cron(_) => None,
+        }
+    }
+
+    /// The first time after `since`, which may be in the past. `zone` is that of the machine.
     pub fn next(&self, since: Timestamp, zone: &TimeZone) -> Option<Timestamp> {
         match self {
             Self::Once(time) => Some(*time),
             Self::Cron(text) => Cron::parse(text).ok()?.next(since, zone),
+            Self::Zoned { cron, tz } => Cron::parse(cron).ok()?.next(since, &TimeZone::get(tz).ok()?),
         }
     }
 }
@@ -177,6 +197,37 @@ mod tests {
     fn cron_goes_on_when_the_clocks_change() {
         assert_eq!(after("30 2 * * *", "2026-03-28 12:00", 2), ["Sun 03-29 03:30", "Mon 03-30 02:30"]);
         assert_eq!(after("30 2 * * *", "2026-10-24 12:00", 2), ["Sun 10-25 02:30", "Mon 10-26 02:30"]);
+    }
+
+    #[test]
+    fn a_schedule_can_have_its_own_timezone() {
+        let since: Timestamp = "2026-03-27T12:00:00Z".parse().unwrap();
+        // The zone of the machine changes nothing, and 9 in Rome is another time in UTC once the clocks change.
+        for machine in [TimeZone::UTC, TimeZone::get("Asia/Tokyo").unwrap()] {
+            let schedule = Schedule::parse_in("0 9 * * *", since, "europe/rome").unwrap();
+            let mut now = since;
+            for expected in ["2026-03-28T08:00:00Z", "2026-03-29T07:00:00Z", "2026-03-30T07:00:00Z"] {
+                now = schedule.next(now, &machine).unwrap();
+                assert_eq!(now, expected.parse().unwrap());
+            }
+            let october = schedule.next("2026-10-24T12:00:00Z".parse().unwrap(), &machine).unwrap();
+            assert_eq!(october, "2026-10-25T08:00:00Z".parse().unwrap());
+            assert_eq!(schedule.tz(), Some("Europe/Rome"));
+        }
+        let once = Schedule::parse_in("2026-07-01 09:00", since, "Europe/Rome").unwrap();
+        assert_eq!(once, Schedule::Once("2026-07-01T07:00:00Z".parse().unwrap()));
+        assert!(Schedule::parse_in("09:00", since, "Rome").unwrap_err().to_string().contains("`Rome` is not a timezone"));
+    }
+
+    #[test]
+    fn schedules_are_kept_as_before() {
+        for (json, schedule) in [
+            (r#"{"cron":"0 9 * * 1-5"}"#, Schedule::Cron("0 9 * * 1-5".into())),
+            (r#"{"zoned":{"cron":"0 9 * * 1-5","tz":"Europe/Rome"}}"#, Schedule::Zoned { cron: "0 9 * * 1-5".into(), tz: "Europe/Rome".into() }),
+        ] {
+            assert_eq!(serde_json::from_str::<Schedule>(json).unwrap(), schedule);
+            assert_eq!(serde_json::to_string(&schedule).unwrap(), json);
+        }
     }
 
     #[test]

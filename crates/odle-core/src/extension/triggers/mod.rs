@@ -369,7 +369,7 @@ impl State {
         let line = |(name, trigger): (&String, &Trigger)| {
             let mut parts = vec![name.clone(), describe(&trigger.spec)];
             match &trigger.phase {
-                Phase::Waiting => parts.extend(next(trigger).map(|time| format!("next {}", local(time)))),
+                Phase::Waiting => parts.extend(coming(trigger).map(|time| format!("next {time}"))),
                 Phase::Due(due) => {
                     parts.push(format!("due: {}", due.why));
                     parts.extend(due.after.map(|time| format!("next {}", local(time))));
@@ -464,9 +464,27 @@ impl State {
 }
 
 fn local(time: Timestamp) -> String {
-    let (time, now) = (time.to_zoned_datetime(TimeZone::system()), Timestamp::now().to_zoned_datetime(TimeZone::system()));
+    short(time, TimeZone::system())
+}
+
+fn short(time: Timestamp, zone: TimeZone) -> String {
+    let (time, now) = (time.to_zoned_datetime(zone.clone()), Timestamp::now().to_zoned_datetime(zone));
     let format = if time.date() == now.date() { "%H:%M" } else { "%a %-d %b %H:%M" };
     time.strftime(format).to_string()
+}
+
+/// When a trigger that waits fires next, in the timezone of its schedule.
+fn coming(trigger: &Trigger) -> Option<String> {
+    next(trigger).map(|time| scheduled(time, &trigger.spec.when))
+}
+
+/// `time` in the timezone of the schedule and with its name, if it has one of its own.
+fn scheduled(time: Timestamp, when: &When) -> String {
+    let tz = if let When::At(schedule) = when { schedule.tz() } else { None };
+    match tz.and_then(|tz| Some((tz, TimeZone::get(tz).ok()?))) {
+        Some((tz, zone)) => format!("{} {tz}", short(time, zone)),
+        None => local(time),
+    }
 }
 
 fn next(trigger: &Trigger) -> Option<Timestamp> {
@@ -483,8 +501,8 @@ fn next(trigger: &Trigger) -> Option<Timestamp> {
 /// When it looked is left out, as each look would then draw it again.
 fn line(name: &str, trigger: &Trigger, got: &str) -> Line {
     let (style, state) = match &trigger.phase {
-        Phase::Waiting => (Style::ACCENT, match (&trigger.spec.when, next(trigger)) {
-            (_, Some(time)) => format!("next {}", local(time)),
+        Phase::Waiting => (Style::ACCENT, match (&trigger.spec.when, coming(trigger)) {
+            (_, Some(time)) => format!("next {time}"),
             (When::Watch { .. }, _) => "watching".into(),
             _ => "waiting".into(),
         }),
@@ -517,6 +535,7 @@ fn describe(spec: &Spec) -> String {
     let when = match &spec.when {
         When::At(Schedule::Once(_)) => "once".into(),
         When::At(Schedule::Cron(cron)) => format!("at {cron}"),
+        When::At(Schedule::Zoned { cron, tz }) => format!("at {cron} {tz}"),
         When::WaitFor { script, every, .. } => format!("waits for `{script}` every {every} s"),
         When::Watch { script, every, .. } => format!("watches `{script}` every {every} s"),
     };
@@ -824,7 +843,7 @@ impl Tend {
                     let left = time.duration_since(Timestamp::now());
                     if left <= SignedDuration::ZERO {
                         let why = if -left > LATE { "it was due at" } else { "it is" };
-                        return Ok(Due::new(Kind::Plain, format!("{why} {}", local(time))));
+                        return Ok(Due::new(Kind::Plain, format!("{why} {}", scheduled(time, &trigger.spec.when))));
                     }
                     sleep(left.unsigned_abs().min(NAP)).await;
                 }
@@ -970,6 +989,7 @@ struct Create(Arc<State>, Host);
 struct Args {
     name: String,
     at: Option<String>,
+    tz: Option<String>,
     wait_for: Option<String>,
     watch: Option<String>,
     #[serde(default)]
@@ -989,7 +1009,10 @@ impl Args {
             (Some(at), None, None) => {
                 ensure!(self.every.is_none(), "`every` is for scripts; `at` can be cron, such as `*/10 * * * *`");
                 ensure!(self.prompt.is_some() || self.run.is_some(), "say what to do then, with `prompt` or `run`");
-                When::At(Schedule::parse(at, Timestamp::now(), &TimeZone::system())?)
+                When::At(match &self.tz {
+                    Some(tz) => Schedule::parse_in(at, Timestamp::now(), tz)?,
+                    None => Schedule::parse(at, Timestamp::now(), &TimeZone::system())?,
+                })
             }
             (None, Some(script), None) => When::WaitFor {
                 script: script.clone(),
@@ -1002,6 +1025,7 @@ impl Args {
             _ => bail!("give one of `at`, `wait_for` and `watch`"),
         };
         ensure!(self.wait_for.is_some() || (self.within.is_none() && self.again.is_none()), "`within` and `again` are for `wait_for`");
+        ensure!(self.at.is_some() || self.tz.is_none(), "`tz` is for `at`");
         ensure!(self.watch.is_some() || !self.lua, "`lua` is for `watch`");
         ensure!(self.only_if.is_none() || self.at.is_none(), "`only_if` is about what a script printed, and `at` has none");
         ensure!(self.only_if.as_ref().is_none_or(|question| !question.trim().is_empty()), "`only_if` is empty");
@@ -1055,7 +1079,12 @@ impl Create {
         }
         state.start(&mut now, &name, host);
         state.show(&now, host);
-        let next = next(&now.all[&name]).map(|time| format!(" It fires next on {}.", time.to_zoned_datetime(TimeZone::system()).strftime("%a %-d %b at %H:%M")));
+        // In the timezone that was asked for, also for a time that comes once.
+        let (zone, tz) = match args.tz.as_deref().and_then(|tz| TimeZone::get(tz).ok()) {
+            Some(zone) => (zone.clone(), format!(" {}", zone.iana_name().unwrap_or_default())),
+            None => (TimeZone::system(), String::new()),
+        };
+        let next = next(&now.all[&name]).map(|time| format!(" It fires next on {}{tz}.", time.to_zoned_datetime(zone).strftime("%a %-d %b at %H:%M")));
         let known = known.map(|known| format!(" It prints {known} line{} now, which it knows from now on.", if known == 1 { "" } else { "s" }));
         Ok(format!(
             "The trigger `{name}` is {}.{}{}{found} You will be told{}; end your turn when there is nothing else to do.",
@@ -1084,6 +1113,7 @@ impl Tool for Create {
                         "type": "string",
                         "description": "Local time: `+90m`, `09:00`, `2026-12-27 09:00`, or cron for again and again, `0 9 * * 1-5`"
                     },
+                    "tz": {"type": "string", "description": "With `at`: the timezone it is in, if not the local one, such as `Europe/Rome`"},
                     "wait_for": {
                         "type": "string",
                         "description": "A bash script that exits with 0 when it is there, 1 to go on waiting, and another \
@@ -1142,7 +1172,8 @@ impl Tool for Create {
 
     fn show(&self, arguments: &Map<String, Value>) -> View {
         let when = ["at", "wait_for", "watch"].map(|key| argument(arguments, key)).concat();
-        format!("{}: {when}", argument(arguments, "name")).into()
+        let tz = argument(arguments, "tz");
+        format!("{}: {when}{}{tz}", argument(arguments, "name"), if tz.is_empty() { "" } else { " " }).into()
     }
 
     async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput {
