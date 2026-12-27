@@ -162,9 +162,17 @@ function parallel(...)
   for i, job in ipairs(jobs) do
     local name = type(job) == "table" and (name_of[job[1]] or tool_of[job[1]] and "mcp" or job[1])
     if type(name) ~= "string" then error("parallel: job " .. i .. " is not like { read, \"path\" }", 2) end
-    calls[i] = { name = name, args = pack(unpack(job, 2)) }
+    local args = pack(unpack(job, 2))
+    -- Options may also be named in the job itself: { bash, "make", timeout = 60 }.
+    local named = {}
+    for key, given in next, job do
+      -- `n` is what table.pack adds.
+      if type(key) == "string" and key ~= "n" then named[key] = given end
+    end
+    if next(named) ~= nil then args.n = args.n + 1 args[args.n] = named end
+    calls[i] = { name = name, args = args }
     local tool = tool_of[job[1]]
-    if tool then calls[i] = { name = "mcp", args = pack({ server = tool.server, tool = tool.tool, arguments = job[2] }) } end
+    if tool then calls[i] = { name = "mcp", args = pack({ server = tool.server, tool = tool.tool, arguments = args[1] }) } end
   end
   local values = {}
   for i, result in ipairs(call(calls)) do

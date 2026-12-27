@@ -64,8 +64,10 @@ pub fn spec(tools: &[ToolSpec]) -> ToolSpec {
         description: format!(
             "Run Lua 5.4. Combine calls and filter results here; print or return only what you need. \
              Prefer file functions to shell commands for reads and edits.\n\n{}\n\
-             - parallel({{read, \"a\"}}, {{bash, \"ls\"}}, ...): run calls at the same time. Also takes one list of \
-             them. Returns a list of what each returns. With {{errors=true}} as the last argument, a call that failed gives \
+             - parallel({{bash, \"make\", {{cwd=\"a\"}}}}, {{read, \"b\"}}, ...): run calls at the same time. Use it whenever \
+             calls do not need each other's results, above all for searches and slow commands. Batch such calls in one \
+             script rather than one per reply. Keep edits, and what depends on them, in order. Also takes one list of \
+             calls. Returns a list of what each returns. With {{errors=true}} as the last argument, a call that failed gives \
              {{error=}} in its place, instead of raising an error that loses the others.\n\
              - workspace(dir): returns read, write, edit, glob and bash scoped to dir, e.g. workspace(dir).read(\"a\").\n\
              - Lua globals (including functions and tables) persist across calls in this live session, not after reload or resume. \
@@ -1088,6 +1090,24 @@ mod tests {
             print(read("d/new/b"))
         "#;
         assert_eq!(ok(dir.path(), code).await, "40\ntwo\n");
+    }
+
+    #[tokio::test]
+    async fn options_can_be_named_in_a_parallel_job() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        std::fs::write(dir.path().join("d/a"), "one\ntwo\n").unwrap();
+        let code = r#"
+            local r = parallel(
+                {bash, "cat a", cwd="d"},
+                {bash, "sleep 20", {cwd="d"}, timeout=1},
+                {read, "d/a", offset=2},
+                {read, path="d/a", limit=1},
+                table.pack(bash, "echo hi"))
+            print(r[1].output, r[2].timed_out, r[3], r[4], r[5])
+        "#;
+        assert_eq!(ok(dir.path(), code).await, "one\ntwo\n\ttrue\ttwo\n\tone\n\thi\n\n");
+        assert!(error(dir.path(), "parallel({bash, 'exit 3', check=true})").await.contains("exit code 3"));
     }
 
     #[tokio::test]

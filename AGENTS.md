@@ -106,7 +106,20 @@ Clippy gives all warnings at once, one per line in that format. Read the whole l
 without `head` or `tail`, fix everything on it, and only then run it again. Errors can
 hide those of the crates that depend on the broken one, so then a second list may come.
 
-The scripts can run at the same time. They print PASS or FAIL for each
+The scripts can run at the same time, so start those you need together once the build is
+done. Not the `cargo` commands: they wait for each other's lock. In odle:
+
+```lua
+local o = {cwd = "<slot>", timeout = 600}
+for _, r in ipairs(parallel(
+  {bash, "scripts/check-tui.sh target/debug/odle", o},
+  {bash, "scripts/check-tui.sh target/debug/odle separate", o},
+  {bash, "scripts/check-mcp.sh target/debug/odle", o})) do
+  print(select(2, r.output:gsub("PASS", "")), r.output:match("FAIL.*") or "no FAIL")
+end
+```
+
+They print PASS or FAIL for each
 check and always exit with the same status, so read their output. With a debug
 build, a stand-in for Cargo does the reload. In it, wait for what should
 appear (`ok`, `await`, `idle`) rather than sleep. The scripts use a mock server

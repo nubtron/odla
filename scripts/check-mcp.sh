@@ -60,6 +60,7 @@ ok "all about one tool" "$(say 'lua:print(mcp.help("my_jira", "search_issues"))'
 ok "a hidden tool is not there" "$(say 'lua:print(mcp.help("my-jira"):find("delete"), pcall(mcp.my_jira.delete_all))' | head -1)" "nil	false	mcp: \`my-jira\` has no tool \`delete_all\`. It has:"
 ok "text and data" "$(say 'lua:local r = mcp.my_jira.search_issues{text = "a", limit = 2, fields = {}} print(#r.data.found, r.data.given.fields, r)')" '2	{}	{"found": ["a", "a"], "given": {"fields": {}, "limit": 2, "text": "a"}}'
 ok "calls at the same time" "$(say 'lua:local t = os.time() local l = {} for i = 1, 8 do l[i] = {mcp.open.slow} end l[9] = {bash, "echo hi"} local r = parallel(l) print(r[8].text, r[9].output, os.time() - t < 4)' | tr -d '\n')" "done	hi	true"
+ok "arguments named in a job" "$(say 'lua:local r = parallel({mcp.my_jira.search_issues, text = "a", limit = 2}) print(r[1].data.given.text, r[1].data.given.limit)')" "a	2"
 ok "a tool that fails" "$(say 'lua:print(pcall(mcp.open.fail))')" "false	mcp: it broke"
 ok "a picture is saved" "$(say 'lua:local p = mcp.open.picture().text:match("saved to (.*)%]") print(io.open(p):read("a")) os.remove(p)')" "png!"
 ok "a program's complaint is shown" "$(say 'lua:print(pcall(mcp.broken.x))' | grep -c 'the database is missing')" 1

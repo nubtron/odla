@@ -31,7 +31,8 @@ one a line: also tables that JSON cannot hold, such as with functions or with th
 them, and [images](#images). Only what a script prints, inspects or returns reaches the model,
 within the limits below.
 
-`parallel({read, "a"}, {bash, "make"}, ...)` runs calls at the same time. Calls of `write`
+`parallel({read, "a"}, {bash, "make"}, ...)` runs calls at the same time. Options go in a
+table, as in a normal call, or in the job itself: `{bash, "make", cwd = "a"}`. Calls of `write`
 and `edit` for the same file still run one after another, in that order, so none is lost.
 A call that fails raises an error, and the results of the others are gone. With
 `{errors = true}` as the last argument, it gives `{error = "..."}` in its place instead.
