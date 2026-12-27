@@ -88,8 +88,9 @@ pub struct Kind {
     /// The argument for the project this one is in, with the answer about
     /// trust. In another project, that one's own answer counts.
     pub trust: &'static str,
-    /// Whether it is one like this, which can work in another directory and start
-    /// with this conversation.
+    /// Whether it is one like this, which can start with this conversation. For others
+    /// that would cost more, as the provider's cache is of no use with another prompt,
+    /// and a scout should not take the conversation to the pages of strangers.
     pub peer: bool,
 }
 
@@ -592,27 +593,23 @@ struct AgentArgs {
 #[async_trait]
 impl Tool for Agent {
     fn spec(&self) -> ToolSpec {
-        let mut properties = json!({"task": {"type": "string"}});
-        let place = if self.kind.peer {
-            properties["cwd"] = json!({
-                "type": "string",
-                "description": "The directory to work in (default here). Set it for work in another repository or \
-                                worktree: the agent then follows the AGENTS.md files and skills from there, not those from here"
-            });
+        let mut properties = json!({"task": {"type": "string"}, "cwd": {
+            "type": "string",
+            "description": "The directory to work in (default here). Set it for work in another repository or \
+                            worktree: the agent then follows the AGENTS.md files and skills from there, not those from here"
+        }});
+        if self.kind.peer {
             properties["fork"] = json!({
                 "type": "boolean",
                 "description": "Start it with a copy of this conversation, up to before this reply (default false). For \
                                 work that needs much of it, such as a second look at what you did. It then reads all of \
                                 it, so for other work a task that says what is needed is cheaper"
             });
-            ""
-        } else {
-            "works in the same directory and "
-        };
+        }
         ToolSpec {
             name: self.kind.name.clone(),
             description: format!(
-                "{} It runs in a new tmux pane. Returns the pane's id without waiting; {}. It {place}knows nothing of \
+                "{} It runs in a new tmux pane. Returns the pane's id without waiting; {}. It knows nothing of \
                  this conversation, so tell it all it needs. {}",
                 self.kind.about,
                 if self.opener.interactive {
@@ -644,7 +641,7 @@ impl Tool for Agent {
             return ToolOutput::error("You were started by another agent, so you cannot start agents. Do the work yourself.");
         }
         let fork = args.fork && self.kind.peer;
-        let cwd = match args.cwd.filter(|_| self.kind.peer).map(|cwd| ctx.resolve(&cwd)) {
+        let cwd = match args.cwd.map(|cwd| ctx.resolve(&cwd)) {
             // tmux would take the home directory instead of one that is not there.
             Some(cwd) => match cwd.canonicalize() {
                 Ok(cwd) if cwd.is_dir() => cwd,

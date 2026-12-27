@@ -17,6 +17,12 @@ The model then has `reviewer(task)`. Like `agent`, it opens a pane that you can 
 and the last reply comes by itself. `odle --agent reviewer "..."` does the same from a
 shell. An agent that has a type starts no others.
 
+With `cwd`, it works in another directory, such as a worktree, with the instructions and
+skills from there if you [trust](sessions.md#trusting-a-project) that project. Unlike
+`agent`, it cannot start with a copy of the conversation (`fork`): with another prompt or
+model, all of that would be read again at full price, and a scout would have it at hand
+while it reads the pages of strangers.
+
 - `about` tells the model that can start it what it is for. It has to be there.
 - `model` is `provider/model` or a [role](models.md#roles). If not set, it is that of the
   odle that starts it.

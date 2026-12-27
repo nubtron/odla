@@ -202,6 +202,9 @@ own=next(q for q in all if 'You review.' in json.dumps(q)); names={t['function']
 print(own['model'], sorted(names & {'write','edit','bash','lua','tmux_run','trigger','agent','reviewer','read','mcp'}), 'private' in json.dumps(own['tools']), 'open' in json.dumps(own['tools']))
 END
 ok "with its model, prompt, tools and servers" "$(cat "$T/seen")" "z-ai/small ['mcp', 'read'] False True"
+mkdir "$T/elsewhere"; before=$(shown 'The agent you started'); say 'lua:reviewer("look there", {cwd = "../elsewhere"})'
+ok "it can work in another directory" "$(until_is 15 $((before + 1)) shown 'The agent you started')/$(grep -l 'look there' "$T"/home/sessions/*/*.jsonl | xargs grep -lF "\"cwd\":\"$T/elsewhere\"" | wc -l | tr -d ' ')" $((before + 1))/1
+until_is 5 ready status >/dev/null
 once 'hello'; X send-keys -t other "clear; $run --exclude-tools bsh hi; $run --agent nobody hi" Enter
 said(){ X capture-pane -p -J -t other | grep -cF -- "$1"; }
 ok "an unknown tool or type is an error" "$(until_is 8 1 said 'there is no tool `bsh`')/$(until_is 8 1 said 'there is no type of agent `nobody`')" 1/1
