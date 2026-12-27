@@ -58,7 +58,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 c({},"stop")
             else:
                 for i in range(0,len(MD),7): c({"content":MD[i:i+7]});time.sleep(.004)
-                c({},"stop",usage={"prompt_tokens":20000,"completion_tokens":100,"total_tokens":20100,"prompt_tokens_details":{"cached_tokens":15000}})
+                c({},"stop",usage={"prompt_tokens":20000,"completion_tokens":100,"total_tokens":20100,"prompt_tokens_details":{"cached_tokens":15000},"cost":.25})
             s.wfile.write(b'data: [DONE]\n\n')
         except OSError: pass
     # Yes to what has "yes" in it, unless exact details are asked for, the first option, the middle of the levels.

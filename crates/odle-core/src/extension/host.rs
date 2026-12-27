@@ -26,6 +26,7 @@ use crate::mcp::Servers;
 use crate::message::{ToolCall, ToolFunction};
 use crate::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage};
 use crate::provider::{ModelInfo, RigClient};
+use crate::session::Session;
 use crate::tools::lua::label;
 use crate::tools::{Env, Live, Mcp, Printed, Tool, ToolCtx, ToolOutput, mcp};
 use crate::view::{Line, Panel, Place, View};
@@ -215,8 +216,8 @@ pub struct State {
     pub(crate) worth_it: u64,
     /// Whether the project's instructions and skills are used.
     pub trusted: bool,
-    /// In dollars since the session was opened, as in the status bar. `None` when
-    /// no price is known.
+    /// Of the whole session in dollars, as in the status bar. `None` when no price is
+    /// known.
     pub cost: Option<f64>,
 }
 
@@ -292,6 +293,12 @@ impl Host {
         (link.state, link.compact) = (State { cost, ..State::default() }, false);
     }
 
+    /// What the session cost before it was opened, unless that is part of the cost.
+    pub(crate) fn spent_before(&self, cost: Option<f64>) {
+        let mut link = self.shared.link.lock().unwrap();
+        link.state.cost = link.state.cost.or(cost);
+    }
+
     /// A copy of what the session uses now. In [`super::Extension::on_event`], the
     /// event is already part of it. Not yet known in [`super::Extension::tools`].
     pub fn state(&self) -> State {
@@ -308,7 +315,7 @@ impl Host {
         }
     }
 
-    /// These see what [`Host::used`] tells.
+    /// These see what [`Host::count`] tells.
     pub(super) fn watched_by(&self, extensions: Weak<Loaded>) {
         self.shared.link.lock().unwrap().extensions = Some(extensions);
     }
@@ -323,8 +330,17 @@ impl Host {
         })
     }
 
-    /// Count a call of `model`, and tell the extensions and the front end.
+    /// Count a call of `model` that made no message, and save that in the session.
     pub(crate) fn used(&self, kind: CallKind, model: &str, usage: &Usage) {
+        if usage.cost.is_some() && let Some((_, path)) = self.session() {
+            // The next message fails as well, and tells why.
+            let _ = Session::spent(&path, kind, model, usage);
+        }
+        self.count(kind, model, usage);
+    }
+
+    /// Count a call of `model`, and tell the extensions and the front end.
+    pub(crate) fn count(&self, kind: CallKind, model: &str, usage: &Usage) {
         let extensions = {
             let mut link = self.shared.link.lock().unwrap();
             if let Some(cost) = &usage.cost {

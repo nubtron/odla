@@ -19,7 +19,9 @@ In the interactive prompt:
 - **Esc Esc** with an empty editor or **`/tree`** opens the current session's tree when idle.
 
 The bar at the bottom shows how full the context is and, inside it, what the models
-cost since the session was opened, at list prices, also with a ChatGPT plan. That has
+cost in this session, at list prices, also with a ChatGPT plan. Both are there again
+after `/reload` and `/resume`. The cost is that of all branches, but a fork starts
+without what the session it is from had cost. That has
 the replies the model [asked for](scripts.md#the-session-itself), the
 [summaries](sessions.md#summing-up) and the
 [decision model](models.md#a-decision-model), too, where the price is known; for a model
@@ -32,7 +34,9 @@ green during a reply), the tokens in use, how much of the last request came from
 provider's cache, and what extensions show. While the agent works, the speed is also
 next to the spinner. When 20k tokens or more that
 should have come from the cache did not, a line says so, and why if that is known.
-The session file keeps the token counts of each reply, as `usage`.
+The session file keeps the token counts and cost of each reply, as `usage`, and other
+calls that cost something as entries of the type `spent`. Older versions of Odle cannot
+open a session that has those.
 
 In the tree, `●` marks the current entry. Type to filter, move with ↑/↓ or
 Page Up/Down, then press Enter to select or Esc to cancel. Choose a prompt to

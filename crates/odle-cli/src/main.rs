@@ -505,7 +505,7 @@ async fn start(
 ) -> anyhow::Result<()> {
     if interactive {
         let start = match (opened, resume) {
-            (Some((session, history)), _) => tui::Start::Open(session, history),
+            (Some((session, history)), _) => tui::Start::Open(Box::new(session), history),
             (None, Some(asked)) => tui::Start::Pick(asked),
             (None, None) => tui::Start::New,
         };

@@ -859,7 +859,7 @@ async fn an_extension_sees_what_every_call_of_a_model_took() {
         compaction_model: Some(CompactionModel { client: writer, effort: Effort::Low }),
         judge: Some(judge_of(host.clone(), &["finished"]).0),
         extensions: vec![accounts.clone()],
-        host,
+        host: host.clone(),
         ..config(model.clone(), dir.path())
     };
     let mut t = Fixture { agent: Agent::spawn(config, session, Vec::new()), model, path, dir };
@@ -885,6 +885,14 @@ async fn an_extension_sees_what_every_call_of_a_model_took() {
     ]);
     assert_eq!(first[4], (CallKind::Reply, chat, Some(310), None));
     assert!(all.contains(&(CallKind::Branch, writer.into(), Some(20), None)), "{all:?}");
+
+    // Another process knows it from the session's file.
+    let (session, history) = Session::open(&t.path).unwrap();
+    let again = Host::new(|_| None);
+    let _agent = Agent::spawn(Config { host: again.clone(), ..self::config(t.model.clone(), t.dir.path()) }, session, history);
+    let (before, after) = (host.state(), again.state());
+    assert!(before.cost >= Some(0.5) && before.context >= 310, "{before:?}");
+    assert_eq!((after.cost, after.context), (before.cost, before.context));
 }
 
 /// Whether it is for the conversation or a summary.

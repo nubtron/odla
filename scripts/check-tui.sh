@@ -84,7 +84,7 @@ EOF
 basics(){
     ok "one status at start" 'n "glm-5.3-flash 1M "' 1
     keys "hello" Enter; idle 1; keys "usetool" Enter; idle 2
-    ok "the status has the context, the speed and the cache" 'all | grep -cE "^ +1% .*glm-5.3-flash 1M M · …/work · [0-9]+ tok/s · 20.1k · cache 75%"' 1
+    ok "the status has the context, the cost, the speed and the cache" 'all | grep -cE "^ +1% \\\$0.50 .*glm-5.3-flash 1M M · …/work · [0-9]+ tok/s · 20.1k · cache 75%"' 1
     resize 38 24; resize 30 24; resize 100 24
     # Without joining rows: these are wrapped by odle, not by tmux.
     ok "text is wrapped again for the new width" '$X capture-pane -p -S - | grep -cF "wrap when the pane is narrow, with code in it."' 2
@@ -247,6 +247,7 @@ models(){
     ok "an unusable model leaves the active model unchanged" 'n "set ODLE_PICKER_UNCONFIGURED_API_KEY" "not-in-picker 1M M ·"' 1/1
     keys '/effort low' Enter 'with another model' Enter; idle 3; leave
     keys "clear; ${run% -m *} -c" Enter; ok "a session goes on with its model and effort" 'n "not-in-picker 1M L ·"' 1; await raw 1
+    ok "and its context and cost" 'all | grep -cE "^ +2% \\\$0.75 .*not-in-picker 1M L · .* · 20.1k *$"' 1
     keys '/model openrouter/picker-beta' Enter; await 'n "picker-beta 1M H ·"' 1; keys '/new' Enter; await 'n "New session."' 1
     keys '/resume' Enter; await 'n "Resume a session"' 1; keys Enter; ok "also after /resume" 'n "not-in-picker 1M L ·"' 1; leave
     start "" "-e max -c"; ok "what is asked for comes first" 'n "glm-5.3-flash 1M Max ·"' 1; leave
@@ -303,6 +304,7 @@ reload(){
     await 'all | grep -cF "Reloaded Odle."' 1
     said=$(all | grep -cF "Reloaded Odle."); before=$(pid); keys S-Tab "$reload" Enter
     LIMIT=$build ok "reload finds its checkout and resumes the exact session" 'resumed "--session $T/home/"' 1
+    ok "with its context and cost" 'all | grep -cE "^ +1% \\\$0.50 .*glm-5.3-flash 1M . · .* · 20.[0-9]k *$"' 1
     ok "reload replaces the installed Odle" '"$T/install/bin/odle" --version' "$("$B" --version)"
     local was=$(installed); await raw 1
     ok "the new Odle says it reloaded" 'all | grep -cF "Reloaded Odle."' $((said + 1))

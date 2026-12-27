@@ -11,11 +11,12 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
+use crate::agent::CallKind;
 use crate::cache::{CacheMiss, Previous};
 use crate::config::SCOUT;
 use crate::extension::{from, woken};
 use crate::message::{Message, UserContent};
-use crate::model::{Effort, Usage};
+use crate::model::{Cost, Effort, Usage};
 use crate::{paths, skills};
 
 pub const VERSION: u32 = 1;
@@ -129,16 +130,25 @@ enum Entry {
     },
     /// `message` sums up everything before `first_kept`, or everything so far.
     Compaction { id: Uuid, parent: Option<Uuid>, message: Message, first_kept: Option<Uuid> },
+    /// A call of a model that made no message, for the cost.
+    Spent { kind: CallKind, model: String, usage: Box<Usage> },
 }
 
 /// An [`Entry`] without what the message says.
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Link {
-    Session { version: u32, id: String, cwd: PathBuf },
+    Session { version: u32, id: String, cwd: PathBuf, forked: Option<Uuid> },
     Branch { parent: Option<Uuid> },
     #[serde(alias = "compaction")]
-    Message { id: Uuid, parent: Option<Uuid> },
+    Message { id: Uuid, parent: Option<Uuid>, usage: Option<Paid> },
+    Spent { usage: Paid },
+}
+
+/// What is needed of a [`Usage`] to add up the cost.
+#[derive(Deserialize)]
+struct Paid {
+    cost: Option<Cost>,
 }
 
 #[derive(Debug)]
@@ -160,6 +170,12 @@ pub struct Session {
     saved: Option<Used>,
     /// The last request since the messages before it were summed up.
     previous: Option<Box<Previous>>,
+    /// When it was opened: the context size that the last reply reported, and how many
+    /// messages that covers. `None` if older ones were summed up since.
+    pub(crate) reported: Option<(u64, usize)>,
+    /// When it was opened: what all calls until then cost, in dollars, also on other
+    /// branches. A fork does not count what the session it is from had spent.
+    pub(crate) cost: Option<f64>,
 }
 
 /// A safe continuation point. Tool calls are grouped with their results.
@@ -280,9 +296,9 @@ pub(crate) fn conversation(path: &Path, mut each: impl FnMut(usize, Option<Syste
     let mut cursor = None;
     for (at, line) in lines()? {
         match serde_json::from_str(&line?)? {
-            Link::Session { .. } => {}
+            Link::Session { .. } | Link::Spent { .. } => {}
             Link::Branch { parent } => cursor = parent,
-            Link::Message { id, parent } => {
+            Link::Message { id, parent, .. } => {
                 links.insert(id, (parent, at));
                 cursor = Some(id);
             }
@@ -330,12 +346,16 @@ struct Index<'a> {
     links: HashMap<Uuid, (Option<Uuid>, &'a [u8])>,
     /// Where the conversation is.
     last: Option<Uuid>,
+    /// See [`Session::cost`].
+    cost: Option<f64>,
 }
 
 impl<'a> Index<'a> {
     /// `text` has whole lines only.
     fn new(text: &'a [u8], path: &Path) -> anyhow::Result<Self> {
         let (mut header, mut links, mut last) = (None, HashMap::new(), None);
+        let (mut before, mut cost) = (None, None);
+        let mut pay = |paid: Paid| if let Some(paid) = paid.cost { *cost.get_or_insert(0.0) += paid.total };
         for (index, line) in text.split(|byte| *byte == b'\n').enumerate() {
             if line.is_empty() {
                 continue;
@@ -343,21 +363,28 @@ impl<'a> Index<'a> {
             let link: Link = serde_json::from_slice(line)
                 .with_context(|| format!("{}:{}", path.display(), index + 1))?;
             match link {
-                Link::Session { version, id, cwd } => {
+                Link::Session { version, id, cwd, forked } => {
                     if version != VERSION {
                         bail!("{} is session version {version}; this odle reads {VERSION}", path.display());
                     }
                     header = Some((id, cwd));
+                    before = forked;
                 }
                 Link::Branch { parent } => last = parent,
-                Link::Message { id, parent } => {
+                Link::Message { id, parent, usage } => {
                     links.insert(id, (parent, line));
                     last = Some(id);
+                    if before.is_some() {
+                        before = before.filter(|last| *last != id);
+                    } else {
+                        usage.map(&mut pay);
+                    }
                 }
+                Link::Spent { usage } => pay(usage),
             }
         }
         let (id, cwd) = header.with_context(|| format!("{} has no session header", path.display()))?;
-        Ok(Self { id, cwd, links, last })
+        Ok(Self { id, cwd, links, last, cost })
     }
 
     /// The lines of the entries up to `head`, oldest first.
@@ -430,7 +457,7 @@ impl Session {
         // Version 7 ids sort by creation time, so file names do too.
         let id = Uuid::now_v7().to_string();
         let path = directory(root, cwd).join(format!("{id}.jsonl"));
-        Self { id, path, cwd: cwd.into(), starter: None, file: None, last: None, ids: Vec::new(), used: None, saved: None, previous: None }
+        Self { id, path, cwd: cwd.into(), starter: None, file: None, last: None, ids: Vec::new(), used: None, saved: None, previous: None, reported: None, cost: None }
     }
 
     /// The directory it was started in.
@@ -538,7 +565,7 @@ impl Session {
             let line = line?;
             if line.is_empty() { continue; }
             let (id, mut parent, label, prompt) = match serde_json::from_str(&line)? {
-                Entry::Session { .. } => continue,
+                Entry::Session { .. } | Entry::Spent { .. } => continue,
                 Entry::Branch { parent } => {
                     last = parent;
                     continue;
@@ -642,16 +669,18 @@ impl Session {
         let last = index.last;
         let head = target.map_or(last, |node| node.target);
         let chain = index.chain(head)?;
-        let Index { id, cwd, .. } = index;
+        let Index { id, cwd, cost, .. } = index;
         let mut ids = Vec::new();
         let mut messages = Vec::new();
         let mut last_used: Option<Used> = None;
         let mut previous = None;
+        let mut reported = None;
         for line in chain {
             match serde_json::from_slice(line)? {
                 Entry::Message { id, message, used, usage, .. } => {
                     last_used = used.or(last_used);
                     if let Some(usage) = usage {
+                        reported = usage.context_tokens().map(|tokens| (tokens, messages.len() + 1));
                         let model = last_used.as_ref().map(|used| used.model.as_str());
                         previous = Previous::new(previous.as_deref(), &usage, model, &id).map(Box::new).or(previous);
                     }
@@ -663,11 +692,12 @@ impl Session {
                     ids.splice(..kept, [id]);
                     messages.splice(..kept, [message]);
                     previous = None;
+                    reported = None;
                 }
                 _ => unreachable!(),
             }
         }
-        let mut session = Self { id, path: path.into(), cwd, starter: None, file: Some(locked), last: head, ids, used: last_used.clone(), saved: last_used, previous };
+        let mut session = Self { id, path: path.into(), cwd, starter: None, file: Some(locked), last: head, ids, used: last_used.clone(), saved: last_used, previous, reported, cost };
         if head != last {
             session.write(&Entry::Branch { parent: head })?;
         }
@@ -761,6 +791,19 @@ impl Session {
         // What comes next is new to the cache, so nothing is missed.
         self.previous = None;
         Ok(())
+    }
+
+    /// Save a call that made no message in the file at `path`, for the next time it is
+    /// opened. It is one that this process has open: see [`lock`].
+    pub(crate) fn spent(path: &Path, kind: CallKind, model: &str, usage: &Usage) -> anyhow::Result<()> {
+        let mut file = match OpenOptions::new().append(true).open(path) {
+            // It gets one with the first message.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            file => file.with_context(|| format!("opening {}", path.display()))?,
+        };
+        let mut line = serde_json::to_vec(&Entry::Spent { kind, model: model.into(), usage: Box::new(*usage) })?;
+        line.push(b'\n');
+        file.write_all(&line).with_context(|| format!("writing {}", path.display()))
     }
 
     fn write(&mut self, entry: &Entry) -> anyhow::Result<()> {
@@ -956,6 +999,43 @@ mod tests {
         let (mut reopened, _) = Session::open(&session.path).unwrap();
         assert_eq!(reply(&mut session, 40_000, 0), None);
         assert_eq!(reply(&mut reopened, 40_000, 0), None);
+    }
+
+    #[test]
+    fn a_session_knows_its_context_and_cost() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = Session::create_in(root.path(), Path::new("/p"));
+        let path = session.path.clone();
+        let usage = |tokens, cost| Usage::new().input_tokens(tokens).cost(Cost::from_total(cost));
+        let known = |path: &Path| Session::open(path).map(|(session, _)| (session.reported, session.cost)).unwrap();
+        // Without a message, there is no file.
+        Session::spent(&path, CallKind::Decision, "a/b", &usage(1, 0.5)).unwrap();
+        assert!(!path.exists());
+        session.append(&Message::user("one")).unwrap();
+        assert_eq!(known(&path), (None, None));
+        session.append_reply(&Message::assistant("two"), &usage(100, 0.5)).unwrap();
+        session.append(&Message::user("three")).unwrap();
+        Session::spent(&path, CallKind::Ask, "a/b", &usage(7, 0.25)).unwrap();
+        assert_eq!(known(&path), (Some((100, 2)), Some(0.75)));
+
+        // Another branch has its own context, but the cost is of all.
+        let (mut branch, _) = Session::tree(&path).unwrap()[0].select(&path).unwrap();
+        assert_eq!((branch.reported, branch.cost), (None, Some(0.75)));
+        branch.append(&Message::user("other")).unwrap();
+        branch.append_reply(&Message::assistant("reply"), &usage(60, 1.0)).unwrap();
+        assert_eq!(known(&path), (Some((60, 2)), Some(1.75)));
+
+        // A fork starts with the context, and pays only for itself.
+        let fork = Session::fork_in(root.path(), &path, Path::new("/p"), None).unwrap();
+        assert_eq!(known(&fork), (Some((60, 2)), None));
+        Session::spent(&fork, CallKind::Reply, "a/b", &usage(1, 0.125)).unwrap();
+        assert_eq!(known(&fork).1, Some(0.125));
+
+        branch.compact(&summary_message("all"), 1).unwrap();
+        assert_eq!(known(&path), (None, Some(1.75)));
+        let mut lines = 0;
+        conversation(&path, |_, _, _| lines += 1).unwrap();
+        assert_eq!(lines, 2);
     }
 
     #[test]

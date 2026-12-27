@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures::future::{BoxFuture, FutureExt, join_all};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -135,7 +136,8 @@ pub enum Event {
 }
 
 /// What a model was called for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CallKind {
     /// The next message of the conversation.
     Reply,
@@ -222,6 +224,7 @@ impl Agent {
         let (event_tx, events) = mpsc::unbounded_channel();
         let mut tools = config.tools.clone();
         config.host.attach(&commands, &event_tx, &session.id, &session.path);
+        config.host.spent_before(session.cost);
         let hooks = Hooks::new(&config.extensions, &config.host, event_tx);
         let extra = hooks.commands();
         tools.extend(hooks.tools());
@@ -249,12 +252,12 @@ impl Agent {
             judge_failed: false,
             replied: None,
             idled: false,
+            reported: session.reported,
             config,
             session,
             messages: history.into_iter().map(Arc::new).collect(),
             hooks,
             cancel: CancellationToken::new(),
-            reported: None,
             may_compact: true,
         };
         worker.share_state();
@@ -1025,7 +1028,8 @@ impl Worker {
             }
             self.reported = turn.usage.context_tokens().map(|tokens| (tokens, self.messages.len()));
             self.share_state();
-            self.used(&turn.usage);
+            // The session has it with the reply.
+            self.config.host.count(CallKind::Reply, &self.config.model_name, &turn.usage);
             self.emit(Event::Reply { usage: turn.usage, time: turn.time, miss });
             if turn.truncated {
                 self.emit(Event::Warning("The reply hit the model's output limit.".into()));
@@ -1075,8 +1079,8 @@ impl Worker {
         }
     }
 
-    /// Count a call for the next message of the conversation.
-    fn used(&self, usage: &Usage) {
+    /// Count a call that was to give the next message of the conversation, but did not.
+    fn lost(&self, usage: &Usage) {
         self.config.host.used(CallKind::Reply, &self.config.model_name, usage);
     }
 
@@ -1088,7 +1092,7 @@ impl Worker {
             () = self.cancel.cancelled() => return Ok(None),
             () = self.hooks.before_request(&mut request) => {}
         }
-        let lost = |usage: &Usage| self.used(usage);
+        let lost = |usage: &Usage| self.lost(usage);
         let mut on_delta = |delta| self.emit(Event::Delta(delta));
         let mut on_retry = |attempt, wait, error| self.emit(Event::Retry { attempt, wait, error });
         tokio::select! {

@@ -96,7 +96,7 @@ const NO_EFFORT: &str = "Odle sends this model no effort.";
 
 pub enum Start {
     New,
-    Open(Session, Vec<Message>),
+    Open(Box<Session>, Vec<Message>),
     /// What the user asked for goes before what the session used.
     Pick(Asked),
 }
@@ -189,7 +189,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     app.show_context();
     match start {
         Start::New => {}
-        Start::Open(session, history) => app.open(App::agent_config(&app.setup)?, session, history),
+        Start::Open(session, history) => app.open(App::agent_config(&app.setup)?, *session, history),
         Start::Pick(asked) => app.pick(asked)?,
     }
     if reloaded {
@@ -462,8 +462,6 @@ struct App {
     pending: Vec<(PromptKind, String)>,
     working: Option<Instant>,
     context: Option<(u64, Option<u64>)>,
-    /// Of the replies since the session was opened, in dollars, when known.
-    cost: Option<f64>,
     /// How much of the last request came from the provider's cache, in percent.
     cached: Option<u64>,
     speed: Speed,
@@ -526,7 +524,6 @@ impl App {
             pending: Vec::new(),
             working: None,
             context: None,
-            cost: None,
             cached: None,
             speed: Speed::default(),
             branch,
@@ -552,16 +549,18 @@ impl App {
         self.panels.clear();
         self.dialog = None;
         self.replay(&history);
-        // It goes on with another model or branch of the same session.
-        if self.session != session.path {
-            self.cost = None;
-        }
         self.session = session.path.clone();
         self.pane.session(&session);
         self.agent = Agent::spawn(config, session, history);
-        self.context = None;
+        self.context = self.saved_context();
         self.cached = None;
         self.speed = Speed::default();
+    }
+
+    /// What the agent knows of the context before its first reply.
+    fn saved_context(&self) -> Option<(u64, Option<u64>)> {
+        let tokens = self.setup.shared.host.state().context;
+        (tokens > 0).then(|| (tokens, self.setup.context_window()))
     }
 
     /// Open a session with the model and effort it used, or if that cannot be,
@@ -680,7 +679,7 @@ impl App {
         let config = Self::agent_config(&setup)?;
         self.restart(config)?;
         self.setup = setup;
-        self.context = None;
+        self.context = self.saved_context();
         self.cached = None;
         self.speed = Speed::default();
         Ok(())
@@ -934,7 +933,7 @@ impl App {
             return Line::styled("Press Ctrl+C again to exit", dim());
         }
         let effort = (!self.setup.efforts.is_empty()).then_some(self.setup.effort);
-        let mut spans = status::bar(self.context, self.cost);
+        let mut spans = status::bar(self.context, self.setup.shared.host.state().cost);
         spans.push(Span::raw(" "));
         spans.extend(status::model(self.setup.model.short_name(), self.setup.context_window(), effort));
 
@@ -1009,11 +1008,8 @@ impl App {
                     self.note(&status::missed(&miss), Style::new().fg(Color::Yellow));
                 }
             }
-            Event::Used { usage, .. } => {
-                if let Some(cost) = usage.cost {
-                    *self.cost.get_or_insert_default() += cost.total;
-                }
-            }
+            // The bar has the cost from the host.
+            Event::Used { .. } => {}
             Event::ToolStart(call) => {
                 let about = self.agent.show(&call).shortened(LINE_CHARS);
                 self.running.push((call, about));
@@ -1646,11 +1642,11 @@ impl App {
         self.title = None;
         self.panels.clear();
         self.dialog = None;
-        self.context = None;
         self.editor = Editor::new();
         self.note("Continuing from the session tree.", dim());
         self.replay(&history);
         self.agent = Agent::spawn(config, session, history);
+        self.context = self.saved_context();
         if let Some(prompt) = node.prompt {
             self.editor.set(&prompt);
             self.update_menu();

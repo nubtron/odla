@@ -215,7 +215,7 @@ impl Tool for Status {
             name: STATUS.into(),
             description: "The state of this session: {model, effort, context, limit, cost, session}. context is about how \
                           many tokens the conversation has, and beyond limit older messages are summed up by themselves, \
-                          so never hurry or stop early because of it. cost is in dollars since the session was opened, \
+                          so never hurry or stop early because of it. cost is that of the whole session in dollars, \
                           and session is its file."
                 .into(),
             parameters: json!({"type": "object", "properties": {}}),
