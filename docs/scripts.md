@@ -28,6 +28,8 @@ unless `check = true` asks to raise an error instead. So does a command stopped 
 
 `parallel({read, "a"}, {bash, "make"}, ...)` runs calls at the same time. Calls of `write`
 and `edit` for the same file still run one after another, in that order, so none is lost.
+A call that fails raises an error, and the results of the others are gone. With
+`{errors = true}` as the last argument, it gives `{error = "..."}` in its place instead.
 
 A command can return up to 16 MiB to Lua. If the output is longer, `result.truncated`
 is true and `result.path` names a temporary file with the whole output. The script's

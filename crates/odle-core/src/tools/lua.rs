@@ -58,7 +58,8 @@ pub fn spec(tools: &[ToolSpec]) -> ToolSpec {
             "Run Lua 5.4. Combine calls and filter results here; print or return only what you need. \
              Prefer file functions to shell commands for reads and edits.\n\n{}\n\
              - parallel({{read, \"a\"}}, {{bash, \"ls\"}}, ...): run calls at the same time. Also takes one list of \
-             them. Returns a list of what each returns.\n\
+             them. Returns a list of what each returns. With {{errors=true}} as the last argument, a call that failed gives \
+             {{error=}} in its place, instead of raising an error that loses the others.\n\
              - workspace(dir): returns read, write, edit, glob and bash scoped to dir, e.g. workspace(dir).read(\"a\").\n\
              - Lua globals (including functions and tables) persist across calls in this live session, not after reload or resume. \
              Use local for scratch data. Retaining over 8 MiB resets Lua.\n\
@@ -958,6 +959,21 @@ mod tests {
             print(read("d/new/b"))
         "#;
         assert_eq!(ok(dir.path(), code).await, "40\ntwo\n");
+    }
+
+    #[tokio::test]
+    async fn calls_that_worked_are_kept_when_another_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "text").unwrap();
+        let code = r#"
+            local jobs = {{read, "a"}, {read, "none"}, {bash, "exit 3", {check=true}}, {bash, "exit 4"}}
+            local r = parallel(jobs, {errors=true})
+            print(#r, r[1], r[1].error, r[2].error:match("^none: ") ~= nil, r[3].error:match("exit code 3"), r[4].code)
+            print(#parallel({read, "none"}, {read, "a"}, {errors=true}), #parallel({}, {errors=true}), #parallel())
+            print(pcall(parallel, jobs, {errors=false}))
+        "#;
+        let text = ok(dir.path(), code).await;
+        assert!(text.starts_with("4\ttext\tnil\ttrue\texit code 3\t4\n2\t0\t0\nfalse\tread: none: "), "{text}");
     }
 
     #[tokio::test]

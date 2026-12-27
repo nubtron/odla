@@ -8,7 +8,7 @@
 --   show(value) is a value as `print` shows it
 --   names, cwd (nil if the process's own)
 local host = ...
-local error, ipairs, type, select, tostring = error, ipairs, type, select, tostring
+local error, ipairs, next, type, select, tostring = error, ipairs, next, type, select, tostring
 local setmetatable, getmetatable = setmetatable, getmetatable
 local pack, unpack, concat = table.pack, table.unpack, table.concat
 local open, tmpfile, tmpname, remove = io.open, io.tmpfile, os.tmpname, os.remove
@@ -134,9 +134,13 @@ if name_of[mcp] then
 end
 
 function parallel(...)
-  local jobs = { ... }
+  local jobs, options = { ... }, {}
+  -- The last can be options, which have no [1], unlike a job.
+  local last = jobs[#jobs]
+  if #jobs > 1 and type(last) == "table" and last[1] == nil and last.errors ~= nil then options = table.remove(jobs) end
   -- Also takes one list of jobs.
-  if #jobs == 1 and type(jobs[1]) == "table" and type(jobs[1][1]) == "table" then jobs = jobs[1] end
+  local list = #jobs == 1 and jobs[1]
+  if type(list) == "table" and (type(list[1]) == "table" or next(list) == nil) then jobs = list end
   local calls = {}
   for i, job in ipairs(jobs) do
     local name = type(job) == "table" and (name_of[job[1]] or tool_of[job[1]] and "mcp" or job[1])
@@ -147,8 +151,13 @@ function parallel(...)
   end
   local values = {}
   for i, result in ipairs(call(calls)) do
-    if not result.ok then error(calls[i].name .. ": " .. result.text, 2) end
-    values[i] = value(calls[i].name, result)
+    if result.ok then
+      values[i] = value(calls[i].name, result)
+    elseif options.errors then
+      values[i] = { error = result.text }
+    else
+      error(calls[i].name .. ": " .. result.text, 2)
+    end
   end
   return values
 end
