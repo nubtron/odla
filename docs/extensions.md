@@ -130,6 +130,15 @@ trusted. It is a copy to read: changing it changes nothing. `host.cwd()` is its 
 directory. In `tool_call`, `host.in_script()` says whether a Lua script made the call, not
 the model itself.
 
+`session::entries(path)` reads the file of a session, also one that is open, for reports on
+it: `host.session()` gives the path of the current one, and `Session::list(cwd)` those of a
+directory. It goes through the messages and summaries of all branches one by one, with the
+time, the model, what the provider counted and which entry came before. `current` is
+`false` on a branch that was left. Calls that made no message, such as `ask`, come as
+`Spent`, without a time. To add up costs over several sessions, leave out what is `copied`:
+a fork has it from another session. Read it in `tokio::task::spawn_blocking`, as a long
+session takes a while.
+
 `host.extension::<T>()` gives another extension by its type, to use what it offers, or
 `None` when it is off. `Agents` lists the other odles that are open with `peers()`, and
 `send(host, to, text, delivery)` writes to one like `agent_send`, and also opens again an

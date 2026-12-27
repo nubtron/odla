@@ -302,36 +302,137 @@ pub fn messages(path: &Path) -> anyhow::Result<impl Iterator<Item = Message>> {
     }))
 }
 
+/// What the file of a session says, for reports on it. See [`entries`].
+#[derive(Clone, Debug)]
+pub struct EntryInfo {
+    /// The number of its line in the file, from 1. The tool `history` calls entries by it.
+    pub line: usize,
+    /// The line of the entry before it in its branch. `None` for the first, and for
+    /// [`EntryKind::Spent`], which is on no branch.
+    pub parent: Option<usize>,
+    /// When it was made. Not known for [`EntryKind::Spent`].
+    pub time: Option<SystemTime>,
+    /// Whether it is in the conversation as it is now, summed up or not, rather than on
+    /// a branch that was left.
+    pub current: bool,
+    /// Whether it was there when this session was forked from another. What it cost is
+    /// in the file of that one, too.
+    pub copied: bool,
+    pub kind: EntryKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum EntryKind {
+    Message {
+        message: Message,
+        /// The model and effort at that time, also for messages of the user.
+        used: Option<Used>,
+        /// What the provider counted for a reply and its request.
+        usage: Option<Usage>,
+    },
+    /// The summary that stands for older messages from here on.
+    Compaction(Message),
+    /// A call of a model that made no message, such as for a summary or `ask`.
+    Spent { kind: CallKind, model: String, usage: Usage },
+}
+
+/// The whole lines of the file at `path`, with their numbers from 1. Another process
+/// may be writing it, so a last line cut short is left out.
+fn whole_lines(path: &Path) -> anyhow::Result<impl Iterator<Item = anyhow::Result<(usize, Vec<u8>)>> + use<>> {
+    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let (mut file, mut at) = (BufReader::new(file), 0);
+    Ok(std::iter::from_fn(move || {
+        let mut line = Vec::new();
+        at += 1;
+        match file.read_until(b'\n', &mut line) {
+            Ok(_) => line.ends_with(b"\n").then_some(Ok((at, line))),
+            Err(error) => Some(Err(error.into())),
+        }
+    }))
+}
+
+/// All messages, summaries and other calls in the file at `path`, oldest first and on all
+/// branches, read one by one. The session can be in use: what is added meanwhile is left
+/// out. This reads the file twice, so not on the thread of the interface.
+pub fn entries(path: &Path) -> anyhow::Result<impl Iterator<Item = anyhow::Result<EntryInfo>> + use<>> {
+    let name = path.display().to_string();
+    let place = move |at: usize| format!("{name}:{at}");
+    // Where the conversation is now is only known at the end.
+    let (mut links, mut head, mut before, mut end) = (HashMap::new(), None, None, 0);
+    for line in whole_lines(path)? {
+        let (at, line) = line?;
+        end = at;
+        if line == b"\n" {
+            continue;
+        }
+        match serde_json::from_slice(&line).with_context(|| place(at))? {
+            Link::Session { version, forked, .. } => {
+                if version != VERSION {
+                    bail!("{} is session version {version}; this odle reads {VERSION}", path.display());
+                }
+                before = forked;
+            }
+            Link::Spent { .. } | Link::Name {} => {}
+            Link::Branch { parent } => head = parent,
+            Link::Message { id, parent, .. } => {
+                links.insert(id, (parent, at));
+                head = Some(id);
+            }
+        }
+    }
+    let mut current = HashSet::new();
+    while let Some(id) = head {
+        let (parent, at) = links.remove(&id).context("Missing or cyclic session parent")?;
+        current.insert(at);
+        head = parent;
+    }
+    drop(links);
+
+    // The line of each entry, and what it was made with: the file only has changes of that.
+    let mut seen: HashMap<Uuid, (usize, Option<Arc<Used>>)> = HashMap::new();
+    let mut read = move |at: usize, line: &[u8]| -> anyhow::Result<Option<EntryInfo>> {
+        if line == b"\n" {
+            return Ok(None);
+        }
+        let (id, parent, own, kind) = match serde_json::from_slice(line).with_context(|| place(at))? {
+            Entry::Session { .. } | Entry::Branch { .. } | Entry::Name { .. } => return Ok(None),
+            Entry::Spent { kind, model, usage } => {
+                let kind = EntryKind::Spent { kind, model, usage: *usage };
+                return Ok(Some(EntryInfo { line: at, parent: None, time: None, current: false, copied: false, kind }));
+            }
+            Entry::Message { id, parent, message, used, usage } => {
+                (id, parent, used, EntryKind::Message { message, used: None, usage: usage.map(|usage| *usage) })
+            }
+            Entry::Compaction { id, parent, message, .. } => (id, parent, None, EntryKind::Compaction(message)),
+        };
+        let (parent, inherited) = match parent {
+            Some(parent) => {
+                let (at, used) = seen.get(&parent).context("Missing or cyclic session parent")?;
+                (Some(*at), used.clone())
+            }
+            None => (None, None),
+        };
+        let made_with = own.map(Arc::new).or(inherited);
+        let kind = match kind {
+            EntryKind::Message { message, usage, .. } => EntryKind::Message { message, used: made_with.as_deref().cloned(), usage },
+            kind => kind,
+        };
+        seen.insert(id, (at, made_with));
+        let copied = before.is_some();
+        before = before.filter(|last| *last != id);
+        Ok(Some(EntryInfo { line: at, parent, time: time(id), current: current.contains(&at), copied, kind }))
+    };
+    Ok(whole_lines(path)?.take(end).filter_map(move |line| line.and_then(|(at, line)| read(at, &line)).transpose()))
+}
+
 /// The conversation in the file at `path` up to now, also what was summed up, but no
 /// branches that were left and no summaries. `each` gets the number of the line of a
 /// message, when it was made, and the message.
 pub(crate) fn conversation(path: &Path, mut each: impl FnMut(usize, Option<SystemTime>, Message)) -> anyhow::Result<()> {
-    let lines = || -> anyhow::Result<_> {
-        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        Ok(BufReader::new(file).lines().enumerate().map(|(at, line)| (at + 1, line)))
-    };
-    let mut links = HashMap::new();
-    let mut cursor = None;
-    for (at, line) in lines()? {
-        match serde_json::from_str(&line?)? {
-            Link::Session { .. } | Link::Spent { .. } | Link::Name {} => {}
-            Link::Branch { parent } => cursor = parent,
-            Link::Message { id, parent, .. } => {
-                links.insert(id, (parent, at));
-                cursor = Some(id);
-            }
-        }
-    }
-    let mut wanted = HashSet::new();
-    while let Some(id) = cursor {
-        let (parent, at) = links.remove(&id).context("Missing or cyclic session parent")?;
-        wanted.insert(at);
-        cursor = parent;
-    }
-    for (at, line) in lines()? {
-        let line = line?;
-        if wanted.contains(&at) && let Entry::Message { id, message, .. } = serde_json::from_str(&line)? {
-            each(at, time(id), message);
+    for entry in entries(path)? {
+        let entry = entry?;
+        if entry.current && let EntryKind::Message { message, .. } = entry.kind {
+            each(entry.line, entry.time, message);
         }
     }
     Ok(())
@@ -1123,6 +1224,66 @@ mod tests {
         let mut lines = 0;
         conversation(&path, |_, _, _| lines += 1).unwrap();
         assert_eq!(lines, 2);
+    }
+
+    #[test]
+    fn the_entries_tell_of_time_use_and_branches() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = Session::create_in(root.path(), Path::new("/p"));
+        let path = session.path.clone();
+        let usage = |cost| Usage::new().input_tokens(1).cost(Cost::from_total(cost));
+        let model = |name: &str| Some(Used { model: name.into(), effort: Effort::Low });
+        session.used = model("a/one");
+        session.append(&Message::user("one")).unwrap(); // Line 2, after the header.
+        session.append_reply(&Message::assistant("two"), &usage(0.5)).unwrap();
+        session.used = model("a/two");
+        session.append(&Message::user("left")).unwrap();
+        session.append_reply(&Message::assistant("too"), &usage(1.0)).unwrap();
+        Session::spent(&path, CallKind::Branch, "a/b", &usage(2.0)).unwrap();
+        // Back to the first reply, which is a line in the file, too.
+        let (mut session, _) = Session::tree(&path).unwrap()[1].select(&path).unwrap();
+        session.append(&Message::user("other")).unwrap();
+        Session::set_name(&path, Some("name")).unwrap();
+        session.compact(&summary_message("S"), 3).unwrap();
+        session.append_reply(&Message::assistant("last"), &usage(4.0)).unwrap();
+        // Another odle is writing this.
+        OpenOptions::new().append(true).open(&path).unwrap().write_all("{\"type\":\"é".as_bytes().split_last().unwrap().1).unwrap();
+
+        let read = |path: &Path| entries(path).unwrap().collect::<anyhow::Result<Vec<_>>>().unwrap();
+        let short = |entry: &EntryInfo| {
+            let (what, cost) = match &entry.kind {
+                EntryKind::Message { used, usage, .. } => (used.as_ref().unwrap().model.clone(), *usage),
+                EntryKind::Compaction(message) => {
+                    assert_eq!(*message, summary_message("S"));
+                    ("summary".into(), None)
+                }
+                EntryKind::Spent { kind, model, usage } => (format!("{kind:?} {model}"), Some(*usage)),
+            };
+            (entry.line, entry.parent, entry.current, what, cost.map_or(0.0, |usage| usage.cost.unwrap().total))
+        };
+        let all = read(&path);
+        assert_eq!(all.iter().map(short).collect::<Vec<_>>(), [
+            (2, None, true, "a/one".into(), 0.0),
+            (3, Some(2), true, "a/one".into(), 0.5),
+            (4, Some(3), false, "a/two".into(), 0.0),
+            (5, Some(4), false, "a/two".into(), 1.0),
+            (6, None, false, "Branch a/b".into(), 2.0),
+            (8, Some(3), true, "a/one".into(), 0.0),
+            (10, Some(8), true, "summary".into(), 0.0),
+            (11, Some(10), true, "a/one".into(), 4.0),
+        ]);
+        assert!(all.iter().all(|entry| !entry.copied && entry.time.is_none() == matches!(entry.kind, EntryKind::Spent { .. })));
+
+        // What a fork has from the other session is not paid twice.
+        let fork = Session::fork_in(root.path(), &path, Path::new("/p"), None).unwrap();
+        let (mut forked, _) = Session::open(&fork).unwrap();
+        forked.append_reply(&Message::assistant("own"), &usage(8.0)).unwrap();
+        let own: Vec<_> = read(&fork).iter().filter(|entry| !entry.copied).map(|entry| short(entry).4).collect();
+        assert_eq!(own, [8.0]);
+
+        // A line that cannot be read is told, not skipped.
+        fs::write(&fork, "{}\n").unwrap();
+        assert!(entries(&fork).err().unwrap().to_string().ends_with(".jsonl:1"));
     }
 
     #[test]
