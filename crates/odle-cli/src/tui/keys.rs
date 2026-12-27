@@ -20,11 +20,12 @@ pub enum Action {
     NextEffort,
     Stash,
     PasteImage,
+    ToggleResults,
     Exit,
 }
 
 /// Each with its name in `init.lua`, and what /help says that its key does.
-const ACTIONS: [(Action, &str, &str); 8] = [
+const ACTIONS: [(Action, &str, &str); 9] = [
     (Action::Submit, "submit", "sends or steers"),
     (Action::Newline, "newline", "inserts a newline"),
     (Action::FollowUp, "follow-up", "queues a follow-up"),
@@ -32,10 +33,11 @@ const ACTIONS: [(Action, &str, &str); 8] = [
     (Action::NextEffort, "next-effort", "cycles thinking"),
     (Action::Stash, "stash", "stashes what you typed until you have sent something else, or brings it back"),
     (Action::PasteImage, "paste-image", "pastes an image, as the path of a file that the model can look at"),
+    (Action::ToggleResults, "toggle-results", "hides or shows what tools gave"),
     (Action::Exit, "exit", "exits when nothing is typed"),
 ];
 
-const DEFAULTS: [(&str, &str); 11] = [
+const DEFAULTS: [(&str, &str); 12] = [
     ("enter", "submit"),
     ("shift+enter", "newline"),
     // For terminals that do not tell Shift+Enter from Enter.
@@ -47,6 +49,7 @@ const DEFAULTS: [(&str, &str); 11] = [
     // As in pi's extension.
     ("ctrl+alt+s", "stash"),
     ("ctrl+v", "paste-image"),
+    ("ctrl+o", "toggle-results"),
     ("ctrl+d", "exit"),
     ("ctrl+l", "/model"),
 ];

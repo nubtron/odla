@@ -10,6 +10,7 @@ In the interactive prompt, where you can [change the keys](#keys):
 - **`/m` then Tab or Enter**, **Ctrl+L** or **`/model`** opens the model picker when idle. ✓ marks the current model, and each has the size of its context window behind it, as in the status bar. Use ↑/↓ right away or type to fuzzy-search the provider and model ID (`gptsol` matches `codex/gpt-6.2-sol`). Enter switches, Esc cancels. `/model sol` opens it with that search, unless it names a [role](models.md#roles).
 - **Ctrl+V** pastes an image from the clipboard, as the path of a file. You can also drag one into the terminal, or name it. See [Images](scripts.md#images).
 - **Ctrl+S** stashes what you typed, so you can send something else first, such as `/model`. It comes back after that, or with **Ctrl+S** in the empty editor or **`/unstash`**.
+- **Ctrl+O** hides what tools gave and shows only the calls, or shows it again. The dot of a call that failed is red. What your own `!` commands print stays. See [Hiding results](#hiding-results).
 - **`!git status`** runs a command and shows the model its output, with your next prompt or during the current turn. **`!!git status`** keeps it from the model. It runs at once, also while the agent works, for as long as it takes; **Esc** stops it. A prompt sent meanwhile to an idle agent waits for the output of a `!` command.
 - **`/reply`** answers the last reply part by part, also while the agent works. It shows the paragraphs and list items of that reply: type below the marked one, and go to others with ↑/↓, Tab or Page Up/Down. **Enter** sends all answers as one prompt, each below a quote of its part, and **Alt+Enter** queues them. **Esc** moves them to the prompt, to add to them there; Ctrl+C drops them.
 - **`/new`** or **`/clear`** starts a new session when idle. Use `/resume` to return to a previous session.
@@ -75,6 +76,16 @@ model is told that the call may have done its work or not, and to check first.
 set, such as `openrouter/...` with `OPENROUTER_API_KEY`. `<PROVIDER>_BASE_URL`
 sends either one elsewhere, such as to an AI gateway.
 
+## Hiding results
+
+While Ctrl+O hides the results of tools, the status bar says `results hidden`. The model
+gets them all the same. It stays that way after `/new`, `/reload` and sleeping, and each
+new odle starts with them shown.
+
+To change what is already printed, odle clears the terminal and prints the session again,
+as it does for another width. That takes what was in the scrollback before odle started,
+too. Results from before `/reload`, `/resume` or sleeping do not come back; `/log` has them.
+
 ## Sleeping
 
 An idle session can leave its place to `odle-ghost`, a program that takes about 1 MB. The
@@ -120,6 +131,7 @@ The actions, with the keys they have unless you set those to something else:
 | `next-effort` | `shift+tab` | think more, or least again |
 | `stash` | `ctrl+s`, `ctrl+alt+s` | put aside what is typed, or bring it back |
 | `paste-image` | `ctrl+v` | paste an image |
+| `toggle-results` | `ctrl+o` | hide or show what tools gave |
 | `exit` | `ctrl+d` | exit, if nothing is typed |
 
 `ctrl+l` runs `/model`. Setting another key for something keeps the one it had: turn that

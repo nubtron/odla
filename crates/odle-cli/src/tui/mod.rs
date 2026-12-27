@@ -492,7 +492,8 @@ struct App {
     /// Lines to print on the next draw.
     done: Vec<Line<'static>>,
     printed: Printed,
-    /// The width at the last draw, and when to print everything again for it.
+    /// The width at the last draw, and when to print everything again, for it or for
+    /// what is shown of tools.
     width: u16,
     reflow_at: Option<Instant>,
     /// The part of the reply that is not printed yet.
@@ -780,7 +781,7 @@ impl App {
     // Printing
 
     fn add(&mut self, item: Item) {
-        self.done.extend(self.printed.add(item, width()));
+        self.done.extend(self.printed.add(item, width(), self.setup.shared.hide_results));
     }
 
     fn note(&mut self, text: &str, style: Style) {
@@ -789,12 +790,12 @@ impl App {
 
     fn add_tool(&mut self, call: &ToolCall, dot: Style, output: Output) {
         let about = self.agent.show(call).shortened(LINE_CHARS);
-        self.add(Item::Tool { name: call.function.name.as_str().to_owned(), about, dot, output });
+        self.add(Item::Tool { name: call.function.name.as_str().to_owned(), about, dot, output, by_user: false });
     }
 
     fn add_shell(&mut self, command: &str, tell: bool, dot: Style, output: &str) {
         let about = View::code("sh", command).shortened(LINE_CHARS);
-        self.add(Item::Tool { name: mark(tell).into(), about, dot, output: Output::Rows(text_rows(output, SHELL_ROWS)) });
+        self.add(Item::Tool { name: mark(tell).into(), about, dot, output: Output::Rows(text_rows(output, SHELL_ROWS)), by_user: true });
     }
 
     fn print_prompt(&mut self, prompt: &str) {
@@ -897,7 +898,7 @@ impl App {
             // Before that, there is nothing to gain from clearing the terminal.
             if !self.printed.is_empty() {
                 screen.clear();
-                done = self.printed.lines(size.0.max(1).into());
+                done = self.printed.lines(size.0.max(1).into(), self.setup.shared.hide_results);
             }
         }
         screen.title(self.title.as_ref().map(|(_, title)| title.as_str()))?;
@@ -1020,6 +1021,9 @@ impl App {
         }
         if self.stash.is_some() {
             parts.push(vec![Span::styled("prompt stashed", dim())]);
+        }
+        if self.setup.shared.hide_results {
+            parts.push(vec![Span::styled("results hidden", dim())]);
         }
         parts.extend(self.speed.span().map(|span| vec![span]));
         parts.extend(self.context.map(|(used, _)| vec![Span::styled(status::tokens(used), dim())]));
@@ -1332,6 +1336,10 @@ impl App {
             Action::NextEffort => self.next_effort(),
             Action::Stash => self.toggle_stash(),
             Action::PasteImage => self.paste_image = true,
+            Action::ToggleResults => {
+                self.setup.shared.hide_results ^= true;
+                self.reflow_at = Some(Instant::now());
+            }
             Action::Exit => self.quit = true,
         }
     }

@@ -5,8 +5,8 @@
 # side by side, each with its own tmux, home and mock server.
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1") || exit 1; shift
 mode=; [ "$1" != separate ] || { mode=separate; shift; }
-sections=${*:-basics shell jobs images stash keymap reply models compaction reload reload-tool reload-late tree fork}
-for s in $sections; do case $s in basics|shell|jobs|images|stash|keymap|reply|models|compaction|reload|reload-tool|reload-late|tree|fork) ;; *) echo "FAIL no section $s"; exit 1;; esac; done
+sections=${*:-basics results shell jobs images stash keymap reply models compaction reload reload-tool reload-late tree fork}
+for s in $sections; do case $s in basics|results|shell|jobs|images|stash|keymap|reply|models|compaction|reload|reload-tool|reload-late|tree|fork) ;; *) echo "FAIL no section $s"; exit 1;; esac; done
 unset ODLE_RELOAD_FROM
 reload=/reload-quick; [[ $B != */release/* ]] || reload=/reload
 
@@ -143,6 +143,21 @@ jobs(){
     rm $T/work/go; call "until [ -e go ]; do sleep .1; done"; await spin 1; keys "and this" Enter; idle 3
     keys "/reload" Enter; ok "a reload waits for jobs" 'n "Reloads when this session is free"' 1; keys Escape; await 'n "Reloads when"' 0
     keys "/jobs stop 2" Enter; idle 4; ok "a job can be stopped" 'logged "failed after"' 1
+}
+
+results(){
+    # With scripts, the mock calls a tool in two ways for each prompt.
+    local each=4; [ -z "$mode" ] || each=2
+    keys "usetool" Enter; idle 1; keys '!echo of-the-user' Enter; await 'n "  of-the-user"' 1
+    ok "results are shown" 'all | grep -cE "^  [89]$"' $each
+    keys "a draft" C-o; ok "Ctrl+O hides them" 'all | grep -cE "^  ([0-9]|… .*)$"' 0
+    ok "but not the call, the reply, the draft or the user's own command" 'n "● bash printf" LAST-LINE "› a draft" "  of-the-user" " · results hidden"' 1/1/1/1/1
+    keys C-c; await 'n "› a draft"' 0; keys "usetool" Enter; idle 2; ok "nor are new ones shown" 'n "● bash printf" "  9" "earlier lines"' 2/0/0
+    keys C-o; ok "Ctrl+O shows all of them" 'all | grep -cE "^  [89]$"' $((2 * each)); ok "once" 'n "● bash printf" "› usetool" "results hidden"' 2/2/0
+    keys "slow one" Enter; await 'n "word0 "' 1; keys C-o; ok "also while the agent works" 'n "  9" "results hidden" "word0 "' 0/1/1
+    keys Escape; await 'n Stopped.' 1; keys "$reload" Enter
+    LIMIT=$build ok "it stays after a reload" 'n "Reloaded Odle." "results hidden"' 1/1
+    keys "usetool" Enter; idle 3; ok "for new results, too" 'n "  9"' 0
 }
 
 shell(){

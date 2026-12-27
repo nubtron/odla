@@ -1,5 +1,6 @@
-//! What was printed for good, kept to print it again when the width changes: the
-//! terminal cannot wrap text again that was wrapped here.
+//! What was printed for good, kept to print it again when the width changes, as the
+//! terminal cannot wrap text again that was wrapped here, and to hide or show what
+//! tools gave.
 
 use std::collections::VecDeque;
 
@@ -33,11 +34,12 @@ pub enum Item {
     Note(String, Style),
     /// Lines that are cut off where they do not fit.
     List(Vec<Line<'static>>),
-    Tool { name: String, about: View, dot: Style, output: Output },
+    Tool { name: String, about: View, dot: Style, output: Output, by_user: bool },
 }
 
 impl Item {
-    fn lines(&self, width: usize) -> Vec<Line<'static>> {
+    /// With `hide`, without what the model's calls gave.
+    fn lines(&self, width: usize, hide: bool) -> Vec<Line<'static>> {
         match self {
             Self::Prompt(text) => prompt_lines(text, width, Style::new().add_modifier(Modifier::BOLD)),
             Self::Reply { text, shown } => markdown::render(shown.as_ref().unwrap_or(text), width),
@@ -45,8 +47,12 @@ impl Item {
                 clean(text).lines().flat_map(|line| wrap(&Line::styled(line.to_owned(), *style), width, &[])).collect()
             }
             Self::List(lines) => lines.iter().map(|line| cut(line.clone(), width)).collect(),
-            Self::Tool { name, about, dot, output } => {
+            Self::Tool { name, about, dot, output, by_user } => {
                 let mut lines = about_lines(name, about, width, *dot);
+                // The user ran a command to see what it says.
+                if hide && !by_user {
+                    return lines;
+                }
                 match output {
                     Output::Rows(rows) => for row in rows {
                         if row.wraps {
@@ -99,8 +105,8 @@ impl Printed {
     }
 
     /// Keep `item`, and return the lines to print for it.
-    pub fn add(&mut self, item: Item, width: usize) -> Vec<Line<'static>> {
-        let lines = spaced(self.items.back(), &item, width);
+    pub fn add(&mut self, item: Item, width: usize, hide: bool) -> Vec<Line<'static>> {
+        let lines = spaced(self.items.back(), &item, width, hide);
         self.size += item.size();
         self.items.push_back(item);
         while self.size > KEPT && self.items.len() > 1 {
@@ -126,8 +132,8 @@ impl Printed {
         pieces
     }
 
-    /// Everything kept, for another width.
-    pub fn lines(&self, width: usize) -> Vec<Line<'static>> {
+    /// Everything kept, for another width or with other things shown.
+    pub fn lines(&self, width: usize, hide: bool) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         if self.dropped {
             lines.push(cut(Line::styled("Earlier output is not shown. /log has the whole session.", dim()), width));
@@ -135,7 +141,7 @@ impl Printed {
         }
         let mut before = None;
         for item in &self.items {
-            lines.extend(spaced(before, item, width));
+            lines.extend(spaced(before, item, width, hide));
             before = Some(item);
         }
         lines
@@ -143,8 +149,8 @@ impl Printed {
 }
 
 /// The lines of `item`, after an empty one unless it is a tool that follows another.
-fn spaced(before: Option<&Item>, item: &Item, width: usize) -> Vec<Line<'static>> {
-    let mut lines = item.lines(width);
+fn spaced(before: Option<&Item>, item: &Item, width: usize, hide: bool) -> Vec<Line<'static>> {
+    let mut lines = item.lines(width, hide);
     let tools = matches!((before, item), (Some(Item::Tool { .. }), Item::Tool { .. }));
     if before.is_some() && !tools {
         lines.insert(0, Line::default());
@@ -166,34 +172,52 @@ mod tests {
 
     fn tool(output: &str) -> Item {
         let row = |wraps| Row { line: Line::from(format!("  {output}")), wraps };
-        Item::Tool { name: "bash".into(), about: "ls".into(), dot: Style::new(), output: Output::Rows(vec![row(true), row(false)]) }
+        Item::Tool { name: "bash".into(), about: "ls".into(), dot: Style::new(), output: Output::Rows(vec![row(true), row(false)]), by_user: false }
     }
 
     #[test]
     fn wraps_again_at_another_width() {
         let mut printed = Printed::default();
-        let mut wide = printed.add(reply("- one two three"), 40);
-        wide.extend(printed.add(tool("aaa bbb ccc ddd"), 40));
-        wide.extend(printed.add(tool("x"), 40));
-        assert_eq!(text(&printed.lines(40)), text(&wide));
+        let mut wide = printed.add(reply("- one two three"), 40, false);
+        wide.extend(printed.add(tool("aaa bbb ccc ddd"), 40, false));
+        wide.extend(printed.add(tool("x"), 40, false));
+        assert_eq!(text(&printed.lines(40, false)), text(&wide));
         assert_eq!(
-            text(&printed.lines(9)),
+            text(&printed.lines(9, false)),
             ["• one two", "  three", "", "● bash ls", "  aaa bbb", "  ccc ddd", "  aaa bb…", "● bash ls", "  x", "  x"]
         );
-        assert_eq!(text(&printed.lines(40)), text(&wide));
+        assert_eq!(text(&printed.lines(40, false)), text(&wide));
     }
 
     #[test]
     fn a_tool_can_show_a_call_and_its_result_in_its_own_way() {
         use odle_core::view::Style as Look;
-        let item = |about: View, output| Item::Tool { name: "deploy".into(), about, dot: Style::new(), output };
+        let item = |about: View, output| Item::Tool { name: "deploy".into(), about, dot: Style::new(), output, by_user: false };
         let drawing = || View::drawing(vec!["┌─────────┐".into(), "└─────────┘".into()]);
         let shown = item(View::from("to production"), Output::View(View::text("done\nin 3 s", Look::GOOD)));
-        assert_eq!(text(&shown.lines(14)), ["● deploy to", "  production", "  done", "  in 3 s"]);
-        assert_eq!(text(&item(drawing(), Output::View(View::default())).lines(10)), ["● deploy", "  ┌──────…", "  └──────…"]);
-        assert_eq!(text(&item(View::default(), Output::View(drawing())).lines(20)), ["● deploy", "  ┌─────────┐", "  └─────────┘"]);
+        assert_eq!(text(&shown.lines(14, false)), ["● deploy to", "  production", "  done", "  in 3 s"]);
+        assert_eq!(text(&item(drawing(), Output::View(View::default())).lines(10, false)), ["● deploy", "  ┌──────…", "  └──────…"]);
+        assert_eq!(text(&item(View::default(), Output::View(drawing())).lines(20, false)), ["● deploy", "  ┌─────────┐", "  └─────────┘"]);
         let long = Output::View(View::from("x\n".repeat(50)));
-        assert_eq!(text(&item(View::default(), long).lines(20)).last().unwrap(), "  … 35 more lines");
+        assert_eq!(text(&item(View::default(), long).lines(20, false)).last().unwrap(), "  … 35 more lines");
+    }
+
+    #[test]
+    fn hides_only_what_the_calls_of_the_model_gave() {
+        let mut printed = Printed::default();
+        let item = |name: &str, by_user| Item::Tool {
+            name: name.into(),
+            about: "ls".into(),
+            dot: Style::new(),
+            output: Output::View(View::from("out")),
+            by_user,
+        };
+        let mut hidden = printed.add(item("bash", false), 40, true);
+        hidden.extend(printed.add(item("!", true), 40, true));
+        assert_eq!(text(&hidden), ["● bash ls", "● ! ls", "  out"]);
+        assert_eq!(text(&printed.lines(40, true)), text(&hidden));
+        // They are still there.
+        assert_eq!(text(&printed.lines(40, false)), ["● bash ls", "  out", "● ! ls", "  out"]);
     }
 
     #[test]
@@ -209,10 +233,10 @@ mod tests {
             tool("x"),
             Item::Prompt("next".into()),
         ] {
-            printed.add(item, 40);
+            printed.add(item, 40, false);
         }
         assert_eq!(printed.last_reply(), ["one", "two"]);
-        let lines = text(&printed.lines(40));
+        let lines = text(&printed.lines(40, false));
         assert!(lines.contains(&"ONE".into()) && !lines.contains(&"one".into()));
     }
 
@@ -220,14 +244,14 @@ mod tests {
     fn keeps_a_limited_amount() {
         let mut printed = Printed::default();
         for at in 0..100 {
-            printed.add(Item::Note(format!("{at} {}", "x".repeat(KEPT / 10)), Style::new()), 80);
+            printed.add(Item::Note(format!("{at} {}", "x".repeat(KEPT / 10)), Style::new()), 80, false);
         }
         assert!(printed.size <= KEPT && printed.items.len() > 5);
-        let lines = text(&printed.lines(KEPT));
+        let lines = text(&printed.lines(KEPT, false));
         assert!(lines[0].starts_with("Earlier output"));
         assert!(lines.last().is_some_and(|line| line.starts_with("99 ")));
         // One that is larger than that is still kept.
-        printed.add(Item::Prompt("x".repeat(2 * KEPT)), 80);
+        printed.add(Item::Prompt("x".repeat(2 * KEPT)), 80, false);
         assert_eq!(printed.items.len(), 1);
     }
 }

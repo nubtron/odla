@@ -176,6 +176,9 @@ pub fn arguments(setup: &Setup, session: &Path) -> Vec<OsString> {
     if setup.trust.is_some() {
         arguments.push(setup.trust_argument().into());
     }
+    if setup.shared.hide_results {
+        arguments.push("--hide-results".into());
+    }
     arguments
 }
 
