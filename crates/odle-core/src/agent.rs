@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures::future::{BoxFuture, FutureExt, join_all};
@@ -19,14 +19,14 @@ use crate::cache::CacheMiss;
 use crate::compaction::{self, Job, Judge, KEEP, Log, OUTAGE, Pending, Saved, TooSlow, WORTH_IT, cut_point, estimate, since};
 use crate::decision::DecisionModel;
 use crate::dialog::{Input, Step};
-use crate::extension::{CommandSpec, Extension, Hooks, Host, State, Waits};
+use crate::extension::{Call, CommandSpec, Extension, Hooks, Host, Running, State};
 use crate::images;
 use crate::message::{Message, ToolCall, ToolFunction, ToolResultContent, UserContent};
 use crate::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage, compaction_limit};
 use crate::session::{Session, TreeNode, Used, ran_message};
 use crate::skills;
 use crate::view::{Line, Panel, View};
-use crate::tools::{self, Bash, Live, Tool, ToolCtx, ToolMode, ToolOutput, ToolSpec, lua, tmux, tree};
+use crate::tools::{self, Bash, Tool, ToolCtx, ToolMode, ToolOutput, ToolSpec, lua, tmux, tree};
 
 /// How much longer a call gets once something came in. Most end within that, and
 /// need not become jobs.
@@ -1139,44 +1139,41 @@ impl Worker {
     async fn run_call(&self, call: &ToolCall, truncated: bool) -> (ToolOutput, bool) {
         let host = &self.config.host;
         let started = Instant::now();
-        let stop = host.left().child_token();
+        let running = host.start_call(call);
+        let this = Arc::clone(&running.call);
         // Until it is a job, it ends with the agent.
-        let guard = stop.clone().drop_guard();
-        let number = Arc::new(OnceLock::new());
+        let guard = this.stop.clone().drop_guard();
         let (tx, mut result) = oneshot::channel();
-        let waits = Waits::default();
-        tokio::spawn(waits.clone().during({
-            let (caller, call, stop, number, host) = (Arc::clone(&self.caller), call.clone(), stop.clone(), Arc::clone(&number), host.clone());
+        tokio::spawn({
+            let (caller, call, this, host) = (Arc::clone(&self.caller), call.clone(), Arc::clone(&this), host.clone());
             async move {
-                let output = AssertUnwindSafe(caller.run_tool(&call, truncated, false, &stop)).catch_unwind().await;
+                let output = AssertUnwindSafe(caller.run_tool(&call, truncated, running)).catch_unwind().await;
                 let output = output.unwrap_or_else(|_| ToolOutput::error("[The call crashed]"));
-                if let Err(output) = tx.send(output) && let Some(number) = number.get() {
-                    host.end_job(*number, output);
+                if let Err(output) = tx.send(output) {
+                    host.job_ended(&this, output);
                 }
             }
-        }));
+        });
         let crashed = |_| ToolOutput::error("[The call crashed]");
         let came = tokio::select! {
             biased;
             output = &mut result => return (output.unwrap_or_else(crashed), false),
             () = self.cancel.cancelled() => {
-                stop.cancel();
+                this.stop.cancel();
                 return (result.await.unwrap_or_else(crashed), false);
             }
             came = self.called_away() => came,
         };
-        let about = lua::label(&(call.function.name.to_string(), call.function.arguments_value()));
-        let job = host.add_job(about, started, stop, waits.clone());
-        let _ = number.set(job);
+        // Before the result is refused, as that is then the job's.
+        let job = host.make_job(&this);
         result.close();
         // It may have ended just now.
         if let Ok(output) = result.try_recv() {
-            host.drop_job(job);
             return (output, false);
         }
         guard.disarm();
         let why = if came { "as a message came in, which follows".into() } else { format!("after {} s", started.elapsed().as_secs()) };
-        let waits = waits.about().map(|about| format!(" It waits for {about}.")).unwrap_or_default();
+        let waits = host.waits(&this).map(|about| format!(" It waits for {about}.")).unwrap_or_default();
         let output = ToolOutput::ok(format!(
             "[Not done yet: this goes on in the background as job {job}, {why}.{waits} You get its result by itself when it ends, \
              however long that takes, so do not wait, sleep or look for it, or do the same again. It may still change files. \
@@ -1233,22 +1230,25 @@ impl Caller {
         self.tools.get(index)
     }
 
-    /// `in_script`: a script made this call, not the model.
-    async fn run_tool(&self, call: &ToolCall, truncated: bool, in_script: bool, stop: &CancellationToken) -> ToolOutput {
-        let running = self.hooks.host.runs(call);
+    async fn run_tool(&self, call: &ToolCall, truncated: bool, running: Running) -> ToolOutput {
         self.hooks.emit(Event::ToolStart(call.clone()));
-        let mut output = self.tool_output(call, truncated, in_script, stop, &running.printed).await;
-        tokio::select! {
-            biased;
-            () = self.hooks.tool_result(call, &mut output) => {}
-            () = stop.cancelled() => {}
-        }
+        let this = &running.call;
+        let output = running.during(async {
+            let mut output = self.tool_output(call, truncated, this).await;
+            tokio::select! {
+                biased;
+                () = self.hooks.tool_result(call, &mut output) => {}
+                () = this.stop.cancelled() => {}
+            }
+            output
+        }).await;
         drop(running);
         self.hooks.emit(Event::ToolEnd { call: call.clone(), output: output.clone() });
         output
     }
 
-    async fn tool_output(&self, call: &ToolCall, truncated: bool, in_script: bool, stop: &CancellationToken, printed: &Live) -> ToolOutput {
+    async fn tool_output(&self, call: &ToolCall, truncated: bool, this: &Call) -> ToolOutput {
+        let (stop, in_script) = (&this.stop, this.in_script());
         if stop.is_cancelled() {
             return ToolOutput::error("[Cancelled before it ran]");
         }
@@ -1276,7 +1276,7 @@ impl Caller {
         };
         let call = changed.as_deref().unwrap_or(call);
         let Some(tool) = tool else { return self.run_script(call, stop).await };
-        let ctx = ToolCtx { cwd: self.cwd.clone(), env: self.hooks.host.env(), cancel: stop.clone(), whole: in_script, printed: printed.clone() };
+        let ctx = ToolCtx { cwd: self.cwd.clone(), env: self.hooks.host.env(), cancel: stop.clone(), whole: in_script, printed: this.printed.clone() };
         tool.run(call.function.arguments_value(), &ctx).await
     }
 
@@ -1292,7 +1292,7 @@ impl Caller {
                     ToolCall::from_wire(format!("{}/{count}", script.id), ToolFunction::new(name, arguments))
                 })
                 .collect();
-            async move { join_all(calls.iter().map(|call| self.run_tool(call, false, true, stop))).await }
+            async move { join_all(calls.iter().map(|call| self.run_tool(call, false, self.hooks.host.start_call(call)))).await }
         })
         .boxed()
     }

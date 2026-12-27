@@ -1,3 +1,5 @@
+mod calls;
+
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -27,9 +29,12 @@ use crate::message::{ToolCall, ToolFunction};
 use crate::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage};
 use crate::provider::{ModelInfo, RigClient};
 use crate::session::Session;
-use crate::tools::lua::label;
-use crate::tools::{Env, Live, Mcp, Printed, Tool, ToolCtx, ToolOutput, mcp};
+use crate::tools::{Env, Mcp, Tool, ToolCtx, ToolOutput, mcp};
 use crate::view::{Line, Panel, Place, View};
+
+pub use calls::{JOBS, RunningCall, Waiting};
+pub(crate) use calls::{Call, Running};
+use calls::Calls;
 
 /// How an extension acts on the session that is open, from anywhere and at any
 /// time. A front end makes one and gives it to each agent it starts, so what
@@ -48,9 +53,7 @@ struct Shared {
     idle: TaskTracker,
     info: InfoSource,
     mcp: Arc<Servers>,
-    jobs: Mutex<Jobs>,
-    /// Not to be locked before `jobs`.
-    calls: Mutex<Vec<Arc<Running>>>,
+    calls: Mutex<Calls>,
     /// A command or an agent was started in a tmux pane.
     opened: Notify,
     /// Agents that this one started may have something to do.
@@ -68,114 +71,8 @@ struct Dialogs {
     open: Option<(u64, UnboundedSender<Input>)>,
 }
 
-/// The calls that go on in the background.
-#[derive(Default)]
-struct Jobs {
-    /// The number of the last one.
-    last: u32,
-    running: Vec<Job>,
-}
-
-struct Job {
-    number: u32,
-    about: String,
-    since: Instant,
-    stop: CancellationToken,
-    waits: Waits,
-    /// The session it is of.
-    left: CancellationToken,
-    /// A restart would lose it.
-    _busy: TaskTrackerToken,
-}
-
-/// What a call waits for outside this terminal, from [`Host::waiting`].
-#[derive(Clone, Default)]
-pub(crate) struct Waits(Arc<Mutex<Vec<Arc<str>>>>);
-
-tokio::task_local! {
-    /// Those of the call that this task runs.
-    static WAITS: Waits;
-}
-
-impl Waits {
-    /// Run a call, whose waits are these.
-    pub(crate) async fn during<T>(self, call: impl Future<Output = T>) -> T {
-        WAITS.scope(self, call).await
-    }
-
-    fn is(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-
-    /// `None` when it waits for nothing. A script can wait for several things.
-    pub(crate) fn about(&self) -> Option<String> {
-        let waits = self.0.lock().unwrap();
-        (!waits.is_empty()).then(|| waits.join(" and "))
-    }
-}
-
-/// From [`Host::waiting`]. Dropping it says that the wait is over.
-#[must_use = "the wait is over once this is dropped"]
-pub struct Waiting(Option<(Waits, Arc<str>)>);
-
-impl Drop for Waiting {
-    fn drop(&mut self) {
-        if let Some((waits, about)) = &self.0 {
-            waits.0.lock().unwrap().retain(|other| !Arc::ptr_eq(other, about));
-        }
-    }
-}
-
-/// A call that runs, from [`Host::calls`].
-#[derive(Clone, Debug)]
-pub struct RunningCall {
-    /// As in [`Event::ToolStart`]. For a call in a script, `<id of the script>/<number>`.
-    pub id: String,
-    pub tool: String,
-    /// The tool and its first argument, as in the list of jobs.
-    pub about: String,
-    /// Before any extension looked at it.
-    pub since: Instant,
-    /// Its number for [`Host::stop_job`] once it is a job, or the script that it is in.
-    pub job: Option<u32>,
-    /// `None` for a tool that does not say, such as a script itself, and before it runs.
-    pub output: Option<Printed>,
-}
-
-struct Running {
-    id: String,
-    tool: String,
-    about: String,
-    since: Instant,
-    /// Those of the model's call that this is, or is in.
-    of: Option<Waits>,
-    printed: Live,
-}
-
-impl Running {
-    fn is_of(&self, job: &Job) -> bool {
-        self.of.as_ref().is_some_and(|of| of.is(&job.waits))
-    }
-}
-
-/// A call runs until this is dropped.
-pub(crate) struct Runs {
-    host: Host,
-    call: Arc<Running>,
-    pub printed: Live,
-}
-
-impl Drop for Runs {
-    fn drop(&mut self) {
-        self.host.shared.calls.lock().unwrap().retain(|call| !Arc::ptr_eq(call, &self.call));
-    }
-}
-
 /// How long [`Host::when_left`] may take.
 const LAST: Duration = Duration::from_secs(1);
-
-/// Who a message about a job is from, as [`woken`] tells.
-pub const JOBS: &str = "jobs";
 
 /// Where a front end gets what is known about a model. May block.
 pub type InfoSource = fn(&ModelConfig) -> Option<ModelInfo>;
@@ -272,7 +169,7 @@ impl Host {
 
     /// `mcp`: the servers of the session, which extensions then share with the model.
     pub fn with_mcp(info: InfoSource, mcp: Arc<Servers>) -> Self {
-        Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), info, mcp, jobs: Mutex::default(), calls: Mutex::default(), opened: Notify::new(), agents: Notify::new(), dialogs: Mutex::default(), dialog_turn: Arc::default(), asking: watch::Sender::new(0) }) }
+        Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), info, mcp, calls: Mutex::default(), opened: Notify::new(), agents: Notify::new(), dialogs: Mutex::default(), dialog_turn: Arc::default(), asking: watch::Sender::new(0) }) }
     }
 
     /// Of the extension that has this.
@@ -437,110 +334,6 @@ impl Host {
         self.shared.tasks.token()
     }
 
-    /// A call goes on in the background from now on. Gives its number.
-    pub(crate) fn add_job(&self, about: String, since: Instant, stop: CancellationToken, waits: Waits) -> u32 {
-        let (left, busy) = (self.left(), self.busy());
-        let number = {
-            let mut jobs = self.shared.jobs.lock().unwrap();
-            jobs.last += 1;
-            let number = jobs.last;
-            jobs.running.push(Job { number, about, since, stop, waits, left, _busy: busy });
-            number
-        };
-        self.show_jobs();
-        number
-    }
-
-    /// It ended before it was one.
-    pub(crate) fn drop_job(&self, number: u32) {
-        self.shared.jobs.lock().unwrap().running.retain(|job| job.number != number);
-        self.show_jobs();
-    }
-
-    /// Tell the agent there is now, which may be another one than made the call.
-    pub(crate) fn end_job(&self, number: u32, output: ToolOutput) {
-        let job = {
-            let mut jobs = self.shared.jobs.lock().unwrap();
-            let Some(at) = jobs.running.iter().position(|job| job.number == number) else { return };
-            jobs.running.remove(at)
-        };
-        self.show_jobs();
-        if job.left.is_cancelled() {
-            return;
-        }
-        let how = if output.is_error { "failed" } else { "ended" };
-        let text = format!("Job {number} ({}) {how} after {}. Its result:\n\n{}", job.about, lasted(job.since.elapsed()), output.text);
-        self.command(Command::JobEnded { text: from(JOBS, &text), images: output.images });
-    }
-
-    /// `call` runs from now on.
-    pub(crate) fn runs(&self, call: &ToolCall) -> Runs {
-        let tool = call.function.name.to_string();
-        let printed = Live::default();
-        let call = Arc::new(Running {
-            id: call.id.to_string(),
-            about: label(&(tool.clone(), call.function.arguments_value())),
-            tool,
-            since: Instant::now(),
-            of: WAITS.try_with(Clone::clone).ok(),
-            printed: printed.clone(),
-        });
-        self.shared.calls.lock().unwrap().push(Arc::clone(&call));
-        Runs { host: self.clone(), call, printed }
-    }
-
-    /// The calls that run now, with jobs and the calls in scripts, and what they
-    /// printed so far. To watch one, look again from time to time.
-    pub fn calls(&self) -> Vec<RunningCall> {
-        let jobs = self.shared.jobs.lock().unwrap();
-        let calls = self.shared.calls.lock().unwrap();
-        calls.iter().map(|call| RunningCall {
-            id: call.id.clone(),
-            tool: call.tool.clone(),
-            about: call.about.clone(),
-            since: call.since,
-            job: jobs.running.iter().find(|job| call.is_of(job)).map(|job| job.number),
-            output: call.printed.read(),
-        }).collect()
-    }
-
-    /// What still runs in the background, and the last line that each printed.
-    pub fn list_jobs(&self) -> String {
-        let jobs = self.shared.jobs.lock().unwrap();
-        if jobs.running.is_empty() {
-            return "No jobs are running.".into();
-        }
-        let line = |job: &Job| {
-            let waits = job.waits.about().map(|about| format!(", waits for {about}")).unwrap_or_default();
-            let calls = self.shared.calls.lock().unwrap();
-            // A script can run several commands at once.
-            let printed = calls.iter().filter(|call| call.is_of(job)).filter_map(|call| call.printed.read()).max_by_key(|printed| printed.last);
-            let printed = printed.map(|printed| format!("\n  {}", last_line(&printed))).unwrap_or_default();
-            format!("Job {} ({}) for {}{waits}{printed}", job.number, job.about, lasted(job.since.elapsed()))
-        };
-        jobs.running.iter().map(line).collect::<Vec<_>>().join("\n")
-    }
-
-    pub fn has_jobs(&self) -> bool {
-        !self.shared.jobs.lock().unwrap().running.is_empty()
-    }
-
-    /// `false` if there is none with this number. The agent is told once it stopped.
-    pub fn stop_job(&self, number: u32) -> bool {
-        let jobs = self.shared.jobs.lock().unwrap();
-        let job = jobs.running.iter().find(|job| job.number == number);
-        job.inspect(|job| job.stop.cancel()).is_some()
-    }
-
-    fn show_jobs(&self) {
-        let text = match self.shared.jobs.lock().unwrap().running.len() {
-            0 => None,
-            1 => Some("1 job".into()),
-            count => Some(format!("{count} jobs").into()),
-        };
-        self.emit(Event::Status { extension: JOBS, text });
-    }
-
     fn command(&self, command: Command) {
         let commands = self.shared.link.lock().unwrap().agent.as_ref().and_then(|(commands, _)| commands.upgrade());
         if let Some(commands) = commands {
@@ -625,19 +418,6 @@ impl Host {
 
     pub fn close_panel(&self, key: impl Into<String>) {
         self.emit(Event::Panel { extension: self.name, key: key.into(), panel: None });
-    }
-
-    /// Say that the current call waits for something outside this terminal, such as
-    /// "approval in #ops", until the result is dropped. It becomes a job like any
-    /// other, but the model and the list of jobs are told what it waits for. Call this
-    /// where the call runs, as in [`Extension::tool_call`] or a tool: in a task of your
-    /// own, there is no current call, and it does nothing.
-    pub fn waiting(&self, about: impl Into<String>) -> Waiting {
-        let about: Arc<str> = about.into().into();
-        Waiting(WAITS.try_with(|waits| {
-            waits.0.lock().unwrap().push(Arc::clone(&about));
-            (waits.clone(), about)
-        }).ok())
     }
 
     /// Open a dialog in place of the prompt, once no other is open. `None` when there
@@ -800,24 +580,6 @@ fn role_model(config: &Config, role: &str, info: InfoSource) -> anyhow::Result<R
 
 pub(crate) fn from(name: &str, text: &str) -> String {
     format!("<from extension=\"{name}\">\n{}\n</from>", text.trim())
-}
-
-/// What a call printed last, and when.
-fn last_line(printed: &Printed) -> String {
-    // A progress bar goes back to the start of its line.
-    let line = printed.tail.split(['\n', '\r']).map(str::trim).rfind(|line| !line.is_empty());
-    match line {
-        Some(line) => format!("printed {} ago: {}", lasted(printed.last.elapsed()), line.chars().take(200).collect::<String>()),
-        None => "printed nothing so far".into(),
-    }
-}
-
-fn lasted(time: Duration) -> String {
-    match time.as_secs() {
-        seconds @ ..120 => format!("{seconds} s"),
-        seconds @ ..7200 => format!("{} min", seconds / 60),
-        seconds => format!("{} h {} min", seconds / 3600, seconds % 3600 / 60),
-    }
 }
 
 /// The extension that a message comes from, if [`Host::wake`] made it, and what
