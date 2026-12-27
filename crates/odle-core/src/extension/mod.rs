@@ -267,12 +267,12 @@ impl Hooks {
         let Some((extension, host)) = found.cloned() else {
             return self.emit(Event::Warning(format!("There is no command /{name}.")));
         };
-        let hooks = self.clone();
         host.clone().spawn(async move {
+            // Through the host, as the command may have changed the model, and so the agent.
             match extension.command(&name, &arguments, &host).await {
                 Ok(text) if text.is_empty() => {}
-                Ok(text) => hooks.emit(Event::Note(text)),
-                Err(error) => hooks.emit(Event::Warning(format!("{error:#}"))),
+                Ok(text) => host.tell(Event::Note(text)),
+                Err(error) => host.tell(Event::Warning(format!("{error:#}"))),
             }
         });
     }

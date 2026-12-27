@@ -7,12 +7,12 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use odle_core::session::{Summary, TreeNode};
 
-use super::{cut, dim, text::clean};
+use super::{cut, dim, status, text::clean};
 
 #[derive(Clone)]
 pub enum Choice {
     Session(Summary),
-    Model { name: String, current: bool, default: bool },
+    Model { name: String, window: Option<u64>, current: bool, default: bool },
     Node(TreeNode, String),
     /// Of a session that another odle has open: leave it alone, or go on in a copy.
     Leave,
@@ -35,10 +35,12 @@ impl Picker {
         Self::new(sessions.into_iter().map(Choice::Session).collect(), 0, None)
     }
 
-    pub fn models(models: &[String], current: &str, default: &str) -> Self {
+    /// `windows` has the context window of each, as far as they are known.
+    pub fn models(models: &[String], windows: &[Option<u64>], current: &str, default: &str) -> Self {
         let at = models.iter().position(|name| name == current).unwrap_or_default();
-        let choices = models.iter().map(|name| Choice::Model {
-            name: name.clone(), current: name == current, default: name == default,
+        let windows = windows.iter().copied().chain(std::iter::repeat(None));
+        let choices = models.iter().zip(windows).map(|(name, window)| Choice::Model {
+            name: name.clone(), window, current: name == current, default: name == default,
         }).collect();
         Self::new(choices, at, Some(String::new()))
     }
@@ -171,17 +173,18 @@ impl Picker {
         let first = self.at.saturating_sub(rows / 2).min(self.visible.len().saturating_sub(rows));
         for (at, &index) in self.visible.iter().enumerate().skip(first).take(rows) {
             let label = match &self.choices[index] {
-                Choice::Model { name, current, default } => {
+                Choice::Model { name, window, current, default } => {
                     let selected = at == self.at;
                     let name = clean(name);
                     let (provider, id) = name.split_at(name.find('/').map_or(0, |i| i + 1));
-                    let row = Line::from(vec![
+                    let mut row = Line::from(vec![
                         Span::styled(if selected { "→ " } else { "  " }, bold),
                         Span::styled(if *current { "✓ " } else { "  " }, Style::new().fg(Color::Green)),
                         Span::styled(provider.to_owned(), dim()),
                         Span::styled(id.to_owned(), if selected { bold } else { Style::new() }),
-                        Span::styled(if *default { " · default" } else { "" }, dim()),
                     ]);
+                    row.spans.extend(window.map(status::window));
+                    row.spans.push(Span::styled(if *default { " · default" } else { "" }, dim()));
                     lines.push(cut(row, width));
                     continue;
                 }
@@ -244,7 +247,7 @@ mod tests {
     #[test]
     fn search_ranks_matches_and_clearing_it_restores_the_current_model() {
         let models = ["custom/g-p-t", "custom/gpt-mini", "custom/gpt"].map(String::from);
-        let mut picker = Picker::models(&models, &models[1], &models[0]);
+        let mut picker = Picker::models(&models, &[], &models[1], &models[0]);
         picker.paste("GPT cstm");
         assert_eq!(picker.visible, [2, 1, 0]);
         picker.key(KeyCode::Up.into());

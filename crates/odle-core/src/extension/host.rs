@@ -416,6 +416,20 @@ impl Host {
         self.emit(Event::Restart(binary));
     }
 
+    /// Go on with this session in another model, `provider/model` or a role, like
+    /// `/model`. That waits until the work in progress is done, and only the last one
+    /// asked for by then counts. Once this returns, [`Self::state`] has the new model, and
+    /// what [`Self::wake`] gives goes to it. Fails when the model cannot be used, when
+    /// the session is left first, and in `odle "..."`; then the model stays.
+    ///
+    /// Do not wait for this in a tool or a hook such as [`Extension::tool_call`]: the
+    /// work would wait for itself. A command can, or [`Self::spawn`].
+    pub async fn set_model(&self, name: &str) -> anyhow::Result<()> {
+        let (done, mut changed) = unbounded_channel();
+        self.emit(Event::SetModel { name: name.into(), done });
+        changed.recv().await.context("the model cannot be changed here")?
+    }
+
     /// Give the agent something to work on. It starts at once, or gets this along
     /// with other work, and is told that it is not from the user.
     pub fn wake(&self, text: &str) {
@@ -571,7 +585,7 @@ impl Host {
     }
 
     /// The extensions, and the front end.
-    fn tell(&self, event: Event) {
+    pub(super) fn tell(&self, event: Event) {
         self.each_extension(|extension, host| extension.on_event(&event, host));
         self.emit(event);
     }

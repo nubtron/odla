@@ -52,7 +52,7 @@ use odle_core::view::{Place, View};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
-use crate::{Asked, Setup, not_restored, open_page};
+use crate::{Asked, Setup, context_window, model_infos, not_restored, open_page};
 use answers::Answers;
 use editor::Editor;
 use keys::{Action, Binding, Keys};
@@ -459,6 +459,8 @@ struct App {
     /// What was installed, to restart into once this one is free, and whether
     /// a draft goes along: not when another odle asked, unknown to the user.
     restart: Option<(PathBuf, bool)>,
+    /// The model that an extension wants, once the work is done, and who to tell.
+    model: Option<(String, mpsc::UnboundedSender<anyhow::Result<()>>)>,
     /// The MCP server to sign in to.
     login: Option<Arc<Server>>,
     paste_image: bool,
@@ -543,6 +545,7 @@ impl App {
             build: None,
             building: None,
             restart: None,
+            model: None,
             login: None,
             paste_image: false,
             sleepy: None,
@@ -588,6 +591,7 @@ impl App {
 
     fn open(&mut self, config: odle_core::agent::Config, session: Session, history: Vec<Message>) {
         // What extensions do belongs to the session that is left.
+        self.model = None;
         self.setup.shared.host.stop();
         self.statuses.clear();
         self.title = None;
@@ -708,7 +712,11 @@ impl App {
         if models.is_empty() {
             self.note("Set selectable_models in init.lua, or use /model <provider/model>.", dim());
         } else {
-            let mut picker = Picker::models(models, &self.setup.model.name, config.default_model());
+            // One that is not valid says why when it is chosen.
+            let configs: Vec<_> = models.iter().map(|name| config.model(name).ok()).collect();
+            let mut infos = model_infos(configs.iter().flatten()).into_iter();
+            let windows: Vec<_> = configs.iter().map(|model| context_window(model.as_ref()?, infos.next().flatten().as_ref())).collect();
+            let mut picker = Picker::models(models, &windows, &self.setup.model.name, config.default_model());
             picker.paste(query);
             self.picker = Some(picker);
         }
@@ -728,6 +736,17 @@ impl App {
         self.cached = None;
         self.speed = Speed::default();
         Ok(())
+    }
+
+    /// Switch to the model that an extension asked for, unless there is work, which
+    /// that would stop.
+    fn try_model(&mut self) {
+        if self.working.is_none() && self.shell.is_none() && let Some((name, done)) = self.model.take() {
+            // Without a receiver, the extension no longer waits for it.
+            if !done.is_closed() {
+                let _ = done.send(self.switch_model(&name));
+            }
+        }
     }
 
     /// Go on with the same conversation in an agent with `config`.
@@ -1091,6 +1110,7 @@ impl App {
                 self.branch = status::branch(&self.setup.cwd);
                 let color = if output.is_error { Color::Red } else { Color::Green };
                 self.add_shell(&command, tell, Style::new().fg(color), &output.text);
+                self.try_model();
             }
             Event::Retry { attempt, wait, error } => {
                 self.speed.drop_reply();
@@ -1121,6 +1141,10 @@ impl App {
                     self.note("Another session installed a new Odle. This one reloads once it is free.", dim());
                 }
                 self.restart = Some((binary, false));
+            }
+            Event::SetModel { name, done } => {
+                self.model = Some((name, done));
+                self.try_model();
             }
             Event::Status { extension, text: Some(text) } => drop(self.statuses.insert(extension, text)),
             Event::Status { extension, text: None } => drop(self.statuses.remove(extension)),
@@ -1165,6 +1189,7 @@ impl App {
                     }
                 };
                 self.working = (!self.pending.is_empty()).then(Instant::now);
+                self.try_model();
                 if self.working.is_none() {
                     // Give unused heap pages back to Linux while we wait for input.
                     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -1707,6 +1732,7 @@ impl App {
             history.push(message);
         }
         // What extensions do belongs to the branch that is left.
+        self.model = None;
         self.setup.shared.host.stop();
         self.statuses.clear();
         self.title = None;

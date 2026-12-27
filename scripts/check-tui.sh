@@ -76,7 +76,7 @@ selectable_models = {
   "openrouter/picker-beta",
   "odle-picker-unconfigured/unknown",
 }
-providers.openrouter = {models = {["picker-beta"] = {default_effort = "high"}}}
+providers.openrouter = {models = {["picker-alpha"] = {context_window = 257000}, ["picker-beta"] = {default_effort = "high"}}}
 EOF
     [ -z "$mode" ] || echo 'defaults.tools = "separate"' >> "$T/home/init.lua"
 }
@@ -226,6 +226,7 @@ models(){
     ok "built-in picker shows one model per Codex family" 'n codex/gpt-6.2-sol codex/gpt-6.3-astra codex/gpt-6.1-terra codex/gpt-6-luna codex/gpt-6.1-sol codex/gpt-6.2-astra' 1/1/1/1/0/0
     keys Escape; await 'n codex/gpt-6.2-sol' 0; configure; keys "/model" Enter
     ok "model picker rereads the configured list" 'n openrouter/picker-alpha openrouter/picker-beta codex/gpt-6.2-sol' 1/1/0
+    ok "with the context windows, from init.lua or the catalog" 'n "openrouter/picker-alpha 257k" "openrouter/picker-beta 1M" "z-ai/glm-5.3-flash 1M"' 1/1/1
     keys 'DOES-NOT-MATCH' Enter; ok "model picker handles no match" 'n "No matching models"' 1
     keys Escape; await 'n "No matching models"' 0
     ok "cancelling picker keeps model and effort" 'n "glm-5.3-flash 1M L ·"' 1
@@ -253,7 +254,7 @@ models(){
     keys '/resume' Enter; await 'n "Resume a session"' 1; keys Enter; ok "also after /resume" 'n "not-in-picker 1M L ·"' 1; leave
     start "" "-e max -c"; ok "what is asked for comes first" 'n "glm-5.3-flash 1M Max ·"' 1; leave
     keys "clear; ${run% -m *} -m openrouter/picker-alpha -r" Enter; await 'n "Resume a session"' 1; keys Enter
-    ok "also for a session that is picked" 'n "picker-alpha 1M M ·"' 1; leave
+    ok "also for a session that is picked" 'n "picker-alpha 257k M ·"' 1; leave
     sed -i.bak 's/not-in-picker/x/; s#"openrouter/x"#"odle-picker-unconfigured/x"#' "$T"/home/sessions/*/*.jsonl; echo 'default_model = "openrouter/picker-beta"' >> "$T/home/init.lua"
     keys "clear; ${run% -m *} -c" Enter; ok "without its key, the default is used" 'n "Could not go on with odle-picker-unconfigured/x" "picker-beta 1M H ·"' 1/1
 }

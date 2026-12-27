@@ -102,9 +102,10 @@ enum Action {
         #[command(subcommand)]
         action: Option<McpAction>,
     },
-    /// Print what the catalog says about a model, for the running odle.
+    /// Print what the catalog says about models, for the running odle: a line for each
+    /// vendor and model, empty when it knows nothing.
     #[command(name = "__model", hide = true)]
-    Model { vendor: String, model: String },
+    Model { names: Vec<String> },
     /// Print the conversation in a session's file.
     #[command(name = "__log", hide = true)]
     Log { session: PathBuf },
@@ -256,12 +257,24 @@ struct Setup {
     trust: Option<bool>,
 }
 
-/// Ask a second odle about `model`: loading the catalog here would cost this
-/// process 8 MB for as long as it runs. `None` leaves that to the first reply.
+/// Ask a second odle about `model`; see [`model_infos`]. `None` leaves that to the
+/// first reply.
 fn model_info(model: &ModelConfig) -> Option<ModelInfo> {
-    let program = std::env::current_exe().ok()?;
-    let output = std::process::Command::new(program).args(["__model", "--", &model.vendor, &model.model]).output().ok()?;
-    ModelInfo::from_json(&String::from_utf8(output.stdout).ok()?)
+    model_infos([model]).pop()?
+}
+
+/// The same for several at once, in their order. Loading the catalog here would cost
+/// this process 8 MB for as long as it runs. Empty when the other one fails.
+fn model_infos<'a>(models: impl IntoIterator<Item = &'a ModelConfig>) -> Vec<Option<ModelInfo>> {
+    let names = models.into_iter().flat_map(|model| [&model.vendor, &model.model]);
+    let output = std::env::current_exe().and_then(|program| std::process::Command::new(program).args(["__model", "--"]).args(names).output());
+    let text = output.map(|output| String::from_utf8_lossy(&output.stdout).into_owned()).unwrap_or_default();
+    text.lines().map(ModelInfo::from_json).collect()
+}
+
+/// The most tokens that `model` can read: as `init.lua` says, else the catalog.
+fn context_window(model: &ModelConfig, info: Option<&ModelInfo>) -> Option<u64> {
+    model.limits.context_window.map(u64::from).or_else(|| info?.context_window())
 }
 
 fn decision_model(config: &config::Config, host: &Host) -> anyhow::Result<Option<Arc<DecisionModel>>> {
@@ -431,7 +444,7 @@ impl Setup {
     }
 
     fn context_window(&self) -> Option<u64> {
-        self.model.limits.context_window.map(u64::from).or_else(|| self.info.as_ref()?.context_window())
+        context_window(&self.model, self.info.as_ref())
     }
 }
 
@@ -450,9 +463,10 @@ async fn odle() -> anyhow::Result<()> {
             println!("Signed in.");
             return Ok(());
         }
-        Some(Action::Model { vendor, model }) => {
-            if let Some(info) = ModelInfo::load(&vendor, &model) {
-                println!("{}", info.to_json());
+        Some(Action::Model { names }) => {
+            for name in names.as_chunks().0 {
+                let [vendor, model] = name;
+                println!("{}", ModelInfo::load(vendor, model).map(|info| info.to_json()).unwrap_or_default());
             }
             return Ok(());
         }
@@ -684,6 +698,8 @@ async fn run(agent: &mut Agent, prompt: String) -> anyhow::Result<Outcome> {
                 stdout.flush()?;
             }
             Event::Prompt { .. } | Event::PromptsCancelled(_) | Event::ShellEnd { .. } | Event::Status { .. } | Event::Title { .. } | Event::Panel { .. } | Event::Restart(_) | Event::Delta(_) | Event::Used { .. } => {}
+            // Dropping it tells the extension that this cannot be done.
+            Event::SetModel { .. } => {}
             // Nobody is there to ask.
             Event::Dialog { id, step } => if step == Step::Open {
                 agent.send(Command::Dialog { id, input: Input::Closed });

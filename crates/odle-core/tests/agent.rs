@@ -1919,6 +1919,48 @@ async fn an_agent_that_was_replaced_leaves_the_state_alone() {
     assert_eq!(host.state().effort, Effort::Low);
 }
 
+/// Switches with `/use`.
+struct Switches;
+
+#[async_trait]
+impl Extension for Switches {
+    fn name(&self) -> &'static str {
+        "switches"
+    }
+
+    fn commands(&self) -> &'static [CommandSpec] {
+        &[CommandSpec { name: "use", about: "" }]
+    }
+
+    async fn command(&self, _: &str, model: &str, host: &Host) -> anyhow::Result<String> {
+        host.set_model(model).await?;
+        Ok(format!("now {}", host.state().model))
+    }
+}
+
+#[tokio::test]
+async fn a_command_changes_the_model_and_goes_on_with_the_new_agent() {
+    let (mut t, host) = impatient_with(vec![Arc::new(Switches)], ToolMode::Separate, LONG, vec![]);
+    let run = || Command::Run { name: "use".into(), arguments: "b/model".into() };
+    let wanted = async |t: &mut Fixture| match t.agent.next().await.unwrap() {
+        Event::SetModel { name, done } => (name, done),
+        event => panic!("{event:?}"),
+    };
+    // A front end that cannot do it drops the event.
+    t.agent.send(run());
+    drop(wanted(&mut t).await);
+    assert!(matches!(t.agent.next().await, Some(Event::Warning(text)) if text.contains("cannot be changed")));
+
+    t.agent.send(run());
+    let (name, done) = wanted(&mut t).await;
+    assert_eq!(name, "b/model");
+    let session = Session::create_in(t.dir.path(), Path::new("/p"));
+    let other = Config { model_name: name, host: host.clone(), ..config(t.model.clone(), t.dir.path()) };
+    t.agent = Agent::spawn(other, session, Vec::new());
+    done.send(Ok(())).unwrap();
+    assert!(matches!(t.agent.next().await, Some(Event::Note(text)) if text == "now b/model"));
+}
+
 struct Names;
 
 #[async_trait]

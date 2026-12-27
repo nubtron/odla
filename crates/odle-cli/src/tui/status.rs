@@ -88,7 +88,7 @@ pub fn bar(context: Option<(u64, Option<u64>)>, cost: Option<f64>) -> Vec<Span<'
 /// of a middle brightness, to be readable on a dark and on a light background.
 pub fn model(name: &str, window: Option<u64>, effort: Option<Effort>) -> Vec<Span<'static>> {
     let mut spans = vec![Span::styled(name.to_owned(), Style::new().fg(Color::Rgb(97, 145, 214)).add_modifier(Modifier::BOLD))];
-    spans.extend(window.map(|window| Span::styled(format!(" {}", size(window)), dim())));
+    spans.extend(window.map(self::window));
     if let Some(effort) = effort {
         let (label, style) = level(effort);
         spans.extend([Span::raw(" "), Span::styled(label, style)]);
@@ -153,6 +153,11 @@ pub fn tokens(count: u64) -> String {
         _ => return count.to_string(),
     };
     format!("{}{unit}", format!("{size:.1}").trim_end_matches(".0"))
+}
+
+/// What goes behind the name of a model.
+pub fn window(tokens: u64) -> Span<'static> {
+    Span::styled(format!(" {}", size(tokens)), dim())
 }
 
 /// The size of a context window, such as `272k` and `1M`: rounded more than [`tokens`].

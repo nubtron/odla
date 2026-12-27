@@ -115,6 +115,10 @@ pub enum Event {
     /// Another odle installed this binary. Restart into it when nothing is lost
     /// by that; see [`Host::is_busy`].
     Restart(PathBuf),
+    /// An extension wants another model; see [`Host::set_model`]. Go on with the session
+    /// in an agent that has it once there is no work, then tell `done` how that went.
+    /// Dropping `done` says that it does not happen.
+    SetModel { name: String, done: mpsc::UnboundedSender<anyhow::Result<()>> },
     /// What to show of an extension from now on; one text for each.
     Status { extension: &'static str, text: Option<Line> },
     /// The title that an extension wants for the window, or `None` for the one before.
