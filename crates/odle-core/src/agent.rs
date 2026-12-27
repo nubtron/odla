@@ -641,14 +641,23 @@ impl Worker {
     }
 
     async fn compact_now(&mut self) -> anyhow::Result<Outcome> {
-        Ok(match self.compact(0, Why::Asked).await? {
+        let compacted = if self.is_just_compacted() { Compaction::Nothing } else { self.compact(0, Why::Asked).await? };
+        Ok(match compacted {
             Compaction::Done => Outcome::Done,
             Compaction::Aborted => Outcome::Aborted,
             Compaction::Nothing => {
-                self.emit(Event::Warning("There is nothing to sum up yet.".into()));
+                self.emit(Event::Warning("There is nothing new to sum up.".into()));
                 Outcome::Done
             }
         })
+    }
+
+    /// Whether nothing came after the last summary, which may have left the latest
+    /// messages as they are. Not when they still wait for a reply: that may have failed
+    /// as they are too long.
+    fn is_just_compacted(&self) -> bool {
+        let summary = self.messages.first().is_some_and(|first| !compaction::has_news(std::slice::from_ref(first)));
+        summary && self.session.last() == self.session.ids().first().copied() && self.ends_with_reply()
     }
 
     async fn leave(&mut self, node: &TreeNode) -> anyhow::Result<Outcome> {

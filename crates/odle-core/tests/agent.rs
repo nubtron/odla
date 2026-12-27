@@ -477,6 +477,9 @@ async fn compacts_when_asked_and_survives_a_failure() {
     assert_eq!(t.until_idle().await.1, Outcome::Done);
     assert!(matches!(&t.saved()[..], [one] if sums_up(one, "S")));
     assert_eq!(t.model.requests.lock().unwrap()[2].effort, Effort::High);
+    t.agent.send(Command::Compact);
+    assert!(matches!(&t.until_idle().await.0[..], [Event::Warning(_)]));
+    assert_eq!(t.model.requests.lock().unwrap().len(), 3);
     t.agent.send(Command::Prompt("on".into()));
     assert_eq!(t.until_idle().await.1, Outcome::Done);
 }
@@ -680,8 +683,8 @@ async fn a_summary_that_failed_is_written_again_at_the_limit_only() {
 
 #[tokio::test]
 async fn compacting_uses_what_is_written() {
-    let steps = vec![Step::Fill("one", 440), Step::Fill("two", 450)];
-    let (mut t, writer) = with_writer(steps, vec![Step::Say("S")], None, None);
+    let steps = vec![Step::Fill("one", 440), Step::Fill("two", 450), Step::Say("three")];
+    let (mut t, writer) = with_writer(steps, vec![Step::Say("S"), Step::Say("S2")], None, None);
     t.turn(&"a".repeat(1600)).await;
     t.turn("second").await;
     t.logged(WRITTEN, 1).await;
@@ -691,8 +694,20 @@ async fn compacting_uses_what_is_written() {
     // It was paid for when it was written.
     assert!(matches!(events[..], [Event::Used { kind: CallKind::Compaction, .. }, Event::Compacted { why: Why::Asked, .. }]), "{events:?}");
     assert!(sums_up(&t.saved()[0], "S"));
-    assert_eq!(t.saved()[1..], [Message::assistant("one"), Message::user("second"), Message::assistant("two")]);
+    let saved = t.saved();
+    assert_eq!(saved[1..], [Message::assistant("one"), Message::user("second"), Message::assistant("two")]);
     assert_eq!(writer.requests.lock().unwrap().len(), 1);
+    // Again does nothing, until there is something new.
+    t.agent.send(Command::Compact);
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Done);
+    assert!(matches!(events[..], [Event::Warning(_)]), "{events:?}");
+    assert_eq!(t.saved(), saved);
+    assert_eq!(writer.requests.lock().unwrap().len(), 1);
+    t.turn("third").await;
+    t.agent.send(Command::Compact);
+    t.until_idle().await;
+    assert!(matches!(&t.saved()[..], [one] if sums_up(one, "S2")));
 }
 
 /// The names of the tools that the model is offered.
@@ -1037,7 +1052,7 @@ fn reopen(t: &mut Fixture, writer: &Arc<Script>, judge: Option<Arc<DecisionModel
 #[tokio::test]
 async fn a_written_summary_survives_a_reload() {
     use std::os::unix::fs::PermissionsExt;
-    let steps = vec![Step::Fill("one", 440), Step::Fill("two", 450)];
+    let steps = vec![Step::Fill("one", 440), Step::Fill("two", 450), Step::Say("three")];
     let (mut t, writer) = with_writer(steps, vec![Step::Say("S")], None, None);
     t.turn(&"a".repeat(1600)).await;
     t.turn("second").await;
@@ -1059,6 +1074,7 @@ async fn a_written_summary_survives_a_reload() {
     std::fs::write(&file, old).unwrap();
     writer.steps.lock().unwrap().push_back(Step::Say("NEW"));
     reopen(&mut t, &writer, None);
+    t.turn("third").await;
     t.agent.send(Command::Compact);
     t.until_idle().await;
     assert!(matches!(&t.saved()[..], [one] if sums_up(one, "NEW")));

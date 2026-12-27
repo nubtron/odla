@@ -62,9 +62,9 @@ used later. From 60,000 tokens on, or a quarter of the limit if that is less:
 | when you are away for 5/6 of `cache_minutes` | when you are back after `cache_minutes` |
 | when the decision model finds the task done | when it finds that your next prompt starts another |
 
-`/compact` also uses one that is written. A summary that is not used costs a request
-for nothing. One that waits is kept beside the session file, in `.summary`, so it
-survives `/reload`. A session that is opened again after a finished reply is judged
+`/compact` also uses one that is written. A second `/compact` in a row does nothing.
+A summary that is not used costs a request for nothing. One that waits is kept beside
+the session file, in `.summary`, so it survives `/reload`. A session that is opened again after a finished reply is judged
 then, if it has no summary yet, and the time you were away goes on counting.
 
 After `cache_minutes` without a request, the provider has forgotten the conversation,
