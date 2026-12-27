@@ -15,6 +15,7 @@ use odle_core::message::{AssistantContent, AssistantMessage, Message, ToolCall, 
 use odle_core::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage};
 use odle_core::session::{self, Session};
 use odle_core::tools::{self, ToolMode};
+use odle_core::view::View;
 
 enum Step {
     Say(&'static str),
@@ -1344,4 +1345,20 @@ async fn a_call_waits_for_the_user_however_long() {
     t.press(id, Key::Char('y'));
     assert_eq!(t.until_idle().await.1, Outcome::Done);
     assert!(t.dir.path().join("a").exists());
+}
+
+#[tokio::test]
+async fn each_tool_says_how_its_calls_look() {
+    let t = start(vec![], vec![]);
+    let show = |name: &str, arguments| {
+        let name = name.try_into().unwrap();
+        t.agent.show(&ToolCall::from_wire("1", odle_core::message::ToolFunction::new(name, arguments)))
+    };
+    assert_eq!(show("bash", json!({"command": "ls", "cwd": "/tmp"})), View::code("sh", "/tmp: ls"));
+    assert_eq!(show("read", json!({"path": "a", "offset": 5})), "a:5".into());
+    assert_eq!(show("write", json!({"path": "a", "content": "1\n2\n"})), "a (2 lines)".into());
+    // Of the other mode, no longer there, and with arguments that make no sense.
+    assert_eq!(show("lua", json!({"code": " print(1)\n"})), View::code("lua", "print(1)"));
+    assert_eq!(show("gone", json!({"a": 1})), r#"{"a":1}"#.into());
+    assert_eq!(show("edit", json!({"path": 5})), "".into());
 }

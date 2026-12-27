@@ -452,6 +452,9 @@ and Markdown. The interface draws it, so an extension needs no change there.
 `close_panel(key)`, such as a summary or the state of a monitor. Spinners and the
 time since something started move by themselves.
 
+A tool says with `show` how its calls look, and can give its result a `view`, as `edit`
+does with what it changed. `tool_result` can set that for the tools of others, too.
+
 `host.ask(view, choices)` asks the user for one of some choices. For anything else,
 `host.dialog()` gives an extension the place of the prompt and all keys, until it
 drops it: it shows a `View`, waits for the next input, and shows another. In

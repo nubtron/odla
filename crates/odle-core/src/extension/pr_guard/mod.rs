@@ -16,7 +16,7 @@ use tokio::process::Command;
 use super::{Decision, Extension, Host, Loader};
 use crate::dialog::{self, Canvas, Choices, Dialog, Input, Key, TextField};
 use crate::message::ToolCall;
-use crate::tools::{Tool, ToolCtx, ToolOutput, ToolSpec, parse};
+use crate::tools::{Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument};
 use crate::view::{Line, Span, Style, View};
 use policy::{Attempt, attempt, repository};
 
@@ -214,6 +214,11 @@ impl Tool for Create {
                 "required": ["repository", "base", "head", "title", "body"]
             }),
         }
+    }
+
+    fn show(&self, arguments: &Map<String, Value>) -> View {
+        let text = |key| argument(arguments, key);
+        View::from(Line(vec![format!("{} ▶ ", text("head")).into(), Span::new(text("repository"), Style::STRONG)])).and(text("title"))
     }
 
     async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput {

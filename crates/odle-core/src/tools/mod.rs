@@ -17,8 +17,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
+
+use crate::view::View;
 
 pub use ask::Ask;
 pub use bash::Bash;
@@ -67,15 +69,23 @@ pub struct ToolOutput {
     pub output_path: Option<PathBuf>,
     /// The names of images to show to the model.
     pub images: Vec<String>,
+    /// What the user sees of it: the end of `text` if there is none, and nothing if it
+    /// is empty.
+    pub view: Option<View>,
 }
 
 impl ToolOutput {
     pub fn ok(text: impl Into<String>) -> Self {
-        Self { text: text.into(), data: None, is_error: false, exit_code: None, timed_out: false, output_path: None, images: Vec::new() }
+        Self { text: text.into(), data: None, is_error: false, exit_code: None, timed_out: false, output_path: None, images: Vec::new(), view: None }
     }
 
     pub fn error(text: impl Into<String>) -> Self {
-        Self { text: text.into(), data: None, is_error: true, exit_code: None, timed_out: false, output_path: None, images: Vec::new() }
+        Self { text: text.into(), data: None, is_error: true, exit_code: None, timed_out: false, output_path: None, images: Vec::new(), view: None }
+    }
+
+    /// Show this to the user, instead of the text.
+    pub fn shown(self, view: View) -> Self {
+        Self { view: Some(view), ..self }
     }
 
     /// `value` as JSON for the model, and as it is for a script, which would only
@@ -117,7 +127,37 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// What the user sees of a call, after the tool's name. The arguments may be wrong.
+    fn show(&self, arguments: &Map<String, Value>) -> View {
+        show_arguments(arguments)
+    }
+
     async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput;
+}
+
+pub(crate) fn show_arguments(arguments: &Map<String, Value>) -> View {
+    serde_json::to_string(arguments).unwrap_or_default().into()
+}
+
+/// An argument that is a text, for [`Tool::show`].
+pub(crate) fn argument<'a>(arguments: &'a Map<String, Value>, key: &str) -> &'a str {
+    arguments.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// `what`, and where if that is not here.
+pub(crate) fn in_cwd(arguments: &Map<String, Value>, what: &str) -> String {
+    match arguments.get("cwd").and_then(Value::as_str) {
+        Some(cwd) => format!("{cwd}: {what}"),
+        None => what.to_owned(),
+    }
+}
+
+/// How many things a call with `each` is about.
+pub(crate) fn items(arguments: &Map<String, Value>, key: &str) -> String {
+    match (arguments.get("each"), arguments.get(key)) {
+        (Some(Value::Bool(true)), Some(Value::Array(items))) => format!("{} items: ", items.len()),
+        _ => String::new(),
+    }
 }
 
 /// `patient` is for when calls can go on in the background; see [`Bash`].

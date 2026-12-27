@@ -16,28 +16,28 @@ use super::{SPIN, SPINNER, cut, dim, markdown};
 const ROWS: usize = 10;
 
 pub fn lines(view: &View, width: usize) -> Vec<Line<'static>> {
+    let fit = |(line, wraps)| if wraps { wrap(&line, width, &[]) } else { vec![cut(line, width)] };
+    parts(view, width).into_iter().flat_map(fit).collect()
+}
+
+/// The lines as they are, each with whether it wraps or is cut off where it does not fit.
+pub fn parts(view: &View, width: usize) -> Vec<(Line<'static>, bool)> {
     let now = SystemTime::now();
     let mut out = Vec::new();
     for block in &view.0 {
         match block {
             Block::Lines { lines, wraps } => {
-                for line in lines {
-                    let line = Line::from(line.0.iter().map(|part| span(part, now)).collect::<Vec<_>>());
-                    if *wraps {
-                        out.extend(wrap(&line, width, &[]));
-                    } else {
-                        out.push(cut(line, width));
-                    }
-                }
+                let line = |line: &view::Line| line.0.iter().map(|part| span(part, now)).collect::<Vec<_>>();
+                out.extend(lines.iter().map(|one| (Line::from(line(one)), *wraps)));
             }
             Block::Code { language, text } => {
                 let mut colors = Code::new(language);
                 for line in clean(text).lines() {
                     let spans = colors.as_mut().map_or_else(|| vec![Span::raw(line.to_owned())], |colors| colors.line(line));
-                    out.extend(wrap(&Line::from(spans), width, &[]));
+                    out.push((Line::from(spans), true));
                 }
             }
-            Block::Markdown(text) => out.extend(markdown::render(&clean(text), width)),
+            Block::Markdown(text) => out.extend(markdown::render(&clean(text), width).into_iter().map(|line| (line, false))),
         }
     }
     out

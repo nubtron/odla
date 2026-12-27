@@ -3,10 +3,11 @@
 
 use std::collections::VecDeque;
 
+use odle_core::view::View;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::{about_lines, cut, dim, markdown, prompt_lines, text::{clean, wrap}};
+use super::{VIEW_ROWS, about_lines, cut, dim, markdown, prompt_lines, text::{clean, wrap}, view};
 
 /// Bytes to keep, as many sessions are open at once.
 const KEPT: usize = 256 * 1024;
@@ -18,6 +19,13 @@ pub struct Row {
     pub wraps: bool,
 }
 
+/// What a call gave.
+pub enum Output {
+    /// The end of its text.
+    Rows(Vec<Row>),
+    View(View),
+}
+
 pub enum Item {
     Prompt(String),
     /// Markdown.
@@ -25,7 +33,7 @@ pub enum Item {
     Note(String, Style),
     /// Lines that are cut off where they do not fit.
     List(Vec<Line<'static>>),
-    Tool { name: String, about: String, dot: Style, output: Vec<Row> },
+    Tool { name: String, about: View, dot: Style, output: Output },
 }
 
 impl Item {
@@ -39,11 +47,20 @@ impl Item {
             Self::List(lines) => lines.iter().map(|line| cut(line.clone(), width)).collect(),
             Self::Tool { name, about, dot, output } => {
                 let mut lines = about_lines(name, about, width, *dot);
-                for row in output {
-                    if row.wraps {
-                        lines.extend(wrap(&row.line, width, &[Span::raw("  ")]).into_iter().take(2));
-                    } else {
-                        lines.push(cut(row.line.clone(), width));
+                match output {
+                    Output::Rows(rows) => for row in rows {
+                        if row.wraps {
+                            lines.extend(wrap(&row.line, width, &[Span::raw("  ")]).into_iter().take(2));
+                        } else {
+                            lines.push(cut(row.line.clone(), width));
+                        }
+                    },
+                    Output::View(shown) => {
+                        let room = width.saturating_sub(2).max(1);
+                        for mut line in view::limited(view::lines(shown, room), VIEW_ROWS, room) {
+                            line.spans.insert(0, Span::raw("  "));
+                            lines.push(cut(line, width));
+                        }
                     }
                 }
                 lines
@@ -59,7 +76,10 @@ impl Item {
                 Self::Prompt(text) | Self::Reply(text) | Self::Note(text, _) => text.len(),
                 Self::List(lines) => lines.iter().map(line).sum(),
                 Self::Tool { name, about, output, .. } => {
-                    name.len() + about.len() + output.iter().map(|row| line(&row.line)).sum::<usize>()
+                    name.len() + about.size() + match output {
+                        Output::Rows(rows) => rows.iter().map(|row| line(&row.line)).sum(),
+                        Output::View(view) => view.size(),
+                    }
                 }
             }
     }
@@ -141,7 +161,7 @@ mod tests {
 
     fn tool(output: &str) -> Item {
         let row = |wraps| Row { line: Line::from(format!("  {output}")), wraps };
-        Item::Tool { name: "bash".into(), about: "ls".into(), dot: Style::new(), output: vec![row(true), row(false)] }
+        Item::Tool { name: "bash".into(), about: "ls".into(), dot: Style::new(), output: Output::Rows(vec![row(true), row(false)]) }
     }
 
     #[test]
@@ -156,6 +176,19 @@ mod tests {
             ["• one two", "  three", "", "● bash ls", "  aaa bbb", "  ccc ddd", "  aaa bb…", "● bash ls", "  x", "  x"]
         );
         assert_eq!(text(&printed.lines(40)), text(&wide));
+    }
+
+    #[test]
+    fn a_tool_can_show_a_call_and_its_result_in_its_own_way() {
+        use odle_core::view::Style as Look;
+        let item = |about: View, output| Item::Tool { name: "deploy".into(), about, dot: Style::new(), output };
+        let drawing = || View::drawing(vec!["┌─────────┐".into(), "└─────────┘".into()]);
+        let shown = item(View::from("to production"), Output::View(View::text("done\nin 3 s", Look::GOOD)));
+        assert_eq!(text(&shown.lines(14)), ["● deploy to", "  production", "  done", "  in 3 s"]);
+        assert_eq!(text(&item(drawing(), Output::View(View::default())).lines(10)), ["● deploy", "  ┌──────…", "  └──────…"]);
+        assert_eq!(text(&item(View::default(), Output::View(drawing())).lines(20)), ["● deploy", "  ┌─────────┐", "  └─────────┘"]);
+        let long = Output::View(View::from("x\n".repeat(50)));
+        assert_eq!(text(&item(View::default(), long).lines(20)).last().unwrap(), "  … 35 more lines");
     }
 
     #[test]

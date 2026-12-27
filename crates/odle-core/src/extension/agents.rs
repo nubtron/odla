@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use futures::future::join_all;
 use rustix::process::{Pid, test_kill_process};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::{Instant, sleep, timeout};
@@ -23,9 +23,10 @@ use tokio::time::{Instant, sleep, timeout};
 use super::{CommandSpec, Extension, Host, Loader};
 use crate::agent::{Event, Outcome, PromptKind};
 use crate::mcp::keys;
-use crate::tools::{MAX_BYTES, Tool, ToolCtx, ToolOutput, ToolSpec, fit, parse, tmux};
+use crate::tools::{MAX_BYTES, Tool, ToolCtx, ToolOutput, ToolSpec, fit, parse, tmux, argument};
 use crate::session::{self, Session};
 use crate::paths;
+use crate::view::View;
 
 pub const NAME: &str = "agents";
 /// The most a message may hold. A report can be a little longer than
@@ -580,6 +581,10 @@ impl Tool for Send {
                 "required": ["to", "message"]
             }),
         }
+    }
+
+    fn show(&self, arguments: &Map<String, Value>) -> View {
+        format!("{}: {}", argument(arguments, "to"), argument(arguments, "message")).into()
     }
 
     async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput {

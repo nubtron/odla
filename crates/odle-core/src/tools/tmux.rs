@@ -14,13 +14,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep, timeout};
 
 use super::bash::Output;
-use super::{MAX_BYTES, MAX_WHOLE, Tool, ToolCtx, ToolOutput, ToolSpec, parse};
+use super::{MAX_BYTES, MAX_WHOLE, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, in_cwd};
+use crate::view::View;
 use crate::extension::{Host, from};
 use crate::message::Message;
 use crate::session::{AgentSession, Session};
@@ -519,6 +520,10 @@ impl Tool for Run {
         }
     }
 
+    fn show(&self, arguments: &Map<String, Value>) -> View {
+        View::code("sh", in_cwd(arguments, argument(arguments, "command")))
+    }
+
     async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput {
         let args: RunArgs = match parse(arguments) {
             Ok(args) => args,
@@ -581,6 +586,10 @@ impl Tool for Agent {
             ),
             parameters: json!({"type": "object", "properties": properties, "required": ["task"]}),
         }
+    }
+
+    fn show(&self, arguments: &Map<String, Value>) -> View {
+        in_cwd(arguments, argument(arguments, "task")).into()
     }
 
     async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -674,6 +683,10 @@ impl Tool for Wait {
         true
     }
 
+    fn show(&self, arguments: &Map<String, Value>) -> View {
+        argument(arguments, "pane").into()
+    }
+
     async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput {
         let args: WaitArgs = match parse(arguments) {
             Ok(args) => args,
@@ -720,7 +733,7 @@ async fn wait(pane: &str, seconds: Option<u64>, ctx: &ToolCtx) -> anyhow::Result
     };
     set_seen(pane).await;
     Ok(match code {
-        _ if ctx.whole => ToolOutput { text, data: None, is_error: code != 0, exit_code: Some(code), timed_out: false, output_path: None, images: Vec::new() },
+        _ if ctx.whole => ToolOutput { text, data: None, is_error: code != 0, exit_code: Some(code), timed_out: false, output_path: None, images: Vec::new(), view: None },
         0 if text.is_empty() => ToolOutput::ok("[No output]"),
         0 => ToolOutput::ok(text),
         _ => ToolOutput::error(format!("{text}\n[exit code {code}]")),

@@ -9,13 +9,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::net::unix::pipe;
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 
-use super::{MAX_BYTES, MAX_LINES, MAX_WHOLE, Tool, ToolCtx, ToolOutput, ToolSpec, parse};
+use super::{MAX_BYTES, MAX_LINES, MAX_WHOLE, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, in_cwd};
+use crate::view::View;
 
 const DEFAULT_TIMEOUT: u64 = 120;
 /// How long to wait for more output after the shell exits, in case a process
@@ -68,6 +69,10 @@ impl Tool for Bash {
                 "required": ["command"]
             }),
         }
+    }
+
+    fn show(&self, arguments: &Map<String, Value>) -> View {
+        View::code("sh", in_cwd(arguments, argument(arguments, "command")))
     }
 
     async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -181,7 +186,7 @@ async fn run(args: &BashArgs, ctx: &ToolCtx) -> std::io::Result<ToolOutput> {
             if args.check && code != 0 {
                 return Ok(ToolOutput::error(format!("exit code {code}\n{text}")));
             }
-            ToolOutput { text, data: None, is_error: code != 0, exit_code: Some(code), timed_out: false, output_path, images: Vec::new() }
+            ToolOutput { text, data: None, is_error: code != 0, exit_code: Some(code), timed_out: false, output_path, images: Vec::new(), view: None }
         }
         End::Exited(status) if status.success() => {
             ToolOutput::ok(if text.is_empty() { "[No output]".into() } else { text })

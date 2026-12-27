@@ -150,6 +150,38 @@ impl View {
         self
     }
 
+    /// At most `chars` characters of it, as nobody reads all of a long one.
+    pub fn shortened(mut self, chars: usize) -> Self {
+        let mut left = chars;
+        let mut cut = |text: &mut String| match text.char_indices().nth(left) {
+            Some((at, _)) => {
+                text.truncate(at);
+                left = 0;
+            }
+            None => left -= text.chars().count(),
+        };
+        for block in &mut self.0 {
+            match block {
+                Block::Code { text, .. } | Block::Markdown(text) => cut(text),
+                Block::Lines { lines, .. } => for span in lines.iter_mut().flat_map(|line| &mut line.0) {
+                    if let Content::Text(text) = &mut span.content {
+                        cut(text);
+                    }
+                },
+            }
+        }
+        self
+    }
+
+    /// About how many bytes it holds.
+    pub fn size(&self) -> usize {
+        let span = |span: &Span| size_of::<Span>() + if let Content::Text(text) = &span.content { text.len() } else { 0 };
+        self.0.iter().map(|block| size_of::<Block>() + match block {
+            Block::Code { text, .. } | Block::Markdown(text) => text.len(),
+            Block::Lines { lines, .. } => lines.iter().map(|line| size_of::<Line>() + line.0.iter().map(span).sum::<usize>()).sum(),
+        }).sum()
+    }
+
     /// The contents that change by themselves, for a front end to draw in time.
     pub fn moving(&self) -> impl Iterator<Item = &Content> {
         let lines = self.0.iter().flat_map(|block| match block {
@@ -187,6 +219,12 @@ mod tests {
         let view = View::from("a\nb").and(View::markdown("**c**")).and(Line::styled("d", Style::BAD));
         assert_eq!(view.0.len(), 3);
         assert!(matches!(&view.0[0], Block::Lines { lines, wraps: true } if lines.len() == 2));
+    }
+
+    #[test]
+    fn long_views_are_shortened() {
+        let view = View::from("éé").and(View::code("sh", "abc")).and("rest").shortened(4);
+        assert_eq!(view, View::from("éé").and(View::code("sh", "ab")).and(Line::from("")));
     }
 
     #[test]

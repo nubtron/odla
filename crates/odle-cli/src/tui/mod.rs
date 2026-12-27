@@ -32,7 +32,6 @@ use crossterm::event::{
 use crossterm::{cursor, execute, terminal};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use serde_json::{Map, Value};
 use odle_core::agent::{Agent, Command, Event, Outcome, PromptKind, Why};
 use odle_core::message::{AssistantContent, Message, ToolCall, UserContent};
 use odle_core::mcp::Server;
@@ -45,18 +44,17 @@ use odle_core::session::{Session, TreeNode, branch_message, branch_summary, is_s
 use odle_core::skills;
 use odle_core::tools::ToolOutput;
 use odle_core::tools::tmux::{self, quote};
-use odle_core::view::Place;
+use odle_core::view::{Place, View};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
 use crate::{Asked, Setup, not_restored, open_page};
 use answers::Answers;
-use code::Code;
 use editor::Editor;
 use menu::Menu;
 use pane::Pane;
 use picker::{Choice, Picker};
-use printed::{Item, Printed, Row};
+use printed::{Item, Output, Printed, Row};
 use screen::Screen;
 use status::Speed;
 use text::{clean, wrap};
@@ -74,7 +72,8 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 const OUTPUT_ROWS: usize = 5;
 /// Of a command that the user ran, to see what it says.
 const SHELL_ROWS: usize = 50;
-const DIFF_ROWS: usize = 16;
+/// Of what a tool shows of its result, such as a diff.
+const VIEW_ROWS: usize = 16;
 const REPLAYED: usize = 40;
 /// Characters kept of a line that is shown in a few rows at most.
 const LINE_CHARS: usize = 4096;
@@ -447,7 +446,8 @@ struct App {
     /// The part of the reply that is not printed yet.
     reply: String,
     thought: String,
-    running: Vec<ToolCall>,
+    /// Each with what is shown of it.
+    running: Vec<(ToolCall, View)>,
     /// The command that the user runs, and whether the model is told.
     shell: Option<(String, bool)>,
     /// Prompts sent that the agent has not taken up yet.
@@ -705,13 +705,14 @@ impl App {
         self.add(Item::Note(text.to_owned(), style));
     }
 
-    fn add_tool(&mut self, call: &ToolCall, dot: Style, output: Vec<Row>) {
-        self.add(Item::Tool { name: call.function.name.as_str().to_owned(), about: about(call), dot, output });
+    fn add_tool(&mut self, call: &ToolCall, dot: Style, output: Output) {
+        let about = self.agent.show(call).shortened(LINE_CHARS);
+        self.add(Item::Tool { name: call.function.name.as_str().to_owned(), about, dot, output });
     }
 
     fn add_shell(&mut self, command: &str, tell: bool, dot: Style, output: &str) {
-        let about = command.chars().take(LINE_CHARS).collect();
-        self.add(Item::Tool { name: mark(tell).into(), about, dot, output: text_rows(output, SHELL_ROWS) });
+        let about = View::code("sh", command).shortened(LINE_CHARS);
+        self.add(Item::Tool { name: mark(tell).into(), about, dot, output: Output::Rows(text_rows(output, SHELL_ROWS)) });
     }
 
     fn print_prompt(&mut self, prompt: &str) {
@@ -775,7 +776,7 @@ impl App {
                                 self.print_reply(true);
                             }
                             AssistantContent::ToolCall(call) => {
-                                self.add_tool(call, Style::new(), Vec::new());
+                                self.add_tool(call, Style::new(), Output::Rows(Vec::new()));
                             }
                             _ => {}
                         }
@@ -831,11 +832,11 @@ impl App {
             lines.extend(markdown::render(&self.reply, width));
             lines.push(Line::default());
         }
-        for call in &self.running {
-            lines.extend(call_lines(call, width, Style::new().fg(Color::Yellow)));
+        for (call, about) in &self.running {
+            lines.extend(about_lines(call.function.name.as_str(), about, width, Style::new().fg(Color::Yellow)));
         }
         if let Some((command, tell)) = &self.shell {
-            lines.extend(about_lines(mark(*tell), command, width, Style::new().fg(Color::Yellow)));
+            lines.extend(about_lines(mark(*tell), &View::code("sh", command.as_str()).shortened(LINE_CHARS), width, Style::new().fg(Color::Yellow)));
             lines.push(Line::styled("  Running · Esc to stop it", dim()));
         }
         for (kind, prompt) in &self.pending {
@@ -997,7 +998,10 @@ impl App {
                 }
             }
             Event::Spent(cost) => *self.cost.get_or_insert_default() += cost,
-            Event::ToolStart(call) => self.running.push(call),
+            Event::ToolStart(call) => {
+                let about = self.agent.show(&call).shortened(LINE_CHARS);
+                self.running.push((call, about));
+            }
             Event::ToolEnd { call, output } => {
                 if call.function.name.as_str() == reload::TOOL_NAME && !output.is_error {
                     let quick = call.function.arguments["quick"] == true;
@@ -1008,10 +1012,10 @@ impl App {
                         Err(error) => self.note(&format!("{error:#}"), Style::new().fg(Color::Red)),
                     }
                 }
-                self.running.retain(|running| running.id != call.id);
+                self.running.retain(|(running, _)| running.id != call.id);
                 self.branch = status::branch(&self.setup.cwd);
                 let color = if output.is_error { Color::Red } else { Color::Green };
-                self.add_tool(&call, Style::new().fg(color), output_rows(&call, &output));
+                self.add_tool(&call, Style::new().fg(color), shown(output));
             }
             Event::ShellEnd { command, tell, output } => {
                 self.shell = None;
@@ -1661,128 +1665,51 @@ fn prompt_lines(prompt: &str, width: usize, style: Style) -> Vec<Line<'static>> 
     lines
 }
 
-fn call_lines(call: &ToolCall, width: usize, dot: Style) -> Vec<Line<'static>> {
-    about_lines(call.function.name.as_str(), &about(call), width, dot)
-}
-
 /// What a command that the user runs starts with.
 fn mark(tell: bool) -> &'static str {
     if tell { "!" } else { "!!" }
 }
 
-/// What a call does, as much of it as can be shown.
-fn about(call: &ToolCall) -> String {
-    let name = call.function.name.as_str();
-    let arguments = &call.function.arguments;
-    let text = |key: &str| arguments.get(key).and_then(Value::as_str).unwrap_or_default();
-    let about = match name {
-        "bash" | "tmux_run" | "glob" | "agent" | "scout" => {
-            let what = text(match name {
-                "glob" => "pattern",
-                "agent" | "scout" => "task",
-                _ => "command",
-            });
-            match arguments.get("cwd").and_then(Value::as_str) {
-                Some(cwd) => format!("{cwd}: {what}"),
-                None => what.to_owned(),
-            }
-        }
-        "trigger" => {
-            let when = ["at", "wait_for", "watch"].map(text).concat();
-            format!("{}: {when}", text("name"))
-        }
-        "trigger_delete" => text("name").to_owned(),
-        "tmux_wait" => text("pane").to_owned(),
-        "agent_send" => format!("{}: {}", text("to"), text("message")),
-        "decide" => questions(arguments),
-        "ask" => items(arguments, "text") + text("prompt"),
-        "history" => arguments.get("what").map(|what| what.as_str().map_or_else(|| what.to_string(), str::to_owned)).unwrap_or_default(),
-        "status" | "compact" => String::new(),
-        "mcp" => match arguments.get("tool").and_then(Value::as_str) {
-            Some(tool) => format!("{}.{tool} {}", text("server"), arguments.get("arguments").map(Value::to_string).unwrap_or_default()),
-            None => format!("{} help {}", text("server"), text("help")),
-        },
-        "lua" => text("code").trim().to_owned(),
-        "read" => match arguments.get("offset").and_then(Value::as_u64) {
-            Some(offset) => format!("{}:{offset}", text("path")),
-            None => text("path").to_owned(),
-        },
-        "write" => format!("{} ({} lines)", text("path"), text("content").lines().count()),
-        "edit" => text("path").to_owned(),
-        _ => call.function.arguments_json(),
-    };
-    about.chars().take(LINE_CHARS).collect()
-}
-
-fn about_lines(name: &str, about: &str, width: usize, dot: Style) -> Vec<Line<'static>> {
+/// A call: its name, and what the tool shows of it.
+fn about_lines(name: &str, about: &View, width: usize, dot: Style) -> Vec<Line<'static>> {
     let hang = [Span::raw("  ")];
     let mut lines = Vec::new();
-    let mut colors = Code::new(name);
-    for (at, line) in clean(about).lines().enumerate() {
-        let mut spans = if at == 0 {
-            vec![
-                Span::styled("● ", dot),
-                Span::styled(format!("{name} "), Style::new().add_modifier(Modifier::BOLD)),
-            ]
+    let mut parts = view::parts(about, width.saturating_sub(2).max(1));
+    let mark = Span::styled("● ", dot);
+    // A drawing has to stay in one piece, so it goes below the name.
+    let drawn = parts.iter().any(|(_, wraps)| !wraps);
+    if parts.is_empty() || drawn {
+        parts.insert(0, (Line::default(), true));
+    }
+    let most = if drawn { VIEW_ROWS } else { OUTPUT_ROWS };
+    for (at, (mut line, wraps)) in parts.into_iter().enumerate() {
+        if at == 0 {
+            let bold = Style::new().add_modifier(Modifier::BOLD);
+            let name = if line.spans.is_empty() { Span::raw(name.to_owned()) } else { Span::styled(format!("{name} "), bold) };
+            line.spans.splice(0..0, [mark.clone(), name]);
         } else {
-            vec![Span::raw("  ")]
-        };
-        match &mut colors {
-            Some(colors) => spans.extend(colors.line(line)),
-            None => spans.push(Span::raw(line.to_owned())),
+            line.spans.insert(0, Span::raw("  "));
         }
-        lines.extend(wrap(&Line::from(spans), width, &hang));
-        if lines.len() > OUTPUT_ROWS {
-            lines.truncate(OUTPUT_ROWS);
+        if wraps {
+            lines.extend(wrap(&line, width, &hang));
+        } else {
+            lines.push(cut(line, width));
+        }
+        if lines.len() > most {
+            lines.truncate(most);
             lines.push(Line::styled("  …", dim()));
             break;
         }
     }
-    if lines.is_empty() {
-        lines.push(Line::from(vec![Span::styled("● ", dot), Span::raw(name.to_owned())]));
-    }
     lines
 }
 
-/// What a decision model is asked, and about how many things.
-fn questions(arguments: &Map<String, Value>) -> String {
-    let asked = arguments.get("questions").and_then(Value::as_object).into_iter().flat_map(|questions| questions.values());
-    let asked: Vec<&str> = asked.filter_map(|question| question.as_str().or(question["ask"].as_str())).collect();
-    items(arguments, "state") + &asked.join(" ")
-}
-
-/// How many things a call with `each` is about.
-fn items(arguments: &Map<String, Value>, key: &str) -> String {
-    match (arguments.get("each"), arguments.get(key)) {
-        (Some(Value::Bool(true)), Some(Value::Array(items))) => format!("{} items: ", items.len()),
-        _ => String::new(),
+/// What to show of a result.
+fn shown(output: ToolOutput) -> Output {
+    match output.view {
+        Some(view) => Output::View(view.shortened(VIEW_ROWS * LINE_CHARS)),
+        None => Output::Rows(text_rows(&output.text, OUTPUT_ROWS)),
     }
-}
-
-fn output_rows(call: &ToolCall, output: &ToolOutput) -> Vec<Row> {
-    let name = call.function.name.as_str();
-    if !output.is_error && name == "edit" {
-        let edits = call.function.arguments.get("edits").and_then(Value::as_array);
-        let mut lines = Vec::new();
-        for edit in edits.into_iter().flatten() {
-            for (key, sign, color) in [("old_text", '-', Color::Red), ("new_text", '+', Color::Green)] {
-                let text = edit.get(key).and_then(Value::as_str).unwrap_or_default();
-                for line in clean(text).lines() {
-                    lines.push(row(format!("  {sign} {line}"), Style::new().fg(color), false));
-                }
-            }
-        }
-        let hidden = lines.len().saturating_sub(DIFF_ROWS);
-        if hidden > 0 {
-            lines.truncate(DIFF_ROWS);
-            lines.push(row(format!("  … {hidden} more lines"), dim(), false));
-        }
-        return lines;
-    }
-    if !output.is_error && matches!(name, "read" | "write") {
-        return Vec::new();
-    }
-    text_rows(&output.text, OUTPUT_ROWS)
 }
 
 fn row(text: String, style: Style, wraps: bool) -> Row {

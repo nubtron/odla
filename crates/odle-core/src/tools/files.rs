@@ -3,13 +3,14 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::fs;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use crate::images;
 
-use super::{MAX_BYTES, MAX_LINES, MAX_WHOLE, Tool, ToolCtx, ToolOutput, ToolSpec, parse};
+use super::{MAX_BYTES, MAX_LINES, MAX_WHOLE, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, in_cwd};
+use crate::view::{Line, Style, View};
 
 pub struct Glob;
 
@@ -38,6 +39,10 @@ impl Tool for Glob {
 
     fn read_only(&self) -> bool {
         true
+    }
+
+    fn show(&self, arguments: &Map<String, Value>) -> View {
+        in_cwd(arguments, argument(arguments, "pattern")).into()
     }
 
     async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -113,6 +118,14 @@ impl Tool for Read {
         true
     }
 
+    fn show(&self, arguments: &Map<String, Value>) -> View {
+        let path = argument(arguments, "path");
+        match arguments.get("offset").and_then(Value::as_u64) {
+            Some(offset) => format!("{path}:{offset}").into(),
+            None => path.into(),
+        }
+    }
+
     async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput {
         let args: ReadArgs = match parse(arguments) {
             Ok(args) => args,
@@ -122,13 +135,14 @@ impl Tool for Read {
         // What is wrong with a file that cannot be opened is said below.
         if images::is_image(&path).await.unwrap_or_default() {
             return match images::keep(&path).await {
-                Ok(name) => ToolOutput { images: vec![name], ..ToolOutput::ok(format!("[You are shown the image {}]", args.path)) },
+                Ok(name) => ToolOutput { images: vec![name], ..ToolOutput::ok(format!("[You are shown the image {}]", args.path)).shown(View::default()) },
                 Err(error) => ToolOutput::error(format!("{}: {error}", args.path)),
             };
         }
         let text = if ctx.whole { read_whole(&path, first, args.limit).await } else { read(&path, first, args.limit).await };
         match text {
-            Ok(text) => ToolOutput::ok(text),
+            // The user has the file.
+            Ok(text) => ToolOutput::ok(text).shown(View::default()),
             Err(error) => ToolOutput::error(format!("{}: {error}", args.path)),
         }
     }
@@ -244,6 +258,10 @@ impl Tool for Write {
         }
     }
 
+    fn show(&self, arguments: &Map<String, Value>) -> View {
+        format!("{} ({} lines)", argument(arguments, "path"), argument(arguments, "content").lines().count()).into()
+    }
+
     async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput {
         let args: WriteArgs = match parse(arguments) {
             Ok(args) => args,
@@ -257,7 +275,7 @@ impl Tool for Write {
             fs::write(&path, &args.content).await
         };
         match result.await {
-            Ok(()) => ToolOutput::ok(format!("Wrote {} bytes to {}", args.content.len(), args.path)),
+            Ok(()) => ToolOutput::ok(format!("Wrote {} bytes to {}", args.content.len(), args.path)).shown(View::default()),
             Err(error) => ToolOutput::error(format!("{}: {error}", args.path)),
         }
     }
@@ -307,6 +325,10 @@ impl Tool for Edit {
         }
     }
 
+    fn show(&self, arguments: &Map<String, Value>) -> View {
+        argument(arguments, "path").into()
+    }
+
     async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput {
         let args: EditArgs = match parse(arguments) {
             Ok(args) => args,
@@ -322,10 +344,21 @@ impl Tool for Edit {
             Err(error) => return ToolOutput::error(format!("{}: {error}. Nothing was changed.", args.path)),
         };
         match fs::write(&path, after).await {
-            Ok(()) => ToolOutput::ok(format!("Applied {} edit(s) to {}", args.edits.len(), args.path)),
+            Ok(()) => ToolOutput::ok(format!("Applied {} edit(s) to {}", args.edits.len(), args.path)).shown(diff(&args.edits)),
             Err(error) => ToolOutput::error(format!("{}: {error}", args.path)),
         }
     }
+}
+
+/// What is taken out and put in.
+fn diff(edits: &[Replacement]) -> View {
+    let mut lines = Vec::new();
+    for edit in edits {
+        for (text, sign, style) in [(&edit.old_text, '-', Style::BAD), (&edit.new_text, '+', Style::GOOD)] {
+            lines.extend(text.lines().map(|line| Line::styled(format!("{sign} {line}"), style)));
+        }
+    }
+    View::drawing(lines)
 }
 
 fn apply(text: &str, edits: &[Replacement]) -> Result<String, String> {
@@ -398,7 +431,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("f"), "1\n2\n3\n4\n").unwrap();
         let out = Read.run(json!({"path": "f", "offset": 2, "limit": 2}), &ctx(dir.path())).await;
-        assert_eq!(out, ToolOutput::ok("2\n3\n\n[More lines follow. Continue with offset=4.]"));
+        // The user does not need to see it.
+        assert_eq!(out, ToolOutput::ok("2\n3\n\n[More lines follow. Continue with offset=4.]").shown(View::default()));
         let out = Read.run(json!({"path": "f", "offset": 9}), &ctx(dir.path())).await;
         assert!(out.is_error);
     }

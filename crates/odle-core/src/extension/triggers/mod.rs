@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
@@ -27,7 +27,8 @@ use tokio_util::sync::CancellationToken;
 use super::host::until;
 use super::{CommandSpec, Extension, Host, Loader, woken};
 use crate::agent::{Event, Outcome, PromptKind};
-use crate::tools::{Bash, Tool, ToolCtx, ToolOutput, ToolSpec, parse};
+use crate::tools::{Bash, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument};
+use crate::view::View;
 use journal::{All, Due, Journal, Kind, Opened, Phase, Record, Spec, Trigger, What, When, apply, hash};
 use when::Schedule;
 
@@ -911,6 +912,11 @@ impl Tool for Create {
         }
     }
 
+    fn show(&self, arguments: &Map<String, Value>) -> View {
+        let when = ["at", "wait_for", "watch"].map(|key| argument(arguments, key)).concat();
+        format!("{}: {when}", argument(arguments, "name")).into()
+    }
+
     async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput {
         let args: Args = match parse(arguments) {
             Ok(args) => args,
@@ -933,6 +939,10 @@ impl Tool for Delete {
             description: "Delete a trigger.".into(),
             parameters: json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}),
         }
+    }
+
+    fn show(&self, arguments: &Map<String, Value>) -> View {
+        argument(arguments, "name").into()
     }
 
     async fn run(&self, arguments: Value, _: &ToolCtx) -> ToolOutput {

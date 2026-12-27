@@ -3,9 +3,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-use super::{Tool, ToolCtx, ToolOutput, ToolSpec, parse};
+use super::{Tool, ToolCtx, ToolOutput, ToolSpec, parse, items};
+use crate::view::View;
 use crate::decision::{DecisionModel, Questions};
 
 pub const NAME: &str = "decide";
@@ -61,6 +62,13 @@ impl Tool for Decide {
 
     fn read_only(&self) -> bool {
         true
+    }
+
+    fn show(&self, arguments: &Map<String, Value>) -> View {
+        // What is asked, and about how many things.
+        let asked = arguments.get("questions").and_then(Value::as_object).into_iter().flat_map(|questions| questions.values());
+        let asked: Vec<&str> = asked.filter_map(|question| question.as_str().or(question["ask"].as_str())).collect();
+        (items(arguments, "state") + &asked.join(" ")).into()
     }
 
     async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput {

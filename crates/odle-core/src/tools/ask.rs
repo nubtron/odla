@@ -6,10 +6,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::{FutureExt, StreamExt, stream};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::{Tool, ToolCtx, ToolOutput, ToolSpec, fit, parse};
+use super::{Tool, ToolCtx, ToolOutput, ToolSpec, fit, parse, argument, items};
+use crate::view::View;
 use crate::compaction::{self, BRIEF};
 use crate::extension::{Host, RoleModel};
 use crate::message::Message;
@@ -70,6 +71,10 @@ impl Tool for Ask {
 
     fn read_only(&self) -> bool {
         true
+    }
+
+    fn show(&self, arguments: &Map<String, Value>) -> View {
+        (items(arguments, "text") + argument(arguments, "prompt")).into()
     }
 
     async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput {

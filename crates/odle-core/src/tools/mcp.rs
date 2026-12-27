@@ -10,7 +10,8 @@ use rmcp::model::{CallToolResult, ContentBlock, JsonObject, ResourceContents, To
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::{Tool, ToolCtx, ToolOutput, ToolSpec, fit, parse};
+use super::{Tool, ToolCtx, ToolOutput, ToolSpec, fit, parse, argument};
+use crate::view::View;
 use crate::decision::{Answer, DecisionModel, Full, Question, Questions};
 use crate::mcp::{Connected, Servers, same};
 
@@ -70,6 +71,14 @@ impl Tool for Mcp {
                 },
                 "required": ["server"]
             }),
+        }
+    }
+
+    fn show(&self, arguments: &Map<String, Value>) -> View {
+        let server = argument(arguments, "server");
+        match arguments.get("tool").and_then(Value::as_str) {
+            Some(tool) => format!("{server}.{tool} {}", arguments.get("arguments").map(Value::to_string).unwrap_or_default()).into(),
+            None => format!("{server} help {}", argument(arguments, "help")).into(),
         }
     }
 

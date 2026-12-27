@@ -6,9 +6,10 @@ use anyhow::Context;
 use async_trait::async_trait;
 use jiff::{Timestamp, tz::TimeZone};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::{Tool, ToolCtx, ToolOutput, ToolSpec, fit, lua, parse};
+use crate::view::View;
 use crate::extension::{Host, woken};
 use crate::message::{AssistantContent, Message, UserContent};
 use crate::session::{self, is_summary};
@@ -68,6 +69,10 @@ impl Tool for History {
 
     fn read_only(&self) -> bool {
         true
+    }
+
+    fn show(&self, arguments: &Map<String, Value>) -> View {
+        arguments.get("what").map(|what| what.as_str().map_or_else(|| what.to_string(), str::to_owned)).unwrap_or_default().into()
     }
 
     async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -221,6 +226,10 @@ impl Tool for Status {
         true
     }
 
+    fn show(&self, _: &Map<String, Value>) -> View {
+        View::default()
+    }
+
     async fn run(&self, _: Value, ctx: &ToolCtx) -> ToolOutput {
         let state = self.0.state();
         let file = self.0.session().map(|(_, path)| path);
@@ -241,6 +250,10 @@ impl Tool for Compact {
                 .into(),
             parameters: json!({"type": "object", "properties": {}}),
         }
+    }
+
+    fn show(&self, _: &Map<String, Value>) -> View {
+        View::default()
     }
 
     async fn run(&self, _: Value, _: &ToolCtx) -> ToolOutput {

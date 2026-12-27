@@ -1,6 +1,6 @@
 //! The agent loop: prompt, model reply, tool calls, until the model is done.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -24,8 +24,8 @@ use crate::message::{Message, ToolCall, ToolFunction, ToolResultContent, UserCon
 use crate::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage, compaction_limit};
 use crate::session::{Session, TreeNode, Used, ran_message};
 use crate::skills;
-use crate::view::Panel;
-use crate::tools::{Bash, Tool, ToolCtx, ToolMode, ToolOutput, ToolSpec, lua, tmux, tree};
+use crate::view::{Panel, View};
+use crate::tools::{self, Bash, Tool, ToolCtx, ToolMode, ToolOutput, ToolSpec, lua, tmux, tree};
 
 /// How much longer a call gets once something came in. Most end within that, and
 /// need not become jobs.
@@ -185,6 +185,8 @@ pub struct Agent {
     commands: mpsc::UnboundedSender<Command>,
     events: mpsc::UnboundedReceiver<Event>,
     extra: Vec<CommandSpec>,
+    /// By name, to show their calls.
+    tools: BTreeMap<String, Arc<dyn Tool>>,
 }
 
 impl Agent {
@@ -198,6 +200,7 @@ impl Agent {
         let extra = hooks.commands();
         tools.extend(hooks.tools());
         let names: Vec<ToolSpec> = tools.iter().map(|tool| tool.spec()).collect();
+        let shown = names.iter().map(|spec| spec.name.clone()).zip(tools.iter().cloned()).collect();
         let worker = Worker {
             specs: match config.tool_mode {
                 ToolMode::Separate => names.clone(),
@@ -228,12 +231,23 @@ impl Agent {
             may_compact: true,
         };
         tokio::spawn(worker.run(command_rx));
-        Self { commands, events, extra }
+        Self { commands, events, extra, tools: shown }
     }
 
     pub fn send(&self, command: Command) {
         // Fails only when the worker panicked, which `next` reports as `None`.
         let _ = self.commands.send(command);
+    }
+
+    /// What the user sees of `call`, after its name. It may be from an old session,
+    /// and of a tool that is not there any more.
+    pub fn show(&self, call: &ToolCall) -> View {
+        let (name, arguments) = (call.function.name.as_str(), &call.function.arguments);
+        match self.tools.get(name) {
+            Some(tool) => tool.show(arguments),
+            None if name == lua::NAME => View::code("lua", tools::argument(arguments, "code").trim()),
+            None => tools::show_arguments(arguments),
+        }
     }
 
     /// The commands that extensions add.
