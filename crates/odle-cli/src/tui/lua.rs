@@ -87,7 +87,7 @@ fn long_bracket(text: &str) -> Option<String> {
 }
 
 /// The length of the string that `text` starts with.
-fn quoted(text: &str, quote: char) -> usize {
+pub fn quoted(text: &str, quote: char) -> usize {
     let mut chars = text.char_indices().skip(1);
     while let Some((at, c)) = chars.next() {
         if c == quote {

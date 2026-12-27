@@ -132,6 +132,11 @@ impl<W: Write> Drop for Screen<W> {
 }
 
 fn print(out: &mut String, line: &Line) {
+    // The background of a line goes on to the edge, without spaces that would be copied
+    // with it. First, as after a full row this would clear its last character.
+    if line.style.bg.is_some() {
+        out.push_str(&format!("\x1b[{}m\x1b[K\x1b[0m", codes(Style { bg: line.style.bg, ..Style::new() })));
+    }
     for span in &line.spans {
         let style = line.style.patch(span.style);
         let page = page(style);
@@ -223,6 +228,13 @@ mod tests {
         for page in ["file:///etc/passwd", "https://a\x1b\\b", "https://a b"] {
             assert_eq!(link(Style::new(), page), Style::new());
         }
+    }
+
+    #[test]
+    fn a_background_reaches_the_edge() {
+        let mut out = String::new();
+        print(&mut out, &Line::from("a").style(Style::new().bg(Color::Red)));
+        assert_eq!(out, "\x1b[41m\x1b[K\x1b[0m\x1b[41ma\x1b[0m");
     }
 
     #[test]

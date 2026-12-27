@@ -8,7 +8,7 @@ use odle_core::view::View;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::{VIEW_ROWS, about_lines, cut, dim, markdown, prompt_lines, thought_lines, text::{clean, wrap}, view};
+use super::{VIEW_ROWS, BAND, about_lines, cut, dim, markdown, prompt_lines, thought_lines, text::{clean, wrap}, view};
 
 /// Bytes to keep, as many sessions are open at once.
 const KEPT: usize = 256 * 1024;
@@ -60,7 +60,11 @@ impl Item {
 
     fn lines(&self, width: usize, shows: Shows) -> Vec<Line<'static>> {
         match self {
-            Self::Prompt(text) => prompt_lines(text, width, Style::new().add_modifier(Modifier::BOLD)),
+            // As it was in the editor, so that it is easy to find when scrolling back.
+            Self::Prompt(text) => {
+                let lines = prompt_lines(text, width, Style::new().add_modifier(Modifier::BOLD));
+                lines.into_iter().map(|line| line.style(BAND)).collect()
+            }
             Self::Reply { text, shown } => markdown::render(shown.as_ref().unwrap_or(text), width),
             Self::Thought(text) => thought_lines(text, width),
             Self::Note(text, style) => {

@@ -1,6 +1,6 @@
 //! Markdown as styled, wrapped terminal lines.
 
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{HeadingLevel, Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -98,6 +98,10 @@ struct Renderer {
     alignments: Vec<Alignment>,
 }
 
+const BULLET: &str = "• ";
+/// For the bullet of a task that is done.
+const DONE: &str = "✓ ";
+
 fn dim() -> Style {
     Style::new().fg(Color::DarkGray)
 }
@@ -139,7 +143,8 @@ impl Renderer {
         if let Some(marker) = self.marker.take() {
             let outer = self.indents.iter().rev().skip(1).sum();
             first[1] = Span::raw(" ".repeat(outer));
-            first.push(Span::styled(marker, Style::new().fg(Color::Cyan)));
+            let color = if marker == DONE { Color::Green } else { Color::Cyan };
+            first.push(Span::styled(marker, Style::new().fg(color)));
         }
         first.append(&mut self.spans);
         self.lines.extend(wrap(&Line::from(first), self.width, &hang));
@@ -156,7 +161,7 @@ impl Renderer {
                             self.spans.push(Span::raw("  "));
                             self.spans.extend(colors.line(line));
                         }
-                        None => self.spans.push(Span::styled(format!("  {line}"), Style::new().fg(Color::Cyan))),
+                        None => self.spans.push(Span::raw(format!("  {line}"))),
                     }
                     self.flush();
                 }
@@ -173,7 +178,13 @@ impl Renderer {
                 self.block();
                 self.lines.push(Line::styled("─".repeat(self.width.min(40)), dim()));
             }
-            Event::TaskListMarker(done) => self.text(if done { "[x] " } else { "[ ] " }),
+            Event::TaskListMarker(done) => {
+                let mark = if done { DONE } else { "☐ " };
+                match &mut self.marker {
+                    Some(marker) if marker == BULLET => *marker = mark.into(),
+                    _ => self.text(mark),
+                }
+            }
             _ => {}
         }
     }
@@ -181,9 +192,13 @@ impl Renderer {
     fn start(&mut self, tag: Tag) {
         match tag {
             Tag::Paragraph | Tag::HtmlBlock => self.block(),
-            Tag::Heading { .. } => {
+            Tag::Heading { level, .. } => {
                 self.block();
-                self.styles.push(Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD));
+                self.styles.push(Style::new().fg(Color::Magenta).add_modifier(match level {
+                    HeadingLevel::H1 => Modifier::BOLD | Modifier::UNDERLINED,
+                    HeadingLevel::H2 => Modifier::BOLD,
+                    _ => Modifier::empty(),
+                }));
             }
             Tag::BlockQuote(_) => {
                 self.flush();
@@ -211,7 +226,7 @@ impl Renderer {
                         *number += 1;
                         format!("{}. ", *number - 1)
                     }
-                    _ => "• ".into(),
+                    _ => BULLET.into(),
                 };
                 self.indents.push(marker.chars().count());
                 self.marker = Some(marker);
@@ -226,7 +241,7 @@ impl Renderer {
             Tag::Strong => self.styles.push(Style::new().add_modifier(Modifier::BOLD)),
             Tag::Strikethrough => self.styles.push(Style::new().add_modifier(Modifier::CROSSED_OUT)),
             Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
-                self.styles.push(screen::link(Style::new().add_modifier(Modifier::UNDERLINED), &dest_url));
+                self.styles.push(screen::link(Style::new().fg(Color::Blue).add_modifier(Modifier::UNDERLINED), &dest_url));
                 self.link = Some(dest_url.into_string());
             }
             _ => {}
@@ -420,7 +435,7 @@ mod tests {
             lines.iter().flat_map(|line| line.spans.clone()).find(|span| span.content.contains(text)).and_then(|span| span.style.fg)
         };
         assert_eq!(color("b]]"), Some(Color::Green));
-        assert_eq!(color("end"), Some(Color::Cyan));
+        assert_eq!(color("end"), None);
         let lines = render("```sh\nls $x\n```", 60);
         assert_eq!(lines[1].spans.last().and_then(|span| span.style.fg), Some(Color::Yellow));
     }
@@ -429,8 +444,13 @@ mod tests {
     fn links_open_on_a_click_and_show_where_to() {
         let lines = render("see [a/b#1](https://a.test/1)", 60);
         assert_eq!(lines[0].to_string(), "see a/b#1 (https://a.test/1)");
-        let link = screen::link(Style::new().add_modifier(Modifier::UNDERLINED), "https://a.test/1");
+        let link = screen::link(Style::new().fg(Color::Blue).add_modifier(Modifier::UNDERLINED), "https://a.test/1");
         assert_eq!(lines[0].spans.iter().find(|span| span.content == "a/b#1").map(|span| span.style), Some(link));
+    }
+
+    #[test]
+    fn tasks_have_a_mark_for_a_bullet() {
+        assert_eq!(plain("- [x] one\n- [ ] two\n- three\n\n1. [x] four", 40), "✓ one\n☐ two\n• three\n\n1. ✓ four\n");
     }
 
     #[test]

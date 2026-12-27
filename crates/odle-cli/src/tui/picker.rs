@@ -189,15 +189,15 @@ impl Picker {
                     continue;
                 }
                 Choice::Node(_, label) => label.clone(),
-                Choice::Leave => "  Leave it alone".into(),
-                Choice::Fork(_) => "  Fork it: go on in a copy with an id of its own".into(),
+                Choice::Leave => "Leave it alone".into(),
+                Choice::Fork(_) => "Fork it: go on in a copy with an id of its own".into(),
                 Choice::Session(session) => {
                     let title = clean(&session.title).split_whitespace().collect::<Vec<_>>().join(" ");
-                    format!("{:>8}  {title}", age(session.modified))
+                    format!("{:>6}  {title}", age(session.modified))
                 }
             };
-            let style = if at == self.at { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() };
-            lines.push(cut(Line::styled(label, style), width));
+            let (mark, style) = if at == self.at { ("→ ", bold) } else { ("  ", Style::new()) };
+            lines.push(cut(Line::styled(format!("{mark}{label}"), style), width));
         }
         if lines.len() == head {
             lines.push(cut(Line::styled(if tree { "No matching messages" } else { "No matching models" }, dim()), width));

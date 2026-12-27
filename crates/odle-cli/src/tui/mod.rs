@@ -528,6 +528,11 @@ fn dim() -> Style {
     Style::new().fg(Color::DarkGray)
 }
 
+/// Sets apart what the user types. The text has a fixed color too, to be readable on it in
+/// any theme. A light terminal gets the same: the `client_theme` of tmux can be wrong, and
+/// an answer of the terminal itself would come in between the keys.
+const BAND: Style = Style::new().fg(Color::Rgb(230, 235, 242)).bg(Color::Rgb(32, 36, 45));
+
 fn width() -> usize {
     terminal::size().map_or(80, |(width, _)| width.max(1).into())
 }
@@ -655,22 +660,26 @@ impl App {
 
     /// Say which instruction files and skills are in use.
     fn show_context(&mut self) {
+        let mut about = Vec::new();
         let files: Vec<String> = context::load(&self.setup.cwd, self.setup.trusted()).iter().map(|file| home_relative(&file.path)).collect();
         if !files.is_empty() {
-            self.note(&format!("Instructions: {}", files.join(", ")), dim());
+            about.push(format!("Instructions: {}", files.join(", ")));
         }
         let skills = skills::load(&self.setup.cwd, self.setup.trusted());
         if !skills.found.is_empty() {
-            self.note(&format!("Skills: {} (/skills lists them)", skills.found.len()), dim());
+            about.push(format!("Skills: {} (/skills lists them)", skills.found.len()));
+        }
+        let servers: Vec<&str> = self.setup.shared.mcp.iter().map(|server| server.name.as_str()).collect();
+        if !servers.is_empty() {
+            about.push(format!("MCP servers: {} (/mcp shows them)", servers.join(", ")));
+        }
+        if !about.is_empty() {
+            self.note(&about.join("\n"), dim());
         }
         self.show_problems(&skills.problems);
         let left_out = trust::files(&self.setup);
         if !self.setup.trusted() && !left_out.is_empty() {
             self.note(&format!("Not used, as you do not trust this project: {left_out} (/trust changes that)"), Style::new().fg(Color::Yellow));
-        }
-        let servers: Vec<&str> = self.setup.shared.mcp.iter().map(|server| server.name.as_str()).collect();
-        if !servers.is_empty() {
-            self.note(&format!("MCP servers: {} (/mcp shows them)", servers.join(", ")), dim());
         }
         if !self.setup.shared.problems.is_empty() {
             self.note(&self.setup.shared.problems.join("\n"), Style::new().fg(Color::Yellow));
@@ -1018,7 +1027,7 @@ impl App {
         for (at, line) in self.editor.lines(room as u16).into_iter().enumerate() {
             let mut spans = vec![Span::styled(if at == 0 { "› " } else { "  " }, Style::new().fg(Color::Cyan))];
             spans.extend(line.spans);
-            lines.push(cut(Line::from(spans), width));
+            lines.push(cut(Line::from(spans), width).style(BAND));
         }
         if let Some(menu) = &self.menu {
             // Leave room for the name being typed and the status.

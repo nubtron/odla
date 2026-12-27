@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use odle_core::extension::CommandSpec;
 use odle_core::skills;
@@ -104,9 +104,10 @@ impl Menu {
         shown
             .map(|(row, at)| {
                 let item = &self.items[*at];
-                let style = if row == self.at { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() };
+                let accent = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+                let (mark, style) = if row == self.at { ("→ ", accent) } else { ("  ", Style::new()) };
                 let name = Span::styled(format!("/{:<column$}", clean(&item.name)), style);
-                cut(Line::from(vec![Span::raw("  "), name, Span::styled(format!("  {}", item.about), dim())]), width)
+                cut(Line::from(vec![Span::styled(mark, style), name, Span::styled(format!("  {}", item.about), dim())]), width)
             })
             .collect()
     }
@@ -145,7 +146,7 @@ mod tests {
         }
         assert_eq!(menu.marked(), Some("d"));
         let rows: Vec<String> = menu.lines(40, 2).iter().map(ToString::to_string).collect();
-        assert_eq!(rows, ["  /c  about", "  /d  about"]);
+        assert_eq!(rows, ["  /c  about", "→ /d  about"]);
         assert_eq!(menu.lines(40, 0).len(), 1);
         menu.close();
         assert!(menu.lines(40, 2).is_empty());

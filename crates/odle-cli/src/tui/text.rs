@@ -1,7 +1,7 @@
 //! Plain-text helpers: cleaning, wrapping and turning a buffer into lines.
 
 use ratatui::buffer::Buffer;
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -127,7 +127,10 @@ pub fn buffer_lines(buffer: &Buffer) -> Vec<Line<'static>> {
         let mut at = 0;
         while at < end {
             let symbol = row[at].symbol();
-            push(&mut spans, symbol, row[at].style());
+            // What has no color of its own takes that of the line.
+            let style = row[at].style();
+            let set = |color: Option<Color>| color.filter(|color| *color != Color::Reset);
+            push(&mut spans, symbol, Style { fg: set(style.fg), bg: set(style.bg), ..style });
             at += symbol.width().max(1);
         }
         lines.push(Line::from(spans));
