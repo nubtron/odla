@@ -73,6 +73,9 @@ struct Job {
     _busy: TaskTrackerToken,
 }
 
+/// How long [`Host::when_left`] may take.
+const LAST: Duration = Duration::from_secs(1);
+
 /// Who a message about a job is from, as [`woken`] tells.
 pub const JOBS: &str = "jobs";
 
@@ -218,14 +221,17 @@ impl Host {
         std::mem::take(&mut link.cancel).cancel();
     }
 
-    /// The same, and wait until it has ended.
+    /// The same, and wait until it has ended, with what [`Self::when_left`] has to do.
     pub async fn close(&self) {
-        self.stop();
+        // The next session comes only after the wait: what an agent that is still
+        // there starts meanwhile would otherwise belong to it, and never end.
+        self.left().cancel();
         for tasks in [&self.shared.tasks, &self.shared.idle] {
             tasks.close();
             tasks.wait().await;
             tasks.reopen();
         }
+        self.stop();
     }
 
     /// Do `work` in the background. It is dropped when the session is left.
@@ -237,6 +243,18 @@ impl Host {
     /// make this busy.
     pub fn spawn_idle(&self, work: impl Future<Output = ()> + Send + 'static) {
         self.shared.idle.spawn(until(self.left(), work));
+    }
+
+    /// Do `work` once the session that is open now is left, such as to write down what
+    /// is not saved yet. It has a second, which an exit or a reload waits for; another
+    /// session opens meanwhile, so take along what `work` needs of this one. Call this
+    /// once for a session: `session_start` also comes for another model.
+    pub fn when_left(&self, work: impl Future<Output = ()> + Send + 'static) {
+        let left = self.left();
+        self.shared.idle.spawn(async move {
+            left.cancelled().await;
+            let _ = tokio::time::timeout(LAST, work).await;
+        });
     }
 
     /// Cancelled when the session that is open now is left.
@@ -533,6 +551,51 @@ mod tests {
         assert_eq!(host.state().cost, Some(0.25));
         host.attach(&commands, &events, "t", file);
         assert_eq!(host.state().cost, None);
+    }
+
+    const SHORT: Duration = Duration::from_millis(50);
+
+    #[tokio::test]
+    async fn what_is_left_to_do_is_done_when_the_session_is_left() {
+        let host = Host::new(|_| None);
+        let (tx, mut done) = unbounded_channel();
+        let note = |text: &'static str| {
+            let tx = tx.clone();
+            async move {
+                tokio::time::sleep(SHORT).await;
+                tx.send(text).unwrap();
+            }
+        };
+        host.when_left(note("first"));
+        tokio::time::sleep(SHORT * 5).await;
+        assert!(done.try_recv().is_err() && !host.is_busy());
+        // Another session does not wait for it.
+        host.stop();
+        assert!(done.try_recv().is_err());
+        host.when_left(note("second"));
+        tokio::time::sleep(SHORT * 5).await;
+        assert_eq!((done.try_recv(), done.try_recv().is_err()), (Ok("first"), true));
+        // An exit does, but not for ever.
+        host.when_left(std::future::pending());
+        let since = Instant::now();
+        host.close().await;
+        assert_eq!((done.try_recv(), done.try_recv().is_err()), (Ok("second"), true));
+        assert!((LAST..LAST * 5).contains(&since.elapsed()));
+    }
+
+    #[tokio::test]
+    async fn what_starts_during_an_exit_does_not_hold_it_up() {
+        let host = Host::new(|_| None);
+        let late = host.clone();
+        // It runs only once `close` waits.
+        tokio::spawn(async move {
+            late.when_left(async {});
+            late.spawn_idle(std::future::pending());
+        });
+        host.when_left(tokio::time::sleep(SHORT));
+        tokio::time::timeout(LAST * 5, host.close()).await.expect("it waits for ever");
+        // The next session is not left yet.
+        assert!(!host.left().is_cancelled());
     }
 
     #[test]
