@@ -92,8 +92,18 @@ say %0 'lua:agent_send("%1", "a follow-up")'
 ok "the answer to a follow-up comes the same way" "$(until_is 10 2 shown %0 'The agent you started (pane %1')/$(shown %0 'MOCK-ANSWER')" 2/1
 ok "which goes back by itself" "$(shown %1 'Your last reply goes to it by itself')" 1
 until_is 5 ready status %0 > /dev/null
-say %0 'lua:for i = 1, 5 do agent("say hello") end'; ok "several report" "$(until_is 25 7 shown %0 'The agent you started')" 7
-ok "all stay open" "$(panes)" "%1 %2 %3 %4 %5 %6 "
+id=$(X capture-pane -p -J -t %0 -S - | sed -n 's/.*(pane %1, session \([0-9a-f-]*\),.*/\1/p' | head -1); X kill-pane -t %1
+say %0 "lua:parallel({agent_send, \"$id\", \"are you back\"}, {agent_send, \"$id\", \"and still there\"})"
+ok "one that was closed is opened again, once" "$(until_is 15 "%2 " panes)/$(until_is 10 1 shown %2 'are you back')" "%2 /1"
+ok "with all it knew" "$(until_is 5 1 shown %2 '› say hello')/$(shown %2 'a follow-up')" 1/1
+ok "for the one that started it" "$(until_is 5 2 shown %2 'A message from the agent that started you')" 2
+back(){ [ "$(shown %0 "The agent you started (pane %2, session $id")" -gt 0 ] && echo yes; }
+ok "which gets its reply" "$(until_is 10 yes back)" yes
+until_is 5 ready status %2 > /dev/null; until_is 5 ready status %0 > /dev/null
+say %0 "lua:print(pcall(agent_send, \"%1\", \"x\"))"; ok "its old pane is no address" "$(until_is 5 2 shown %0 'is opened again by its session')" 2
+until_is 5 ready status %0 > /dev/null; before=$(shown %0 'The agent you started')
+say %0 'lua:for i = 1, 5 do agent("say hello") end'; ok "several report" "$(until_is 25 $((before + 5)) shown %0 'The agent you started')" $((before + 5))
+ok "all stay open" "$(panes)" "%2 %3 %4 %5 %6 %7 "
 ;;
 off)
 say %0 'lua:print("is", agents, agent_send)'; until_is 5 1 shown %0 LAST-LINE > /dev/null

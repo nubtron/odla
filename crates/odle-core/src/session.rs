@@ -65,6 +65,26 @@ pub struct Used {
     pub effort: Effort,
 }
 
+/// Who started the agent that has a session, so that it can be opened again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Starter {
+    /// The session of that one.
+    pub session: String,
+    /// Whether the agent is a scout.
+    #[serde(default)]
+    pub scout: bool,
+}
+
+/// The session of an agent that another one started.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AgentSession {
+    pub path: PathBuf,
+    pub cwd: PathBuf,
+    pub scout: bool,
+    /// See [`Session::fork`].
+    pub fork: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Entry {
@@ -75,6 +95,8 @@ enum Entry {
         /// The last entry that is from another session; see [`Session::fork`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         forked: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        starter: Option<Box<Starter>>,
     },
     /// Moving without sending a message must survive a restart, too.
     Branch { parent: Option<Uuid> },
@@ -108,6 +130,8 @@ pub struct Session {
     pub id: String,
     pub path: PathBuf,
     cwd: PathBuf,
+    /// Written with the first message.
+    pub starter: Option<Box<Starter>>,
     /// Opened by the first message, so an unused session leaves no file. It is
     /// locked; see [`lock`].
     file: Option<Arc<File>>,
@@ -378,7 +402,7 @@ impl Session {
         // Version 7 ids sort by creation time, so file names do too.
         let id = Uuid::now_v7().to_string();
         let path = directory(root, cwd).join(format!("{id}.jsonl"));
-        Self { id, path, cwd: cwd.into(), file: None, last: None, ids: Vec::new(), used: None, saved: None, previous: None }
+        Self { id, path, cwd: cwd.into(), starter: None, file: None, last: None, ids: Vec::new(), used: None, saved: None, previous: None }
     }
 
     /// The directory it was started in.
@@ -432,6 +456,30 @@ impl Session {
             bail!("{} is neither a file nor the id of a session started in this directory", name.display());
         }
         Ok(path)
+    }
+
+    /// The session `id`, in any directory, if it is of an agent that `starter` started.
+    pub(crate) fn started_by(starter: &str, id: &str) -> anyhow::Result<Option<AgentSession>> {
+        Self::started_by_in(&paths::sessions(), starter, id)
+    }
+
+    fn started_by_in(root: &Path, starter: &str, id: &str) -> anyhow::Result<Option<AgentSession>> {
+        // Nothing else, such as a path, is part of a file's name.
+        if Uuid::parse_str(id).is_err() || !root.exists() {
+            return Ok(None);
+        }
+        for directory in fs::read_dir(root)? {
+            let path = directory?.path().join(format!("{id}.jsonl"));
+            let Ok(file) = File::open(&path) else { continue };
+            let mut header = String::new();
+            BufReader::new(file).read_line(&mut header)?;
+            if let Entry::Session { cwd, forked, starter: Some(by), .. } = serde_json::from_str(&header)?
+                && by.session == starter
+            {
+                return Ok(Some(AgentSession { path, cwd, scout: by.scout, fork: forked.is_some() }));
+            }
+        }
+        Ok(None)
     }
 
     /// The sessions started in `cwd`, last used first.
@@ -591,7 +639,7 @@ impl Session {
                 _ => unreachable!(),
             }
         }
-        let mut session = Self { id, path: path.into(), cwd, file: Some(locked), last: head, ids, used: last_used.clone(), saved: last_used, previous };
+        let mut session = Self { id, path: path.into(), cwd, starter: None, file: Some(locked), last: head, ids, used: last_used.clone(), saved: last_used, previous };
         if head != last {
             session.write(&Entry::Branch { parent: head })?;
         }
@@ -621,7 +669,8 @@ impl Session {
         };
         let new = Self::create_in(root, cwd);
         let id = Uuid::now_v7();
-        let header = Entry::Session { version: VERSION, id: new.id, cwd: new.cwd, forked: Some(id) };
+        let starter = Some(Box::new(Starter { session: index.id, scout: false }));
+        let header = Entry::Session { version: VERSION, id: new.id, cwd: new.cwd, forked: Some(id), starter };
         let note = Entry::Message { id, parent, message: note.clone(), used: None, usage: None };
         let (header, note) = (serde_json::to_vec(&header)?, serde_json::to_vec(&note)?);
         if let Some(directory) = new.path.parent() {
@@ -693,7 +742,7 @@ impl Session {
         let file = private(OpenOptions::new().read(true).append(true).create_new(true)).open(&self.path)
             .with_context(|| format!("creating {}", self.path.display()))?;
         let file = lock(file)?;
-        let header = Entry::Session { version: VERSION, id: self.id.clone(), cwd: self.cwd.clone(), forked: None };
+        let header = Entry::Session { version: VERSION, id: self.id.clone(), cwd: self.cwd.clone(), forked: None, starter: self.starter.clone() };
         let mut line = serde_json::to_vec(&header)?;
         line.push(b'\n');
         (&*file).write_all(&line)?;
@@ -722,6 +771,24 @@ mod tests {
         let (_, messages) = Session::open(&path).unwrap();
         assert_eq!(messages, [Message::user("one"), Message::assistant("two")]);
         assert_eq!(Session::list_in(root.path(), cwd).unwrap()[0].title, "one");
+    }
+
+    #[test]
+    fn who_started_an_agent_finds_its_session() {
+        let root = tempfile::tempdir().unwrap();
+        let mut one = Session::create_in(root.path(), Path::new("/p"));
+        one.append(&Message::user("one")).unwrap();
+        let mut scout = Session::create_in(root.path(), Path::new("/other"));
+        scout.starter = Some(Box::new(Starter { session: one.id.clone(), scout: true }));
+        scout.append(&Message::user("two")).unwrap();
+        let fork = Session::fork_in(root.path(), &one.path, Path::new("/p"), &Message::user("note")).unwrap();
+
+        let find = |starter: &str, id: &str| Session::started_by_in(root.path(), starter, id).unwrap();
+        let found = AgentSession { path: scout.path.clone(), cwd: "/other".into(), scout: true, fork: false };
+        assert_eq!(find(&one.id, &scout.id), Some(found));
+        let found = AgentSession { path: fork.clone(), cwd: "/p".into(), scout: false, fork: true };
+        assert_eq!(find(&one.id, fork.file_stem().unwrap().to_str().unwrap()), Some(found));
+        assert_eq!((find("another", &scout.id), find(&one.id, &one.id), find(&one.id, "%5")), (None, None, None));
     }
 
     #[test]

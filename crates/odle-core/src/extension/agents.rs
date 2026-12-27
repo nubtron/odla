@@ -24,7 +24,8 @@ use super::{CommandSpec, Extension, Host, Loader};
 use crate::agent::{Event, Outcome, PromptKind};
 use crate::mcp::keys;
 use crate::tools::{MAX_BYTES, Tool, ToolCtx, ToolOutput, ToolSpec, fit, parse, tmux};
-use crate::{paths, session};
+use crate::session::{self, Session};
+use crate::paths;
 
 pub const NAME: &str = "agents";
 /// The most a message may hold. A report can be a little longer than
@@ -35,6 +36,8 @@ const MAX_LINE: u64 = 8 * MAX_BYTES as u64;
 const PATIENCE: Duration = Duration::from_secs(2);
 /// How long one that restarts, as on `/reload`, is waited for.
 const RESTART: Duration = Duration::from_secs(3);
+/// How long an agent that is opened again may take to start.
+const START: Duration = Duration::from_secs(20);
 /// How long the one that started this one may take to get a key: the user may
 /// have to allow it.
 const KEY: Duration = Duration::from_secs(180);
@@ -133,6 +136,8 @@ struct State {
     /// The session of the agent that started this one.
     parent: Option<String>,
     now: Mutex<Now>,
+    /// Held while one is opened again, so that two messages do not open it twice.
+    opening: tokio::sync::Mutex<()>,
 }
 
 struct Agents(Arc<State>);
@@ -148,6 +153,7 @@ pub fn load(loader: &Loader) -> anyhow::Result<Option<Arc<dyn Extension>>> {
             pid: std::process::id(),
             parent: std::env::var(tmux::CHILD).ok(),
             now: Mutex::new(Now { me, ..Now::default() }),
+            opening: Default::default(),
         }))) as _
     }))
 }
@@ -158,8 +164,8 @@ impl Extension for Agents {
         NAME
     }
 
-    fn tools(&self, _: &Host) -> Vec<Arc<dyn Tool>> {
-        vec![Arc::new(List(Arc::clone(&self.0))), Arc::new(Send(Arc::clone(&self.0)))]
+    fn tools(&self, host: &Host) -> Vec<Arc<dyn Tool>> {
+        vec![Arc::new(List(Arc::clone(&self.0))), Arc::new(Send(Arc::clone(&self.0), host.clone()))]
     }
 
     fn commands(&self) -> &'static [CommandSpec] {
@@ -384,20 +390,48 @@ impl State {
     }
 
     async fn find(&self, address: &str) -> anyhow::Result<(PathBuf, Peer)> {
+        self.look(address).await?.with_context(|| {
+            format!("no open agent has the address `{address}`; agents lists them. One that you started and that was closed is opened again by its session")
+        })
+    }
+
+    /// `None` when it is not open.
+    async fn look(&self, address: &str) -> anyhow::Result<Option<(PathBuf, Peer)>> {
         ensure!(!self.me().is(address), "that is this agent itself");
         let end = Instant::now() + RESTART;
         loop {
             let (mut found, silent) = others(&self.dir, self.pid).await;
             found.retain(|(_, peer)| peer.is(address));
             match found.len() {
-                1 => return Ok(found.remove(0)),
+                1 => return Ok(found.pop()),
                 0 if silent > 0 && Instant::now() < end => sleep(Duration::from_millis(100)).await,
-                0 => bail!("no open agent has the address `{address}`; agents lists them"),
+                0 => return Ok(None),
                 // Panes of two tmux servers, or a session that is open twice.
                 _ => bail!("{} agents have the address `{address}`; use the {}", found.len(),
                     if address.starts_with('%') { "session" } else { "pane" }),
             }
         }
+    }
+
+    /// If `address` is the session of an agent that this one started and that was
+    /// closed, open it again. `message` is what it will get.
+    async fn ensure_open(&self, address: &str, message: &str, host: &Host) -> anyhow::Result<()> {
+        let _one = self.opening.lock().await;
+        if self.look(address).await?.is_some() {
+            return Ok(());
+        }
+        let (me, id) = (self.me(), address.to_owned());
+        let found = tokio::task::spawn_blocking(move || Session::started_by(&me.session, &id)).await??;
+        let Some(agent) = found else { return Ok(()) };
+        let pane = tmux::reopen(host, &agent, &me.cwd, message).await.context("could not open it again")?;
+        let end = Instant::now() + START;
+        while self.look(address).await?.is_none() {
+            // Then its screen says why, which the model gets by itself.
+            ensure!(tmux::runs(&pane).await, "it was opened again in the pane {pane}, but ended at once");
+            ensure!(Instant::now() < end, "it was opened again in the pane {pane}, but does not answer");
+            sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
     }
 
     async fn send(&self, address: &str, request: impl Fn(String, Peer) -> Request) -> anyhow::Result<Peer> {
@@ -501,7 +535,7 @@ impl Tool for List {
     }
 }
 
-struct Send(Arc<State>);
+struct Send(Arc<State>, Host);
 
 #[derive(Deserialize)]
 struct Args {
@@ -524,14 +558,15 @@ impl Tool for Send {
                 "Send a message to another agent that is open. It gets it with its next step, or as a new turn, and an \
                  answer reaches you the same way: do other work or end your turn rather than wait for it. An agent \
                  you started reports to you by itself when it is done. It still knows its work then: ask it more this \
-                 way, and get the answer like the first.{parent}"
+                 way, and get the answer like the first. If it was closed since, it is opened again in a new pane, with \
+                 all it knew.{parent}"
             ),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "to": {
                         "type": "string",
-                        "description": "Its tmux pane, such as %5, its session, or `parent` for the agent that started you"
+                        "description": "Its tmux pane, such as %5, its session, or `parent` for the agent that started you. One that was closed only has its session"
                     },
                     "message": {"type": "string", "description": "It knows nothing of your conversation"}
                 },
@@ -560,6 +595,7 @@ impl Tool for Send {
                 ensure!(now.sent < limit, "{limit} messages were sent since the user last said something; ask the user before you send more");
                 now.sent += 1;
             }
+            self.0.ensure_open(to, text, &self.1).await?;
             self.0.send(to, |to, from| Request::Send { to, from, text: text.into() }).await
         };
         tokio::select! {
@@ -603,6 +639,7 @@ mod tests {
             pid,
             parent: parent.map(str::to_owned),
             now: Mutex::default(),
+            opening: Default::default(),
         }));
         agents.session_start(session, dir, &host);
         One { agents, host, commands, _links: (command_tx, event_tx), events }
@@ -611,7 +648,7 @@ mod tests {
     impl One {
         async fn send(&self, to: &str, message: &str) -> ToolOutput {
             let ctx = ToolCtx { cwd: "/".into(), cancel: CancellationToken::new(), whole: false };
-            Send(Arc::clone(&self.agents.0)).run(json!({"to": to, "message": message}), &ctx).await
+            Send(Arc::clone(&self.agents.0), self.host.clone()).run(json!({"to": to, "message": message}), &ctx).await
         }
 
         fn event(&self, event: Event) {

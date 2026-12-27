@@ -138,6 +138,14 @@ until_is 5 ready opt "$child" @pi_agent_status >/dev/null
 X send-keys -t "$child" -l 'lua:tmux_run("echo fork=${ODLE_FORK-none}; sleep 20")'; X send-keys -t "$child" Enter
 all(){ for p in $(X list-panes -a -F '#{pane_id}'); do X capture-pane -p -t "$p"; done | grep -c '^fork=none'; }
 ok "what it starts is not taken for one" "$(until_is 5 1 all)" 1
+until_is 5 ready opt "$child" @pi_agent_status >/dev/null; until_is 5 ready status >/dev/null
+id=$(X capture-pane -p -J -t %0 -S - | sed -n "s/.*(pane $child, session \([0-9a-f-]*\),.*/\1/p" | head -1); X kill-pane -t "$child"
+say "lua:agent_send('$id', 'back again')"; reopened(){ X list-panes -a -f '#{==:#{@odle_agent},agent back again}' -F '#{pane_id}' | grep -c .; }
+until_is 10 1 reopened >/dev/null; child=$(X list-panes -a -f '#{==:#{@odle_agent},agent back again}' -F '#{pane_id}')
+until_is 10 1 its 'back again' >/dev/null; until_is 5 ready opt "$child" @pi_agent_status >/dev/null
+before=$(its 'you cannot start agents. Do the work')
+X send-keys -t "$child" -l 'lua:pcall(agent, "more")'; X send-keys -t "$child" Enter
+ok "closed and opened again, it is still one" "$(until_is 5 $((before + 1)) its 'you cannot start agents. Do the work')" $((before + 1))
 ;;
 scout)
 lines(){ X capture-pane -p -J -t %0 -S - | grep -cE "$1"; }
@@ -152,11 +160,20 @@ ok "it has only its own servers, and does not edit or start others" "$(seen 'fou
 # Its parent would take one that is ready, without a reply, to have nothing to do.
 ok "it works from its start" "$(grep "^$child " "$T/calls" | grep -oE '@pi_agent_status [a-z]+' | head -1)" "@pi_agent_status working"
 ok "its model is the one with that role" "$(grep -l 'z-ai/small' "$T"/home/sessions/*/*.jsonl | wc -l | tr -d ' ')" 1
-say 'lua:local ask = [[lua:print("found", mcp.web.search_issues{text = "c"}.data.found[1])]] scout(ask) scout(ask)'
-ok "scouts share a key, so its command runs once" "$(until_is 20 3 shown 'The agent you started')/$(grep -c x "$T/asked")" 3/1
+until_is 5 ready status >/dev/null; id=$(basename "$(opt "$child" @odle_result | cut -d' ' -f2)" .jsonl); X kill-pane -t "$child"
+say "lua:agent_send('$id', 'back again')"
+told(){ X capture-pane -p -J -t %0 -S - | grep -c "The agent you started .*$id"; }
+ok "one that was closed reports again" "$(until_is 15 2 told)" 2; until_is 5 ready status >/dev/null
+child=$(X list-panes -a -f '#{&&:#{==:#{@odle_owner},%0},#{@odle_result}}' -F '#{pane_id}')
+ok "with its model" "$(X capture-pane -p -t "$child" | grep -c ' small ')" 1
+X send-keys -t "$child" -l 'lua:print("again", mcp.web.search_issues{text = "d"}.data.found[1], write)'; X send-keys -t "$child" Enter
+ok "as a scout" "$(until_is 8 1 seen '^ *again\s+d\s+nil')" 1
+until_is 10 3 told >/dev/null; until_is 5 ready status >/dev/null
+before=$(shown 'The agent you started'); say 'lua:local ask = [[lua:print("found", mcp.web.search_issues{text = "c"}.data.found[1])]] scout(ask) scout(ask)'
+ok "scouts share a key, so its command runs once" "$(until_is 20 $((before + 2)) shown 'The agent you started')/$(grep -c x "$T/asked")" $((before + 2))/1
 until_is 10 ready status >/dev/null
 say 'lua:agent([==[lua:print("worker", agent, scout([[lua:bash("sleep 3")]]))]==])'
-ok "an agent goes on after its scouts, and only then reports" "$(until_is 25 4 shown 'The agent you started')" 4
+ok "an agent goes on after its scouts, and only then reports" "$(until_is 25 $((before + 3)) shown 'The agent you started')" $((before + 3))
 until_is 5 ready status >/dev/null
 worker=$(jobs_ | tr ' ' '\n' | sort -t% -k2 -n | tail -1); its(){ X list-panes -a -f "#{==:#{@odle_owner},$worker}" -F '#{pane_id}' | wc -l | tr -d ' '; }
 ok "it had their report" "$(X capture-pane -p -J -t "$worker" -S - | grep -c 'The agent you started')" 1

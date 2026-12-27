@@ -394,7 +394,8 @@ Odle never reads this file from a project.
 
 - `agents` lets open odles send each other messages, in tmux or not. `agents` and
   `/agents` list them, and `agent_send` writes to one by its tmux pane, its session, or
-  as `parent`. A message reaches the other with its next request, or starts a new turn,
+  as `parent`. An agent that odle started can be closed: a message to its session opens
+  it again in a new pane, with all it knew, its model and its directory. A message reaches the other with its next request, or starts a new turn,
   and is marked as not from you. An agent that odle started reports to its parent after
   each turn. The model can send 20 messages (`limit`) until you say something, so that
   two agents do not go on for ever. Messages are not kept: one that waits is lost when
@@ -507,7 +508,7 @@ other work or as a new turn. Several can run at once. An agent can start scouts 
 their reports itself.
 
 The model can ask a scout or another agent more with `agent_send`. It still knows what
-it found, and its answer comes back like the first. The model can also close its pane.
+it found, also after its pane was closed, and its answer comes back like the first.
 
 A scout uses the model with the [role](#roles) `scout`. It reads your instruction
 files, but no skills, and has none of your other servers. It gets no tools to edit

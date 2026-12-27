@@ -873,6 +873,7 @@ impl Worker {
             context: self.context(),
             limit: self.compact_at(),
             worth_it: self.worth_it(),
+            trusted: self.config.trusted,
             cost: None,
         }
     }

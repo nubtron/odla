@@ -89,6 +89,8 @@ pub(crate) struct State {
     pub limit: Option<u64>,
     /// With fewer, that is not worth it.
     pub worth_it: u64,
+    /// Whether the project's instructions and skills are used.
+    pub trusted: bool,
     /// Since the session was opened, as in the status bar.
     pub cost: Option<f64>,
 }

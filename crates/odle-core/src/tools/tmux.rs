@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,7 +23,7 @@ use super::bash::Output;
 use super::{MAX_BYTES, MAX_WHOLE, Tool, ToolCtx, ToolOutput, ToolSpec, parse};
 use crate::extension::{Host, from};
 use crate::message::Message;
-use crate::session::Session;
+use crate::session::{AgentSession, Session};
 use crate::{session, trust};
 
 /// Set for an agent that another one started, to the session of that one.
@@ -395,6 +395,40 @@ impl Opener {
     }
 }
 
+/// Open the session of an agent that this one started again, in a new pane. It has
+/// nothing to do yet; `message` is what it will get. Returns the pane.
+pub(crate) async fn reopen(host: &Host, agent: &AgentSession, cwd: &Path, message: &str) -> anyhow::Result<String> {
+    let owner = pane().context("this odle is not in tmux")?;
+    // tmux would take the home directory instead of one that is not there.
+    ensure!(agent.cwd.is_dir(), "its directory {} is gone", agent.cwd.display());
+    let program = std::env::current_exe()?;
+    let mut words = vec![program.as_os_str(), OsStr::new("-i")];
+    if agent.scout {
+        words.push(OsStr::new("--scout"));
+    }
+    if trust::root(&agent.cwd) == trust::root(cwd) {
+        words.push(OsStr::new(if host.state().trusted { "--approve" } else { "--no-approve" }));
+    }
+    words.extend([OsStr::new("--session"), agent.path.as_os_str()]);
+    // It goes on with the model that it had.
+    let mut command = b"unset ODLE_MODEL; exec".to_vec();
+    for word in words {
+        command.push(b' ');
+        command.extend(quote(word));
+    }
+    let session = host.session().map(|(id, _)| id).unwrap_or_default();
+    let about = about(if agent.scout { "scout" } else { "agent" }, message);
+    let job = Job { session, about, is_agent: true, is_fork: agent.fork, report: true };
+    let pane = open(&owner, &agent.cwd, &command, &job).await?;
+    host.opened().notify_one();
+    Ok(pane)
+}
+
+/// Whether what was started in `pane` still runs.
+pub(crate) async fn runs(pane: &str) -> bool {
+    matches!(state(pane).await, Ok(State::Working))
+}
+
 /// Tell the agent of `host` how each command that its session started in a pane
 /// ended, also one from before a restart. An agent reports itself, unless it is
 /// quit before. tmux is only asked while something runs, and rarely if that is long.
@@ -531,14 +565,18 @@ impl Tool for Agent {
             name: self.kind.name.into(),
             description: format!(
                 "{} It runs in a new tmux pane. Returns the pane's id without waiting; {}. It {place}knows nothing of \
-                 this conversation, so tell it all it needs. After its reply it stays open for more questions about \
-                 its work; `tmux kill-pane -t` closes it when you have none.",
+                 this conversation, so tell it all it needs. {}",
                 self.kind.about,
                 if self.opener.interactive {
                     "its final reply comes to you by itself, however long that takes, so do not wait, sleep or look for \
                      it, but do other work or end your turn"
                 } else {
                     "tmux_wait gives its final reply"
+                },
+                if self.opener.interactive {
+                    "After its reply, agent_send asks it more about its work, also when its pane was closed."
+                } else {
+                    "`tmux kill-pane -t` closes it after its reply."
                 }
             ),
             parameters: json!({"type": "object", "properties": properties, "required": ["task"]}),

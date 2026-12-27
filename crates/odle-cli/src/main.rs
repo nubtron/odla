@@ -20,7 +20,7 @@ use odle_core::decision::DecisionModel;
 use odle_core::mcp::Servers;
 use odle_core::model::{Delta, Effort};
 use odle_core::provider::{self, ModelInfo, RigClient};
-use odle_core::session::{self, Session, Used};
+use odle_core::session::{self, Session, Starter, Used};
 use odle_core::skills;
 use odle_core::tools::tmux::{CHILD, Kind, forked_from};
 use odle_core::tools::{self, Tool};
@@ -266,6 +266,12 @@ impl Setup {
         system
     }
 
+    fn new_session(&self) -> Session {
+        let mut session = Session::create(&self.cwd);
+        session.starter = std::env::var(CHILD).ok().map(|session| Box::new(Starter { session, scout: self.shared.scout }));
+        session
+    }
+
     fn spawn(&self, session: Session, history: Vec<Message>) -> anyhow::Result<Agent> {
         Ok(Agent::spawn(self.agent_config()?, session, history))
     }
@@ -426,7 +432,7 @@ async fn start(
         return tui::run(setup, start, prompt, draft).await;
     }
     anyhow::ensure!(resume.is_none(), "--resume needs a terminal; use --continue or --session");
-    let (session, history) = opened.unwrap_or_else(|| (Session::create(&setup.cwd), Vec::new()));
+    let (session, history) = opened.unwrap_or_else(|| (setup.new_session(), Vec::new()));
     for problem in &setup.shared.problems {
         eprintln!("warning: {problem}");
     }

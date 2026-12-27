@@ -473,7 +473,7 @@ fn width() -> usize {
 
 impl App {
     fn new(setup: Setup, works: bool) -> anyhow::Result<Self> {
-        let session = Session::create(&setup.cwd);
+        let session = setup.new_session();
         let path = session.path.clone();
         let pane = Pane::new(works);
         pane.session(&session);
@@ -665,7 +665,7 @@ impl App {
         let (session, history) = if self.session.exists() {
             Session::open(&self.session)?
         } else {
-            (Session::create(&self.setup.cwd), Vec::new())
+            (self.setup.new_session(), Vec::new())
         };
         self.session = session.path.clone();
         self.pane.session(&session);
@@ -1365,7 +1365,7 @@ impl App {
             "help" => self.note(HELP, dim()),
             "quit" | "exit" => self.quit = true,
             "new" => {
-                self.open(Self::agent_config(&self.setup)?, Session::create(&self.setup.cwd), Vec::new());
+                self.open(Self::agent_config(&self.setup)?, self.setup.new_session(), Vec::new());
                 self.note("New session.", dim());
                 self.show_context();
             }
