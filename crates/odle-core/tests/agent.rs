@@ -1268,6 +1268,22 @@ async fn a_script_is_the_only_tool_and_its_calls_are_shown() {
     assert!(requests[0].tools[0].description.contains("- bash(command"));
 }
 
+#[tokio::test]
+async fn the_model_is_told_once_that_the_globals_are_gone() {
+    let script = |code| Step::Call("lua", json!({"code": code}));
+    let steps = vec![script("x = 1 print(x)"), Step::Say("ok"), script("print(x)"), script("print(2)"), Step::Say("ok")];
+    let mut t = start_with(ToolMode::Lua, steps, vec![]);
+    t.agent.send(Command::Prompt("go".into()));
+    t.until_idle().await;
+    let (session, history) = Session::open(&t.path).unwrap();
+    t.agent = Agent::spawn(Config { tool_mode: ToolMode::Lua, ..config(t.model.clone(), t.dir.path()) }, session, history);
+    t.agent.send(Command::Prompt("go on".into()));
+    t.until_idle().await;
+    let saved = t.saved();
+    let results: Vec<String> = [2, 6, 8].map(|at| result(&saved[at]).0).into();
+    assert_eq!(results, ["1\n", "nil\n[Lua started anew: globals of scripts before this one are gone]\n", "2\n"]);
+}
+
 struct NoWrites;
 
 #[async_trait]

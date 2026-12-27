@@ -251,7 +251,7 @@ impl Agent {
                 ToolMode::Lua => vec![lua::spec(&names)],
             },
             caller: Arc::new(Caller {
-                lua: lua::Runtime::default(),
+                lua: lua::Runtime::after(&history),
                 names: names.into_iter().map(|spec| spec.name).collect(),
                 tools,
                 mode,

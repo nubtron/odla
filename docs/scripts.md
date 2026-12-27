@@ -51,7 +51,8 @@ told apart and stops too. Stopping a call stops everything.
 Lua globals, including functions and tables, last between scripts in the live
 session. The next script can use `sources` above, but not the local `repo`.
 Use `local` for temporary data and `sources = nil` to release a saved value.
-Nothing is saved to disk. Reopening a session or reloading starts fresh.
+Nothing is saved to disk. Reopening a session, reloading or changing the model starts fresh,
+and the result of the next script says so if there were scripts before.
 Odle resets Lua if more than 8 MiB of Lua memory remains after garbage collection, or
 if a script hangs where it cannot be stopped. Stopping a script otherwise keeps them.
 

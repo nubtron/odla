@@ -12,7 +12,7 @@ use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc as blocking};
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::bash::Output;
 use super::{MAX_BYTES, MAX_PRINTED, MAX_WHOLE, Tool, ToolOutput, ToolSpec, parse};
+use crate::message::{Message as Said, UserContent};
+use crate::session::is_summary;
 
 pub const NAME: &str = "lua";
 /// The longest a script may compute between two calls.
@@ -206,7 +208,11 @@ fn whole_numbers(value: &mut Value) {
 
 /// The Lua thread of an agent, started on first use.
 #[derive(Default)]
-pub struct Runtime(Mutex<Option<Engine>>);
+pub struct Runtime {
+    engine: Mutex<Option<Engine>>,
+    /// Earlier scripts of the conversation had another one, which the model is not told yet.
+    lost: AtomicBool,
+}
 
 #[derive(Clone)]
 struct Engine {
@@ -253,8 +259,19 @@ fn add_image(images: &Images, name: String) -> bool {
 type End = (Result<(), String>, bool);
 
 impl Runtime {
+    /// For an agent that goes on with these messages.
+    pub(crate) fn after(messages: &[Said]) -> Self {
+        let lost = messages.iter().any(|message| match message {
+            Said::Assistant(reply) => reply.tool_calls().any(|call| call.function.name.as_str() == NAME),
+            // It may tell of globals.
+            Said::User { content } => matches!(content.first(), Some(UserContent::Text(text)) if is_summary(&text.text)),
+            Said::System { .. } => false,
+        });
+        Self { lost: lost.into(), ..Self::default() }
+    }
+
     fn engine(&self, tools: &[Arc<dyn Tool>], cwd: &Path) -> std::io::Result<Engine> {
-        let mut engine = self.0.lock().unwrap();
+        let mut engine = self.engine.lock().unwrap();
         if engine.is_none() {
             *engine = Some(start(tools.iter().map(|tool| tool.spec()).collect(), cwd.to_owned())?);
         }
@@ -263,7 +280,7 @@ impl Runtime {
 
     /// Leave a thread that hangs behind, so that the next script gets another.
     fn forget(&self, engine: &Engine) {
-        self.0.lock().unwrap().take_if(|kept| Arc::ptr_eq(&kept.computing, &engine.computing));
+        self.engine.lock().unwrap().take_if(|kept| Arc::ptr_eq(&kept.computing, &engine.computing));
     }
 }
 
@@ -364,7 +381,7 @@ where
     let mut reads_files = false;
     // Images that the script got, and may show itself.
     let mut got = 0;
-    let mut reset = None;
+    let mut reset = runtime.lost.swap(false, Ordering::Relaxed).then_some("[Lua started anew: globals of scripts before this one are gone]\n");
     let failure = loop {
         tokio::select! {
             biased;
@@ -373,7 +390,7 @@ where
                 let Some(calls) = calls else {
                     break match (&mut end).await {
                         Ok((result, full)) => {
-                            reset = full.then_some("[Lua globals reset: retained memory exceeded 8 MiB]\n");
+                            reset = full.then_some("[Lua globals reset: retained memory exceeded 8 MiB]\n").or(reset);
                             result.err()
                         }
                         Err(_) => {
