@@ -113,11 +113,13 @@ pub struct ModelError {
     pub overflow: bool,
     /// How long the provider asks to wait before the next request.
     pub wait: Option<Duration>,
+    /// What the call took all the same, if the provider said so.
+    pub usage: Option<Box<Usage>>,
 }
 
 impl ModelError {
     pub fn fatal(message: impl Into<String>) -> Self {
-        Self { message: message.into(), retryable: false, overflow: false, wait: None }
+        Self { message: message.into(), retryable: false, overflow: false, wait: None, usage: None }
     }
 }
 

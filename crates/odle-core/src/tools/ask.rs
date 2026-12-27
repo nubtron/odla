@@ -110,7 +110,7 @@ impl Ask {
             Role::Flash => "flash",
             Role::Worker => "worker",
         };
-        let model = self.0.model(role).await?;
+        let model = self.0.uncounted(role).await?;
         let replies = replies(&model, &args.prompt, items, &|usage| self.0.used(CallKind::Ask, model.client.name(), usage)).await;
         if args.each {
             let list: Vec<Value> = replies.into_iter().map(|reply| match reply {
@@ -145,7 +145,7 @@ async fn replies(model: &RoleModel, prompt: &str, items: Vec<Value>, spent: &(dy
             session_id: session_id.clone(),
         };
         async move {
-            let turn = compaction::call(&*model.client, request, BRIEF, &mut |_| {}, &mut |_, _, _| {}).await?;
+            let turn = compaction::call(&*model.client, request, BRIEF, spent, &mut |_| {}, &mut |_, _, _| {}).await?;
             spent(&turn.usage);
             let text = match &turn.message {
                 Message::Assistant(message) => message.text(),

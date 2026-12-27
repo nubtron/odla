@@ -24,6 +24,8 @@ enum Step {
     /// The provider asks to wait so many seconds.
     Busy(u64),
     Overflow,
+    /// An empty reply that took this many tokens.
+    Empty(u64),
     /// Say this, and report this many tokens of context.
     Fill(&'static str, u64),
     Hang,
@@ -70,11 +72,15 @@ impl ModelClient for Script {
                 let function = rig_core::message::ToolFunction::new(name.try_into().unwrap(), arguments);
                 AssistantContent::ToolCall(ToolCall::from_wire("call_1", function))
             }
-            Step::Fail(retryable) => return Err(ModelError { message: "boom".into(), retryable, overflow: false, wait: None }),
+            Step::Fail(retryable) => return Err(ModelError { message: "boom".into(), retryable, overflow: false, wait: None, usage: None }),
             Step::Busy(wait) => {
-                return Err(ModelError { message: "busy".into(), retryable: true, overflow: false, wait: Some(Duration::from_secs(wait)) });
+                return Err(ModelError { message: "busy".into(), retryable: true, overflow: false, wait: Some(Duration::from_secs(wait)), usage: None });
             }
-            Step::Overflow => return Err(ModelError { message: "too long".into(), retryable: false, overflow: true, wait: None }),
+            Step::Overflow => return Err(ModelError { message: "too long".into(), retryable: false, overflow: true, wait: None, usage: None }),
+            Step::Empty(tokens) => {
+                let usage = Some(Box::new(usage.input_tokens(tokens)));
+                return Err(ModelError { message: "empty".into(), retryable: true, overflow: false, wait: None, usage });
+            }
             Step::Fill(text, tokens) => {
                 usage = usage.input_tokens(tokens).output_tokens(0).total_tokens(tokens);
                 AssistantContent::text(text)
@@ -849,6 +855,22 @@ async fn an_extension_sees_what_every_call_of_a_model_took() {
     ]);
     assert_eq!(first[4], (CallKind::Reply, chat, Some(310), None));
     assert!(all.contains(&(CallKind::Branch, writer.into(), Some(20), None)), "{all:?}");
+}
+
+/// Whether it is for the conversation or a summary.
+#[tokio::test]
+async fn an_empty_reply_counts_too() {
+    let steps = vec![Step::Empty(40), Step::Fill("one", 50), Step::Empty(60), Step::Fill("S", 70)];
+    let mut t = start(steps, vec![]);
+    t.agent.send(Command::Prompt("go".into()));
+    let (mut events, _) = t.until_idle().await;
+    t.agent.send(Command::Compact);
+    events.extend(t.until_idle().await.0);
+    let used: Vec<_> = events.iter().filter_map(|event| match event {
+        Event::Used { kind, usage, .. } => Some((*kind, usage.input_tokens.unwrap())),
+        _ => None,
+    }).collect();
+    assert_eq!(used, [(CallKind::Reply, 40), (CallKind::Reply, 50), (CallKind::Compaction, 60), (CallKind::Compaction, 70)]);
 }
 
 /// Open the session again, as `/reload` does.

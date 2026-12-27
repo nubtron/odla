@@ -114,6 +114,25 @@ to the server of a login. A variable that is not set gives no header, without an
 error; `assert(os.getenv("GATEWAY_TOKEN"), "set GATEWAY_TOKEN")` makes it one, but
 then for every start of Odle, whichever model it uses.
 
+## Prices
+
+What a call cost is what the provider says, or else by the list prices of rig's catalog.
+For a model that is not in it, such as one of a gateway, set the prices in dollars per
+million tokens:
+
+```lua
+providers["my-gateway"] = {
+  models = {
+    ["some-model"] = {price = {input = 1.25, output = 10, cache_read = 0.125, cache_write = 1.25}},
+  },
+}
+```
+
+All four are needed, so that the cost is not too low without you knowing: `cache_read` is for
+input from the provider's cache and `cache_write` for input written to it. Where one costs
+nothing extra, repeat `input`. A price that is set goes before the catalog's, and is used for a
+decision model, too.
+
 ## Roles
 
 A role names a model by what it is for, and works wherever a model is named:

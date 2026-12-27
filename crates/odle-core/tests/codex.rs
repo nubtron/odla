@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
-use odle_core::config::{Config, ModelConfig};
+use odle_core::config::{Config, ModelConfig, Price};
 use odle_core::decision::DecisionModel;
 use odle_core::extension::Host;
 use odle_core::message::Message;
@@ -555,4 +555,87 @@ async fn the_config_can_say_which_efforts_there_are() {
         configured(&model).stream(request, &mut |_| {}).await.unwrap_err();
         assert_eq!(served.await.unwrap().1["reasoning"]["effort"], sent);
     }
+}
+
+/// A reply in the Responses format, with `output` and what it took.
+fn completed(output: Value, usage: Value) -> String {
+    let items = output.as_array().unwrap().iter().enumerate();
+    let mut events: Vec<Value> = items.map(|(at, item)| json!({"type": "response.output_item.done", "output_index": at, "sequence_number": at, "item": item})).collect();
+    events.push(json!({"type": "response.completed", "sequence_number": events.len(), "response": {
+        "id": "resp_1", "object": "response", "created_at": 0, "status": "completed", "model": "gpt-6.2-sol", "output": output,
+        "tools": [], "usage": usage}}));
+    sse(&events)
+}
+
+fn hello() -> Value {
+    json!([{"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+        "content": [{"type": "output_text", "text": "Hello", "annotations": []}]}])
+}
+
+/// A million tokens of each kind: read from the cache, other input, and output.
+fn a_million_each() -> Value {
+    json!({"input_tokens": 2_000_000, "output_tokens": 1_000_000, "total_tokens": 3_000_000,
+        "input_tokens_details": {"cached_tokens": 1_000_000}, "output_tokens_details": {"reasoning_tokens": 0}})
+}
+
+#[tokio::test]
+async fn a_chatgpt_plan_has_the_prices_of_the_api() {
+    let mut costs = Vec::new();
+    for vendor in ["openai", "chatgpt"] {
+        for model in ["gpt-6.2-sol", "gpt-6-luna"] {
+            let (url, _served) = serve_once("200 OK", completed(hello(), a_million_each())).await;
+            let turn = client(vendor, model, url).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap();
+            costs.push(turn.usage.cost);
+        }
+    }
+    assert!(costs[0].is_some_and(|cost| cost.total > 0.0 && cost.is_complete()));
+    assert_eq!(costs[..2], costs[2..]);
+}
+
+/// What a reply costs with `price` set, when the provider says it was `reported`.
+async fn cost_at(price: Option<Price>, reported: Option<f64>) -> Option<f64> {
+    let chunk = json!({"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "new",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Yo"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 2_000_000, "completion_tokens": 1_000_000, "total_tokens": 3_000_000,
+            "prompt_tokens_details": {"cached_tokens": 1_000_000}, "cost": reported}});
+    let (url, _served) = serve_once("200 OK", format!("data: {chunk}\n\ndata: [DONE]\n\n")).await;
+    let mut model = Config::built_in().model("gateway/someone/new").unwrap();
+    model.vendor = "openrouter".into();
+    model.base_url = Some(url);
+    model.api_key_command = Some("echo key".into());
+    model.limits.price = price;
+    let turn = configured(&model).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap();
+    turn.usage.cost.map(|cost| cost.total)
+}
+
+const PRICE: Price = Price { input: 1.0, output: 8.0, cache_read: 0.25, cache_write: 2.0 };
+
+#[tokio::test]
+async fn a_price_can_be_set_for_a_model_that_is_not_listed() {
+    assert_eq!(cost_at(None, None).await, None);
+    assert_eq!(cost_at(Some(PRICE), None).await, Some(9.25));
+    assert_eq!(cost_at(Some(PRICE), Some(0.5)).await, Some(0.5));
+}
+
+#[tokio::test]
+async fn a_price_that_is_set_goes_before_the_catalogs() {
+    for vendor in ["openai", "chatgpt"] {
+        let (url, _served) = serve_once("200 OK", completed(hello(), a_million_each())).await;
+        let mut model = Config::built_in().model("gateway/gpt-6.2-sol").unwrap();
+        model.vendor = vendor.into();
+        model.base_url = Some(url);
+        model.api_key_command = Some("echo key".into());
+        model.limits.price = Some(PRICE);
+        let turn = configured(&model).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap();
+        assert_eq!(turn.usage.cost.map(|cost| cost.total), Some(9.25), "{vendor}");
+    }
+}
+
+#[tokio::test]
+async fn an_empty_reply_says_what_it_took() {
+    let (url, _served) = serve_once("200 OK", completed(json!([]), a_million_each())).await;
+    let error = client("chatgpt", "gpt-6.2-sol", url).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap_err();
+    assert!(error.retryable && error.message.contains("empty reply"), "{error:?}");
+    let usage = error.usage.unwrap();
+    assert!(usage.output_tokens == Some(1_000_000) && usage.cost.is_some_and(|cost| cost.total > 0.0), "{usage:?}");
 }

@@ -71,6 +71,7 @@
 --      max_output_tokens = 64000,
 --      efforts = {"off", "low", "high"},
 --      images = false,
+--      price = {input = 1.25, output = 10, cache_read = 0.125, cache_write = 1.25}, -- dollars per million tokens
 --    },
 --  },
 --}

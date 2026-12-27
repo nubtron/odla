@@ -274,18 +274,24 @@ fn smaller(messages: &[Arc<Message>], window: Option<u64>) -> Option<Vec<Arc<Mes
     Some(summary.cloned().into_iter().chain([Arc::new(Message::user(LEFT_OUT))]).chain(messages[from..].iter().cloned()).collect())
 }
 
-/// Call `model`, again when that can help, until it was down for `patience`.
+/// Call `model`, again when that can help, until it was down for `patience`. `lost` is
+/// told what a try took that gave no reply; what the reply took is in the [`Turn`].
 pub(crate) async fn call(
     model: &dyn ModelClient,
     request: Request,
     patience: Duration,
+    lost: &(dyn Fn(&Usage) + Sync),
     on_delta: &mut (dyn FnMut(Delta) + Send),
     on_retry: OnRetry<'_>,
 ) -> Result<Turn, ModelError> {
     let mut attempt = 0;
     let mut down = None;
     loop {
-        match model.stream(request.clone(), on_delta).await {
+        let result = model.stream(request.clone(), on_delta).await;
+        if let Err(ModelError { usage: Some(usage), .. }) = &result {
+            lost(usage);
+        }
+        match result {
             Err(mut error) if error.retryable => {
                 let down = *down.get_or_insert_with(Instant::now);
                 let pause = pause(attempt + 1, error.wait);
@@ -339,13 +345,14 @@ pub(crate) struct Job {
 impl Job {
     pub async fn run(self, patience: Duration, on_retry: OnRetry<'_>) -> anyhow::Result<(String, Usage)> {
         let Self { model, request, mut messages, ask, separate, kind, host } = self;
+        let used = |usage: &Usage| host.used(kind, model.name(), usage);
         let mut attempt = 0;
         let turn = loop {
             let messages_now = match ask {
                 Some(ask) => messages.iter().cloned().chain([Arc::new(Message::user(ask))]).collect(),
                 None => vec![Arc::new(Message::user(transcript(&messages)))],
             };
-            let turn = call(&*model, Request { messages: messages_now, ..request.clone() }, patience, &mut |_| {}, on_retry).await;
+            let turn = call(&*model, Request { messages: messages_now, ..request.clone() }, patience, &used, &mut |_| {}, on_retry).await;
             attempt += 1;
             // As after a change to a model that takes less.
             if !matches!(&turn, Err(error) if error.overflow) || attempt > SMALLER {
@@ -362,7 +369,7 @@ impl Job {
             turn?
         };
         // Also paid for when it is of no use.
-        host.used(kind, model.name(), &turn.usage);
+        used(&turn.usage);
         let text = match &turn.message {
             Message::Assistant(message) => message.text(),
             _ => String::new(),

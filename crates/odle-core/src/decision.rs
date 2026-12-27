@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail, ensure};
+use rig_core::catalog::Pricing;
 use rig_core::http_client::{self, DynHttpClient, HttpClientExt, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -154,7 +155,7 @@ impl DecisionModel {
         body.insert("model".into(), self.config.model.clone().into());
         body.extend(self.config.limits.request.clone().unwrap_or_default());
         let reply = self.send(&serde_json::to_vec(&body)?).await.with_context(|| format!("asking {}", self.name()))?;
-        self.host.used(CallKind::Decision, self.name(), &usage(&reply["usage"]));
+        self.host.used(CallKind::Decision, self.name(), &usage(&reply["usage"], self.config.limits.price.map(Into::into)));
         let answers = match self.endpoint.format {
             Format::SystemOne => system_one::answers(&reply, questions),
             Format::Openai => openai::answers(&reply, questions),
@@ -195,14 +196,16 @@ impl DecisionModel {
     }
 }
 
-/// Both formats name the counts alike. Only some providers tell the cost.
-fn usage(reported: &Value) -> Usage {
+/// Both formats name the counts alike. Only some providers tell the cost; for the
+/// others it is by `price`.
+fn usage(reported: &Value, price: Option<Pricing>) -> Usage {
     let (input, output) = (reported["input_tokens"].as_u64(), reported["output_tokens"].as_u64());
-    Usage::new()
+    let usage = Usage::new()
         .input_tokens(input)
         .output_tokens(output)
-        .total_tokens(input.zip(output).map(|(input, output)| input + output))
-        .cost(reported["cost"].as_f64().map(Cost::from_total))
+        .total_tokens(input.zip(output).map(|(input, output)| input + output));
+    let cost = reported["cost"].as_f64().map(Cost::from_total);
+    usage.cost(cost.or_else(|| price?.cost(&usage)))
 }
 
 fn may_retry(error: &http_client::Error) -> bool {
@@ -387,6 +390,16 @@ mod tests {
         assert_eq!(one, other);
         assert_eq!(json!(one)["bug"], 0.9);
         assert_eq!(json!(one)["haste"], json!({"score": 0.5}));
+    }
+
+    #[test]
+    fn a_price_is_for_when_the_provider_tells_no_cost() {
+        let price = Some(Pricing::new(2.0, 4.0));
+        let mut reported = json!({"input_tokens": 1_000_000, "output_tokens": 500_000});
+        let cost = |reported: &Value, price| usage(reported, price).cost.map(|cost| cost.total);
+        assert_eq!((cost(&reported, None), cost(&reported, price)), (None, Some(4.0)));
+        reported["cost"] = 0.25.into();
+        assert_eq!(cost(&reported, price), Some(0.25));
     }
 
     #[test]

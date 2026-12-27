@@ -141,6 +141,8 @@ pub enum CallKind {
     Branch,
     /// The tool `ask`.
     Ask,
+    /// What an extension wanted, with a model from [`Host::model`].
+    Extension,
     /// A question to a decision model.
     Decision,
 }
@@ -1011,7 +1013,7 @@ impl Worker {
             }
             self.reported = turn.usage.context_tokens().map(|tokens| (tokens, self.messages.len()));
             self.share_state();
-            self.config.host.used(CallKind::Reply, &self.config.model_name, &turn.usage);
+            self.used(&turn.usage);
             self.emit(Event::Reply { usage: turn.usage, time: turn.time, miss });
             if turn.truncated {
                 self.emit(Event::Warning("The reply hit the model's output limit.".into()));
@@ -1061,6 +1063,11 @@ impl Worker {
         }
     }
 
+    /// Count a call for the next message of the conversation.
+    fn used(&self, usage: &Usage) {
+        self.config.host.used(CallKind::Reply, &self.config.model_name, usage);
+    }
+
     /// One model reply, retried when that can help. `None` when aborted.
     async fn reply(&self) -> Result<Option<Turn>, ModelError> {
         let mut request = self.request(self.messages.clone());
@@ -1069,12 +1076,13 @@ impl Worker {
             () = self.cancel.cancelled() => return Ok(None),
             () = self.hooks.before_request(&mut request) => {}
         }
+        let lost = |usage: &Usage| self.used(usage);
         let mut on_delta = |delta| self.emit(Event::Delta(delta));
         let mut on_retry = |attempt, wait, error| self.emit(Event::Retry { attempt, wait, error });
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => Ok(None),
-            result = compaction::call(&*self.config.model, request, OUTAGE, &mut on_delta, &mut on_retry) => result.map(Some),
+            result = compaction::call(&*self.config.model, request, OUTAGE, &lost, &mut on_delta, &mut on_retry) => result.map(Some),
         }
     }
 

@@ -22,7 +22,9 @@ The bar at the bottom shows how full the context is and, inside it, what the mod
 cost since the session was opened, at list prices, also with a ChatGPT plan. That has
 the replies the model [asked for](scripts.md#the-session-itself), the
 [summaries](sessions.md#summing-up) and the
-[decision model](models.md#a-decision-model), too, where the price is known. Next to
+[decision model](models.md#a-decision-model), too, where the price is known; for a model
+without one, [set it](models.md#prices). A reply that you stop, as with Esc, is not
+counted, though its provider may charge for it: what it took is only known at its end. Next to
 it are the model with the size of its context window, the effort (`min`, `L`, `M`, `H`,
 `XH` or `Max`, in a hotter color the higher it is), and the directory with its Git
 branch, shortened when there is little room. Then come the output speed (an estimate in

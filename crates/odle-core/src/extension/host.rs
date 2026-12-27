@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
@@ -15,7 +16,7 @@ use crate::config::{Config, ModelConfig};
 use crate::decision::DecisionModel;
 use crate::dialog::{Choices, Dialog, Input, Step};
 use crate::extension::Loaded;
-use crate::model::{Effort, ModelClient, Usage};
+use crate::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage};
 use crate::provider::{ModelInfo, RigClient};
 use crate::tools::{Env, ToolOutput};
 use crate::view::{Line, Panel, Place, View};
@@ -128,6 +129,43 @@ pub struct State {
 pub struct RoleModel {
     pub client: Arc<dyn ModelClient>,
     pub effort: Effort,
+}
+
+/// Counts each call of `client`, so that an extension cannot forget to.
+struct Counted {
+    client: Arc<dyn ModelClient>,
+    host: Host,
+}
+
+#[async_trait]
+impl ModelClient for Counted {
+    fn name(&self) -> &str {
+        self.client.name()
+    }
+
+    fn context_window(&self) -> Option<u64> {
+        self.client.context_window()
+    }
+
+    fn compact_at(&self) -> Option<u64> {
+        self.client.compact_at()
+    }
+
+    fn cache_lifetime(&self) -> Option<Duration> {
+        self.client.cache_lifetime()
+    }
+
+    async fn stream(&self, request: Request, on_delta: &mut (dyn FnMut(Delta) + Send)) -> Result<Turn, ModelError> {
+        let result = self.client.stream(request, on_delta).await;
+        let usage = match &result {
+            Ok(turn) => Some(&turn.usage),
+            Err(error) => error.usage.as_deref(),
+        };
+        if let Some(usage) = usage {
+            self.host.used(CallKind::Extension, self.name(), usage);
+        }
+        result
+    }
 }
 
 impl Host {
@@ -489,8 +527,15 @@ impl Host {
     }
 
     /// The model for `role`: `main`, `worker`, `flash`, or another that the user
-    /// named. It is made on each call, so it follows changes to `init.lua`.
+    /// named. It is made on each call, so it follows changes to `init.lua`. What it
+    /// takes counts in the session's cost.
     pub async fn model(&self, role: &str) -> anyhow::Result<RoleModel> {
+        let RoleModel { client, effort } = self.uncounted(role).await?;
+        Ok(RoleModel { client: Arc::new(Counted { client, host: self.clone() }), effort })
+    }
+
+    /// The same for who calls [`Host::used`] itself, to say what the calls are for.
+    pub(crate) async fn uncounted(&self, role: &str) -> anyhow::Result<RoleModel> {
         let (role, info) = (role.to_owned(), self.shared.info);
         // The key may come from a command, and `info` from another process.
         tokio::task::spawn_blocking(move || role_model(&Config::load()?, &role, info)).await?
@@ -551,6 +596,40 @@ mod tests {
         assert_eq!(host.state().cost, Some(0.25));
         host.attach(&commands, &events, "t", file);
         assert_eq!(host.state().cost, None);
+    }
+
+    /// Replies once, then has nothing to say.
+    #[derive(Default)]
+    struct Once(std::sync::atomic::AtomicBool);
+
+    #[async_trait]
+    impl ModelClient for Once {
+        fn name(&self) -> &str {
+            "a/b"
+        }
+
+        async fn stream(&self, _: Request, _: &mut (dyn FnMut(Delta) + Send)) -> Result<Turn, ModelError> {
+            let usage = Usage::new().cost(crate::model::Cost::from_total(0.25));
+            if self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Err(ModelError { usage: Some(Box::new(usage)), ..ModelError::fatal("empty") });
+            }
+            Ok(Turn { message: crate::message::Message::assistant("hi"), usage, time: Duration::ZERO, truncated: false })
+        }
+    }
+
+    #[tokio::test]
+    async fn what_an_extension_asks_a_model_is_counted() {
+        let (host, (commands, _c), (events, mut told)) = (Host::new(|_| None), unbounded_channel(), unbounded_channel());
+        host.attach(&commands, &events, "s", Path::new("s.jsonl"));
+        let model = Counted { client: Arc::new(Once::default()), host: host.clone() };
+        let request = Request { system: String::new(), messages: Vec::new(), tools: Vec::new(), effort: Effort::Low, session_id: String::new() };
+        model.stream(request.clone(), &mut |_| {}).await.unwrap();
+        model.stream(request, &mut |_| {}).await.unwrap_err();
+        for _ in 0..2 {
+            assert!(matches!(told.try_recv(), Ok(Event::Used { kind: CallKind::Extension, model, .. }) if model == "a/b"));
+        }
+        assert!(told.try_recv().is_err());
+        assert_eq!(host.state().cost, Some(0.5));
     }
 
     const SHORT: Duration = Duration::from_millis(50);

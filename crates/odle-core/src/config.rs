@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, bail, ensure};
+use rig_core::catalog::Pricing;
 use serde::de::{Error as _, IgnoredAny};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
@@ -116,6 +117,24 @@ impl Provider {
     }
 }
 
+/// In dollars per million tokens. All four are needed: without a price for the cache,
+/// the cost would be too low, and nothing would say so.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Price {
+    /// Not from the cache.
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+}
+
+impl From<Price> for Pricing {
+    fn from(price: Price) -> Self {
+        Self::new(price.input, price.output).with_cache_read(price.cache_read).with_cache_write(price.cache_write)
+    }
+}
+
 /// What can be set for a model.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -142,6 +161,8 @@ pub struct Limits {
     pub verbosity: Option<Verbosity>,
     /// Whether it sees images, where the catalog is wrong or does not say.
     pub images: Option<bool>,
+    /// For when the provider does not say what a call cost, instead of the catalog's.
+    pub price: Option<Price>,
     /// Fields to add to each request.
     pub request: Option<Map<String, Value>>,
 }
@@ -163,6 +184,7 @@ impl Limits {
         self.reasoning = over.reasoning.or(self.reasoning);
         self.verbosity = over.verbosity.or(self.verbosity);
         self.images = over.images.or(self.images);
+        self.price = over.price.or(self.price);
         if over.request.is_some() {
             self.request.clone_from(&over.request);
         }
@@ -433,6 +455,15 @@ mod tests {
     }
 
     #[test]
+    fn a_price_has_all_its_parts() {
+        let of = |price: &str| config(&format!("providers.a = {{models = {{b = {{price = {{{price}}}}}}}}}"));
+        let price = of("input = 1.25, output = 10, cache_read = 0.125, cache_write = 0").unwrap().model("a/b").unwrap().limits.price;
+        assert_eq!(price, Some(Price { input: 1.25, output: 10.0, cache_read: 0.125, cache_write: 0.0 }));
+        let error = of("input = 1.25, output = 10").unwrap_err();
+        assert!(format!("{error:#}").contains("missing field `cache_read`"), "{error:#}");
+    }
+
+    #[test]
     fn efforts_are_words() {
         let config = config("providers.a = {models = {b = {default_effort = 'xhigh', efforts = {'off', 'xhigh'}}}}").unwrap();
         let limits = config.model("a/b").unwrap().limits;
@@ -599,6 +630,7 @@ mod tests {
             used.model(name).unwrap();
         }
         assert!(used.decision_model().unwrap().is_some() && used.model("my-gateway/some-model").unwrap().base_url.is_some());
+        assert!(used.model("my-gateway/some-model").unwrap().limits.price.is_some());
     }
 
     #[test]

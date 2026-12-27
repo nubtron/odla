@@ -35,7 +35,7 @@ pub use rig_core::providers::registry::Format as Protocol;
 
 use crate::config::{Limits, ModelConfig, variable};
 use crate::images;
-use crate::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Verbosity, compaction_limit};
+use crate::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage, Verbosity, compaction_limit};
 use crate::paths;
 use crate::secrets::SealedStore;
 
@@ -156,6 +156,7 @@ impl Auth {
                     retryable: report.retryable,
                     overflow: false,
                     wait: None,
+                    usage: None,
                 }
             }),
             Self::ApiKey(key) => Ok(with_key(key.clone())),
@@ -219,7 +220,7 @@ const UNLISTED_EFFORTS: [Effort; 3] = [Effort::Low, Effort::Medium, Effort::High
 impl ModelInfo {
     /// `None` when rig does not know the vendor. Loads the catalog.
     pub fn load(vendor: &str, model: &str) -> Option<Self> {
-        let spec = match Catalog::builtin().resolve(&format!("{vendor}/{model}")) {
+        let mut spec = match Catalog::builtin().resolve(&format!("{vendor}/{model}")) {
             Ok(found) => found.spec.clone(),
             Err(_) => {
                 let mut spec = ModelSpec::new(ProviderId::catalog(vendor)?, model)
@@ -232,6 +233,10 @@ impl ModelInfo {
         };
         let plain = model.rsplit('/').next().unwrap_or(model);
         let related = Catalog::builtin().resolve(&format!("openai/{plain}")).ok().map(|found| found.spec.clone());
+        // The catalog has none for a plan: what the same calls cost with the API.
+        if vendor == "chatgpt" {
+            spec.pricing = spec.pricing.or(related.as_ref().and_then(|row| row.pricing));
+        }
         Some(Self::new(spec, related))
     }
 
@@ -266,6 +271,9 @@ impl ModelInfo {
             levels.sort_by_key(|level| level.as_str().parse::<Effort>().ok());
             let can_disable = efforts.contains(&Effort::Off);
             spec.reasoning = ReasoningSupport::Listed { levels, budget: None, can_disable, default: None };
+        }
+        if let Some(price) = config.limits.price {
+            spec.pricing = Some(price.into());
         }
         if let Some(format) = config.format {
             spec.provider = ProviderId::new(&config.vendor, format)
@@ -376,6 +384,16 @@ impl RigClient {
         // rig takes only names that last. This is a few bytes for each change of model.
         client.session_header = config.session_header.clone().map(|name| &*name.leak());
         Ok(client)
+    }
+
+    /// `usage` with its cost, where that can be known. rig leaves it out for a plan,
+    /// such as ChatGPT's, even when the model has a price.
+    fn priced(&self, mut usage: Usage) -> Usage {
+        if usage.cost.is_none() {
+            let listed = || self.info.as_ref()?.spec.pricing;
+            usage.cost = self.limits.price.map(Into::into).or_else(listed).and_then(|price| price.cost(&usage));
+        }
+        usage
     }
 
     /// The model, and the credential it is connected with.
@@ -514,7 +532,7 @@ fn failed(error: rig_core::error::ProviderError) -> ModelError {
         wait = resets.map(|at| (SystemTime::UNIX_EPOCH + Duration::from_secs(at)).duration_since(now).unwrap_or_default());
         retryable &= wait.is_some();
     }
-    ModelError { message: report.message, retryable, overflow, wait }
+    ModelError { message: report.message, retryable, overflow, wait, usage: None }
 }
 
 /// Providers have no common code for a request that is too long, only words.
@@ -592,15 +610,17 @@ impl ModelClient for RigClient {
         if let Some(error) = &response.error {
             return Err(ModelError::fatal(error.clone()));
         }
+        let usage = self.priced(response.usage);
         let message = response.message().ok_or_else(|| ModelError {
             message: format!("{} sent an empty reply", self.model),
             retryable: true,
             overflow: false,
             wait: None,
+            usage: Some(Box::new(usage)),
         })?;
         Ok(Turn {
             truncated: response.finish_reason() == Some(FinishReason::Length),
-            usage: response.usage,
+            usage,
             time: start.map(|start| start.elapsed()).unwrap_or_default(),
             message,
         })
