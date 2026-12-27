@@ -15,6 +15,7 @@ use tokio::sync::OnceCell;
 use tokio::time::{sleep, timeout};
 
 use crate::config::ModelConfig;
+use crate::provider;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const TRIES: u32 = 4;
@@ -131,7 +132,8 @@ impl DecisionModel {
         let endpoint = config.decisions.clone().with_context(|| {
             format!("no `decisions` endpoint is set for the provider {} in init.lua", config.provider)
         })?;
-        Ok(Self { config, endpoint, http: rig_reqwest::shared(), key: OnceCell::new() })
+        let http = provider::http(&config)?;
+        Ok(Self { config, endpoint, http, key: OnceCell::new() })
     }
 
     pub fn name(&self) -> &str {

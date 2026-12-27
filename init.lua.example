@@ -61,6 +61,7 @@
 --  vendor = "openrouter", -- the API it speaks
 --  base_url = "https://gateway.example/v1",
 --  api_key_env = "GATEWAY_KEY", -- MY_GATEWAY_API_KEY if not set
+--  headers = {["X-Team"] = "platform"}, -- more headers for each request
 --  models = {
 --    ["some-model"] = {
 --      context_window = 200000,

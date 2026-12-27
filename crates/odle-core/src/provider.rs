@@ -13,11 +13,13 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use futures::StreamExt;
+use futures::future::BoxFuture;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use rig_core::catalog::{Catalog, ModelFacts, ModelSpec, ReasoningSupport};
 use rig_core::completion::options::{CacheRetention, Effort as RigEffort, GenerationOptions, Reasoning, Verbosity as RigVerbosity};
 use rig_core::completion::{CompletionRequest, FinishReason, ToolDefinition};
 use rig_core::driver::DynModel;
-use rig_core::http_client::DynHttpClient;
+use rig_core::http_client::{self, DynHttpClient, Exchange, HttpMiddleware};
 use rig_core::message::Message;
 use rig_core::operation::Completion;
 use rig_core::providers::auth::{AuthContext, DeviceCodeHandler, DeviceCodePrompt, FileTokenStore};
@@ -43,6 +45,36 @@ pub struct Endpoint {
     pub vendor: String,
     pub base_url: Option<String>,
     pub protocol: Option<Protocol>,
+}
+
+/// The headers that the user set for a provider.
+struct ExtraHeaders(HeaderMap);
+
+impl HttpMiddleware for ExtraHeaders {
+    fn before_request_headers<'a>(&'a self, _: Exchange<'a>, headers: &'a mut HeaderMap) -> BoxFuture<'a, http_client::Result<()>> {
+        // In place of one of the same name that rig sets.
+        for (name, value) in &self.0 {
+            headers.insert(name, value.clone());
+        }
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The shared client, which adds the headers set for the provider of `config`.
+pub(crate) fn http(config: &ModelConfig) -> anyhow::Result<DynHttpClient> {
+    let http = rig_reqwest::shared();
+    if config.headers.is_empty() {
+        return Ok(http);
+    }
+    let mut headers = HeaderMap::new();
+    for (name, value) in &config.headers {
+        // The value is left out of the error: it may be a secret.
+        let wrong = || format!("the header `{name}` of {} is not valid", config.provider);
+        let mut value = HeaderValue::from_str(value).with_context(wrong)?;
+        value.set_sensitive(true);
+        headers.insert(HeaderName::from_bytes(name.as_bytes()).with_context(wrong)?, value);
+    }
+    Ok(http.with_middleware(ExtraHeaders(headers)))
 }
 
 #[derive(Clone)]
@@ -218,6 +250,8 @@ pub struct RigClient {
     limits: Limits,
     /// Instead of the vendor's own, if it has one.
     session_header: Option<&'static str>,
+    /// For the model only: a login goes to someone else, who must not get the
+    /// provider's headers.
     http: DynHttpClient,
     /// The model connected with the last credential, kept until that changes.
     connected: Mutex<Option<(AuthContext, DynModel<Completion>)>>,
@@ -261,13 +295,14 @@ impl RigClient {
         let endpoint = Endpoint { vendor: config.vendor.clone(), base_url, protocol };
         let mut client = Self::new(endpoint, &config.model, auth).with_info(info);
         client.limits = config.limits.clone();
+        client.http = http(config)?;
         // rig takes only names that last. This is a few bytes for each change of model.
         client.session_header = config.session_header.clone().map(|name| &*name.leak());
         Ok(client)
     }
 
     async fn connect(&self) -> Result<DynModel<Completion>, ModelError> {
-        let context = self.auth.resolve(&self.http).await?;
+        let context = self.auth.resolve(&rig_reqwest::shared()).await?;
         if let Some((held, model)) = &*self.connected.lock().unwrap()
             && *held == context
         {

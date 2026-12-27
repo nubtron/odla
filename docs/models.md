@@ -46,6 +46,10 @@ providers["my-gateway"] = {
   base_url = "https://gateway.example/v1",
   api_key_env = "GATEWAY_KEY",         -- MY_GATEWAY_API_KEY if not set
   session_header = "x-session-id",     -- if it wants the session's id in a header, to keep a conversation in one place
+  headers = {                          -- more headers for each request; see "Headers"
+    ["X-Team"] = "platform",
+    ["X-Gateway-Token"] = os.getenv("GATEWAY_TOKEN"),
+  },
   models = {
     ["some-model"] = extend(big, {
       reasoning = false,               -- do not send an effort
@@ -80,6 +84,14 @@ and Luna. Your `selectable_models` list replaces these choices. It controls only
 the picker: `/model provider/model` and `--model provider/model` still accept
 models outside the list. Switching models keeps your conversation and does not
 change `default_model` for new launches.
+
+## Headers
+
+`headers` of a provider go with every request to its models, also to its decision
+models, in place of a header of the same name that Odle would send. They do not go
+to the server of a login. A variable that is not set gives no header, without an
+error; `assert(os.getenv("GATEWAY_TOKEN"), "set GATEWAY_TOKEN")` makes it one, but
+then for every start of Odle, whichever model it uses.
 
 ## Roles
 

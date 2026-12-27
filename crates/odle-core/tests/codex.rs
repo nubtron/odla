@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use odle_core::config::{Config, ModelConfig};
+use odle_core::decision::DecisionModel;
 use odle_core::message::Message;
 use odle_core::model::{Delta, Effort, ModelClient, Request, Verbosity};
 use odle_core::provider::{self, Auth, Endpoint, ModelInfo, RigClient};
@@ -328,6 +329,51 @@ async fn a_gateway_can_get_the_session_in_a_header() {
             let head = served.await.unwrap().0;
             assert_eq!(head.contains("x-session-id: session-1"), header.is_some(), "{vendor}: {head}");
         }
+    }
+}
+
+#[tokio::test]
+async fn a_gateway_gets_the_headers_set_for_it() {
+    for vendor in ["openai", "openrouter", "anthropic", "gcp.gemini"] {
+        let (url, served) = serve_once("401 Unauthorized", "{}".into()).await;
+        let mut model = Config::built_in().model("gateway/someone/new-model").unwrap();
+        model.vendor = vendor.into();
+        model.base_url = Some(url);
+        model.api_key_command = Some("echo key".into());
+        model.limits.max_output_tokens = Some(5000);
+        // The last one is in place of rig's own.
+        let headers = [("X-Team", "platform"), ("X-Token", "abc"), ("Content-Type", "application/json; v=2")];
+        model.headers = headers.map(|(name, value)| (name.into(), value.into())).into();
+        configured(&model).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap_err();
+        let head = served.await.unwrap().0;
+        assert!(head.contains("x-team: platform") && head.contains("x-token: abc"), "{vendor}: {head}");
+        let types: Vec<_> = head.lines().filter(|line| line.starts_with("content-type:")).collect();
+        assert_eq!(types, ["content-type: application/json; v=2"], "{vendor}");
+    }
+}
+
+#[tokio::test]
+async fn a_decision_model_gets_the_headers_of_its_provider() {
+    let (url, served) = serve_once("401 Unauthorized", "{}".into()).await;
+    let mut model = Config::built_in().model("openrouter/typesafe/jev-1.16").unwrap();
+    model.decisions.as_mut().unwrap().url = url;
+    model.api_key_command = Some("echo key".into());
+    model.headers = [("X-Team".into(), "platform".into())].into();
+    let questions = serde_json::from_value(json!({"fine": "Is it fine?"})).unwrap();
+    DecisionModel::new(model).unwrap().ask(&json!("text"), &questions).await.unwrap_err();
+    let head = served.await.unwrap().0;
+    assert!(head.contains("x-team: platform"), "{head}");
+}
+
+#[test]
+fn a_header_that_cannot_be_sent_is_named_without_its_value() {
+    for (name, value) in [("X-Token", "secret\n"), ("X Token", "secret")] {
+        let mut model = Config::built_in().model("gateway/someone/new-model").unwrap();
+        model.vendor = "openai".into();
+        model.api_key_command = Some("echo key".into());
+        model.headers = [(name.into(), value.into())].into();
+        let error = format!("{:#}", RigClient::from_config(&model, None).err().unwrap());
+        assert!(error.contains(name) && !error.contains("secret"), "{error}");
     }
 }
 
