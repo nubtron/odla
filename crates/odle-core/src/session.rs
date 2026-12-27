@@ -543,6 +543,18 @@ impl std::error::Error for InUse {}
 /// The session files that this process has open.
 static OPEN: Mutex<Vec<Weak<File>>> = Mutex::new(Vec::new());
 
+/// Lock `file`, also if it was unlocked only just now: a program that is being started
+/// has all files open for a moment, and with them their locks.
+fn try_lock(file: &File) -> Result<(), TryLockError> {
+    for _ in 0..20 {
+        match file.try_lock() {
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+            done => return done,
+        }
+    }
+    file.try_lock()
+}
+
 /// Keep other odles from writing to the session in `file`, as two would each go on
 /// without what the other adds. The system ends the lock with the process, however
 /// that ends. Here, a session is opened again before the agent that had it is gone,
@@ -556,14 +568,10 @@ fn lock(file: File) -> anyhow::Result<Arc<File>> {
     if let Some(file) = open.iter().filter_map(Weak::upgrade).find(|file| id(file).is_ok_and(|id| id == own)) {
         return Ok(file);
     }
-    for attempt in 0.. {
-        match file.try_lock() {
-            // A program that is just being started has all files open for a moment.
-            Err(TryLockError::WouldBlock) if attempt < 20 => std::thread::sleep(Duration::from_millis(10)),
-            Err(TryLockError::WouldBlock) => return Err(InUse.into()),
-            // Some file systems have no locks. The session is worth more than this.
-            Ok(()) | Err(TryLockError::Error(_)) => break,
-        }
+    match try_lock(&file) {
+        Err(TryLockError::WouldBlock) => return Err(InUse.into()),
+        // Some file systems have no locks. The session is worth more than this.
+        Ok(()) | Err(TryLockError::Error(_)) => {}
     }
     let file = Arc::new(file);
     open.push(Arc::downgrade(&file));
@@ -1048,7 +1056,7 @@ mod tests {
         assert!(other().try_lock().is_err());
         drop(again);
         let lock = other();
-        lock.try_lock().unwrap();
+        try_lock(&lock).unwrap();
         // Not even the end is cut, which the other may be writing.
         OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"type\"").unwrap();
         let before = fs::read(&path).unwrap();
@@ -1095,7 +1103,7 @@ mod tests {
         let lock = File::open(&session.path).unwrap();
         let (id, path) = (session.id.clone(), session.path.clone());
         drop(session);
-        lock.try_lock().unwrap();
+        try_lock(&lock).unwrap();
         assert!(Session::open(&path).unwrap_err().is::<InUse>());
 
         let copy = Session::fork_in(root.path(), &path, Path::new("/p"), None).unwrap();
