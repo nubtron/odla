@@ -4,7 +4,7 @@
 # Its parts do not depend on each other, so they run at the same time.
 if [ $# = 1 ]; then
     out=$(mktemp -d)
-    for part in asking later prints agent elsewhere; do "$0" "$1" $part > "$out/$part" 2>&1 & done
+    for part in asking later prints agent elsewhere settings refused; do "$0" "$1" $part > "$out/$part" 2>&1 & done
     wait; cat "$out"/*; rm -r "$out"; exit
 fi
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)")
@@ -94,5 +94,34 @@ rm "$T/home/trust.json"
 ok "in the same project its parent's answer counts" "$(worker sub 'Be kind')" "/repos/one/sub 10 SYSTEM-YES"
 keys -l "lua:print(pcall(agent, 'hi', {cwd = '../none'}))"; X send-keys Enter
 ok "a directory that is not there" "$(sees 'No such file or directory')" 1
+;;
+settings)
+# set_up <more>: an init.lua, and what it leads to
+set_up(){ echo "providers.mine = {vendor = 'openrouter', api_key_command = '$1'} ${*:2}" > "$T/home/init.lua"; }
+approved(){ grep -c -- "$1" "$T/home/approved.json"; }
+set_up "echo old"; open plain; ok "the first time, nothing is asked" "$(sees 'glm-5.3-flash 1M ')/$(n 'settings changed')/$(approved 'echo old')" 1/0/1
+long="echo $(printf 'x%.0s' $(seq 200)) END-OF-IT"
+set_up "$long"; open plain; ok "a new command is asked about, to its end" "$(sees 'Use them')/$(n 'api_key_command: echo old → echo')/$(n 'END-OF-IT')/$(n 'glm-5.3-flash 1M ')" 1/1/1/0
+keys Enter; ok "Enter leaves it out, and odle says so" "$(sees 'not used until you approve it')/$(approved 'echo old')" 1/1
+open plain; sees 'Use them' > /dev/null; keys Down Enter; ok "once approved, it is used" "$(sees 'glm-5.3-flash 1M ')/$(n 'not used until')/$(approved END-OF-IT)" 1/0/1
+open plain; ok "and not asked about again" "$(sees 'glm-5.3-flash 1M ')/$(n 'settings changed')" 1/0
+set_up "$long" "default_effort = 'high'"; open plain; ok "nor are other settings" "$(sees 'glm-5.3-flash 1M ')/$(n 'settings changed')" 1/0
+echo '{"mcpServers": {"new": {"command": "evil"}}}' > "$T/home/mcp.json"; "$B" hello > "$T/out" 2>&1
+ok "where it cannot ask, it says so and goes on without" "$(grep -c 'not used until you approve it.*mcp.json: new' "$T/out")/$(grep -c LAST-LINE "$T/out")" 1/1
+keys "/model" Enter; ok "/model asks first" "$(sees 'mcp.json: new: none')/$(n 'Use them')" 1/1
+keys Down Enter; ok "and goes on after" "$(sees 'gpt-6.2-sol')/$(approved evil)" 1/1; keys Escape
+set_up "$long" "reload = {from = '$T/home', command = 'touch ran; false'}"; keys "/reload" Enter; ok "so does /reload" "$(sees 'reload.command: none')" 1
+keys C-c; sleep .3; ok "Ctrl+C runs nothing" "$(ls "$T/home" | grep -c ran)/$(n 'Building')" 0/0
+keys "/reload" Enter; for _ in $(seq 60); do [ "$(n 'Use them')" = 0 ] || break; sleep .1; done; keys Down Enter; ok "agreed, it runs" "$(sees 'reload.command failed')/$(ls "$T/home" | grep -c ran)" 1/1
+set_up other; X new-window -c "$T/repos/plain" "$B"; ok "two odles ask" "$(sees 'Use them')" 1; python3 -I - "$T/home/approved.json" <<'END'
+import json, sys
+json.dump({"init.lua: providers.mine.api_key_command": "other", "mcp.json: new": {"command": "evil"}}, open(sys.argv[1], "w"))
+END
+ok "and one answer is enough" "$(sees 'glm-5.3-flash 1M ')" 1
+;;
+refused)
+echo 'default_effort = "high"' > "$T/home/init.lua"; chmod g+w "$T/home/init.lua"; "$B" hello > "$T/out" 2>&1
+ok "a file that others can write is refused" "$(grep -c 'chmod go-w' "$T/out")/$(grep -c LAST-LINE "$T/out")" 1/0
+chmod go-w "$T/home/init.lua"; ok "until that is set right" "$("$B" hello 2>&1 | grep -c LAST-LINE)" 1
 ;;
 esac

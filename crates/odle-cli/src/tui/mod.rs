@@ -1,6 +1,7 @@
 //! The interactive terminal interface.
 
 mod answers;
+pub mod approval;
 mod clipboard;
 mod code;
 mod dialog;
@@ -65,6 +66,7 @@ pub use sleep::Woken;
 use sleep::Seen;
 use status::Speed;
 use text::{clean, wrap};
+use approval::Approval;
 use trust::{Answer, Question};
 use view::Panels;
 
@@ -479,6 +481,8 @@ struct App {
     asked: Asked,
     /// Open for /trust.
     question: Option<Question>,
+    /// With the command that waits for the answer.
+    approval: Option<(Approval, String)>,
     /// The one of an extension.
     dialog: Option<dialog::Open>,
     last_key: Option<Instant>,
@@ -556,6 +560,7 @@ impl App {
             leaving: None,
             asked: Asked::default(),
             question: None,
+            approval: None,
             dialog: None,
             last_key: None,
             last_escape: None,
@@ -970,6 +975,10 @@ impl App {
             lines.extend(answers.lines(width, height, self.keys.of(Action::Submit).as_deref()));
             return lines;
         }
+        if let Some((approval, _)) = &self.approval {
+            lines.extend(approval.lines(width));
+            return lines;
+        }
         if let Some(question) = &self.question {
             lines.extend(question.lines(width));
             return lines;
@@ -1255,6 +1264,10 @@ impl App {
                     self.update_menu();
                     return Ok(());
                 }
+                if self.approval.is_some() {
+                    self.approval_key(key);
+                    return Ok(());
+                }
                 if self.question.is_some() {
                     self.trust_key(key);
                     return Ok(());
@@ -1300,7 +1313,7 @@ impl App {
                     picker.paste(&text);
                 } else if let Some(answers) = &mut self.answers {
                     answers.paste(&text);
-                } else if self.question.is_none() && self.leaving.is_none() {
+                } else if self.question.is_none() && self.approval.is_none() && self.leaving.is_none() {
                     self.editor.paste(&text);
                     self.update_menu();
                 }
@@ -1350,7 +1363,7 @@ impl App {
                 if matches!(name.as_str(), "model" | "mcp") {
                     match self.command(&name) {
                         // Empty list: leave /model ready for a full ID.
-                        Ok(_) if name == "model" && self.picker.is_none() => {}
+                        Ok(_) if name == "model" && self.picker.is_none() && self.approval.is_none() => {}
                         Ok(_) => self.editor.set(""),
                         Err(error) => self.note(&format!("{error:#}"), Style::new().fg(Color::Red)),
                     }
@@ -1366,7 +1379,7 @@ impl App {
         if let Some(open) = self.dialog.take() {
             // It goes at once, whatever the extension does.
             self.agent.send(Command::Dialog { id: open.id, input: DialogInput::Closed });
-        } else if self.picker.take().is_some() || self.answers.take().is_some() || self.question.take().is_some() {
+        } else if self.picker.take().is_some() || self.answers.take().is_some() || self.question.take().is_some() || self.approval.take().is_some() {
         } else if !self.editor.is_empty() {
             self.editor.set("");
         } else if self.shell.is_some() {
@@ -1499,6 +1512,7 @@ impl App {
             && self.picker.is_none()
             && self.answers.is_none()
             && self.question.is_none()
+            && self.approval.is_none()
             && self.dialog.is_none()
             && !self.setup.shared.host.is_busy()
     }
@@ -1517,6 +1531,26 @@ impl App {
 
     /// Run a built-in command. `false` when there is none with that name.
     fn command(&mut self, command: &str) -> anyhow::Result<bool> {
+        // These read the settings again, which the user may just have changed.
+        if matches!(command.split_whitespace().next(), Some("reload" | "reload-quick" | "model")) && let Some(approval) = Approval::new() {
+            for line in approval.changes() {
+                self.note(&line, Style::new().fg(Color::Yellow));
+            }
+            self.approval = Some((approval, command.to_owned()));
+            return Ok(true);
+        }
+        self.run_command(command)
+    }
+
+    fn approval_key(&mut self, key: KeyEvent) {
+        let Some(answer) = self.approval.as_mut().and_then(|(approval, _)| approval.key(key)) else { return };
+        let Some((_, command)) = self.approval.take() else { return };
+        if let Err(error) = answer.and_then(|()| self.run_command(&command)) {
+            self.note(&format!("{error:#}"), Style::new().fg(Color::Red));
+        }
+    }
+
+    fn run_command(&mut self, command: &str) -> anyhow::Result<bool> {
         let (name, argument) = command.trim().split_once(char::is_whitespace).unwrap_or((command.trim(), ""));
         let name = if name == "clear" { "new" } else { name };
         let argument = argument.trim();

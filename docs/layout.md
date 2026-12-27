@@ -12,6 +12,7 @@
   - `config`: what it and `models.lua` say about models and types of agents
   - `context`: instruction files
   - `skills`: finding skills, and adding one to a prompt
+  - `approval`: settings that wait for the user to agree to them
   - `trust`: which projects may bring instructions and skills
   - `images`: those that the model is shown
   - `tools`: read, write, edit, glob, bash, `tmux`, `decide`, `ask`, `mcp`,

@@ -80,5 +80,7 @@ reload.command = "git pull --ff-only >&2 && scripts/my-build.sh"
   anything, and Esc stops all that it started. It also has to put `odle-ghost` beside
   `odle`, or sessions cannot sleep.
 
+Both are [asked about](sessions.md#changed-settings) once when they change.
+
 When to reload, and what is kept, cannot be set: `/reload all` counts on every session
 doing the same.

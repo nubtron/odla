@@ -6,7 +6,6 @@
 //! commands, `print` or `pcall`, and has to end soon. That prevents accidents; it is no
 //! sandbox, as an `api_key_command` or `reload.command` runs in a shell. Never run one of a project.
 
-use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -16,7 +15,7 @@ use mlua::chunk::ChunkMode;
 use mlua::{HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Table, Value, VmState};
 use serde::de::DeserializeOwned;
 
-use crate::paths;
+use crate::{approval, paths};
 
 const MAX_TIME: Duration = Duration::from_secs(2);
 const MAX_MEMORY: usize = 32 * 1024 * 1024;
@@ -29,10 +28,20 @@ pub fn path() -> PathBuf {
     paths::home().join("init.lua")
 }
 
-/// What the file at `path` sets; nothing if there is none.
+/// What the file at `path` sets, as far as the user [approved](approval) it; nothing if
+/// there is none.
 pub fn load<T: DeserializeOwned + Default>(path: &Path) -> anyhow::Result<T> {
-    match fs::read_to_string(path) {
-        Ok(text) => read(&text).with_context(|| format!("in {}", path.display())),
+    load_with(path, |lua, settings| approval::hold(path, lua, settings))
+}
+
+/// The same, also what the user has not approved.
+pub(crate) fn load_raw(path: &Path) -> anyhow::Result<serde_json::Value> {
+    load_with(path, |_, _| Ok(()))
+}
+
+fn load_with<T: DeserializeOwned + Default>(path: &Path, change: impl FnOnce(&Lua, &Table) -> mlua::Result<()>) -> anyhow::Result<T> {
+    match approval::read(path) {
+        Ok(text) => read_with(&text, change).with_context(|| format!("in {}", path.display())),
         Err(error) if error.kind() == ErrorKind::NotFound => {
             if let Some(old) = OLD.iter().map(|name| path.with_file_name(name)).find(|old| old.exists()) {
                 bail!("{} is no longer read: move its settings to {}, then remove it", old.display(), path.display());
@@ -45,10 +54,14 @@ pub fn load<T: DeserializeOwned + Default>(path: &Path) -> anyhow::Result<T> {
 
 /// What the script `text` sets.
 pub fn read<T: DeserializeOwned>(text: &str) -> anyhow::Result<T> {
-    run(text).map_err(|error| anyhow!(crate::tools::lua::message(&error)))
+    read_with(text, |_, _| Ok(()))
 }
 
-fn run<T: DeserializeOwned>(text: &str) -> mlua::Result<T> {
+fn read_with<T: DeserializeOwned>(text: &str, change: impl FnOnce(&Lua, &Table) -> mlua::Result<()>) -> anyhow::Result<T> {
+    run(text, change).map_err(|error| anyhow!(crate::tools::lua::message(&error)))
+}
+
+fn run<T: DeserializeOwned>(text: &str, change: impl FnOnce(&Lua, &Table) -> mlua::Result<()>) -> mlua::Result<T> {
     let lua = Lua::new_with(StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8 | StdLib::OS, LuaOptions::default())?;
     lua.set_memory_limit(MAX_MEMORY)?;
     let globals = lua.globals();
@@ -78,6 +91,7 @@ fn run<T: DeserializeOwned>(text: &str) -> mlua::Result<T> {
         Ok(VmState::Continue)
     })?;
     lua.load(text).set_name("@init.lua").set_mode(ChunkMode::Text).set_environment(settings.clone()).exec()?;
+    change(&lua, &settings)?;
     lua.from_value(Value::Table(settings))
 }
 
@@ -107,6 +121,8 @@ pub(crate) fn example() -> [String; 2] {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use serde_json::{Value as Json, json};
 

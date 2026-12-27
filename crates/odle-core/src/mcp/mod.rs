@@ -35,9 +35,15 @@ use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep_until, timeout};
 
 pub use config::ServerConfig;
+pub(crate) use config::entries;
 use config::expand;
 
 use crate::paths;
+
+#[cfg(test)]
+pub(crate) fn load_names(path: &Path) -> Vec<String> {
+    config::load(path).0.into_keys().collect()
+}
 
 /// How long to wait for a server to start; `npx` may have to download it.
 const STARTING: Duration = Duration::from_secs(60);

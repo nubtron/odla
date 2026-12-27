@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use serde_json::Value;
+use odle_core::approval;
 use odle_core::agent::{Agent, Command, CompactionModel, Config, Event, Outcome};
 use odle_core::message::{AssistantContent, Message, UserContent};
 use odle_core::config::{self, AgentType, MAIN, ModelConfig};
@@ -149,7 +150,7 @@ impl Shared {
         let names: Vec<&str> = [MAIN].into_iter().chain(types.keys().map(String::as_str)).collect();
         let other_mcp = Arc::new(mcp.split(agent.as_deref().unwrap_or(MAIN), &names));
         let (extensions, more) = extension::load(&Settings::load(), interactive, agent.as_deref());
-        let problems = mcp.problems.iter().cloned().chain(more).collect();
+        let problems = mcp.problems.iter().cloned().chain(more).chain(approval::problem()).collect();
         let (mcp, types) = (Arc::new(mcp), Arc::new(types));
         let host = Host::with_mcp(model_info, Arc::clone(&mcp));
         let shared = Self { mcp, other_mcp, interactive, types, agent, exclude_tools, extensions, host, problems };
@@ -494,6 +495,13 @@ async fn odle() -> anyhow::Result<()> {
     let opened = path.map(|path| Session::open(&path)).transpose().map_err(|error| {
         if error.is::<InUse>() { anyhow::anyhow!("{error} With --fork, you go on in a copy.") } else { error }
     })?;
+    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    anyhow::ensure!(terminal || !cli.interactive, "--interactive needs a terminal");
+    let interactive = terminal && (cli.prompt.is_none() || cli.interactive);
+    // Nobody may be there when another agent, or a message to one that slept, started it.
+    if interactive && !is_child() && cli.woken.is_none() && !tui::approval::at_start()? {
+        return Ok(());
+    }
     let config = config::Config::load()?;
     let types = config.agents()?;
     let agent = cli.agent.or(cli.scout.then(|| config::SCOUT.into()));
@@ -515,9 +523,6 @@ async fn odle() -> anyhow::Result<()> {
             None
         }),
     };
-    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    anyhow::ensure!(terminal || !cli.interactive, "--interactive needs a terminal");
-    let interactive = terminal && (cli.prompt.is_none() || cli.interactive);
     let shared = Shared::new(&cwd, interactive, types, agent, cli.exclude_tools)?;
     let (mcp, host) = (Arc::clone(&shared.mcp), shared.host.clone());
     let setup = Setup::new(model, &config, effort, cwd, shared, trust)?;
@@ -579,8 +584,12 @@ async fn start(
 }
 
 async fn mcp(action: Option<McpAction>) -> anyhow::Result<()> {
+    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if terminal && !is_child() && !tui::approval::at_start()? {
+        return Ok(());
+    }
     let servers = Servers::load(&std::env::current_dir()?);
-    for problem in &servers.problems {
+    for problem in servers.problems.iter().chain(&approval::problem()) {
         eprintln!("warning: {problem}");
     }
     match action {

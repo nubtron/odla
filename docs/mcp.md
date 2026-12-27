@@ -30,6 +30,8 @@ any program.
 }
 ```
 
+When a server is new or changed, odle [asks](sessions.md#changed-settings) before it uses that.
+
 `odle mcp` tries them all. `odle mcp login <server>` signs in, in the browser;
 `/mcp` (or `/mc` then Tab or Enter) and `/mcp login <server>` do so within a session. If the browser is on
 another computer, paste the address that it ends at. Sign-ins are kept

@@ -34,6 +34,8 @@ pid(){ ps -ww -t "$tty" -o pid=,command= | awk -v bin="$B" '$2 == bin {print $1;
 resumed(){ ps -ww -p "${before:-0}" -o command= | grep -cF -- "$1"; }
 raw(){ stty -a < /dev/$tty | grep -c -- -icanon; }
 start(){ keys "clear; $1$run $2" Enter; await 'n "glm-5.3-flash 1M "' 1; await raw 1; }
+# As if the settings there are now were approved before.
+agree(){ rm -f "$T/home/approved.json"; }
 leave(){ before=$(pid); keys C-c C-c; ok "exits" 'ps -p ${before:-0} -o pid= | wc -l | tr -d " "' 0; }
 installed(){ cksum < "$T/install/bin/odle"; }
 
@@ -260,7 +262,7 @@ models(){
 }
 
 keymap(){
-    leave; cat >> $T/home/init.lua <<'EOF'
+    leave; agree; cat >> $T/home/init.lua <<'EOF'
 keys["f2"] = "/effort low"
 keys["alt+g"] = "!echo from-a-key"
 keys["alt+t"] = "/try-me now"
@@ -282,7 +284,7 @@ EOF
 }
 
 compaction(){
-    leave; $X clear-history; set_up(){ cat > $T/home/init.lua <<EOF
+    leave; $X clear-history; set_up(){ agree; cat > $T/home/init.lua <<EOF
 compaction_model = "openrouter/odle-compaction-test"
 decision_model = "my-box/typesafe/jev-1.16"
 $1
@@ -347,13 +349,13 @@ reload(){
     # The settings are read at each reload.
     leave; $X clear-history; start "unset ODLE_RELOAD_FROM; " -c
     set_reload(){ configure; printf 'reload = {from = "%s", command = [[%s]]}\n' "$T/install" "$1" >> "$T/home/init.lua"; }
-    set_reload 'echo MY-BUILD broke >&2; exit 3'; keys "/reload" Enter
+    set_reload 'echo MY-BUILD broke >&2; exit 3'; agree; keys "/reload" Enter
     ok "a failed reload.command shows what it said" 'n "reload.command failed" "MY-BUILD broke"' 1/1
-    set_reload 'echo nothing-here'; keys "/reload" Enter
+    set_reload 'echo nothing-here'; agree; keys "/reload" Enter
     ok "and so does one without a new odle" 'n "reload.command has to print the path"' 1
-    set_reload '(sleep 4; touch late) & wait'; keys "/reload" Enter; await 'n "Reloading Odle ·"' 1; keys Escape
+    set_reload '(sleep 4; touch late) & wait'; agree; keys "/reload" Enter; await 'n "Reloading Odle ·"' 1; keys Escape
     ok "Esc stops all of it" 'n "Reload cancelled."; sleep 5; ls "$T/install" | grep -c late' $'1\n0'
-    set_reload "pwd > '$T/ran'; echo \$ODLE_RELOAD >> '$T/ran'; ln -sf '$B' bin/mine; echo bin/mine"
+    set_reload "pwd > '$T/ran'; echo \$ODLE_RELOAD >> '$T/ran'; ln -sf '$B' bin/mine; echo bin/mine"; agree
     before=$(pid); keys "/reload-quick" Enter
     LIMIT=20 ok "reload.command says which odle to go on with" 'resumed "$T/install/bin/mine "' 1
     ok "it ran in reload.from and knows which build" 'tail -1 "$T/ran"; head -1 "$T/ran" | grep -c "/install$"' $'quick\n1'

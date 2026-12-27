@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::keys;
+use crate::approval;
 use crate::config::MAIN;
 
 const TIMEOUT: u64 = 60;
@@ -65,22 +66,27 @@ pub struct OAuth {
     pub client_name: Option<String>,
 }
 
+/// What the file at `path` has, also what the user has not approved.
+pub(crate) fn entries(path: &Path) -> anyhow::Result<BTreeMap<String, Value>> {
+    match approval::read(path) {
+        Ok(text) => Ok(serde_json::from_str::<File>(&text)?.mcp_servers),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// The servers in the file at `path`, and what is wrong with the others.
 pub fn load(path: &Path) -> (BTreeMap<String, ServerConfig>, Vec<String>) {
     let mut servers = BTreeMap::new();
     let mut problems = Vec::new();
-    let file = match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str::<File>(&text).map_err(|error| error.to_string()),
-        Err(error) if error.kind() == ErrorKind::NotFound => return (servers, problems),
-        Err(error) => Err(error.to_string()),
-    };
-    let entries = match file {
-        Ok(file) => file.mcp_servers,
+    let mut entries = match entries(path) {
+        Ok(entries) => entries,
         Err(error) => {
             problems.push(format!("{}: {error}", path.display()));
             return (servers, problems);
         }
     };
+    approval::hold_servers(path, &mut entries);
     for (name, entry) in entries {
         match check(&name, entry) {
             Ok(config) if config.enabled == Some(false) || config.exposure.as_deref() == Some("hidden") => {}

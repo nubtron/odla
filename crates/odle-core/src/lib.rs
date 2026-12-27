@@ -4,6 +4,7 @@
 //! and [`agent::Event`], so it can live in this process or, later, in another.
 
 pub mod agent;
+pub mod approval;
 pub mod cache;
 mod compaction;
 pub mod config;

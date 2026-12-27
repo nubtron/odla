@@ -81,7 +81,7 @@ a summary at hand, also your next prompt, which waits up to 1.5 seconds for it.
 done, and how much the provider still knew after a break. It names messages of the
 session files and does not repeat them, and is there to tune this by.
 
-There is no approval prompt or sandbox: the model runs commands as you.
+There is no approval prompt for what the model does, and no sandbox: it runs commands as you.
 
 ## Trusting a project
 
@@ -104,6 +104,27 @@ This is not a sandbox: the model can still read such a file by itself, and what
 its tools do is not limited.
 
 The login and sessions are kept in `~/.odle` (`ODLE_HOME` changes that).
+
+## Changed settings
+
+Some settings run commands, get your keys or limit what agents may do. When one of them
+changes in `init.lua` or `mcp.json`, odle shows what is different at the next start, `/reload`
+or `/model`, and asks. Until you agree, what you approved before stays in use. These are:
+
+- in `init.lua`: `api_key_command`, `base_url` and `decisions` of providers, `reload`, `keys`
+  that run a `!command`, `secrets = "plain"`, `exclude_tools` of agents, and `pr-guard`
+- in `mcp.json`: all of each server
+
+To remove a command, or to set a limit where there was none, needs no question. The first
+time, what is there counts as approved. Where odle cannot ask, as with `odle "..."` or in an
+agent that another one started, it says what is not used.
+
+**This is a warning, not a boundary.** The answers are in `~/.odle/approved.json`, with a copy
+of these settings. A program that runs as you, and so the model, can write that file too, or
+your `~/.zshrc`. It catches changes made by accident or without thinking of this.
+
+odle does not read `init.lua` or `mcp.json` at all if another user owns them or can write to
+them or to their directory, as ssh does for its own files: `chmod go-w` sets that right.
 
 ## Secrets
 

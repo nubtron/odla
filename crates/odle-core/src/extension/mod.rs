@@ -136,7 +136,7 @@ const BUILT_IN: &[(&str, Load)] = &[(agents::NAME, agents::load), (triggers::NAM
 
 /// Those that forbid something. When the file with the settings cannot be read, they
 /// are on, and see to it that nothing gets past them.
-const STRICT: &[&str] = &[pr_guard::NAME];
+pub(crate) const STRICT: &[&str] = &[pr_guard::NAME];
 
 /// What an extension can go by when it is made.
 pub struct Loader<'a> {

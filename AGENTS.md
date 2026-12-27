@@ -70,7 +70,7 @@ cargo build
 scripts/check-tui.sh target/debug/odle        # the interface, in its own tmux
 scripts/check-tui.sh target/debug/odle separate   # when tools are concerned
 scripts/check-tmux.sh target/debug/odle       # when tmux is concerned
-scripts/check-trust.sh target/debug/odle      # when AGENTS.md files or skills are concerned
+scripts/check-trust.sh target/debug/odle      # when AGENTS.md files, skills or approving settings are concerned
 scripts/check-agents.sh target/debug/odle     # when messages between odles are concerned
 scripts/check-decide.sh target/debug/odle     # when `decide` is concerned
 scripts/check-session.sh target/debug/odle    # when `history`, `status`, `ask` or `compact` is concerned
