@@ -3,13 +3,21 @@
 # Usage: scripts/slot.sh                 list the slots
 #        scripts/slot.sh take <branch>   check out a branch, new from main, in a free slot
 #        scripts/slot.sh free <slot>     give a slot back once its branch is in main
+# They are next to the main checkout, or in the folder that this names, which must exist:
+#        git config odle.slots /mnt/fast/odle.worktrees
 # A slot with a branch is taken; a free one is clean and detached at a commit of main.
 # A free one has no `target`: that of the last one freed is kept, and a slot that is
 # taken starts with a clone of it, which takes no room on the disk until it changes.
 SLOTS=5
 die(){ echo "$*" >&2; exit 1; }
 common=$(git -C "$(dirname "$0")" rev-parse --path-format=absolute --git-common-dir) || exit 1
-dir=${common%/.git}.worktrees
+if dir=$(git -C "$common" config --type=path odle.slots); then
+    [[ $dir == /* ]] || die "odle.slots must be an absolute path, not '$dir'."
+    # Made here, it could end up in the mount point of a drive that is not mounted.
+    [ -d "$dir" ] || die "$dir, set as odle.slots, does not exist. Mount its drive, or create it."
+else
+    dir=${common%/.git}.worktrees
+fi
 cache=$dir/target
 branch(){ git -C "$1" symbolic-ref -q --short HEAD; }
 dirty(){ [ -n "$(git -C "$1" status --porcelain)" ]; }
