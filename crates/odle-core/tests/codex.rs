@@ -314,6 +314,24 @@ async fn the_config_can_add_to_a_request() {
 }
 
 #[tokio::test]
+async fn a_gateway_can_get_the_session_in_a_header() {
+    for vendor in ["openai", "openrouter", "anthropic"] {
+        for header in [None, Some("X-Session-Id")] {
+            let (url, served) = serve_once("401 Unauthorized", "{}".into()).await;
+            let mut model = Config::built_in().model("gateway/someone/new-model").unwrap();
+            model.vendor = vendor.into();
+            model.base_url = Some(url);
+            model.api_key_command = Some("echo key".into());
+            model.limits.max_output_tokens = Some(5000);
+            model.session_header = header.map(str::to_owned);
+            configured(&model).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap_err();
+            let head = served.await.unwrap().0;
+            assert_eq!(head.contains("x-session-id: session-1"), header.is_some(), "{vendor}: {head}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn verbosity_is_sent_only_when_set() {
     for (name, field, verbosity, value) in
         [("codex/gpt-6.2-sol", "/text/verbosity", Verbosity::Low, "low"), ("openrouter/openai/gpt-6.2-sol", "/verbosity", Verbosity::High, "high")]

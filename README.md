@@ -246,6 +246,7 @@ providers["my-gateway"] = {
   vendor = "openrouter",               -- the API it speaks, by rig's name
   base_url = "https://gateway.example/v1",
   api_key_env = "GATEWAY_KEY",         -- MY_GATEWAY_API_KEY if not set
+  session_header = "x-session-id",     -- if it wants the session's id in a header, to keep a conversation in one place
   models = {
     ["some-model"] = extend(big, {
       reasoning = false,               -- do not send an effort

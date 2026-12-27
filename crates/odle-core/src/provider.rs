@@ -216,6 +216,8 @@ pub struct RigClient {
     auth: Auth,
     info: Option<ModelInfo>,
     limits: Limits,
+    /// Instead of the vendor's own, if it has one.
+    session_header: Option<&'static str>,
     http: DynHttpClient,
     /// The model connected with the last credential, kept until that changes.
     connected: Mutex<Option<(AuthContext, DynModel<Completion>)>>,
@@ -231,6 +233,7 @@ impl RigClient {
             auth,
             info: None,
             limits: Limits::default(),
+            session_header: None,
             http: rig_reqwest::shared(),
             connected: Mutex::default(),
         }
@@ -258,6 +261,8 @@ impl RigClient {
         let endpoint = Endpoint { vendor: config.vendor.clone(), base_url, protocol };
         let mut client = Self::new(endpoint, &config.model, auth).with_info(info);
         client.limits = config.limits.clone();
+        // rig takes only names that last. This is a few bytes for each change of model.
+        client.session_header = config.session_header.clone().map(|name| &*name.leak());
         Ok(client)
     }
 
@@ -283,6 +288,13 @@ impl RigClient {
         if let ProviderConfig::OpenAi(openai) = &mut config {
             openai.account_id = context.account_id.clone().or(openai.account_id.take());
             lead_with_system(openai);
+        }
+        if self.session_header.is_some() {
+            match &mut config {
+                ProviderConfig::OpenAi(openai) => openai.dialect.quirks.session_header = self.session_header,
+                ProviderConfig::Anthropic(claude) => claude.dialect.quirks.session_header = self.session_header,
+                _ => return Err(ModelError::fatal("`session_header` is not for the gemini format")),
+            }
         }
         let facts = ModelFacts::new(spec).with_catalog(catalog);
         let model = config.completion_model(&self.model, self.http.clone(), facts);

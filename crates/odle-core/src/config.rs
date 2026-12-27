@@ -59,6 +59,9 @@ struct Provider {
     /// A shell command that prints the key, for when the variable is not set.
     api_key_command: Option<String>,
     format: Option<Protocol>,
+    /// The header that gets the session's id, for a gateway that keeps a
+    /// conversation in one place by it.
+    session_header: Option<String>,
     /// Where decision models are asked.
     decisions: Option<Endpoint>,
     /// Roles, unless set at the top, when the main model is from here.
@@ -77,6 +80,7 @@ impl Provider {
         self.api_key_env = over.api_key_env.or(self.api_key_env.take());
         self.api_key_command = over.api_key_command.or(self.api_key_command.take());
         self.format = over.format.or(self.format);
+        self.session_header = over.session_header.or(self.session_header.take());
         self.decisions = over.decisions.or(self.decisions.take());
         self.roles.extend(over.roles);
         self.defaults.apply(&over.defaults);
@@ -151,6 +155,7 @@ pub struct ModelConfig {
     pub api_key_env: String,
     pub api_key_command: Option<String>,
     pub format: Option<Protocol>,
+    pub session_header: Option<String>,
     pub decisions: Option<Endpoint>,
     pub limits: Limits,
 }
@@ -282,6 +287,7 @@ impl Config {
             api_key_env: set.api_key_env.unwrap_or_else(|| variable(provider, "API_KEY")),
             api_key_command: set.api_key_command,
             format: set.format,
+            session_header: set.session_header,
             decisions: set.decisions,
             limits,
         })
@@ -334,7 +340,7 @@ mod tests {
              defaults.compact_at = 100000\n\
              providers.codex = {models = {['gpt-6.2-sol'] = {compact_at = 300000, verbosity = 'low'}}}\n\
              providers['my-box'] = {\n\
-               vendor = 'openrouter', base_url = 'http://box/v1', format = 'openai',\n\
+               vendor = 'openrouter', base_url = 'http://box/v1', format = 'openai', session_header = 'x-session-id',\n\
                defaults = {tools = 'lua', context_window = 1000000, request = {provider = {only = {'modal'}}}},\n\
                models = {small = {context_window = 5}},\n\
              }\n",
@@ -348,6 +354,7 @@ mod tests {
         let new = config.model("my-box/new").unwrap();
         assert_eq!((new.vendor.as_str(), new.api_key_env.as_str()), ("openrouter", "MY_BOX_API_KEY"));
         assert_eq!((new.base_url.as_deref(), new.format), (Some("http://box/v1"), Some(Protocol::OpenAi)));
+        assert_eq!((new.session_header.as_deref(), codex.session_header), (Some("x-session-id"), None));
         assert_eq!((new.limits.context_window, new.limits.compact_at), (Some(1_000_000), Some(100_000)));
         assert_eq!((new.limits.tools, codex.limits.tools), (Some(ToolMode::Lua), None));
         assert_eq!(new.limits.request.unwrap()["provider"]["only"][0], "modal");
