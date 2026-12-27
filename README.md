@@ -23,7 +23,7 @@ In the interactive prompt:
 - **Alt+Enter** queues a follow-up that starts after the current turn finishes.
 - **Alt+Up** brings pending steering back to the editor without stopping the current turn or clearing follow-ups.
 - **Shift+Tab** cycles how much the model thinks, through the levels it takes, for subsequent requests.
-- **`/m` then Tab**, **Ctrl+L** or **`/model`** opens the model picker when idle. ✓ marks the current model. Use ↑/↓ right away or type to fuzzy-search the provider and model ID (`gptsol` matches `codex/gpt-6.2-sol`). Enter switches, Esc cancels.
+- **`/m` then Tab or Enter**, **Ctrl+L** or **`/model`** opens the model picker when idle. ✓ marks the current model. Use ↑/↓ right away or type to fuzzy-search the provider and model ID (`gptsol` matches `codex/gpt-6.2-sol`). Enter switches, Esc cancels. `/model sol` opens it with that search, unless it names a [role](#roles).
 - **Ctrl+V** pastes an image from the clipboard, as the path of a file. You can also drag one into the terminal, or name it. See [Images](#images).
 - **Ctrl+S** stashes what you typed, so you can send something else first, such as `/model`. It comes back after that, or with **Ctrl+S** in the empty editor or **`/unstash`**.
 - **`!git status`** runs a command and shows the model its output, with your next prompt or during the current turn. **`!!git status`** keeps it from the model. It runs at once, also while the agent works, for as long as it takes; **Esc** stops it. A prompt sent meanwhile to an idle agent waits for the output of a `!` command.
@@ -466,7 +466,7 @@ any program.
 ```
 
 `odle mcp` tries them all. `odle mcp login <server>` signs in, in the browser;
-`/mcp` and `/mcp login <server>` do so within a session. If the browser is on
+`/mcp` (or `/mc` then Tab or Enter) and `/mcp login <server>` do so within a session. If the browser is on
 another computer, paste the address that it ends at. Sign-ins are kept
 [encrypted](#secrets) in `~/.odle/mcp-auth`, are shared by all odles, and renew
 themselves.

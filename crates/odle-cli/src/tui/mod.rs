@@ -637,13 +637,16 @@ impl App {
         self.show_problems(&skills.problems);
     }
 
-    fn pick_model(&mut self) -> anyhow::Result<()> {
+    /// `query` is what to search for from the start.
+    fn pick_model(&mut self, query: &str) -> anyhow::Result<()> {
         let config = Config::load()?;
         let models = config.selectable_models();
         if models.is_empty() {
             self.note("Set selectable_models in init.lua, or use /model <provider/model>.", dim());
         } else {
-            self.picker = Some(Picker::models(models, &self.setup.model.name, config.default_model()));
+            let mut picker = Picker::models(models, &self.setup.model.name, config.default_model());
+            picker.paste(query);
+            self.picker = Some(picker);
         }
         Ok(())
     }
@@ -1192,16 +1195,19 @@ impl App {
             // Enter sends a name that is complete.
             KeyCode::Enter if menu.marked() == self.editor.naming() => return false,
             KeyCode::Tab | KeyCode::Enter => {
-                let name = menu.marked().unwrap_or_default();
+                let name = menu.marked().unwrap_or_default().to_owned();
+                self.menu = None;
                 self.editor.set(&format!("/{name} "));
-                if key.code == KeyCode::Tab && name == "model" && self.working.is_none() && self.shell.is_none() {
-                    match self.pick_model() {
-                        Ok(()) if self.picker.is_some() => self.editor.set(""),
-                        Ok(()) => {} // Empty list: leave /model ready for a full ID.
+                // These show something without an argument, so they need no second key.
+                if matches!(name.as_str(), "model" | "mcp") {
+                    match self.command(&name) {
+                        // Empty list: leave /model ready for a full ID.
+                        Ok(_) if name == "model" && self.picker.is_none() => {}
+                        Ok(_) => self.editor.set(""),
                         Err(error) => self.note(&format!("{error:#}"), Style::new().fg(Color::Red)),
                     }
+                    self.unstash();
                 }
-                self.menu = None;
             }
             _ => return false,
         }
@@ -1425,7 +1431,8 @@ impl App {
                 }
                 self.try_reload(false);
             }
-            "model" if argument.is_empty() => self.pick_model()?,
+            // Neither an ID nor a role: search for it, as pi does.
+            "model" if argument.is_empty() || Config::load()?.model(argument).is_err() => self.pick_model(argument)?,
             "model" => self.switch_model(argument)?,
             // Sending any command brings it back.
             "unstash" => {

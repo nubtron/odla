@@ -230,6 +230,11 @@ models(){
     keys Up 'pkrbt'
     ok "typing filters models by nonconsecutive letters" 'n "→   openrouter/picker-beta" "picker-alpha"' 1/0
     keys Escape; await 'n "picker-beta"' 0
+    keys '/m' Enter 'pkrbt'; ok "so does Enter, ready for typing" 'n "→   openrouter/picker-beta" "picker-alpha"' 1/0
+    keys Escape; await 'n "picker-beta"' 0
+    keys '/model pkrbt' Enter; ok "/model searches for what is no ID or role" 'n "› pkrbt" "→   openrouter/picker-beta" "picker-alpha"' 1/1/0
+    keys Escape; await 'n "picker-beta"' 0
+    keys '/mc' Tab; ok "Tab on /mc lists the servers" 'n "There are no MCP servers in" "› /mcp"' 1/0
     keys 'unsent draft' C-l 'PICKER-' Down Enter
     ok "Ctrl+L filters and selects with the configured effort" 'n "picker-beta · high" "› unsent draft"' 1/1
     keys C-c 'after model switch' Enter; idle 2
