@@ -252,6 +252,8 @@ pub(super) struct Output {
     max: usize,
     /// All of it, or once that is too much, at least what [`ends`] says from each end.
     kept: Vec<u8>,
+    /// Where in `kept` something is left out.
+    gap: Option<usize>,
     /// How much there was in all.
     bytes: usize,
     spill: Option<tempfile::NamedTempFile>,
@@ -261,7 +263,7 @@ impl Output {
     /// Keeps `max` bytes, and unless `max` is for a script, [`MAX_LINES`] lines:
     /// see [`ends`].
     pub(super) fn new(max: usize) -> Self {
-        Self { max, kept: Vec::new(), bytes: 0, spill: None }
+        Self { max, kept: Vec::new(), gap: None, bytes: 0, spill: None }
     }
 
     pub(super) fn push(&mut self, bytes: &[u8]) -> std::io::Result<()> {
@@ -273,10 +275,25 @@ impl Output {
             self.start_spill()?;
         }
         if self.kept.len() > self.max * 4 {
+            self.drop_overwritten();
             let (start, end) = ends(self.max);
-            self.kept.drain(start..self.kept.len() - end);
+            let start = self.gap.unwrap_or(start);
+            // Else there is room again.
+            if self.kept.len() > self.max * 2 {
+                self.kept.drain(start..self.kept.len() - end);
+                self.gap = Some(start);
+            }
         }
         Ok(())
+    }
+
+    /// Of a line that was printed over, as progress bars do, only the last state is for the
+    /// model. A script gets, and the file has, all of them.
+    fn drop_overwritten(&mut self) {
+        if self.max != MAX_WHOLE {
+            let after = self.kept.split_off(self.gap.unwrap_or_default());
+            self.kept.extend(last_states(&after));
+        }
     }
 
     fn start_spill(&mut self) -> std::io::Result<()> {
@@ -296,13 +313,16 @@ impl Output {
         if self.spill.is_none() && (lines > max_lines || self.kept.len() > self.max) {
             self.start_spill()?;
         }
-        let Some(file) = self.spill else {
+        self.drop_overwritten();
+        let lines = self.kept.iter().filter(|byte| **byte == b'\n').count();
+        let fits = self.gap.is_none() && lines <= max_lines && self.kept.len() <= self.max;
+        let Some(file) = self.spill.filter(|_| !fits) else {
             return Ok((String::from_utf8_lossy(&self.kept).into_owned(), None));
         };
         let (_, path) = file.keep().map_err(|error| error.error)?;
         let ((start, end), (start_lines, end_lines)) = (ends(self.max), ends(max_lines));
-        let start = first(&self.kept, start, start_lines);
-        let end = last(&self.kept, end, end_lines);
+        let start = first(&self.kept[..self.gap.unwrap_or(self.kept.len())], start, start_lines);
+        let end = last(&self.kept[self.gap.unwrap_or_default()..], end, end_lines);
         let line = start.iter().filter(|byte| **byte == b'\n').count() + 1;
         let cut = self.bytes - start.len() - end.len();
         let start = String::from_utf8_lossy(start);
@@ -316,6 +336,18 @@ impl Output {
         );
         Ok((text, Some(path)))
     }
+}
+
+/// `text` with only what follows the last `\r` of each line, but for those at its end:
+/// there may be a `\n` next, or nothing to print over it.
+fn last_states(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    for line in text.split_inclusive(|byte| *byte == b'\n') {
+        let end = line.iter().rposition(|byte| !matches!(byte, b'\r' | b'\n')).unwrap_or_default();
+        let from = line[..end].iter().rposition(|byte| *byte == b'\r').map_or(0, |at| at + 1);
+        out.extend_from_slice(&line[from..]);
+    }
+    out
 }
 
 /// How much of `max` is for the start and for the end, where errors are more often.
@@ -456,6 +488,40 @@ mod tests {
         assert!((MAX_PRINTED * 2 / 3 - 10..=MAX_PRINTED * 2 / 3).contains(&end), "{end}");
         let path = lines[note].rsplit(' ').next().unwrap().trim_end_matches(']');
         assert_eq!(std::fs::read_to_string(path).unwrap().lines().count(), 300_000);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn only_the_last_state_of_a_line_is_shown() {
+        let states = |text: &str| String::from_utf8(last_states(text.as_bytes())).unwrap();
+        assert_eq!(states("a\n1%\r2%\r3%\nb"), "a\n3%\nb");
+        assert_eq!(states("\r1%\r2%\r"), "2%\r");
+        assert_eq!(states("a\r\n\r\nb\r\r\n\n"), "a\r\n\r\nb\r\r\n\n");
+    }
+
+    #[test]
+    fn progress_bars_take_no_room_but_are_in_the_file() {
+        let shown = |parts: &[&str], max: usize| {
+            let mut output = Output::new(max);
+            for part in parts {
+                output.push(part.as_bytes()).unwrap();
+            }
+            output.finish_with_path().unwrap()
+        };
+        let bar: String = (0..20_000).map(|n| format!("\r{n} of 20000")).collect();
+        // In pieces that end anywhere, as a pipe gives them.
+        let pieces: Vec<&str> = bar.as_bytes().chunks(997).map(|piece| std::str::from_utf8(piece).unwrap()).collect();
+        let all = [&["begin\n"][..], &pieces, &["\nend\n"]].concat();
+        assert_eq!(shown(&all, MAX_PRINTED), ("begin\n19999 of 20000\nend\n".into(), None));
+        assert_eq!(shown(&all, MAX_WHOLE).0, format!("begin\n{bar}\nend\n"));
+
+        // With so much else that it is cut, before and after the bar.
+        let lines: String = (0..20_000).map(|n| format!("line {n}\n")).collect();
+        let (text, path) = shown(&[&[lines.as_str()][..], &all].concat(), MAX_PRINTED);
+        assert!(text.starts_with("line 0\n") && text.ends_with("line 19999\nbegin\n19999 of 20000\nend\n"), "{text}");
+        assert!(text.len() <= MAX_PRINTED + 300 && text.matches("line 0\n").count() == 1);
+        let path = path.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{lines}begin\n{bar}\nend\n"));
         std::fs::remove_file(path).unwrap();
     }
 

@@ -31,7 +31,8 @@ is true and `result.path` names a temporary file with the whole output. The scri
 own output to the model is limited to 12 KiB, or 50 KiB if it calls `read`, and to 2,000
 lines. Of longer output, either kind, the start and the end are kept, a third and two
 thirds of the limit. A line between them says how much was cut, from which line on, and
-which file has all of it.
+which file has all of it. Of a line that was printed over with `\r`, as progress bars do,
+the model gets only the last state, while scripts and that file have all of them.
 
 What a command starts with `&` goes on when the command ends, also when odle exits. At a
 `timeout`, only what the command waits for is stopped, and the note in `output` has the
