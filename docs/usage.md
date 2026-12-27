@@ -42,7 +42,10 @@ The session file keeps the token counts and cost of each reply, as `usage`, and 
 calls that cost something as entries of the type `spent`. Older versions of Odle cannot
 open a session that has those.
 
-In the tree, `●` marks the current entry. Type to filter, move with ↑/↓ or
+In the tree, `●` marks the current entry, in green; the lines of a fork are dim
+with their arms in cyan, and each row is coloured by what it is: cyan for `You:`,
+blue for `Odle:`, yellow for `Tools:` (its counts dim) and `!` commands, green
+for summaries. Type to filter, move with ↑/↓ or
 Page Up/Down, then press Enter to select or Esc to cancel. Choose a prompt to
 edit and resend it, or a reply to continue after it. Consecutive tool calls share
 one row up to the next fork. Select it to continue after the last result.
