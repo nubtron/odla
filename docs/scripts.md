@@ -77,7 +77,12 @@ compact()
 ```
 
 - `history` searches what was said and done, also what was [summed up](sessions.md#summing-up), but
-  not branches that were left. It reads the session's file each time and holds nothing.
+  not branches that were left. An entry with the result of a script also has a line for each
+  call that it made, up to 200, and whether it failed. For `read`, `write`, `edit` and `glob`
+  that is the file or pattern: `read src/main.rs`. For others it is the line of the script, as in
+  `line 2: bash("curl -H " .. token) [exit code 22]`, so what is in a variable does not get into
+  the session's file by that. The model gets those lines only by `history`, which reads that file
+  each time and holds nothing.
 - `ask` gets one reply from the model with the [role](models.md#roles) `flash`, or with
   `{model = "worker"}` from that one, which sees only the instruction and the text, and
   has no tools. With `each`, 16 run at the same time, and one that failed is

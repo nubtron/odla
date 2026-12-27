@@ -35,6 +35,8 @@ pub(crate) struct Call {
     /// What it waits for outside this terminal.
     waits: Mutex<Vec<Arc<str>>>,
     pub printed: Live,
+    /// If it is a script, a line for each call that it made; see [`log`](crate::tools::lua::log).
+    pub made: Mutex<Vec<String>>,
     /// Set once it goes on in the background.
     job: OnceLock<Job>,
 }
@@ -55,6 +57,10 @@ tokio::task_local! {
 impl Call {
     pub fn in_script(&self) -> bool {
         self.script.is_some()
+    }
+
+    pub fn take_made(&self) -> Vec<String> {
+        std::mem::take(&mut self.made.lock().unwrap())
     }
 
     /// It, or the script it is in, if that is a job.
@@ -155,13 +161,14 @@ impl Host {
         let tool = call.function.name.to_string();
         let call = Arc::new(Call {
             id: call.id.to_string(),
-            about: label(&(tool.clone(), call.function.arguments_value())),
+            about: label(&tool, &call.function.arguments_value()),
             tool,
             since: Instant::now(),
             stop: script.as_ref().map_or_else(|| self.left(), |script| script.stop.clone()).child_token(),
             background: CancellationToken::new(),
             stopped: OnceLock::new(),
             script,
+            made: Mutex::default(),
             waits: Mutex::default(),
             printed: Live::default(),
             job: OnceLock::new(),
@@ -188,7 +195,7 @@ impl Host {
         let Some(job) = call.job.get().filter(|job| !job.left.is_cancelled()) else { return };
         let how = if output.is_error { "failed" } else { "ended" };
         let text = format!("Job {} ({}) {how} after {}. Its result:\n\n{}", job.number, call.about, lasted(call.since.elapsed()), output.text);
-        self.command(Command::JobEnded { text: from(JOBS, &text), images: output.images });
+        self.command(Command::JobEnded { text: from(JOBS, &text), images: output.images, calls: call.take_made() });
     }
 
     /// The calls that run now, with jobs and the calls in scripts, and what they

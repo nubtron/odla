@@ -765,9 +765,9 @@ async fn in_lua(script: &str, ctx: &ToolCtx, host: &Host, seconds: u64) -> ToolO
     let tools: [Arc<dyn Tool>; 2] = [Arc::new(Bash::default()), Arc::new(host.mcp())];
     let runtime = lua::Runtime::default();
     let run = lua::run(json!({"code": script}), &tools, &ctx.cwd, &runtime, &ctx.cancel, true, |calls| {
-        join_all(calls.into_iter().map(|(name, arguments)| match name.as_str() {
-            mcp::NAME => host.run_mcp(arguments),
-            _ => bash.run(arguments, ctx),
+        join_all(calls.into_iter().map(|call| match call.name.as_str() {
+            mcp::NAME => host.run_mcp(call.arguments),
+            _ => bash.run(call.arguments, ctx),
         }))
     });
     // What it does ends when it is dropped.

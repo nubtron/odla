@@ -1237,7 +1237,7 @@ async fn an_extension_can_block_a_call_and_change_a_request() {
 
 #[tokio::test]
 async fn a_script_is_the_only_tool_and_its_calls_are_shown() {
-    let code = "write('f', 'hi') local both = parallel({read, 'f'}, {bash, 'exit 2'}) print(both[1])";
+    let code = "write('f', 'hi') local code = 1 + 1\nlocal both = parallel({read, 'f'}, {bash, 'exit ' .. code}) print(both[1])";
     let steps = vec![Step::Call("lua", json!({"code": code})), Step::Call("read", json!({"path": "f"})), Step::Say("ok")];
     let mut t = start_with(ToolMode::Lua, steps, vec![]);
     t.agent.send(Command::Prompt("go".into()));
@@ -1259,7 +1259,11 @@ async fn a_script_is_the_only_tool_and_its_calls_are_shown() {
     assert_eq!(saved.len(), 6);
     assert_eq!(result(&saved[2]), ("hi\n".into(), false));
     assert_eq!(result(&saved[4]), ("There is no tool named `read`".into(), true));
+    // The file has the calls of the script, which the model does not get.
+    let calls: Vec<Vec<String>> = session::entries(&t.path).unwrap().map(|entry| entry.unwrap().calls).collect();
+    assert_eq!(calls, [vec![], vec![], vec!["write f".to_owned(), "read f".into(), "line 2: local both = parallel({read, 'f'}, {bash, 'exit ' .. code}) print(both[1]) [exit code 2]".into()], vec![], vec![], vec![]]);
     let requests = t.model.requests.lock().unwrap();
+    assert!(!format!("{:?}", requests.last().unwrap().messages).contains("[exit code 2]"));
     assert_eq!(requests[0].tools.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(), ["lua"]);
     assert!(requests[0].tools[0].description.contains("- bash(command"));
 }
@@ -1593,6 +1597,7 @@ async fn the_model_can_choose_not_to_wait() {
                 ("lua", json!({"code": "print(bash('echo second').output)"})),
             ],
         };
+        let in_scripts = tool_mode == ToolMode::Lua;
         let (mut t, host) = impatient(tool_mode, LONG, vec![Step::Calls(calls), Step::Say("meanwhile"), Step::Say("got it")]);
         t.agent.send(Command::Prompt("go".into()));
         assert_eq!(t.until_idle().await.1, Outcome::Done);
@@ -1602,6 +1607,11 @@ async fn the_model_can_choose_not_to_wait() {
         std::fs::write(t.dir.path().join("go"), "").unwrap();
         t.until_saved("finished\\n").await;
         assert!(!host.has_jobs());
+        // Those of a script that went on are saved with its result.
+        let text = std::fs::read_to_string(&t.path).unwrap();
+        let with: Vec<&str> = text.lines().filter(|line| line.contains(r#""calls":["line 1: "#)).collect();
+        assert_eq!(with.len(), if in_scripts { 2 } else { 0 });
+        assert!(!in_scripts || with[1].contains("Job 1"), "{with:?}");
     }
 }
 

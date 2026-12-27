@@ -42,7 +42,12 @@ const MAX_KEPT: usize = 8 * 1024 * 1024;
 const CHECK_EVERY: u32 = 10_000;
 
 /// A tool's name and arguments.
-pub type Call = (String, Value);
+pub struct Call {
+    pub name: String,
+    pub arguments: Value,
+    /// The line of the script that made it, as [`log`] has it.
+    pub source: String,
+}
 
 #[derive(Deserialize)]
 struct Args {
@@ -378,9 +383,9 @@ where
                         }
                     };
                 };
-                let labels: Vec<String> = calls.iter().map(label).collect();
-                let reads: Vec<bool> = calls.iter().map(|(name, _)| tools.iter().any(|tool| tool.spec().name == *name && tool.read_only())).collect();
-                let own: Vec<bool> = calls.iter().map(|(name, _)| name == "read").collect();
+                let labels: Vec<String> = calls.iter().map(|call| label(&call.name, &call.arguments)).collect();
+                let reads: Vec<bool> = calls.iter().map(|call| tools.iter().any(|tool| tool.spec().name == call.name && tool.read_only())).collect();
+                let own: Vec<bool> = calls.iter().map(|call| call.name == "read").collect();
                 reads_files |= own.contains(&true);
                 let results = call(calls).await;
                 for ((label, read), result) in labels.into_iter().zip(reads).zip(&results) {
@@ -468,9 +473,54 @@ fn printed(path: &Path, max: usize) -> std::io::Result<String> {
     }
 }
 
+/// How much of a call [`log`] has, in characters.
+const LOGGED: usize = 200;
+/// How many calls of a script it has.
+const MAX_LOGGED: usize = 200;
+
+/// In one line, and not too long for [`log`].
+fn shortened(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let short: String = line.chars().take(LOGGED).collect();
+    if short.len() < line.len() { short + "…" } else { short }
+}
+
+/// Add a line for a call in a script and how it ended to those of the calls before it.
+/// `count` is how many there were with this one.
+///
+/// It has the text of the script, not what the call was given or why it failed: a script may
+/// put a secret into a command, which should not get into a file by that. Which files it
+/// used is worth having, though.
+pub(crate) fn log(lines: &mut Vec<String>, count: usize, call: &Call, output: &ToolOutput) {
+    if count > MAX_LOGGED {
+        lines.truncate(MAX_LOGGED);
+        lines.push(format!("and {} more", count - MAX_LOGGED));
+        return;
+    }
+    let file = match call.name.as_str() {
+        "read" | "write" | "edit" => call.arguments["path"].as_str(),
+        "glob" => call.arguments["pattern"].as_str(),
+        _ => None,
+    };
+    let what = file.map_or_else(|| call.source.clone(), |file| format!("{} {}", call.name, shortened(file)));
+    let end = match output.exit_code {
+        _ if output.timed_out => " [timed out]".into(),
+        Some(0) => String::new(),
+        Some(code) => format!(" [exit code {code}]"),
+        None if output.is_error => " [failed]".into(),
+        None => String::new(),
+    };
+    lines.push(what + &end);
+}
+
+/// The argument that says best what a call does.
+fn about(arguments: &Value) -> Option<&str> {
+    ["path", "pattern", "command", "pane", "task", "tool", "prompt", "code"].iter().find_map(|key| arguments[*key].as_str())
+}
+
 /// A short name for a call: the tool and its first argument.
-pub(crate) fn label((name, arguments): &Call) -> String {
-    let about = ["path", "pattern", "command", "pane", "task", "tool", "prompt", "code"].iter().find_map(|key| arguments[*key].as_str()).unwrap_or_default();
+pub(crate) fn label(name: &str, arguments: &Value) -> String {
+    let about = about(arguments).unwrap_or_default();
     let line = about.lines().next().unwrap_or_default();
     let short: String = line.chars().take(60).collect();
     let dots = if short.len() < about.len() { "…" } else { "" };
@@ -508,6 +558,7 @@ struct Scripts {
 
 struct Running {
     id: u64,
+    code: String,
     calls: mpsc::UnboundedSender<Vec<Call>>,
     stop: CancellationToken,
     images: Images,
@@ -565,7 +616,8 @@ impl Scripts {
             for at in 1..=packed.get::<i64>("n")? {
                 given.push(to_json(lua, packed.get(at)?)?);
             }
-            calls.push((name.clone(), arguments(tool, given).map_err(|error| fail(&name, error))?));
+            let arguments = arguments(tool, given).map_err(|error| fail(&name, error))?;
+            calls.push(Call { source: source(lua, &self.now()?.code, &name), name, arguments });
         }
         if calls.is_empty() {
             return Ok(false);
@@ -596,6 +648,29 @@ impl Scripts {
         self.set_computing(Some(id));
         results
     }
+}
+
+/// The line of `code` that calls the tool `name` now, such as `line 2: bash("make")`.
+fn source(lua: &Lua, code: &str, name: &str) -> String {
+    let mut main = None;
+    for level in 0.. {
+        let look = |frame: &mlua::debug::Debug| {
+            let source = frame.source();
+            (source.source.as_deref() == Some("=script")).then(|| (source.what == "main", frame.current_line()))
+        };
+        let Some(frame) = lua.inspect_stack(level, look) else { break };
+        let Some((is_main, Some(at))) = frame else { continue };
+        let Some(line) = at.checked_sub(1).and_then(|at| code.lines().nth(at)) else { continue };
+        let line = shortened(line);
+        if line.contains(name) {
+            return format!("line {at}: {line}");
+        }
+        // A function of an earlier script has lines of that one, but this one called it.
+        if is_main {
+            main = Some(format!("{name}, line {at}: {line}"));
+        }
+    }
+    main.unwrap_or_else(|| name.to_owned())
 }
 
 /// A Lua state, which lasts until too much is kept in it.
@@ -687,7 +762,7 @@ impl State {
         };
         match load() {
             Ok((coroutine, place)) => {
-                let running = Rc::new(Running { id: job.id, calls: job.calls, stop: job.stop, images: job.images, exit: Cell::new(None) });
+                let running = Rc::new(Running { id: job.id, code: job.code, calls: job.calls, stop: job.stop, images: job.images, exit: Cell::new(None) });
                 self.go_on(Script { running, coroutine, place, end: job.end }, None)
             }
             Err(error) => {
@@ -802,9 +877,9 @@ mod tests {
         let tools = builtin(false);
         let ctx = ToolCtx { cwd: dir.into(), env: Default::default(), cancel: cancel.clone(), whole: true, printed: Default::default() };
         run(json!({"code": code}), &tools, dir, runtime, cancel, false, |calls| {
-            futures::future::join_all(calls.into_iter().map(|(name, arguments)| {
-                let tool = tools.iter().find(|tool| tool.spec().name == name).unwrap();
-                tool.run(arguments, &ctx)
+            futures::future::join_all(calls.into_iter().map(|call| {
+                let tool = tools.iter().find(|tool| tool.spec().name == call.name).unwrap();
+                tool.run(call.arguments, &ctx)
             }))
         })
         .await
@@ -1149,6 +1224,54 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(5), "{code}");
         }
         assert!(error(dir.path(), "local t = {} while true do t[#t + 1] = string.rep('x', 1e6) .. #t end").await.contains("memory"));
+    }
+
+    #[test]
+    fn calls_are_logged_in_a_line_each() {
+        let mut lines = Vec::new();
+        let mut add = |count, name: &str, arguments, output: &ToolOutput| {
+            log(&mut lines, count, &Call { name: name.into(), arguments, source: "line 1: x".into() }, output);
+        };
+        add(1, "read", json!({"path": format!("a\n{}", "é".repeat(300))}), &ToolOutput::ok(""));
+        add(2, "write", json!({"path": "b", "content": "secret"}), &ToolOutput::error("secret"));
+        add(3, "glob", json!({"pattern": "*.rs"}), &ToolOutput::ok(""));
+        add(4, "bash", json!({"command": "secret"}), &ToolOutput::error("secret"));
+        for count in 5..=300 {
+            add(count, "mcp", json!({"path": "secret"}), &ToolOutput::ok(""));
+        }
+        assert_eq!(lines[0], format!("read a {}…", "é".repeat(198)));
+        assert_eq!(lines[1..5], ["write b [failed]", "glob *.rs", "line 1: x [failed]", "line 1: x"]);
+        assert_eq!((lines.len(), lines[200].as_str()), (201, "and 100 more"));
+    }
+
+    #[tokio::test]
+    async fn a_call_knows_its_line_but_not_what_is_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, cancel, tools) = (Runtime::default(), CancellationToken::new(), builtin(false));
+        let mut sources = Vec::new();
+        for code in [
+            "\n\nfunction old()\n  bash('true')\nend",
+            "local token = 'sec' .. 'ret'\n  bash('echo ' ..\n token)\nlocal function go(x)\n  bash(x)\nend\ngo(token)\n\
+             coroutine.wrap(function() bash(token) end)()\nold()\nlocal run = bash\nrun(token)\nparallel({\n  {bash, token},\n})\n\
+             table.sort({2, 1}, function() bash(token) end)\nreturn bash(token)",
+        ] {
+            let output = run(json!({"code": code}), &tools, dir.path(), &runtime, &cancel, false, |calls| {
+                sources.extend(calls.iter().map(|call| call.source.clone()));
+                std::future::ready(calls.iter().map(|_| ToolOutput::ok("")).collect())
+            }).await;
+            assert!(!output.is_error, "{}", output.text);
+        }
+        assert_eq!(sources, [
+            "line 2: bash('echo ' ..",
+            "line 5: bash(x)",
+            "line 8: coroutine.wrap(function() bash(token) end)()",
+            "bash, line 9: old()",
+            "bash, line 11: run(token)",
+            "bash, line 12: parallel({",
+            "line 15: table.sort({2, 1}, function() bash(token) end)",
+            // Nothing is left of where a tail call was made.
+            "bash",
+        ]);
     }
 
     #[test]

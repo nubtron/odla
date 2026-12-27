@@ -444,7 +444,7 @@ impl Host {
     /// Like [`Self::wake`], for the result of something that the agent started. It is not lost
     /// when the user stops the work.
     pub(crate) fn report(&self, text: &str) {
-        self.command(Command::JobEnded { text: from(self.name, text), images: Vec::new() });
+        self.command(Command::JobEnded { text: from(self.name, text), images: Vec::new(), calls: Vec::new() });
     }
 
     pub(crate) fn opened(&self) -> &Notify {

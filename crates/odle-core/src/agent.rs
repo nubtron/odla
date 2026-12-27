@@ -57,7 +57,7 @@ pub enum Command {
     /// Like `Queue`, but from an extension; see [`Host::queue`].
     WakeLater(String),
     /// A call that went on in the background has this result, in the same form.
-    JobEnded { text: String, images: Vec<String> },
+    JobEnded { text: String, images: Vec<String>, calls: Vec<String> },
     /// Run an extension's command, one of [`Agent::commands`], at once.
     Run { name: String, arguments: String },
     /// Run a command for the user, at once, also during other work. With `tell`,
@@ -260,6 +260,7 @@ impl Agent {
             }),
             news: Arc::default(),
             inbox: Arc::new(Mutex::new(Inbox { prompts: VecDeque::new(), ran: Vec::new(), effort: config.effort })),
+            made: Mutex::default(),
             log: Log { path: config.compaction_log.clone(), session: session.id.clone() },
             pending: None,
             judging: JoinSet::new(),
@@ -327,6 +328,8 @@ struct Worker {
     reported: Option<(u64, usize)>,
     /// Cleared when summing up fails, so it is not tried on every reply.
     may_compact: bool,
+    /// The calls of the scripts that just ran, for the session's file.
+    made: Mutex<Vec<String>>,
     log: Log,
     /// A summary for later.
     pending: Option<Pending>,
@@ -348,6 +351,8 @@ struct Waiting {
     text: String,
     /// The names of those that a job shows.
     images: Vec<String>,
+    /// Those that its script made.
+    calls: Vec<String>,
     /// The result of a job, which the model has to get in any case.
     is_result: bool,
     /// Until the work in progress is done, for a turn of its own.
@@ -356,7 +361,7 @@ struct Waiting {
 
 impl Waiting {
     fn new(kind: PromptKind, text: String) -> Self {
-        Self { waits: kind == PromptKind::FollowUp, kind, text, images: Vec::new(), is_result: false }
+        Self { waits: kind == PromptKind::FollowUp, kind, text, images: Vec::new(), calls: Vec::new(), is_result: false }
     }
 
     fn message(text: String, images: &[String]) -> Message {
@@ -371,7 +376,7 @@ impl Waiting {
 struct Inbox {
     prompts: VecDeque<Waiting>,
     /// Commands the user ran, to add to the conversation where that can be done.
-    ran: Vec<Message>,
+    ran: Vec<(Message, Vec<String>)>,
     effort: Effort,
 }
 
@@ -384,8 +389,8 @@ impl Inbox {
             Command::WakeLater(text) => {
                 self.prompts.push_back(Waiting { waits: true, ..Waiting::new(PromptKind::Wake, text) });
             }
-            Command::JobEnded { text, images } => {
-                self.prompts.push_back(Waiting { images, is_result: true, ..Waiting::new(PromptKind::Wake, text) });
+            Command::JobEnded { text, images, calls } => {
+                self.prompts.push_back(Waiting { images, calls, is_result: true, ..Waiting::new(PromptKind::Wake, text) });
             }
             Command::Run { name, arguments } => hooks.command(name, arguments),
             Command::Dialog { id, input } => hooks.host.dialog_input(id, input),
@@ -402,7 +407,7 @@ impl Inbox {
 
     fn ended(&mut self, (command, tell, output): (String, bool, ToolOutput), hooks: &Hooks) {
         if tell {
-            self.ran.push(ran_message(&command, &output.text));
+            self.ran.push((ran_message(&command, &output.text), Vec::new()));
         }
         hooks.emit(Event::ShellEnd { command, tell, output });
     }
@@ -412,7 +417,8 @@ impl Inbox {
         self.prompts.retain_mut(|waiting| {
             if all && waiting.is_result {
                 // The model reads it with the next prompt, but does not start for it.
-                self.ran.push(Waiting::message(std::mem::take(&mut waiting.text), &waiting.images));
+                let message = Waiting::message(std::mem::take(&mut waiting.text), &waiting.images);
+                self.ran.push((message, std::mem::take(&mut waiting.calls)));
                 false
             } else if all || waiting.kind == PromptKind::Steering {
                 removed.push((waiting.kind, std::mem::take(&mut waiting.text)));
@@ -612,8 +618,13 @@ impl Worker {
     }
 
     fn push(&mut self, message: Message) -> anyhow::Result<()> {
+        self.push_with(message, Vec::new())
+    }
+
+    /// With the `calls` of the scripts whose results it has.
+    fn push_with(&mut self, message: Message, calls: Vec<String>) -> anyhow::Result<()> {
         self.set_used();
-        self.session.append(&message)?;
+        self.session.append_with(&message, calls)?;
         self.hooks.host.save_name();
         self.messages.push(Arc::new(message));
         self.share_state();
@@ -638,7 +649,7 @@ impl Worker {
         if !ran.is_empty() {
             self.answer_cut_off()?;
         }
-        ran.into_iter().try_for_each(|message| self.push(message))
+        ran.into_iter().try_for_each(|(message, calls)| self.push_with(message, calls))
     }
 
     async fn work(&mut self, task: Task) -> Outcome {
@@ -1036,13 +1047,13 @@ impl Worker {
             if prompt.is_none() && !needs_reply {
                 return Ok(Outcome::Done);
             }
-            while let Some(Waiting { kind, text, images, .. }) = prompt {
+            while let Some(Waiting { kind, text, images, calls, .. }) = prompt {
                 times = 0;
                 let expanded = skills::expand(&self.config.cwd, self.config.trusted, &text).unwrap_or_else(|error| {
                     self.emit(Event::Warning(format!("Could not use the skill: {error:#}")));
                     None
                 });
-                if let Err(error) = self.push(Waiting::message(expanded.unwrap_or_else(|| text.clone()), &images)) {
+                if let Err(error) = self.push_with(Waiting::message(expanded.unwrap_or_else(|| text.clone()), &images), calls) {
                     self.emit(Event::PromptsCancelled(vec![(kind, text)]));
                     return Err(error);
                 }
@@ -1123,6 +1134,7 @@ impl Worker {
                     is in the way. If you wait for something, wait longer in one call.]"));
             }
             let shown: Vec<String> = results.iter().flat_map(|output| output.images.iter().cloned()).collect();
+            let made = std::mem::take(&mut *self.made.lock().unwrap());
             let mut content: Vec<UserContent> = calls
                 .iter()
                 .zip(results)
@@ -1134,7 +1146,7 @@ impl Worker {
                 .collect();
             // After the results, as in pi: not every provider takes them within.
             content.extend(shown.iter().map(|name| images::part(name)));
-            self.push(Message::User { content })?;
+            self.push_with(Message::User { content }, made)?;
             if self.cancel.is_cancelled() || !self.compact_for_model().await {
                 return Ok(Outcome::Aborted);
             }
@@ -1212,12 +1224,16 @@ impl Worker {
             }
         });
         let crashed = |_| ToolOutput::error("[The call crashed]");
+        let done = |output| {
+            self.made.lock().unwrap().extend(this.take_made());
+            (output, false)
+        };
         let away = tokio::select! {
             biased;
-            output = &mut result => return (output.unwrap_or_else(crashed), false),
+            output = &mut result => return done(output.unwrap_or_else(crashed)),
             () = self.cancel.cancelled() => {
                 this.stop.cancel();
-                return (result.await.unwrap_or_else(crashed), false);
+                return done(result.await.unwrap_or_else(crashed));
             }
             away = self.called_away(&this) => away,
         };
@@ -1226,7 +1242,7 @@ impl Worker {
         result.close();
         // It may have ended just now.
         if let Ok(output) = result.try_recv() {
-            return (output, false);
+            return done(output);
         }
         guard.disarm();
         let why = match away {
@@ -1345,24 +1361,31 @@ impl Caller {
             Err(reason) => return ToolOutput::error(reason),
         };
         let call = changed.as_deref().unwrap_or(call);
-        let Some(tool) = tool else { return self.run_script(call, stop).await };
+        let Some(tool) = tool else { return self.run_script(call, this).await };
         let ctx = ToolCtx { cwd: self.cwd.clone(), env: self.hooks.host.env(), cancel: stop.clone(), whole: in_script, printed: this.printed.clone() };
         tool.run(call.function.arguments_value(), &ctx).await
     }
 
     /// Run a script. Its calls are shown, and pass the extensions, like others.
-    fn run_script<'a>(&'a self, script: &'a ToolCall, stop: &'a CancellationToken) -> BoxFuture<'a, ToolOutput> {
+    fn run_script<'a>(&'a self, script: &'a ToolCall, this: &'a Call) -> BoxFuture<'a, ToolOutput> {
         let mut count = 0;
-        lua::run(script.function.arguments_value(), &self.tools, &self.cwd, &self.lua, stop, false, move |calls| {
-            let calls: Vec<ToolCall> = calls
-                .into_iter()
-                .map(|(name, arguments)| {
+        lua::run(script.function.arguments_value(), &self.tools, &self.cwd, &self.lua, &this.stop, false, move |made| {
+            let before = count;
+            let calls: Vec<ToolCall> = made
+                .iter()
+                .map(|call| {
                     count += 1;
-                    let name = name.as_str().try_into().expect("the name of a tool");
-                    ToolCall::from_wire(format!("{}/{count}", script.id), ToolFunction::new(name, arguments))
+                    let name = call.name.as_str().try_into().expect("the name of a tool");
+                    ToolCall::from_wire(format!("{}/{count}", script.id), ToolFunction::new(name, call.arguments.clone()))
                 })
                 .collect();
-            async move { join_all(calls.iter().map(|call| self.run_tool(call, false, self.hooks.host.start_call(call)))).await }
+            async move {
+                let results = join_all(calls.iter().map(|call| self.run_tool(call, false, self.hooks.host.start_call(call)))).await;
+                for ((call, output), count) in made.iter().zip(&results).zip(before + 1..) {
+                    lua::log(&mut this.made.lock().unwrap(), count, call, output);
+                }
+                results
+            }
         })
         .boxed()
     }

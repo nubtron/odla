@@ -54,7 +54,8 @@ impl Tool for History {
             description: "Look up what was said and done earlier in this session, also what a summary replaced. With \
                           words, finds the entries that have all of them, in any case, newest first: a list of {entry, \
                           who, time, text}, where who is user, assistant, tool or extension, and text has the lines \
-                          that match. With the number of an entry, gives all of its text."
+                          that match. With the number of an entry, gives all of its text, with a line for each \
+                          call that a script made."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -95,9 +96,9 @@ fn look_up(path: &Path, args: &Args, whole: bool) -> anyhow::Result<ToolOutput> 
         Value::Number(entry) => {
             let entry = entry.as_u64().context("the number of an entry is a whole one")? as usize;
             let mut text = None;
-            session::conversation(path, |at, _, message| {
+            session::conversation(path, |at, _, message, calls| {
                 if at == entry {
-                    text = Some(self::text(&message).1);
+                    text = Some(self::text(&message, &calls).1);
                 }
             })?;
             let text = text.with_context(|| format!("there is no entry {entry} in this conversation"))?;
@@ -114,9 +115,9 @@ fn find(path: &Path, words: &str, limit: usize) -> anyhow::Result<Vec<Found>> {
     // The newest are wanted, but the file has the oldest first.
     let mut found = std::collections::VecDeque::new();
     let mut last = 0;
-    session::conversation(path, |entry, time, message| {
+    session::conversation(path, |entry, time, message, made| {
         last = if calls(&message) { entry } else { 0 };
-        let (who, text) = text(&message);
+        let (who, text) = text(&message, &made);
         let Some(text) = excerpt(&text, &words) else { return };
         let time = time.and_then(|time| Timestamp::try_from(time).ok())
             .map(|time| TimeZone::system().to_datetime(time).strftime("%Y-%m-%d %H:%M").to_string());
@@ -158,9 +159,9 @@ fn excerpt(text: &str, words: &[String]) -> Option<String> {
     Some(lines.into_iter().map(|(_, _, line)| line).collect::<Vec<_>>().join("\n"))
 }
 
-/// Who a message is from, and what it says. Summaries of the conversation are not
+/// Who a message is from, and what it says, with the `calls` of its scripts. Summaries of the conversation are not
 /// in the file as messages.
-fn text(message: &Message) -> (&'static str, String) {
+fn text(message: &Message, calls: &[String]) -> (&'static str, String) {
     let mut who = "user";
     let mut parts = Vec::new();
     match message {
@@ -204,6 +205,9 @@ fn text(message: &Message) -> (&'static str, String) {
                 }
             }
         }
+    }
+    if !calls.is_empty() {
+        parts.push(format!("[Calls in scripts]\n{}", calls.join("\n")));
     }
     (who, parts.join("\n"))
 }
@@ -287,9 +291,11 @@ mod tests {
         let mut session = Session::create_in(root.path(), Path::new("/p"));
         let path = session.path.clone();
         let (asks, answers) = call("print(1)\nlook('needle')");
-        for message in [&Message::user("the first needle"), &asks, &answers, &Message::assistant("done")] {
+        for message in [&Message::user("the first needle"), &asks] {
             session.append(message).unwrap();
         }
+        session.append_with(&answers, vec!["read src/hay.rs".into(), "bash make [exit code 2]".into()]).unwrap();
+        session.append(&Message::assistant("done")).unwrap();
         session.compact(&session::summary_message("a needle was found"), 4).unwrap();
         session.append(&Message::user("a needle on another branch")).unwrap();
         session.append(&Message::assistant("left")).unwrap();
@@ -306,11 +312,14 @@ mod tests {
         assert_eq!(found[2].time.len(), "2026-01-01 00:00".len());
         assert_eq!(find(&path, "needle", 1).unwrap(), found[..1]);
         assert_eq!(find(&path, "needle error", 20).unwrap()[0].text, "ERROR in print(1)\nlook('needle')");
+        let calls = find(&path, "hay.rs", 20).unwrap();
+        assert_eq!((calls.len(), calls[0].entry, calls[0].text.as_str()), (1, 4, "read src/hay.rs"));
         assert!(find(&path, "needle nowhere", 20).unwrap().is_empty());
         assert!(find(&path, " ", 20).is_err());
 
         let get = |what: Value| look_up(&path, &Args { what, limit: None }, false).map(|output| output.text).map_err(|error| error.to_string());
         assert_eq!(get(json!(2)).unwrap(), "the first needle");
+        assert!(get(json!(4)).unwrap().ends_with("end\n[Calls in scripts]\nread src/hay.rs\nbash make [exit code 2]"));
         assert_eq!(get(json!(7)).unwrap_err(), "there is no entry 7 in this conversation");
         assert!(get(json!(true)).is_err());
     }

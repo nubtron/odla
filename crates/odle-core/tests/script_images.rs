@@ -18,8 +18,8 @@ fn a_script_chooses_which_images_are_shown() {
     // What it printed, and how many images are shown.
     let run = |code: &str| {
         let output = threads.block_on(lua::run(json!({"code": code}), &tools, dir.path(), &runtime, &cancel, false, |calls| {
-            futures::future::join_all(calls.into_iter().map(|(name, arguments)| {
-                tools.iter().find(|tool| tool.spec().name == name).unwrap().run(arguments, &ctx)
+            futures::future::join_all(calls.into_iter().map(|call| {
+                tools.iter().find(|tool| tool.spec().name == call.name).unwrap().run(call.arguments, &ctx)
             }))
         }));
         (output.text, output.images.len())

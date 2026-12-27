@@ -128,6 +128,10 @@ enum Entry {
         /// What the provider counted for a reply and its request.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Box<Usage>>,
+        /// Those that scripts made, whose results are in the message, a line for each.
+        /// The model does not get them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        calls: Vec<String>,
     },
     /// `message` sums up everything before `first_kept`, or everything so far.
     Compaction { id: Uuid, parent: Option<Uuid>, message: Message, first_kept: Option<Uuid> },
@@ -318,6 +322,8 @@ pub struct EntryInfo {
     /// Whether it was there when this session was forked from another. What it cost is
     /// in the file of that one, too.
     pub copied: bool,
+    /// The calls that scripts made whose results are in the message, a line for each.
+    pub calls: Vec<String>,
     pub kind: EntryKind,
 }
 
@@ -394,16 +400,16 @@ pub fn entries(path: &Path) -> anyhow::Result<impl Iterator<Item = anyhow::Resul
         if line == b"\n" {
             return Ok(None);
         }
-        let (id, parent, own, kind) = match serde_json::from_slice(line).with_context(|| place(at))? {
+        let (id, parent, own, calls, kind) = match serde_json::from_slice(line).with_context(|| place(at))? {
             Entry::Session { .. } | Entry::Branch { .. } | Entry::Name { .. } => return Ok(None),
             Entry::Spent { kind, model, usage } => {
                 let kind = EntryKind::Spent { kind, model, usage: *usage };
-                return Ok(Some(EntryInfo { line: at, parent: None, time: None, current: false, copied: false, kind }));
+                return Ok(Some(EntryInfo { line: at, parent: None, time: None, current: false, copied: false, calls: Vec::new(), kind }));
             }
-            Entry::Message { id, parent, message, used, usage } => {
-                (id, parent, used, EntryKind::Message { message, used: None, usage: usage.map(|usage| *usage) })
+            Entry::Message { id, parent, message, used, usage, calls } => {
+                (id, parent, used, calls, EntryKind::Message { message, used: None, usage: usage.map(|usage| *usage) })
             }
-            Entry::Compaction { id, parent, message, .. } => (id, parent, None, EntryKind::Compaction(message)),
+            Entry::Compaction { id, parent, message, .. } => (id, parent, None, Vec::new(), EntryKind::Compaction(message)),
         };
         let (parent, inherited) = match parent {
             Some(parent) => {
@@ -420,19 +426,19 @@ pub fn entries(path: &Path) -> anyhow::Result<impl Iterator<Item = anyhow::Resul
         seen.insert(id, (at, made_with));
         let copied = before.is_some();
         before = before.filter(|last| *last != id);
-        Ok(Some(EntryInfo { line: at, parent, time: time(id), current: current.contains(&at), copied, kind }))
+        Ok(Some(EntryInfo { line: at, parent, time: time(id), current: current.contains(&at), copied, calls, kind }))
     };
     Ok(whole_lines(path)?.take(end).filter_map(move |line| line.and_then(|(at, line)| read(at, &line)).transpose()))
 }
 
 /// The conversation in the file at `path` up to now, also what was summed up, but no
 /// branches that were left and no summaries. `each` gets the number of the line of a
-/// message, when it was made, and the message.
-pub(crate) fn conversation(path: &Path, mut each: impl FnMut(usize, Option<SystemTime>, Message)) -> anyhow::Result<()> {
+/// message, when it was made, the message, and the calls of its scripts.
+pub(crate) fn conversation(path: &Path, mut each: impl FnMut(usize, Option<SystemTime>, Message, Vec<String>)) -> anyhow::Result<()> {
     for entry in entries(path)? {
         let entry = entry?;
         if entry.current && let EntryKind::Message { message, .. } = entry.kind {
-            each(entry.line, entry.time, message);
+            each(entry.line, entry.time, message, entry.calls);
         }
     }
     Ok(())
@@ -888,7 +894,7 @@ impl Session {
         let message = note.cloned().unwrap_or_else(copied);
         let starter = note.map(|_| Box::new(Starter { session: index.id, agent: None }));
         let header = Entry::Session { version: VERSION, id: new.id, cwd: new.cwd, forked: Some(id), starter };
-        let note = Entry::Message { id, parent, message, used: None, usage: None };
+        let note = Entry::Message { id, parent, message, used: None, usage: None, calls: Vec::new() };
         let (header, note) = (serde_json::to_vec(&header)?, serde_json::to_vec(&note)?);
         if let Some(directory) = new.path.parent() {
             fs::create_dir_all(directory).with_context(|| format!("creating {}", directory.display()))?;
@@ -905,12 +911,17 @@ impl Session {
     }
 
     pub fn append(&mut self, message: &Message) -> anyhow::Result<()> {
-        self.add(message, None).map(drop)
+        self.append_with(message, Vec::new())
+    }
+
+    /// Append a message with results of scripts, which made these `calls`.
+    pub(crate) fn append_with(&mut self, message: &Message, calls: Vec<String>) -> anyhow::Result<()> {
+        self.add(message, None, calls).map(drop)
     }
 
     /// Append a reply of the model. Tells if its request missed the cache.
     pub fn append_reply(&mut self, message: &Message, usage: &Usage) -> anyhow::Result<Option<CacheMiss>> {
-        let id = self.add(message, usage.input_tokens.and(Some(*usage)))?;
+        let id = self.add(message, usage.input_tokens.and(Some(*usage)), Vec::new())?;
         let model = self.used.as_ref().map(|used| used.model.as_str());
         let Some(now) = Previous::new(self.previous.as_deref(), usage, model, &id) else { return Ok(None) };
         let miss = self.previous.as_ref().and_then(|previous| previous.miss(&now, usage));
@@ -918,10 +929,10 @@ impl Session {
         Ok(miss)
     }
 
-    fn add(&mut self, message: &Message, usage: Option<Usage>) -> anyhow::Result<Uuid> {
+    fn add(&mut self, message: &Message, usage: Option<Usage>, calls: Vec<String>) -> anyhow::Result<Uuid> {
         let id = Uuid::now_v7();
         let used = self.used.clone().filter(|used| self.saved.as_ref() != Some(used));
-        self.write(&Entry::Message { id, parent: self.last, message: message.clone(), used, usage: usage.map(Box::new) })?;
+        self.write(&Entry::Message { id, parent: self.last, message: message.clone(), used, usage: usage.map(Box::new), calls })?;
         self.saved.clone_from(&self.used);
         self.last = Some(id);
         self.ids.push(id);
@@ -1138,7 +1149,7 @@ mod tests {
         let (session, messages) = Session::open(&path).unwrap();
         assert_eq!(messages, [Message::user("one"), Message::assistant("two")]);
         assert_eq!(Session::tree(&path).unwrap().len(), 2);
-        conversation(&path, |_, _, message| assert!(messages.contains(&message))).unwrap();
+        conversation(&path, |_, _, message, _| assert!(messages.contains(&message))).unwrap();
 
         let copy = Session::fork_in(root.path(), &path, cwd, None).unwrap();
         let (mut copied, _) = Session::open(&copy).unwrap();
@@ -1230,7 +1241,7 @@ mod tests {
         branch.compact(&summary_message("all"), 1).unwrap();
         assert_eq!(known(&path), (None, Some(1.75)));
         let mut lines = 0;
-        conversation(&path, |_, _, _| lines += 1).unwrap();
+        conversation(&path, |_, _, _, _| lines += 1).unwrap();
         assert_eq!(lines, 2);
     }
 
