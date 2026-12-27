@@ -18,12 +18,12 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 pub use agents::restart_others;
-pub use host::{Host, JOBS, RoleModel, woken};
+pub use host::{Host, JOBS, RoleModel, State as SessionState, woken};
 pub(crate) use host::{State, from};
 
 use crate::agent::Event;
 use crate::message::ToolCall;
-use crate::model::Request;
+use crate::model::{Effort, Request};
 use crate::settings::Settings;
 use crate::tools::{Tool, ToolOutput};
 
@@ -160,6 +160,15 @@ impl Hooks {
             extension.on_event(&event, host);
         }
         let _ = self.events.send(event);
+    }
+
+    /// The cost stays as it is.
+    pub fn set_state(&self, state: State) {
+        self.host.change_state(&self.events, |old| *old = State { cost: old.cost, ..state });
+    }
+
+    pub fn set_effort(&self, effort: Effort) {
+        self.host.change_state(&self.events, |state| state.effort = effort);
     }
 
     pub fn tools(&self) -> impl Iterator<Item = Arc<dyn Tool>> {

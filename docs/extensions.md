@@ -87,6 +87,10 @@ time since something started move by themselves.
 terminal's window or tab. A `Span` can be a `link` to a web page, in terminals that
 support that; tmux passes it on with `set -as terminal-features ",*:hyperlinks"`.
 
+`host.state()` gives what the session uses now: its model and effort, the size of its
+context and from where on that is summed up, what it cost, and whether the project is
+trusted. It is a copy to read: changing it changes nothing.
+
 `host.set_env(env)` changes the environment of all commands of the session, also in tmux
 panes and with `!`, such as to use a project's virtual environment. `user_command` can
 refuse what the user runs with `!`.

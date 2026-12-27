@@ -99,20 +99,24 @@ struct Link {
     cancel: CancellationToken,
 }
 
-/// What the agent tells its tools of itself, before it runs them.
+/// What the session uses now. The agent keeps it up to date.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct State {
+pub struct State {
+    /// `provider/model`.
     pub model: String,
     pub effort: Effort,
-    /// About how many tokens the next request takes.
+    /// About how many tokens the next request takes. The status bar has what the
+    /// last reply reported, without an estimate for what came since.
     pub context: u64,
-    /// From how many on older messages are summed up.
+    /// From how many on older messages are summed up. That is less than the
+    /// model's context window.
     pub limit: Option<u64>,
     /// With fewer, that is not worth it.
-    pub worth_it: u64,
+    pub(crate) worth_it: u64,
     /// Whether the project's instructions and skills are used.
     pub trusted: bool,
-    /// Since the session was opened, as in the status bar.
+    /// In dollars since the session was opened, as in the status bar. `None` when
+    /// no price is known.
     pub cost: Option<f64>,
 }
 
@@ -141,14 +145,20 @@ impl Host {
         (link.state, link.compact) = (State { cost, ..State::default() }, false);
     }
 
-    pub(crate) fn state(&self) -> State {
+    /// A copy of what the session uses now. In [`super::Extension::on_event`], the
+    /// event is already part of it. Not yet known in [`super::Extension::tools`].
+    pub fn state(&self) -> State {
         self.shared.link.lock().unwrap().state.clone()
     }
 
-    /// The cost stays as it is.
-    pub(crate) fn set_state(&self, state: State) {
+    /// For the agent that sends its events to `from`. Nothing happens when another one
+    /// took its place, as it may still be about to stop.
+    pub(super) fn change_state(&self, from: &UnboundedSender<Event>, change: impl FnOnce(&mut State)) {
         let mut link = self.shared.link.lock().unwrap();
-        link.state = State { cost: link.state.cost, ..state };
+        let events = link.agent.as_ref().and_then(|(_, events)| events.upgrade());
+        if events.is_some_and(|events| events.same_channel(from)) {
+            change(&mut link.state);
+        }
     }
 
     /// These see what [`Host::used`] tells.

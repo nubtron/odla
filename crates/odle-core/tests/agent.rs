@@ -10,7 +10,7 @@ use serde_json::json;
 use odle_core::agent::{Agent, CallKind, Command, CompactionModel, Config, Event, Outcome, PromptKind, Why};
 use odle_core::decision::DecisionModel;
 use odle_core::dialog::{Area, Choices, Input, Key, Step as DialogStep};
-use odle_core::extension::{CommandSpec, Decision, Extension, Host, woken};
+use odle_core::extension::{CommandSpec, Decision, Extension, Host, SessionState, woken};
 use odle_core::message::{AssistantContent, AssistantMessage, Message, ToolCall, UserContent};
 use odle_core::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage};
 use odle_core::session::{self, Session};
@@ -1492,4 +1492,70 @@ impl Extension for NoCommands {
     async fn tool_call(&self, call: &ToolCall, _: &Host) -> Decision {
         if call.function.name.as_str() == "bash" { Decision::Block("no commands".into()) } else { Decision::Allow }
     }
+}
+
+/// Notes the state at the start, and at each event that changes it.
+#[derive(Default)]
+struct Watches(Mutex<Vec<(&'static str, SessionState)>>);
+
+#[async_trait]
+impl Extension for Watches {
+    fn name(&self) -> &'static str {
+        "watches"
+    }
+
+    fn session_start(&self, _: &str, _: &Path, host: &Host) {
+        self.0.lock().unwrap().push(("start", host.state()));
+    }
+
+    fn on_event(&self, event: &Event, host: &Host) {
+        let what = match event {
+            Event::Prompt { .. } => "prompt",
+            Event::Reply { .. } => "reply",
+            Event::Compacted { .. } => "compacted",
+            _ => return,
+        };
+        self.0.lock().unwrap().push((what, host.state()));
+    }
+}
+
+#[tokio::test]
+async fn an_extension_reads_the_state_without_any_tool_call() {
+    let watches = Arc::new(Watches::default());
+    let steps = vec![Step::Fill("one", 5000), Step::Say("SUMMARY")];
+    let (mut t, host) = impatient_with(vec![watches.clone()], ToolMode::Separate, LONG, steps);
+    // Before the agent had a chance to run.
+    assert_eq!(host.state().model, "a/model");
+    t.turn(&"a".repeat(400)).await;
+    t.agent.send(Command::SetEffort(Effort::High));
+    t.agent.send(Command::Compact);
+    t.until_idle().await;
+    assert_eq!(host.state().effort, Effort::High);
+
+    let seen = std::mem::take(&mut *watches.0.lock().unwrap());
+    assert_eq!(seen.iter().map(|(what, _)| *what).collect::<Vec<_>>(), ["start", "prompt", "reply", "compacted"]);
+    let start = &seen[0].1;
+    assert_eq!((start.model.as_str(), start.effort, start.context, start.trusted), ("a/model", Effort::Medium, 0, true));
+    assert!(start.limit.is_some_and(|limit| limit < 100_000));
+    assert!((100..200).contains(&seen[1].1.context));
+    assert_eq!(seen[2].1.context, 5000);
+    assert!(seen[3].1.context < 1000);
+}
+
+#[tokio::test]
+async fn an_agent_that_was_replaced_leaves_the_state_alone() {
+    let (t, host) = impatient_with(Vec::new(), ToolMode::Separate, LONG, vec![]);
+    let (session, history) = (Session::create_in(t.dir.path(), Path::new("/p")), Vec::new());
+    let other = Config { model_name: "b/model".into(), host: host.clone(), ..config(t.model.clone(), t.dir.path()) };
+    let mut new = Agent::spawn(other, session, history);
+    t.agent.send(Command::SetEffort(Effort::High));
+    // Its output shows that the first agent took up the command before it.
+    let mut old = t;
+    old.agent.send(shell("echo hi", false));
+    old.shell_output().await;
+    assert_eq!((host.state().model.as_str(), host.state().effort), ("b/model", Effort::Medium));
+    new.send(Command::SetEffort(Effort::Low));
+    new.send(shell("echo hi", false));
+    while !matches!(new.next().await.unwrap(), Event::ShellEnd { .. }) {}
+    assert_eq!(host.state().effort, Effort::Low);
 }

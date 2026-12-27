@@ -248,6 +248,7 @@ impl Agent {
             reported: None,
             may_compact: true,
         };
+        worker.share_state();
         tokio::spawn(worker.run(command_rx));
         Self { commands, events, extra, tools: shown }
     }
@@ -350,7 +351,10 @@ impl Inbox {
             Command::Run { name, arguments } => hooks.command(name, arguments),
             Command::Dialog { id, input } => hooks.host.dialog_input(id, input),
             Command::CancelSteering => self.cancel(false, hooks),
-            Command::SetEffort(effort) => self.effort = effort,
+            Command::SetEffort(effort) => {
+                self.effort = effort;
+                hooks.set_effort(effort);
+            }
             Command::Abort => self.cancel(true, hooks),
             // These are not for the work in progress.
             Command::Compact | Command::Leave(_) | Command::Shell { .. } | Command::StopShell => {}
@@ -566,6 +570,7 @@ impl Worker {
         self.set_used();
         self.session.append(&message)?;
         self.messages.push(Arc::new(message));
+        self.share_state();
         Ok(())
     }
 
@@ -846,6 +851,7 @@ impl Worker {
         Saved::remove(&self.session.path);
         self.messages.splice(..cut, [Arc::new(message)]);
         self.reported = None;
+        self.share_state();
         let after = self.context();
         self.log.write("used", json!({"summary": id, "why": compaction::name(why), "before": before, "after": after,
             "after_message": last, "idle": self.replied.map(|at| since(at).as_secs())}));
@@ -920,9 +926,9 @@ impl Worker {
         true
     }
 
-    /// What tools can know of this agent.
-    fn state(&self) -> State {
-        State {
+    /// Let tools and extensions know what changed, before they get an event of it.
+    fn share_state(&self) {
+        self.hooks.set_state(State {
             model: self.config.model_name.clone(),
             effort: self.inbox.lock().unwrap().effort,
             context: self.context(),
@@ -930,7 +936,7 @@ impl Worker {
             worth_it: self.worth_it(),
             trusted: self.config.trusted,
             cost: None,
-        }
+        });
     }
 
     async fn turns(&mut self) -> anyhow::Result<Outcome> {
@@ -1004,6 +1010,7 @@ impl Worker {
                     "input": turn.usage.input_tokens, "cached": turn.usage.cached_input_tokens, "after": self.session.last()}));
             }
             self.reported = turn.usage.context_tokens().map(|tokens| (tokens, self.messages.len()));
+            self.share_state();
             self.config.host.used(CallKind::Reply, &self.config.model_name, &turn.usage);
             self.emit(Event::Reply { usage: turn.usage, time: turn.time, miss });
             if turn.truncated {
@@ -1025,7 +1032,6 @@ impl Worker {
                 self.push(Message::User { content })?;
                 anyhow::bail!("Stopped: the model made the same call {STUCK} times in a row. Send a prompt to go on.");
             }
-            self.config.host.set_state(self.state());
             let started = Instant::now();
             // Every call gets a result, even when aborted: providers reject a
             // history with an unanswered call.
