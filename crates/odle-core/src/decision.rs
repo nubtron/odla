@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 use tokio::time::{sleep, timeout};
 
 use crate::agent::CallKind;
+use crate::compaction::asked;
 use crate::config::ModelConfig;
 use crate::extension::Host;
 use crate::model::{Cost, Usage};
@@ -22,6 +23,9 @@ use crate::provider::{self, Key};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const TRIES: u32 = 4;
+/// The longest wait a 429 may ask for here: a longer one is left to the next ask,
+/// which comes for every new line anyway, not waited out inside this one.
+const LONG: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -173,7 +177,7 @@ impl DecisionModel {
                 .header("content-type", "application/json")
                 .body(body.to_vec().into())?;
             let sent = async { self.http.send(request).await?.into_body().await };
-            let (error, again) = match timeout(TIMEOUT, sent).await {
+            let (error, pause) = match timeout(TIMEOUT, sent).await {
                 Ok(Ok(reply)) => return Ok(serde_json::from_slice(&reply)?),
                 Ok(Err(error)) => {
                     if !renewed
@@ -183,15 +187,15 @@ impl DecisionModel {
                         (key, renewed) = (new, true);
                         continue;
                     }
-                    (reason(&error), may_retry(&error))
+                    (reason(&error), retry_pause(&error, tried + 1))
                 }
-                Err(_) => (anyhow!("no answer after {} s", TIMEOUT.as_secs()), true),
+                Err(_) => (anyhow!("no answer after {} s", TIMEOUT.as_secs()), Some(Duration::from_millis(500 << (tried + 1)))),
             };
             tried += 1;
-            if !again || tried == TRIES {
+            let Some(pause) = pause.filter(|_| tried < TRIES) else {
                 return Err(error);
-            }
-            sleep(Duration::from_millis(500 << tried)).await;
+            };
+            sleep(pause).await;
         }
     }
 }
@@ -208,11 +212,24 @@ fn usage(reported: &Value, price: Option<Pricing>) -> Usage {
     usage.cost(cost.or_else(|| price?.cost(&usage)))
 }
 
-fn may_retry(error: &http_client::Error) -> bool {
+/// How long to wait before sending again, if again at all. A 429 is retried only
+/// when the provider says how long to wait, and then for that long (a little more,
+/// by [`asked`], so sessions told together do not all retry together): asking again
+/// sooner, or untold, only brings another 429. Other failures keep the short waits.
+fn retry_pause(error: &http_client::Error, attempt: u32) -> Option<Duration> {
     match error.non_success_status() {
-        Some(status) => status.as_u16() == 429 || status.is_server_error(),
-        None => matches!(error, http_client::Error::Transient(_) | http_client::Error::StreamEnded),
+        Some(status) if status.as_u16() == 429 => retry_after(error).filter(|wait| *wait <= LONG).map(|wait| asked(wait, attempt)),
+        Some(status) => status.is_server_error().then(|| Duration::from_millis(500 << attempt)),
+        None => matches!(error, http_client::Error::Transient(_) | http_client::Error::StreamEnded)
+            .then(|| Duration::from_millis(500 << attempt)),
     }
+}
+
+/// The wait a failed reply asks for, in the seconds form of `Retry-After` (the date
+/// form has no seconds to wait by, and guessing is worse than not retrying).
+fn retry_after(error: &http_client::Error) -> Option<Duration> {
+    let seconds: u64 = error.non_success_headers()?.get("retry-after")?.to_str().ok()?.trim().parse().ok()?;
+    Some(Duration::from_secs(seconds))
 }
 
 /// The error in the provider's words, if it has any.
@@ -390,6 +407,25 @@ mod tests {
         assert_eq!(one, other);
         assert_eq!(json!(one)["bug"], 0.9);
         assert_eq!(json!(one)["haste"], json!({"score": 0.5}));
+    }
+
+    #[test]
+    fn a_429_is_only_retried_when_the_provider_says_how_long_to_wait() {
+        let failed = |status: u16, wait: Option<&'static str>| {
+            let mut headers = http_client::HeaderMap::new();
+            if let Some(wait) = wait {
+                headers.insert("retry-after", http_client::HeaderValue::from_static(wait));
+            }
+            http_client::Error::non_success_with_details(http_client::StatusCode::from_u16(status).unwrap(), headers, "no".into())
+        };
+        // Untold, or told to wait longer than LONG: no retry, so no burst of them.
+        assert_eq!(retry_pause(&failed(429, None), 1), None);
+        assert_eq!(retry_pause(&failed(429, Some("3600")), 1), None);
+        // Told: that wait, and never less than it, but up to a fifth more.
+        let pause = retry_pause(&failed(429, Some("45")), 1).unwrap();
+        assert!((Duration::from_secs(45)..=Duration::from_secs(54)).contains(&pause), "{pause:?}");
+        assert_eq!(retry_pause(&failed(503, None), 1), Some(Duration::from_secs(1)));
+        assert_eq!(retry_pause(&failed(400, None), 1), None);
     }
 
     #[test]

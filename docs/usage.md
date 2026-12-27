@@ -74,8 +74,9 @@ When stdin is not a terminal, each line of it is a prompt.
 When a request fails, odle tries again as [codex](https://github.com/openai/codex) does:
 
 - After most errors five times, waiting 0.2 seconds and then twice as long each time, or
-  as long as the provider asks, however long that is. When the server failed before it
-  began to reply, four quick tries come before each of these, without a message.
+  as long as the provider asks, however long that is — and a little longer, so that
+  sessions told to retry at the same moment do not all do so. When the server failed
+  before it began to reply, four quick tries come first, without a message.
 - After "too many requests" only if the provider says how long to wait.
 - Without a connection until there is one, after 5, 10, 20 and 40 seconds and then each
   minute.

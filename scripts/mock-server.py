@@ -84,7 +84,9 @@ class H(http.server.BaseHTTPRequestHandler):
             return {"type":"score","score":(len(c)-1)/2}
         busy='busy' in json.dumps(q['state']) and not s.seen.get('busy'); s.seen['busy']=s.seen.get('busy') or busy
         body=json.dumps({"answers":{k:one(x) for k,x in q['questions'].items()},"usage":{"input_tokens":10,"output_tokens":1,"cost":.25}} if ok and not busy else {"error":{"message":"slow down" if ok else "wrong key"}}).encode()
-        s.send_response(429 if busy else 200 if ok else 401); s.send_header('content-type','application/json'); s.end_headers(); s.wfile.write(body)
+        s.send_response(429 if busy else 200 if ok else 401); s.send_header('content-type','application/json')
+        if busy: s.send_header('retry-after','1')
+        s.end_headers(); s.wfile.write(body)
     seen={}
     def log_message(*a):pass
 v=http.server.ThreadingHTTPServer(('127.0.0.1',0),H);open(sys.argv[1],'w').write(str(v.server_port));v.serve_forever()
