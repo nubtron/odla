@@ -442,7 +442,8 @@ A mistake in one of these turns off only the extension it is about, and is shown
   command put together from pieces, or in a file that is run, gets past it. What you run with `!` is up to you.
 
 To add one, implement `Extension` in a module of `crates/odle-core/src/extension`
-and add it to the list there. It can offer tools and commands, see what the agent
+and add it to the list there. In a fork, use the directory `local` there, which odle
+itself never changes, so that merges have no conflicts. It can offer tools and commands, see what the agent
 does, change or block calls, work in the background, and wake the agent.
 
 What it shows is data, a `View` of `crates/odle-core/src/view.rs`: styled lines, code

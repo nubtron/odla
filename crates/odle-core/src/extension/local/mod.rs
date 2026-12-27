@@ -1,0 +1,9 @@
+//! For the extensions of a fork. odle itself leaves this directory as it is, so
+//! that what a fork adds here does not conflict when it gets the changes of odle.
+//!
+//! Put each in a module of its own here, and list it like those of `BUILT_IN`:
+//! `mod mine;` and `(mine::NAME, mine::load)`.
+
+use super::Load;
+
+pub(super) const LOCAL: &[(&str, Load)] = &[];

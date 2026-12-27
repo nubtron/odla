@@ -1,11 +1,13 @@
 //! Compiled-in extensions. To add one, implement [`Extension`] in a module here
-//! and list it in [`BUILT_IN`]; nothing is loaded from elsewhere.
+//! and list it in [`BUILT_IN`], or in [`local`] in a fork; nothing is loaded from
+//! elsewhere.
 //!
 //! One extension serves all sessions of the process, and lives as long as it.
 //! What it does for a session goes through that session's [`Host`].
 
 pub(crate) mod agents;
 mod host;
+mod local;
 mod pr_guard;
 mod triggers;
 
@@ -116,8 +118,8 @@ impl Loader<'_> {
 /// The extensions that are not turned off, and what is wrong with the others.
 pub fn load(settings: &Settings, interactive: bool) -> (Vec<Arc<dyn Extension>>, Vec<String>) {
     let mut found = Vec::new();
-    let mut problems = settings.problems(BUILT_IN.iter().map(|(name, _)| *name));
-    for (name, load) in BUILT_IN.iter() {
+    let mut problems = settings.problems(BUILT_IN.iter().chain(local::LOCAL).map(|(name, _)| *name));
+    for (name, load) in BUILT_IN.iter().chain(local::LOCAL) {
         if !settings.enabled(name, STRICT.contains(name)) {
             continue;
         }
