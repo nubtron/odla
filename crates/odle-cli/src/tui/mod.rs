@@ -205,7 +205,12 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     }
     match before {
         Before::Nothing => {}
-        Before::Reload => app.note("Reloaded Odle.", dim()),
+        Before::Reload => {
+            app.note("Reloaded Odle.", dim());
+            if let Some((source, quick)) = reload::without_ghost(&app.setup.cwd) {
+                app.reload = Some(Reload { source, quick, all: false, force: false, by_model: false, only_ghost: true });
+            }
+        }
         Before::Asleep(Seen { width, live }) => {
             // All of it is there, unless it has to be wrapped again for another width.
             app.take_done();
@@ -260,7 +265,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
             _ = hangup.recv() => return Ok(()),
             _ = terminate.recv() => break,
         }
-        if let Some(Reload { source, quick, all, force, .. }) = app.build.take() {
+        if let Some(Reload { source, quick, all, force, only_ghost, .. }) = app.build.take() {
             app.building = Some(Instant::now());
             app.draw(&mut screen)?;
             let install = reload::install(&source, quick);
@@ -284,6 +289,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
             };
             app.building = None;
             match installed {
+                Some(Ok(_)) if only_ghost => {}
                 Some(Ok(binary)) => {
                     if all {
                         let (told, missed) = restart_others(&binary).await;
@@ -434,6 +440,8 @@ struct Reload {
     /// Whether to stop the work rather than wait for it.
     force: bool,
     by_model: bool,
+    /// Whether this odle is new already, and only `odle-ghost` is missing.
+    only_ghost: bool,
 }
 
 struct App {
@@ -1059,7 +1067,7 @@ impl App {
                     match reload::source(&self.setup.cwd) {
                         // What the user asked for stays.
                         Ok(_) if self.reload.as_ref().is_some_and(|reload| !reload.by_model) => {}
-                        Ok(source) => self.reload = Some(Reload { source, quick, all: false, force: false, by_model: true }),
+                        Ok(source) => self.reload = Some(Reload { source, quick, all: false, force: false, by_model: true, only_ghost: false }),
                         Err(error) => self.note(&format!("{error:#}"), Style::new().fg(Color::Red)),
                     }
                 }
@@ -1528,7 +1536,7 @@ impl App {
                 anyhow::ensure!(matches!(argument, "" | "all" | "force"), "Use /{name}, /{name} all or /{name} force.");
                 let force = argument == "force";
                 let source = reload::source(&self.setup.cwd)?;
-                self.reload = Some(Reload { source, quick: name == "reload-quick", all: argument == "all", force, by_model: false });
+                self.reload = Some(Reload { source, quick: name == "reload-quick", all: argument == "all", force, by_model: false, only_ghost: false });
                 if force {
                     if self.shell.is_some() {
                         self.agent.send(Command::StopShell);

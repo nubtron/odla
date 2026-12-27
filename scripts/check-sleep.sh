@@ -4,7 +4,7 @@
 # Its parts do not depend on each other, so they run at the same time.
 if [ $# = 1 ]; then
     out=$(mktemp -d)
-    for part in key paste resize message lock timer busy; do "$0" "$1" $part > "$out/$part" 2>&1 & done
+    for part in key paste resize message lock timer busy missing; do "$0" "$1" $part > "$out/$part" 2>&1 & done
     wait; cat "$out"/*; rm -r "$out"; exit
 fi
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir -p "$T/one" "$T/two" "$T/home"
@@ -96,5 +96,14 @@ hello %0; say %0 'lua:trigger("later", {at = "+1h", run = "true"})'; until_is 5 
 say %0 /sleep; ok "not with a trigger" "$(until_is 5 1 shown %0 'Not now: an extension waits')/$(runs %0)" 1/odle
 say %0 '/triggers delete later'; sleep .5; asleep %0
 X kill-pane -t %0 2>/dev/null; sleep .3; ok "it ends with its pane" "$(pgrep -f "odle-ghost.*$T" | wc -l | tr -d ' ')" 0
+;;
+missing)
+# As after a reload of an odle from before the ghost, which installs only odle.
+hello %0; X send-keys -t %0 C-d; until_is 5 "" pid %0 > /dev/null
+mkdir -p "$T/new" "$T/bin" "$T/from/crates/odle-cli/src/bin"; cp "$B" "$T/new/odle"; touch "$T/from/crates/odle-cli/src/bin/odle-ghost.rs"
+printf '#!/bin/sh\necho x >> "%s/builds"; cp "%s" "%s/new/"\necho '"'"'{"reason":"compiler-artifact","target":{"name":"odle"},"executable":"%s/new/odle"}'"'"'\n' "$T" "$(dirname "$B")/odle-ghost" "$T" "$T" > "$T/bin/cargo"; chmod +x "$T/bin/cargo"
+say %0 "clear; PATH=$T/bin:\$PATH ODLE_RELOAD_FROM=$T/from $T/new/odle -c --reloaded"
+ok "a missing ghost is installed after a reload" "$(until_is 8 1 shown %0 'Building and installing')/$(until_is 5 yes sh -c "[ -x $T/new/odle-ghost ] && echo yes")" 1/yes
+sleep 1.5; ok "once, without another reload" "$(wc -l < "$T/builds" | tr -d ' ')/$(shown %0 'Reloaded Odle.')" 1/1; asleep %0
 ;;
 esac

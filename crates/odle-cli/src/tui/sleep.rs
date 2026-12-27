@@ -41,7 +41,7 @@ impl App {
     pub async fn sleep(&mut self, raw: &RawMode, screen: &mut Screen<Stdout>, inputs: &mut Inputs) -> anyhow::Result<()> {
         ensure!(self.can_sleep(), "there is something open, or nothing in this session yet");
         let odle = std::env::current_exe()?;
-        let ghost = odle.with_file_name("odle-ghost");
+        let ghost = reload::ghost(&odle);
         ensure!(ghost.exists(), "{} is not there; /reload installs it", ghost.display());
         let host = self.setup.shared.host.clone();
         // They start again when they are needed.

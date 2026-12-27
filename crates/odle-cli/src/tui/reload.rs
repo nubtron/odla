@@ -59,6 +59,20 @@ pub fn source(cwd: &Path) -> anyhow::Result<PathBuf> {
     )
 }
 
+/// What waits in the place of `odle` when it sleeps.
+pub fn ghost(odle: &Path) -> PathBuf {
+    odle.with_file_name("odle-ghost")
+}
+
+/// The checkout to install `odle-ghost` from, and whether with the quick build, if it is
+/// missing after a reload: an odle from before it installs only the new odle.
+pub fn without_ghost(cwd: &Path) -> Option<(PathBuf, bool)> {
+    let odle = std::env::current_exe().ok()?;
+    let source = source(cwd).ok()?;
+    let missing = !ghost(&odle).exists() && source.join("crates/odle-cli/src/bin/odle-ghost.rs").exists();
+    missing.then(|| (source, odle.parent().is_some_and(|directory| directory.ends_with("quick"))))
+}
+
 /// `quick` builds with the `quick` profile of the checkout instead of `release`.
 pub async fn install(source: &Path, quick: bool) -> anyhow::Result<PathBuf> {
     let output = tokio::process::Command::new("cargo")

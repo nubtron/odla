@@ -43,9 +43,13 @@ profile in `Cargo.toml`: optimised for less, so the binary is larger, but rebuil
 seconds after an edit. It replaces the installed binary too; `/reload` puts a full
 release build back.
 
+Both also install `odle-ghost`, which a [sleeping](usage.md#sleeping) session needs. If it
+is missing after a reload, as when the odle before did not know it, the new odle builds
+and installs it at once.
+
 `/reload all` or `/reload-quick all` builds once and then reloads all open sessions,
 each into the same conversation. One that works, or has a draft or an open list,
-does so once it is free. A stashed prompt is not waited for: it is in the editor
+does so once it is free, and one that sleeps wakes up for it. A stashed prompt is not waited for: it is in the editor
 after. This reaches the sessions that `/agents` lists, so not those
 that turned `agents` off or run an Odle from before it.
 
