@@ -3,6 +3,10 @@
 A small coding agent for the terminal, made to use little memory when many sessions
 are open at once.
 
+It uses code mode: instead of calling tools one by one, the model writes
+[Lua scripts](docs/scripts.md) that combine calls and filter their results, so that only
+what it needs ends up in the context.
+
 It is named after the Odle, the peaks above Ortisei in the Dolomites. The name means
 "needles" in Ladin: many thin ones, side by side.
 
@@ -33,7 +37,7 @@ and sign-ins are kept in `~/.odle`, too.
 - [Installing and reloading](docs/installing.md): `/reload` while developing odle
 - [Models](docs/models.md): `init.lua`, providers, roles, effort, decision models
 - [Sessions and instructions](docs/sessions.md): `AGENTS.md`, skills, summing up, trust, secrets
-- [Scripts and tools](docs/scripts.md): the Lua tool, `history` and `ask`, images
+- [Scripts and tools](docs/scripts.md): code mode in Lua, `history` and `ask`, images
 - [odle in tmux](docs/tmux.md): commands and other agents in panes
 - [Extensions](docs/extensions.md): triggers, messages between agents, `pr-guard`, your own
 - [MCP servers and scouts](docs/mcp.md): setting them up, signing in, looking things up
