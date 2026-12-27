@@ -89,6 +89,15 @@ pub trait Extension: Any + Send + Sync {
     /// async so that it cannot make the agent wait.
     fn on_event(&self, _event: &Event, _host: &Host) {}
 
+    /// Other Markdown to show for a part of a reply, such as with links added. Extensions
+    /// after this one get that. The session and the model keep the original.
+    ///
+    /// A part is one or more whole paragraphs, lists or the like, shown as soon as they
+    /// are complete, or again when a session is opened. The interface waits for this.
+    fn show_reply(&self, _markdown: &str, _host: &Host) -> Option<String> {
+        None
+    }
+
     // The agent waits for these, one extension after another, until the user
     // stops the work.
 
@@ -155,7 +164,7 @@ pub fn load(settings: &Settings, interactive: bool, agent: Option<&str>) -> (Vec
 }
 
 /// Each has a host with its name.
-type Loaded = [(Arc<dyn Extension>, Host)];
+pub(crate) type Loaded = [(Arc<dyn Extension>, Host)];
 
 tokio::task_local! {
     /// Set while an extension looks at a call or its result. A call that it makes for
@@ -182,10 +191,21 @@ async fn tool_result(all: &Loaded, call: &ToolCall, output: &mut ToolOutput) {
     }
 }
 
+/// See [`Extension::show_reply`]. `None` when no extension changes it.
+pub(crate) fn show_reply(all: &Loaded, markdown: &str) -> Option<String> {
+    let mut shown: Option<String> = None;
+    for (extension, host) in all {
+        if let Some(changed) = extension.show_reply(shown.as_deref().unwrap_or(markdown), host) {
+            shown = Some(changed);
+        }
+    }
+    shown
+}
+
 /// The extensions of one agent, and the way for its events to the front end.
 #[derive(Clone)]
 pub(crate) struct Hooks {
-    all: Arc<Loaded>,
+    pub all: Arc<Loaded>,
     pub host: Host,
     events: mpsc::UnboundedSender<Event>,
 }

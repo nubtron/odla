@@ -1811,3 +1811,27 @@ async fn a_name_given_at_the_start_is_saved_with_the_first_message() {
     let list = Session::list_in(&t.dir.path().join("sessions"), Path::new("/p")).unwrap();
     assert_eq!(list[0].title, "mine");
 }
+
+/// Puts its text behind each reply that has an `x`.
+struct Shows(&'static str);
+
+#[async_trait]
+impl Extension for Shows {
+    fn name(&self) -> &'static str {
+        "shows"
+    }
+
+    fn show_reply(&self, markdown: &str, _: &Host) -> Option<String> {
+        markdown.contains('x').then(|| format!("{markdown}{}", self.0))
+    }
+}
+
+#[tokio::test]
+async fn extensions_change_what_is_shown_of_a_reply_but_not_what_is_saved() {
+    let mut t = start(vec![Step::Say("x")], vec![Arc::new(Shows("1")), Arc::new(Shows("2"))]);
+    t.turn("go").await;
+    assert_eq!(t.agent.show_reply("x").as_deref(), Some("x12"));
+    assert_eq!(t.agent.show_reply("y"), None);
+    let Message::Assistant(reply) = &t.saved()[1] else { panic!("no reply") };
+    assert!(matches!(&reply.content[0], AssistantContent::Text(text) if text.text == "x"));
+}

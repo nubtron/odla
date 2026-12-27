@@ -5,6 +5,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::code::Code;
+use super::screen;
 use super::text::wrap;
 
 /// Columns narrower than this are not worth lining up.
@@ -225,7 +226,7 @@ impl Renderer {
             Tag::Strong => self.styles.push(Style::new().add_modifier(Modifier::BOLD)),
             Tag::Strikethrough => self.styles.push(Style::new().add_modifier(Modifier::CROSSED_OUT)),
             Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
-                self.styles.push(Style::new().add_modifier(Modifier::UNDERLINED));
+                self.styles.push(screen::link(Style::new().add_modifier(Modifier::UNDERLINED), &dest_url));
                 self.link = Some(dest_url.into_string());
             }
             _ => {}
@@ -422,6 +423,14 @@ mod tests {
         assert_eq!(color("end"), Some(Color::Cyan));
         let lines = render("```sh\nls $x\n```", 60);
         assert_eq!(lines[1].spans.last().and_then(|span| span.style.fg), Some(Color::Yellow));
+    }
+
+    #[test]
+    fn links_open_on_a_click_and_show_where_to() {
+        let lines = render("see [a/b#1](https://a.test/1)", 60);
+        assert_eq!(lines[0].to_string(), "see a/b#1 (https://a.test/1)");
+        let link = screen::link(Style::new().add_modifier(Modifier::UNDERLINED), "https://a.test/1");
+        assert_eq!(lines[0].spans.iter().find(|span| span.content == "a/b#1").map(|span| span.style), Some(link));
     }
 
     #[test]

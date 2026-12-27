@@ -19,7 +19,7 @@ use crate::cache::CacheMiss;
 use crate::compaction::{self, Job, Judge, KEEP, Log, OUTAGE, Pending, Saved, TooSlow, WORTH_IT, cut_point, estimate, since};
 use crate::decision::DecisionModel;
 use crate::dialog::{Input, Step};
-use crate::extension::{Call, CommandSpec, Extension, Hooks, Host, Running, State};
+use crate::extension::{self, Call, CommandSpec, Extension, Hooks, Host, Loaded, Running, State};
 use crate::images;
 use crate::message::{Message, ToolCall, ToolFunction, ToolResultContent, UserContent};
 use crate::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage, compaction_limit};
@@ -216,6 +216,8 @@ pub struct Agent {
     extra: Vec<CommandSpec>,
     /// By name, to show their calls.
     tools: BTreeMap<String, Arc<dyn Tool>>,
+    /// Without the rest of [`Hooks`]: its sender would keep `events` open.
+    extensions: Arc<Loaded>,
 }
 
 impl Agent {
@@ -228,6 +230,7 @@ impl Agent {
         config.host.spent_before(session.cost);
         let hooks = Hooks::new(&config.extensions, &config.host, event_tx);
         let extra = hooks.commands();
+        let extensions = Arc::clone(&hooks.all);
         tools.extend(hooks.tools());
         let mode = tools::without(&config.exclude_tools, &mut tools, config.tool_mode);
         let names: Vec<ToolSpec> = tools.iter().map(|tool| tool.spec()).collect();
@@ -263,7 +266,7 @@ impl Agent {
         };
         worker.share_state();
         tokio::spawn(worker.run(command_rx));
-        Self { commands, events, extra, tools: shown }
+        Self { commands, events, extra, tools: shown, extensions }
     }
 
     pub fn send(&self, command: Command) {
@@ -280,6 +283,11 @@ impl Agent {
             None if name == lua::NAME => View::code("lua", tools::argument(arguments, "code").trim()),
             None => tools::show_arguments(arguments),
         }
+    }
+
+    /// What extensions want the user to see instead of `markdown`, a part of a reply.
+    pub fn show_reply(&self, markdown: &str) -> Option<String> {
+        extension::show_reply(&self.extensions, markdown)
     }
 
     /// The commands that extensions add.

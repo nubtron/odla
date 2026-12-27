@@ -161,6 +161,12 @@ instead: what `host.wake` or `host.queue` gave the last agent may be lost.
 A tool says with `show` how its calls look, and can give its result a `view`, as `edit`
 does with what it changed. `tool_result` can set that for the tools of others, too.
 
+`show_reply` changes how a reply looks, such as to make `owner/repo#123` a Markdown link,
+which a click opens. It gets the Markdown of each part that is complete and returns another,
+or `None` to leave it. Until then, the part is shown as it arrives. The session, the model and
+`/reply` keep the original, and `odle "..."` prints that. The interface waits for it, so it
+must be quick.
+
 `host.ask(view, choices)` asks the user for one of some choices. For anything else,
 `host.dialog()` gives an extension the place of the prompt and all keys, until it
 drops it: it shows a `View`, waits for the next input, and shows another. In

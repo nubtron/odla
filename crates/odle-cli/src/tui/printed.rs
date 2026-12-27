@@ -28,8 +28,8 @@ pub enum Output {
 
 pub enum Item {
     Prompt(String),
-    /// Markdown.
-    Reply(String),
+    /// Markdown, and what an extension shows instead.
+    Reply { text: String, shown: Option<String> },
     Note(String, Style),
     /// Lines that are cut off where they do not fit.
     List(Vec<Line<'static>>),
@@ -40,7 +40,7 @@ impl Item {
     fn lines(&self, width: usize) -> Vec<Line<'static>> {
         match self {
             Self::Prompt(text) => prompt_lines(text, width, Style::new().add_modifier(Modifier::BOLD)),
-            Self::Reply(text) => markdown::render(text, width),
+            Self::Reply { text, shown } => markdown::render(shown.as_ref().unwrap_or(text), width),
             Self::Note(text, style) => {
                 clean(text).lines().flat_map(|line| wrap(&Line::styled(line.to_owned(), *style), width, &[])).collect()
             }
@@ -73,7 +73,8 @@ impl Item {
         let line = |line: &Line| size_of::<Row>() + line.spans.iter().map(|span| size_of::<Span>() + span.content.len()).sum::<usize>();
         size_of::<Self>()
             + match self {
-                Self::Prompt(text) | Self::Reply(text) | Self::Note(text, _) => text.len(),
+                Self::Prompt(text) | Self::Note(text, _) => text.len(),
+                Self::Reply { text, shown } => text.len() + shown.as_ref().map_or(0, String::len),
                 Self::List(lines) => lines.iter().map(line).sum(),
                 Self::Tool { name, about, output, .. } => {
                     name.len() + about.size() + match output {
@@ -109,13 +110,13 @@ impl Printed {
         lines
     }
 
-    /// The last reply in Markdown, in the pieces it was printed in. Notes may
-    /// have come between them.
+    /// The last reply in Markdown, as the model wrote it, in the pieces it was
+    /// printed in. Notes may have come between them.
     pub fn last_reply(&self) -> Vec<&str> {
         let mut pieces = Vec::new();
         for item in self.items.iter().rev() {
             match item {
-                Item::Reply(text) => pieces.push(text.as_str()),
+                Item::Reply { text, .. } => pieces.push(text.as_str()),
                 Item::Note(..) => {}
                 _ if pieces.is_empty() => {}
                 _ => break,
@@ -159,6 +160,10 @@ mod tests {
         lines.iter().map(Line::to_string).collect()
     }
 
+    fn reply(text: &str) -> Item {
+        Item::Reply { text: text.into(), shown: None }
+    }
+
     fn tool(output: &str) -> Item {
         let row = |wraps| Row { line: Line::from(format!("  {output}")), wraps };
         Item::Tool { name: "bash".into(), about: "ls".into(), dot: Style::new(), output: Output::Rows(vec![row(true), row(false)]) }
@@ -167,7 +172,7 @@ mod tests {
     #[test]
     fn wraps_again_at_another_width() {
         let mut printed = Printed::default();
-        let mut wide = printed.add(Item::Reply("- one two three".into()), 40);
+        let mut wide = printed.add(reply("- one two three"), 40);
         wide.extend(printed.add(tool("aaa bbb ccc ddd"), 40));
         wide.extend(printed.add(tool("x"), 40));
         assert_eq!(text(&printed.lines(40)), text(&wide));
@@ -196,17 +201,19 @@ mod tests {
         let mut printed = Printed::default();
         assert!(printed.last_reply().is_empty());
         for item in [
-            Item::Reply("old".into()),
+            reply("old"),
             tool("x"),
-            Item::Reply("one".into()),
+            Item::Reply { text: "one".into(), shown: Some("ONE".into()) },
             Item::Note("note".into(), Style::new()),
-            Item::Reply("two".into()),
+            reply("two"),
             tool("x"),
             Item::Prompt("next".into()),
         ] {
             printed.add(item, 40);
         }
         assert_eq!(printed.last_reply(), ["one", "two"]);
+        let lines = text(&printed.lines(40));
+        assert!(lines.contains(&"ONE".into()) && !lines.contains(&"one".into()));
     }
 
     #[test]

@@ -782,8 +782,13 @@ impl App {
     fn print_reply(&mut self, all: bool) {
         let end = if all { self.reply.len() } else { markdown::last_block(&self.reply) };
         let text: String = self.reply.drain(..end).collect();
-        if !markdown::render(&text, width()).is_empty() {
-            self.add(Item::Reply(text));
+        // As for most deltas: no block is complete.
+        if text.trim().is_empty() {
+            return;
+        }
+        let shown = self.agent.show_reply(&text).map(|shown| clean(&shown));
+        if !markdown::render(shown.as_ref().unwrap_or(&text), width()).is_empty() {
+            self.add(Item::Reply { text, shown });
         }
     }
 
