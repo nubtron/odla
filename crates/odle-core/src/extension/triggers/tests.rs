@@ -71,9 +71,38 @@ impl One {
         text
     }
 
+    /// Nothing is told, where no look shows how long to wait. Longer than until a turn
+    /// that failed is told again.
     async fn quiet(&mut self) {
-        let came = timeout(Duration::from_millis(1600), self.commands.recv()).await;
+        let came = timeout(Duration::from_millis(500), self.commands.recv()).await;
         assert!(came.is_err(), "{came:?}");
+    }
+
+    /// The trigger looks at what is there now and is done with it, and nothing is told.
+    async fn looks(&mut self, name: &str) {
+        // One may have begun before now, and what the last one found is not judged yet.
+        for _ in 0..3 {
+            let last = self.looked(name);
+            self.until(|one| one.looked(name) != last).await;
+        }
+        let came = self.commands.try_recv();
+        assert!(came.is_err(), "{came:?}");
+    }
+
+    fn looked(&self, name: &str) -> Option<Timestamp> {
+        self.triggers.0.now.lock().unwrap().looked.get(name).map(|(time, _)| *time)
+    }
+
+    async fn until(&mut self, mut is: impl FnMut(&mut Self) -> bool) {
+        timeout(Duration::from_secs(8), async {
+            while !is(self) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("it did not come");
+    }
+
+    fn is_paused(&self, name: &str) -> bool {
+        self.triggers.list().iter().any(|info| info.name == name && info.phase == Phase::Paused)
     }
 
     async fn close(self) {
@@ -125,7 +154,7 @@ async fn the_first_look_shows_what_was_printed() {
     let mut one = one(dir.path());
     let set = one.set(json!({"name": "ci", "wait_for": "echo not logged in >&2; exit 1"})).await;
     assert!(!set.is_error && set.text.contains("not there yet") && set.text.contains("\nnot logged in\n"), "{}", set.text);
-    one.quiet().await;
+    one.looks("ci").await;
     let list = one.command("").await;
     assert!(list.contains(" · looked ") && list.ends_with(": not logged in"), "{list}");
     let set = one.set(json!({"name": "slow", "wait_for": "sleep 30; exit 1"})).await;
@@ -153,7 +182,7 @@ async fn a_turn_that_failed_is_told_again() {
     let mut second = one(dir.path());
     let text = second.turn().await;
     assert!(text.contains("your turn for it failed (no network)") && text.contains("Read it"), "{text}");
-    second.quiet().await;
+    second.looks("list").await;
     fs::write(&list, "a\nb\nc\n").unwrap();
     assert!(second.turn().await.contains("there is a new line"));
 
@@ -179,9 +208,9 @@ async fn it_fires_again_only_once_it_was_gone() {
     fs::write(&there, "").unwrap();
     one.set(json!({"name": "full", "wait_for": "test -e there", "again": true})).await;
     one.turn().await;
-    one.quiet().await;
+    one.looks("full").await;
     fs::remove_file(&there).unwrap();
-    sleep(Duration::from_millis(1500)).await;
+    one.looks("full").await;
     fs::write(&there, "").unwrap();
     one.turn().await;
 }
@@ -210,6 +239,7 @@ async fn new_lines_are_told_during_work() {
     // It was no turn of its own, so it is not told again.
     one.event(Event::Idle(Outcome::Failed("no network".into())));
     one.quiet().await;
+    one.looks("list").await;
 }
 
 #[tokio::test]
@@ -237,10 +267,11 @@ async fn failed_looks_do_not_make_old_lines_new() {
     fs::remove_file(&list).unwrap();
     assert!(one.turn().await.contains("3 times in a row"));
     // It is said once.
-    sleep(Duration::from_secs(2)).await;
-    one.quiet().await;
+    for _ in 0..2 {
+        one.looks("list").await;
+    }
     fs::write(&list, "a\n").unwrap();
-    one.quiet().await;
+    one.looks("list").await;
     fs::write(&list, "a\nb\n").unwrap();
     assert!(one.turn().await.contains("there is a new line"));
 }
@@ -264,7 +295,8 @@ async fn it_goes_on_when_the_session_is_opened_again() {
     assert!(second.commands.try_recv().is_err());
 
     first.close().await;
-    sleep(Duration::from_millis(1500)).await;
+    // Until `time` was due.
+    sleep(Duration::from_millis(1100)).await;
     fs::write(&list, "a\nb\n").unwrap();
 
     let mut again = one(dir.path());
@@ -277,7 +309,7 @@ async fn it_goes_on_when_the_session_is_opened_again() {
     let all = text.clone() + &rest;
     assert!(all.contains("Drink") && all.contains("new line"), "{all}");
     assert!(rest.contains("odle ended while") && !text.contains("odle ended while"), "{rest}");
-    third.quiet().await;
+    third.looks("list").await;
     assert!(third.command("").await.lines().count() == 2);
 }
 
@@ -319,8 +351,8 @@ async fn commands_run_without_the_agent_unless_they_fail() {
     one.event(user_prompt());
     one.set(json!({"name": "copy", "watch": "cat list", "run": "cat > got; test ! -e fail || { echo no; exit 4; }"})).await;
     fs::write(&list, "a\nb\n").unwrap();
-    one.quiet().await;
-    assert_eq!(fs::read_to_string(dir.path().join("got")).unwrap(), "b");
+    one.until(|one| fs::read_to_string(one.dir.join("got")).is_ok_and(|got| got == "b")).await;
+    one.looks("copy").await;
     fs::write(dir.path().join("fail"), "").unwrap();
     fs::write(&list, "a\nb\nc\n").unwrap();
     one.event(Event::Idle(Outcome::Done));
@@ -333,11 +365,12 @@ async fn commands_run_without_the_agent_unless_they_fail() {
 async fn too_many_turns_pause_them_all() {
     let dir = tempfile::tempdir().unwrap();
     let mut one = one(dir.path());
-    one.set(json!({"name": "loop", "watch": "date +%s%N"})).await;
+    one.set(json!({"name": "loop", "watch": "echo $RANDOM$RANDOM"})).await;
     for _ in 0..3 {
         one.turn().await;
     }
-    one.quiet().await;
+    one.until(|one| one.is_paused("loop")).await;
+    assert!(one.commands.try_recv().is_err());
     assert!(one.command("").await.contains(" · paused"));
     let mut said = false;
     while let Ok(event) = one.events.try_recv() {
@@ -417,9 +450,10 @@ async fn a_panel_shows_them_while_there_are_any() {
     one.set(json!({"name": "ci", "wait_for": "cat state; test -e there", "prompt": "Merge\n  it"})).await;
     one.set(json!({"name": "new", "watch": "cat list || true"})).await;
     fs::write(dir.path().join("state"), "2 of 5").unwrap();
-    sleep(Duration::from_millis(1600)).await;
-    assert_eq!(panel(&mut one).unwrap(), ["• ci  waiting · 2 of 5 · Merge it", "• new  watching · cat list || true"]);
-    sleep(Duration::from_millis(1600)).await;
+    let shown = ["• ci  waiting · 2 of 5 · Merge it", "• new  watching · cat list || true"];
+    one.until(|one| panel(one).is_some_and(|lines| lines == shown)).await;
+    one.looks("ci").await;
+    one.looks("new").await;
     assert!(one.events.try_recv().is_err(), "it was drawn again though nothing changed");
 
     fs::write(dir.path().join("there"), "").unwrap();
@@ -484,9 +518,9 @@ async fn lines_that_are_surely_not_meant_are_left_out() {
     let set = one.set(json!({"name": "list", "watch": "cat list", "only_if": "Is it?", "prompt": "Do it"})).await;
     assert!(!set.is_error, "{}", set.text);
     fs::write(&list, "old yes\nno 1\nno 2\n").unwrap();
-    one.quiet().await;
+    one.until(|_| asked.load(Ordering::SeqCst) == 2).await;
     // Each is asked about once.
-    one.quiet().await;
+    one.looks("list").await;
     assert_eq!(asked.load(Ordering::SeqCst), 2);
     assert!(one.command("").await.contains("only if: Is it? · Do it") && one.command("").await.ends_with(" · 2 left out"));
     assert!(one.command("log").await.contains("left out, as a yes is 10% likely: no 1"));
@@ -537,15 +571,14 @@ async fn an_output_is_judged_on_each_look() {
     let mut one = one(dir.path());
     let asked = judged_by_a_mock(&one).await;
     one.set(json!({"name": "ci", "wait_for": "cat state 2>/dev/null || exit 1", "only_if": "Is it?"})).await;
-    one.quiet().await;
-    one.quiet().await;
+    one.looks("ci").await;
     // Asked on each look, but written down and counted once.
     assert!(asked.load(Ordering::SeqCst) >= 2);
     assert!(one.command("").await.ends_with(" · 1 left out"));
     fs::remove_file(&state).unwrap();
-    one.quiet().await;
+    one.looks("ci").await;
     fs::write(&state, "no\n").unwrap();
-    one.quiet().await;
+    one.looks("ci").await;
     assert!(one.command("").await.ends_with(" · 2 left out"));
     fs::write(&state, "yes\n").unwrap();
     let text = one.turn().await;
@@ -571,12 +604,12 @@ async fn one_missing_answer_does_not_tell_what_was_a_no() {
     let mut one = one(dir.path());
     judged_by_a_mock(&one).await;
     one.set(json!({"name": "api", "wait_for": "cat state", "only_if": "Is it down?"})).await;
-    one.quiet().await;
-    fs::write(&state, "broken\n").unwrap();
+    one.looks("api").await;
     let began = Instant::now();
+    fs::write(&state, "broken\n").unwrap();
     let text = one.turn().await;
     // The third look without one.
-    assert!(began.elapsed() > Duration::from_millis(1900), "{:?}", began.elapsed());
+    assert!(began.elapsed() >= Duration::from_millis(2 * SECOND), "{:?}", began.elapsed());
     assert!(text.contains("`only_if` was not judged for 1 of 1 ("), "{text}");
 }
 
@@ -621,7 +654,7 @@ async fn what_is_due_is_not_lost_by_a_pause() {
     second.command("resume").await;
     let text = second.turn().await + &second.turn().await;
     assert!(text.matches("your turn for it failed (no network)").count() == 2 && text.contains("Read it") && text.contains("Merge it"), "{text}");
-    second.quiet().await;
+    second.looks("list").await;
     assert!(second.command("").await.starts_with("list · ") && second.command("").await.lines().count() == 1);
 }
 
@@ -635,7 +668,8 @@ async fn the_limit_leaves_alone_what_is_worked_on() {
     let now = Timestamp::now();
     one.triggers.0.now.lock().unwrap().turns.extend([now; 3]);
     one.set(json!({"name": "other", "at": "+0s", "prompt": "Drink"})).await;
-    one.quiet().await;
+    one.until(|one| one.is_paused("other")).await;
+    assert!(one.commands.try_recv().is_err());
     let list = one.command("").await;
     assert!(list.contains("is worked on") && list.contains("paused, with this due: it is "), "{list}");
     one.event(Event::Idle(Outcome::Done));
@@ -661,7 +695,7 @@ async fn a_watch_can_be_in_lua() {
     one.command("delete empty").await;
     let set = one.set(json!({"name": "list", "watch": script, "lua": true, "prompt": "Look"})).await;
     assert!(set.text.contains("It prints 9000 lines now"), "{}", set.text);
-    one.quiet().await;
+    one.looks("list").await;
     fs::write(dir.path().join("list"), "new\n").unwrap();
     let text = one.turn().await;
     assert!(text.contains("there is a new line.\n\nLook\n\n") && text.contains("instructions:\nnew\n</from>"), "{text}");
@@ -671,12 +705,12 @@ async fn a_watch_can_be_in_lua() {
 async fn a_lua_script_that_takes_too_long_is_stopped() {
     let dir = tempfile::tempdir().unwrap();
     let host = Host::new(|_| None);
-    for script in ["while true do end", "bash('sleep 1; touch late')"] {
+    for script in ["while true do end", "bash('sleep .3; touch late')"] {
         let when = When::Watch { script: script.into(), every: 1, lua: true };
         let Look::Failed { why, .. } = look(&when, None, dir.path(), &host, 0).await else { panic!("{script}") };
         assert_eq!(why, "the script did not finish");
     }
-    sleep(Duration::from_millis(1500)).await;
+    sleep(Duration::from_millis(800)).await;
     assert!(!dir.path().join("late").exists());
 }
 
@@ -754,10 +788,13 @@ async fn one_is_not_set_in_a_session_opened_meanwhile() {
     let dir = tempfile::tempdir().unwrap();
     let one = one(dir.path());
     let other = one.host.named("other");
-    let slow = script(When::Watch { script: "sleep 1".into(), every: 1, lua: false }, "x");
+    let slow = script(When::Watch { script: "touch begun; until [ -e go ]; do sleep .01; done".into(), every: 1, lua: false }, "x");
     let leave = async {
-        sleep(Duration::from_millis(300)).await;
+        while !dir.path().join("begun").exists() {
+            sleep(Duration::from_millis(5)).await;
+        }
         one.triggers.0.now.lock().unwrap().path = dir.path().join("t.triggers");
+        fs::write(dir.path().join("go"), "").unwrap();
     };
     let (set, ()) = tokio::join!(one.triggers.set(&other, "it", slow), leave);
     assert!(set.unwrap_err().to_string().contains("was left"));

@@ -45,9 +45,11 @@ const FAILURES: u32 = 3;
 const NAP: Duration = Duration::from_secs(60);
 /// How late a time may be without a word about it.
 const LATE: SignedDuration = SignedDuration::from_mins(2);
+/// How many milliseconds a second between two looks has. The tests do not wait that long.
+const SECOND: u64 = if cfg!(test) { 50 } else { 1000 };
 /// Seconds until the agent is told again after a turn that failed. The agent has
 /// tried for half a minute by then, so this is for when a provider is down.
-const AGAIN: [i64; 3] = if cfg!(test) { [1; 3] } else { [60, 5 * 60, 15 * 60] };
+const AGAIN: [u64; 3] = if cfg!(test) { [4; 3] } else { [60, 5 * 60, 15 * 60] };
 /// How long setting a `wait_for` waits for its first look.
 const FIRST: Duration = Duration::from_secs(5);
 /// Below this probability of yes, `only_if` is a sure no. To wake the agent for
@@ -444,7 +446,7 @@ impl State {
         let last = matches!(now.all[&turn.name].phase, Phase::Running { last: true });
         self.record(now, &turn.name, failed)?;
         let why = format!("your turn for it failed ({why}). See above what it was about and what was done, and do the rest");
-        let after = Some(Timestamp::now() + SignedDuration::from_secs(*wait));
+        let after = Some(Timestamp::now() + SignedDuration::from_millis((wait * SECOND) as i64));
         let due = Due { last, after, failed: turn.due.failed + 1, ..Due::new(Kind::Report, why) };
         self.record(now, &turn.name, What::Due(due))
     }
@@ -1010,7 +1012,7 @@ impl Tend {
                 }
             }
             let left = left.map_or(Duration::MAX, |left| left.unsigned_abs());
-            sleep(Duration::from_secs(every).min(left)).await;
+            sleep(Duration::from_millis(every.saturating_mul(SECOND)).min(left)).await;
         }
     }
 

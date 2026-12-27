@@ -162,6 +162,17 @@ fn config(model: Arc<Script>, cwd: &Path) -> Config {
 }
 
 impl Fixture {
+    /// Until the model was called so many times, also if it says nothing.
+    async fn requested(&self, count: usize) {
+        for _ in 0..500 {
+            if self.model.requests.lock().unwrap().len() >= count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the model was not called {count} times");
+    }
+
     async fn wait_for_model(&mut self) {
         tokio::time::timeout(Duration::from_secs(10), async {
             while !matches!(self.agent.next().await.unwrap(), Event::Delta(Delta::Text(_))) {}
@@ -267,17 +278,18 @@ async fn abort_stops_a_tool_and_keeps_the_history_valid() {
 async fn abort_stops_a_reply() {
     let mut t = start(vec![Step::Hang], vec![]);
     t.agent.send(Command::Prompt("go".into()));
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    t.requested(1).await;
     t.agent.send(Command::Abort);
     assert_eq!(t.until_idle().await.1, Outcome::Aborted);
 }
 
 #[tokio::test]
 async fn a_prompt_during_work_joins_it() {
-    let mut t = start(vec![Step::Call("bash", json!({"command": "sleep 0.3"})), Step::Say("both")], vec![]);
+    let mut t = start(vec![Step::Call("bash", json!({"command": UNTIL_GO})), Step::Say("both")], vec![]);
     t.agent.send(Command::Prompt("one".into()));
     while !matches!(t.agent.next().await.unwrap(), Event::ToolStart(_)) {}
     t.agent.send(Command::Prompt("two".into()));
+    std::fs::write(t.dir.path().join("go"), "").unwrap();
     assert_eq!(t.until_idle().await.1, Outcome::Done);
     assert_eq!(t.saved()[3], Message::user("two"));
 }
@@ -1471,9 +1483,7 @@ async fn stopping_the_work_leaves_jobs_alone() {
     ];
     let (mut t, host) = impatient(ToolMode::Separate, SHORT, steps);
     t.agent.send(Command::Prompt("go".into()));
-    while t.model.requests.lock().unwrap().len() < 2 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    t.requested(2).await;
     t.agent.send(Command::Abort);
     assert_eq!(t.until_idle().await.1, Outcome::Aborted);
     assert!(host.has_jobs());
