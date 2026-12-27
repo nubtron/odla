@@ -77,10 +77,45 @@ struct Job {
     about: String,
     since: Instant,
     stop: CancellationToken,
+    waits: Waits,
     /// The session it is of.
     left: CancellationToken,
     /// A restart would lose it.
     _busy: TaskTrackerToken,
+}
+
+/// What a call waits for outside this terminal, from [`Host::waiting`].
+#[derive(Clone, Default)]
+pub(crate) struct Waits(Arc<Mutex<Vec<Arc<str>>>>);
+
+tokio::task_local! {
+    /// Those of the call that this task runs.
+    static WAITS: Waits;
+}
+
+impl Waits {
+    /// Run a call, whose waits are these.
+    pub(crate) async fn during<T>(self, call: impl Future<Output = T>) -> T {
+        WAITS.scope(self, call).await
+    }
+
+    /// `None` when it waits for nothing. A script can wait for several things.
+    pub(crate) fn about(&self) -> Option<String> {
+        let waits = self.0.lock().unwrap();
+        (!waits.is_empty()).then(|| waits.join(" and "))
+    }
+}
+
+/// From [`Host::waiting`]. Dropping it says that the wait is over.
+#[must_use = "the wait is over once this is dropped"]
+pub struct Waiting(Option<(Waits, Arc<str>)>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        if let Some((waits, about)) = &self.0 {
+            waits.0.lock().unwrap().retain(|other| !Arc::ptr_eq(other, about));
+        }
+    }
 }
 
 /// How long [`Host::when_left`] may take.
@@ -335,13 +370,13 @@ impl Host {
     }
 
     /// A call goes on in the background from now on. Gives its number.
-    pub(crate) fn add_job(&self, about: String, since: Instant, stop: CancellationToken) -> u32 {
+    pub(crate) fn add_job(&self, about: String, since: Instant, stop: CancellationToken, waits: Waits) -> u32 {
         let (left, busy) = (self.left(), self.busy());
         let number = {
             let mut jobs = self.shared.jobs.lock().unwrap();
             jobs.last += 1;
             let number = jobs.last;
-            jobs.running.push(Job { number, about, since, stop, left, _busy: busy });
+            jobs.running.push(Job { number, about, since, stop, waits, left, _busy: busy });
             number
         };
         self.show_jobs();
@@ -376,7 +411,10 @@ impl Host {
         if jobs.running.is_empty() {
             return "No jobs are running.".into();
         }
-        let line = |job: &Job| format!("Job {} ({}) for {}", job.number, job.about, lasted(job.since.elapsed()));
+        let line = |job: &Job| {
+            let waits = job.waits.about().map(|about| format!(", waits for {about}")).unwrap_or_default();
+            format!("Job {} ({}) for {}{waits}", job.number, job.about, lasted(job.since.elapsed()))
+        };
         jobs.running.iter().map(line).collect::<Vec<_>>().join("\n")
     }
 
@@ -484,6 +522,19 @@ impl Host {
 
     pub fn close_panel(&self, key: impl Into<String>) {
         self.emit(Event::Panel { extension: self.name, key: key.into(), panel: None });
+    }
+
+    /// Say that the current call waits for something outside this terminal, such as
+    /// "approval in #ops", until the result is dropped. It becomes a job like any
+    /// other, but the model and the list of jobs are told what it waits for. Call this
+    /// where the call runs, as in [`Extension::tool_call`] or a tool: in a task of your
+    /// own, there is no current call, and it does nothing.
+    pub fn waiting(&self, about: impl Into<String>) -> Waiting {
+        let about: Arc<str> = about.into().into();
+        Waiting(WAITS.try_with(|waits| {
+            waits.0.lock().unwrap().push(Arc::clone(&about));
+            (waits.clone(), about)
+        }).ok())
     }
 
     /// Open a dialog in place of the prompt, once no other is open. `None` when there

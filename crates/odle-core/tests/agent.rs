@@ -1369,6 +1369,57 @@ async fn jobs_can_be_stopped_and_end_with_the_session() {
     assert!(!host.has_jobs());
 }
 
+/// Has each call with a path wait until there is a file `go`, as for an approval elsewhere.
+struct Elsewhere(std::path::PathBuf);
+
+#[async_trait]
+impl Extension for Elsewhere {
+    fn name(&self) -> &'static str {
+        "elsewhere"
+    }
+
+    async fn tool_call(&self, call: &ToolCall, host: &Host) -> Decision {
+        if call.function.arguments.contains_key("path") {
+            let _waiting = host.waiting("approval in #ops");
+            while !self.0.join("go").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        Decision::Allow
+    }
+}
+
+#[tokio::test]
+async fn a_job_says_what_it_waits_for() {
+    for tool_mode in [ToolMode::Separate, ToolMode::Lua] {
+        let there = tempfile::tempdir().unwrap();
+        // It goes on after the wait, until there is a file `end`.
+        let last = "until [ -e end ]; do sleep .01; done";
+        let call = match tool_mode {
+            ToolMode::Separate => Step::Call("write", json!({"path": "a", "content": "hi"})),
+            ToolMode::Lua => Step::Call("lua", json!({"code": format!("write('a', 'hi') bash('{last}')")})),
+        };
+        let steps = vec![call, Step::Say("meanwhile"), Step::Say("got it")];
+        let (mut t, host) = impatient_with(vec![Arc::new(Elsewhere(there.path().into()))], tool_mode, SHORT, steps);
+        t.agent.send(Command::Prompt("go".into()));
+        assert_eq!(t.until_idle().await.1, Outcome::Done);
+        let told = result(&t.saved()[2]).0;
+        assert!(told.contains("as job 1, after 0 s. It waits for approval in #ops. You get"), "{told}");
+        assert!(host.list_jobs().ends_with(", waits for approval in #ops"), "{}", host.list_jobs());
+        assert!(!t.dir.path().join("a").exists());
+        std::fs::write(there.path().join("go"), "").unwrap();
+        if tool_mode == ToolMode::Lua {
+            while !t.dir.path().join("a").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(host.has_jobs() && !host.list_jobs().contains("waits for"));
+            std::fs::write(t.dir.path().join("end"), "").unwrap();
+        }
+        assert_eq!(t.until_idle().await.1, Outcome::Done);
+        assert!(!host.has_jobs() && t.dir.path().join("a").exists());
+    }
+}
+
 /// Asks before each call with a path, and allows it if the answer is the first choice.
 struct Asks;
 

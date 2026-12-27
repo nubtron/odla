@@ -18,7 +18,7 @@ use crate::cache::CacheMiss;
 use crate::compaction::{self, Job, Judge, KEEP, Log, OUTAGE, Pending, Saved, TooSlow, WORTH_IT, cut_point, estimate, since};
 use crate::decision::DecisionModel;
 use crate::dialog::{Input, Step};
-use crate::extension::{CommandSpec, Extension, Hooks, Host, State};
+use crate::extension::{CommandSpec, Extension, Hooks, Host, State, Waits};
 use crate::images;
 use crate::message::{Message, ToolCall, ToolFunction, ToolResultContent, UserContent};
 use crate::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage, compaction_limit};
@@ -1135,7 +1135,8 @@ impl Worker {
         let guard = stop.clone().drop_guard();
         let number = Arc::new(OnceLock::new());
         let (tx, mut result) = oneshot::channel();
-        tokio::spawn({
+        let waits = Waits::default();
+        tokio::spawn(waits.clone().during({
             let (caller, call, stop, number, host) = (Arc::clone(&self.caller), call.clone(), stop.clone(), Arc::clone(&number), host.clone());
             async move {
                 let output = AssertUnwindSafe(caller.run_tool(&call, truncated, false, &stop)).catch_unwind().await;
@@ -1144,7 +1145,7 @@ impl Worker {
                     host.end_job(*number, output);
                 }
             }
-        });
+        }));
         let crashed = |_| ToolOutput::error("[The call crashed]");
         let came = tokio::select! {
             biased;
@@ -1156,7 +1157,7 @@ impl Worker {
             came = self.called_away() => came,
         };
         let about = lua::label(&(call.function.name.to_string(), call.function.arguments_value()));
-        let job = host.add_job(about, started, stop);
+        let job = host.add_job(about, started, stop, waits.clone());
         let _ = number.set(job);
         result.close();
         // It may have ended just now.
@@ -1166,8 +1167,9 @@ impl Worker {
         }
         guard.disarm();
         let why = if came { "as a message came in, which follows".into() } else { format!("after {} s", started.elapsed().as_secs()) };
+        let waits = waits.about().map(|about| format!(" It waits for {about}.")).unwrap_or_default();
         let output = ToolOutput::ok(format!(
-            "[Not done yet: this goes on in the background as job {job}, {why}. You get its result by itself when it ends, \
+            "[Not done yet: this goes on in the background as job {job}, {why}.{waits} You get its result by itself when it ends, \
              however long that takes, so do not wait, sleep or look for it, or do the same again. It may still change files. \
              Do what does not depend on it, or end your turn. jobs with stop={job} stops it.]"
         ));

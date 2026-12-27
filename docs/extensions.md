@@ -143,3 +143,8 @@ drops it: it shows a `View`, waits for the next input, and shows another. In
 diagrams to use there. Ctrl+C always closes a dialog, and `odle "..."` has nobody to
 ask, so an extension must know what to do without an answer. Keys count only after a
 short pause in typing, so that what is meant for the prompt does not answer.
+
+When a call waits for something outside the terminal, such as an approval in a chat
+channel, hold `host.waiting("approval in #ops")` meanwhile, in `tool_call` or a tool.
+The call still becomes a [job](usage.md#long-calls), so that you and the model can go on,
+but the model and `/jobs` are told what it waits for.
