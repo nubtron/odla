@@ -129,6 +129,16 @@ is from. The model's `limit` does not count these: an extension can send 1000 me
 hour, which only stops one that is in a loop. `peers()` asks each odle, so do not call it
 all the time.
 
+`Triggers`, in `extension::triggers`, is another: `set(host, name, spec)` sets a trigger, so
+that an extension that wakes the model at a time or for something outside needs no journal,
+limit or list of its own. It is called `extension:name`, and is otherwise like one that the
+model set: it can only prompt the model or run a command, and you and the model can pause
+or delete it. With the same `spec` as before nothing changes, so an extension can set its
+triggers at each `session_start`, in `host.spawn`, as a script runs once before `set`
+returns. One that fires once is gone after that, and would be set anew. `remove(host, name)` takes away one
+of its own, and `list()` gives all of the session. They stay in the session when the
+extension is turned off.
+
 `host.call_mcp(server, tool, arguments)` calls a tool of one of the session's
 [MCP servers](mcp.md), over the connection that the model's calls use, so an extension
 needs no server process or sign-in of its own. Other extensions see such a call and can

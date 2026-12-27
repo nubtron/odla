@@ -9,7 +9,7 @@ pub(crate) mod agents;
 mod host;
 mod local;
 mod pr_guard;
-mod triggers;
+pub mod triggers;
 
 use std::any::Any;
 use std::path::Path;

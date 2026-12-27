@@ -12,8 +12,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::Context;
+use anyhow::{Context, ensure};
 use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 
 use super::when::Schedule;
@@ -21,6 +22,8 @@ use super::when::Schedule;
 /// Longer files are cut to the last [`KEEP`] lines when they are opened.
 const LONG: usize = 400;
 const KEEP: usize = 100;
+/// The longest `within`: far enough for any use, and near enough for the clock.
+pub const YEAR: u64 = 365 * 24 * 3600;
 /// So many judgments from before those stay too, to try another question on them.
 const JUDGED: usize = 200;
 /// How many lines of what is watched are remembered, at least.
@@ -44,7 +47,8 @@ pub enum When {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Spec {
     pub when: When,
-    /// A question about what the script printed. A sure no leaves that out.
+    /// A question about what the script printed. A sure no leaves that out. Without one,
+    /// each time counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only_if: Option<String>,
     /// What the agent is told to do.
@@ -54,6 +58,25 @@ pub struct Spec {
 }
 
 impl Spec {
+    /// What is wrong with it, whoever made it.
+    pub(super) fn check(&self) -> anyhow::Result<()> {
+        match &self.when {
+            When::At(schedule) => {
+                ensure!(self.prompt.is_some() || self.run.is_some(), "say what to do then, with `prompt` or `run`");
+                ensure!(self.only_if.is_none(), "`only_if` is about what a script printed, and `at` has none");
+                ensure!(schedule.next(Timestamp::now(), &TimeZone::system()).is_some(), "this schedule never comes: {schedule:?}");
+            }
+            When::WaitFor { every, within, .. } => {
+                ensure!(*every > 0, "`every` has to be 1 or more");
+                ensure!(within.is_none_or(|within| (1..=YEAR).contains(&within)), "`within` has to be from 1 second to a year");
+            }
+            When::Watch { every, .. } => ensure!(*every > 0, "`every` has to be 1 or more"),
+        }
+        ensure!(self.only_if.as_ref().is_none_or(|question| !question.trim().is_empty()), "`only_if` is empty");
+        ensure!(self.prompt.is_none() || self.run.is_none(), "give only one of `prompt` and `run`");
+        Ok(())
+    }
+
     /// Whether it is over once it has fired.
     pub fn is_once(&self) -> bool {
         matches!(self.when, When::At(Schedule::Once(_)) | When::WaitFor { again: false, .. })

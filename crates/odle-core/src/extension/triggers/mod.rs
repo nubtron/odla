@@ -32,8 +32,9 @@ use crate::agent::{Event, Outcome, PromptKind};
 use crate::decision::{Answer, DecisionModel, Question, Questions};
 use crate::tools::{Bash, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, lua, mcp};
 use crate::view::{Line, Place, Span, Style, View};
-use journal::{All, Due, Journal, Kind, Opened, Phase, Record, Spec, Trigger, What, When, apply, hash};
-use when::Schedule;
+use journal::{All, Journal, Opened, Record, Trigger, What, YEAR, apply, hash};
+pub use journal::{Due, Kind, Phase, Spec, When};
+pub use when::Schedule;
 
 pub const NAME: &str = "triggers";
 /// How much of the end of a script's output the model gets.
@@ -90,6 +91,16 @@ struct Task {
     stop: CancellationToken,
 }
 
+/// How it is with a trigger that was just set.
+struct Outset {
+    replaced: bool,
+    /// How many lines a `Watch` printed.
+    known: Option<usize>,
+    /// What the first look of a `WaitFor` found, for the model.
+    found: String,
+    next: Option<Timestamp>,
+}
+
 /// What the agent was told, until it is done with it.
 struct Told {
     id: u64,
@@ -129,7 +140,69 @@ struct State {
     judge: OnceCell<DecisionModel>,
 }
 
-struct Triggers(Arc<State>);
+/// For other extensions, from [`Host::extension`].
+pub struct Triggers(Arc<State>);
+
+/// A trigger of the session, whoever set it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Info {
+    /// Starts with `extension:` if an extension set it.
+    pub name: String,
+    pub spec: Spec,
+    pub phase: Phase,
+}
+
+impl Triggers {
+    /// Set a trigger that is called `extension:name`, after the extension that `host` is
+    /// of. It is like one of the model, which is woken by it, and the user and the model
+    /// can change it as well. One with this name is replaced, but goes on as it is if
+    /// `spec` is the same, so this can come at each start of a session.
+    ///
+    /// A script runs once before this returns, and an error of it is one here.
+    pub async fn set(&self, host: &Host, name: &str, spec: Spec) -> anyhow::Result<()> {
+        let name = name_for(host, name)?;
+        let cwd = {
+            let now = self.0.now.lock().unwrap();
+            if now.all.get(&name).is_some_and(|trigger| trigger.spec == spec) {
+                return Ok(());
+            }
+            now.cwd.clone()
+        };
+        if let When::At(Schedule::Once(time)) = spec.when {
+            ensure!(time > Timestamp::now(), "{time} is over");
+        }
+        // The agent's events tell which prompts are of triggers by the name of the host.
+        self.0.set(&name, &spec, &cwd, &host.named(NAME)).await?;
+        Ok(())
+    }
+
+    /// Remove one that the extension of `host` set, by the name it gave. Nothing happens
+    /// if it is not there, as when it fired and is over.
+    pub fn remove(&self, host: &Host, name: &str) -> anyhow::Result<()> {
+        let name = name_for(host, name)?;
+        if !self.0.now.lock().unwrap().all.contains_key(&name) {
+            return Ok(());
+        }
+        self.0.delete(&name, &host.named(NAME))
+    }
+
+    /// All of the session.
+    pub fn list(&self) -> Vec<Info> {
+        let now = self.0.now.lock().unwrap();
+        now.all.iter().map(|(name, Trigger { spec, phase, .. })| Info { name: name.clone(), spec: spec.clone(), phase: phase.clone() }).collect()
+    }
+}
+
+/// What a trigger of the extension that `host` is of is called.
+fn name_for(host: &Host, name: &str) -> anyhow::Result<String> {
+    Ok(format!("{}:{}", host.name(), one_word(name)?))
+}
+
+fn one_word(name: &str) -> anyhow::Result<String> {
+    let name = name.split_whitespace().collect::<Vec<_>>().join("-");
+    ensure!(!name.is_empty(), "it needs a name");
+    Ok(name)
+}
 
 pub fn load(loader: &Loader) -> anyhow::Result<Option<Arc<dyn Extension>>> {
     let settings: Settings = loader.settings()?;
@@ -286,6 +359,46 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    /// Set the trigger `name`, in place of the one there is.
+    async fn set(self: &Arc<Self>, name: &str, spec: &Spec, cwd: &Path, host: &Host) -> anyhow::Result<Outset> {
+        spec.check()?;
+        let path = self.now.lock().unwrap().path.clone();
+        if spec.only_if.is_some() {
+            self.judge(host).await.context("`only_if` needs a decision model")?;
+        }
+        let (mut seen, mut found) = (None, String::new());
+        // A mistake in the script shows at once, and what is there now is known.
+        if !matches!(spec.when, When::At(_)) {
+            let first = look(&spec.when, None, cwd, host, self.settings.check_timeout);
+            // A `WaitFor` can do without, and its script may itself wait.
+            let limit = if matches!(spec.when, When::WaitFor { .. }) { FIRST } else { Duration::MAX };
+            match timeout(limit, first).await {
+                Ok(Look::First(lines)) => seen = Some(lines),
+                Ok(Look::Failed { why, text }) => bail!("{why}: {text}"),
+                Ok(Look::No(text)) if text.is_empty() => found = " It is not there yet.".into(),
+                Ok(Look::No(text)) => {
+                    found = format!(" It is not there yet. If this shows a mistake, set it again, as it would wait for ever:\n{text}\n");
+                }
+                Ok(Look::Yes(..)) => found = " It is there already.".into(),
+                Err(_) => found = format!(" The first look takes longer than {} s, so its result is not known.", FIRST.as_secs()),
+            }
+        }
+        let mut now = self.now.lock().unwrap();
+        ensure!(now.path == path, "the session was left meanwhile");
+        if now.journal.is_none() && !now.elsewhere {
+            self.open(&mut now, host)?;
+        }
+        let replaced = now.all.contains_key(name);
+        self.record(&mut now, name, What::Created { spec: spec.clone() })?;
+        let known = seen.as_ref().map(Vec::len);
+        if let Some(lines) = seen {
+            self.record(&mut now, name, What::Seen { lines })?;
+        }
+        self.start(&mut now, name, host);
+        self.show(&now, host);
+        Ok(Outset { replaced, known, found, next: next(&now.all[name]) })
     }
 
     /// Write down what happened to a trigger, and change it.
@@ -1008,7 +1121,6 @@ impl Args {
         let when = match (&self.at, &self.wait_for, &self.watch) {
             (Some(at), None, None) => {
                 ensure!(self.every.is_none(), "`every` is for scripts; `at` can be cron, such as `*/10 * * * *`");
-                ensure!(self.prompt.is_some() || self.run.is_some(), "say what to do then, with `prompt` or `run`");
                 When::At(match &self.tz {
                     Some(tz) => Schedule::parse_in(at, Timestamp::now(), tz)?,
                     None => Schedule::parse(at, Timestamp::now(), &TimeZone::system())?,
@@ -1017,8 +1129,7 @@ impl Args {
             (None, Some(script), None) => When::WaitFor {
                 script: script.clone(),
                 every,
-                // Far enough for any use, and near enough for the clock.
-                within: self.within.map(|within| within.clamp(1, 365 * 24 * 3600)),
+                within: self.within.map(|within| within.clamp(1, YEAR)),
                 again: self.again.unwrap_or_default(),
             },
             (None, None, Some(script)) => When::Watch { script: script.clone(), every, lua: self.lua },
@@ -1027,68 +1138,36 @@ impl Args {
         ensure!(self.wait_for.is_some() || (self.within.is_none() && self.again.is_none()), "`within` and `again` are for `wait_for`");
         ensure!(self.at.is_some() || self.tz.is_none(), "`tz` is for `at`");
         ensure!(self.watch.is_some() || !self.lua, "`lua` is for `watch`");
-        ensure!(self.only_if.is_none() || self.at.is_none(), "`only_if` is about what a script printed, and `at` has none");
-        ensure!(self.only_if.as_ref().is_none_or(|question| !question.trim().is_empty()), "`only_if` is empty");
-        ensure!(self.prompt.is_none() || self.run.is_none(), "give only one of `prompt` and `run`");
-        Ok(Spec { when, only_if: self.only_if.clone().filter(|question| question.trim() != ALWAYS), prompt: self.prompt.clone(), run: self.run.clone() })
+        let only_if = self.only_if.clone().filter(|question| question.trim() != ALWAYS);
+        let spec = Spec { when, only_if, prompt: self.prompt.clone(), run: self.run.clone() };
+        spec.check()?;
+        Ok(spec)
     }
 }
 
 impl Create {
     async fn create(&self, args: Args, ctx: &ToolCtx) -> anyhow::Result<String> {
         let Self(state, host) = self;
-        let name = args.name.split_whitespace().collect::<Vec<_>>().join("-");
-        ensure!(!name.is_empty(), "it needs a name");
+        let name = one_word(&args.name)?;
         let spec = args.spec(&state.settings)?;
-        if spec.only_if.is_some() {
-            state.judge(host).await.context("`only_if` needs a decision model")?;
-        } else if args.only_if.is_none() && !matches!(spec.when, When::At(_)) && state.can_judge(host).await {
+        if args.only_if.is_none() && !matches!(spec.when, When::At(_)) && state.can_judge(host).await {
             bail!("add `only_if`, a question that tells what is worth a turn from what is not, as a script also fires for \
                    what you did not foresee. Or give `{ALWAYS}`, if each time is worth one whatever it printed");
         }
-        let (mut seen, mut found) = (None, String::new());
-        // A mistake in the script shows at once, and what is there now is known.
-        if !matches!(spec.when, When::At(_)) {
-            let first = look(&spec.when, None, &ctx.cwd, host, state.settings.check_timeout);
-            // A `WaitFor` can do without, and its script may itself wait.
-            let limit = if matches!(spec.when, When::WaitFor { .. }) { FIRST } else { Duration::MAX };
-            let look = tokio::select! {
-                look = tokio::time::timeout(limit, first) => look,
-                () = ctx.cancel.cancelled() => bail!("cancelled"),
-            };
-            match look {
-                Ok(Look::First(lines)) => seen = Some(lines),
-                Ok(Look::Failed { why, text }) => bail!("{why}: {text}"),
-                Ok(Look::No(text)) if text.is_empty() => found = " It is not there yet.".into(),
-                Ok(Look::No(text)) => {
-                    found = format!(" It is not there yet. If this shows a mistake, set it again, as it would wait for ever:\n{text}\n");
-                }
-                Ok(Look::Yes(..)) => found = " It is there already.".into(),
-                Err(_) => found = format!(" The first look takes longer than {} s, so its result is not known.", FIRST.as_secs()),
-            }
-        }
-        let mut now = state.now.lock().unwrap();
-        if now.journal.is_none() && !now.elsewhere {
-            state.open(&mut now, host)?;
-        }
-        let is_there = now.all.contains_key(&name);
-        state.record(&mut now, &name, What::Created { spec: spec.clone() })?;
-        let known = seen.as_ref().map(Vec::len);
-        if let Some(lines) = seen {
-            state.record(&mut now, &name, What::Seen { lines })?;
-        }
-        state.start(&mut now, &name, host);
-        state.show(&now, host);
+        let Outset { replaced, known, found, next } = tokio::select! {
+            set = state.set(&name, &spec, &ctx.cwd, host) => set?,
+            () = ctx.cancel.cancelled() => bail!("cancelled"),
+        };
         // In the timezone that was asked for, also for a time that comes once.
         let (zone, tz) = match args.tz.as_deref().and_then(|tz| TimeZone::get(tz).ok()) {
             Some(zone) => (zone.clone(), format!(" {}", zone.iana_name().unwrap_or_default())),
             None => (TimeZone::system(), String::new()),
         };
-        let next = next(&now.all[&name]).map(|time| format!(" It fires next on {}{tz}.", time.to_zoned_datetime(zone).strftime("%a %-d %b at %H:%M")));
+        let next = next.map(|time| format!(" It fires next on {}{tz}.", time.to_zoned_datetime(zone).strftime("%a %-d %b at %H:%M")));
         let known = known.map(|known| format!(" It prints {known} line{} now, which it knows from now on.", if known == 1 { "" } else { "s" }));
         Ok(format!(
             "The trigger `{name}` is {}.{}{}{found} You will be told{}; end your turn when there is nothing else to do.",
-            if is_there { "changed" } else { "set" }, next.unwrap_or_default(), known.unwrap_or_default(),
+            if replaced { "changed" } else { "set" }, next.unwrap_or_default(), known.unwrap_or_default(),
             if spec.run.is_some() { " only if the command fails" } else { "" }
         ))
     }

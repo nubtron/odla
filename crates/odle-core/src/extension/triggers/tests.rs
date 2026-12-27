@@ -679,3 +679,87 @@ async fn a_lua_script_that_takes_too_long_is_stopped() {
     sleep(Duration::from_millis(1500)).await;
     assert!(!dir.path().join("late").exists());
 }
+
+fn script(when: When, prompt: &str) -> Spec {
+    Spec { when, only_if: None, prompt: Some(prompt.into()), run: None }
+}
+
+#[tokio::test]
+async fn another_extension_can_set_triggers() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("list");
+    fs::write(&list, "a\n").unwrap();
+    let watch = script(When::Watch { script: "cat list".into(), every: 1, lua: false }, "Read it");
+    let first = one(dir.path());
+    let other = first.host.named("other");
+    first.triggers.set(&other, "my list", watch.clone()).await.unwrap();
+    first.set(json!({"name": "my list", "at": "+1h", "prompt": "Stretch"})).await;
+    let names = |one: &One| one.triggers.list().into_iter().map(|info| info.name).collect::<Vec<_>>();
+    assert_eq!(names(&first), ["my-list", "other:my-list"]);
+    first.close().await;
+
+    // The same again, as at each start, does not take what came meanwhile for known.
+    fs::write(&list, "a\nb\n").unwrap();
+    let mut second = one(dir.path());
+    let other = second.host.named("other");
+    second.triggers.set(&other, "my list", watch.clone()).await.unwrap();
+    // It knows when the turn is over, and waits again.
+    let text = second.turn().await;
+    assert!(text.contains("The trigger `other:my-list` fired: there is a new line.\n\nRead it"), "{text}");
+    assert_eq!(second.triggers.list()[1], Info { name: "other:my-list".into(), spec: watch.clone(), phase: Phase::Waiting });
+    second.command("pause other:my-list").await;
+    second.triggers.set(&other, "my list", watch.clone()).await.unwrap();
+    assert_eq!(second.triggers.list()[1].phase, Phase::Paused);
+    // Another one replaces it.
+    second.triggers.set(&other, "my list", Spec { prompt: Some("Look".into()), ..watch }).await.unwrap();
+    assert_eq!(second.triggers.list()[1].phase, Phase::Waiting);
+
+    // Only its own, and also when it is gone.
+    second.triggers.remove(&second.host.named("third"), "my list").unwrap();
+    assert_eq!(names(&second).len(), 2);
+    for _ in 0..2 {
+        second.triggers.remove(&other, "my list").unwrap();
+        assert_eq!(names(&second), ["my-list"]);
+    }
+}
+
+#[tokio::test]
+async fn another_extension_is_told_what_is_wrong() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = one(dir.path());
+    let other = one.host.named("other");
+    let at = |schedule| When::At(schedule);
+    let wait = |script: &str, every, within| When::WaitFor { script: script.into(), every, within, again: false };
+    let cron = || at(Schedule::Cron("0 9 * * *".into()));
+    for (spec, why) in [
+        (script(at(Schedule::Cron("often".into())), "x"), "never comes"),
+        (script(at(Schedule::Zoned { cron: "0 9 * * *".into(), tz: "Rome".into() }), "x"), "never comes"),
+        (script(at(Schedule::Once("2020-01-01T00:00:00Z".parse().unwrap())), "x"), "is over"),
+        (Spec { prompt: None, ..script(cron(), "") }, "say what to do"),
+        (Spec { run: Some("true".into()), ..script(cron(), "x") }, "only one of"),
+        (Spec { only_if: Some("Is it?".into()), ..script(cron(), "x") }, "`at` has none"),
+        (script(wait("exit 1", 0, None), "x"), "`every` has to be"),
+        (script(wait("exit 1", 1, Some(u64::MAX)), "x"), "`within` has to be"),
+        (script(wait("echo oops; exit 3", 1, None), "x"), "(exit code 3): oops"),
+    ] {
+        let error = one.triggers.set(&other, "it", spec).await.unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+    }
+    assert!(one.triggers.set(&other, " ", script(cron(), "x")).await.is_err());
+    assert!(one.triggers.list().is_empty());
+}
+
+#[tokio::test]
+async fn one_is_not_set_in_a_session_opened_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = one(dir.path());
+    let other = one.host.named("other");
+    let slow = script(When::Watch { script: "sleep 1".into(), every: 1, lua: false }, "x");
+    let leave = async {
+        sleep(Duration::from_millis(300)).await;
+        one.triggers.0.now.lock().unwrap().path = dir.path().join("t.triggers");
+    };
+    let (set, ()) = tokio::join!(one.triggers.set(&other, "it", slow), leave);
+    assert!(set.unwrap_err().to_string().contains("was left"));
+    assert!(one.triggers.list().is_empty());
+}
