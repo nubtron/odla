@@ -25,4 +25,5 @@ tempfile = "3.27.0"
 thiserror = "2.0.24"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "process", "io-util", "fs", "sync", "time", "signal", "net"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
+unicode-width = "0.2.3"
 uuid = { version = "1.30.0", features = ["v7"] }

@@ -9,6 +9,7 @@ mod compaction;
 pub mod config;
 pub mod context;
 pub mod decision;
+pub mod dialog;
 pub mod extension;
 mod images;
 mod init;

@@ -3,6 +3,7 @@
 mod answers;
 mod clipboard;
 mod code;
+mod dialog;
 mod editor;
 mod lua;
 mod markdown;
@@ -38,6 +39,7 @@ use odle_core::mcp::Server;
 use odle_core::model::{Delta, Effort};
 use odle_core::config::{Config, ModelConfig};
 use odle_core::context;
+use odle_core::dialog::{Input as DialogInput, Step};
 use odle_core::extension::{JOBS, restart_others, woken};
 use odle_core::session::{Session, TreeNode, branch_message, branch_summary, is_summary, ran};
 use odle_core::skills;
@@ -199,7 +201,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     let mut dirty = false;
     while !app.quit {
         // Nothing wakes an idle session.
-        let wait = if dirty { Some(FRAME) } else { app.working.map(|_| SPIN).or_else(|| app.panels.moves()) };
+        let wait = if dirty { Some(FRAME) } else { app.working.map(|_| SPIN).or_else(|| app.moves()) };
         let next = wait.map(|wait| drawn + wait).into_iter().chain(app.reflow_at).min();
         tokio::select! {
             input = inputs.recv() => match input {
@@ -430,6 +432,9 @@ struct App {
     asked: Asked,
     /// Open for /trust.
     question: Option<Question>,
+    /// The one of an extension.
+    dialog: Option<dialog::Open>,
+    last_key: Option<Instant>,
     last_escape: Option<Instant>,
     /// There while a command's or skill's name is typed.
     menu: Option<Menu>,
@@ -496,6 +501,8 @@ impl App {
             leaving: None,
             asked: Asked::default(),
             question: None,
+            dialog: None,
+            last_key: None,
             last_escape: None,
             menu: None,
             done: Vec::new(),
@@ -531,6 +538,7 @@ impl App {
         self.setup.shared.host.stop();
         self.statuses.clear();
         self.panels.clear();
+        self.dialog = None;
         self.replay(&history);
         self.session = session.path.clone();
         self.pane.session(&session);
@@ -788,6 +796,13 @@ impl App {
             self.width = size.0;
             self.reflow_at = Some(Instant::now() + SETTLE);
         }
+        if let Some(open) = &mut self.dialog {
+            let area = dialog::area(size.0, size.1);
+            if open.area != area {
+                open.area = area;
+                self.agent.send(Command::Dialog { id: open.id, input: DialogInput::Resize(area) });
+            }
+        }
         let mut done = self.take_done();
         if self.reflow_at.is_some_and(|at| at <= Instant::now()) {
             self.reflow_at = None;
@@ -799,6 +814,11 @@ impl App {
         }
         screen.draw(size, &done, &self.live(size.0.max(1).into(), size.1.into()))?;
         Ok(())
+    }
+
+    /// How soon something of an extension looks different by itself.
+    fn moves(&self) -> Option<Duration> {
+        self.panels.moves().into_iter().chain(self.dialog.as_ref().and_then(|open| view::moves(&open.view))).min()
     }
 
     /// The rows below what is printed for good.
@@ -846,6 +866,10 @@ impl App {
             lines.push(cut(Line::styled("New Odle installed · reloads when this session is free", dim()), width));
         }
         if self.leaving.is_some() {
+            return lines;
+        }
+        if let Some(open) = &self.dialog {
+            lines.extend(open.lines());
             return lines;
         }
         if let Some(picker) = &self.picker {
@@ -1027,6 +1051,18 @@ impl App {
             }
             Event::Status { extension, text: Some(text) } => drop(self.statuses.insert(extension, clean(&text))),
             Event::Status { extension, text: None } => drop(self.statuses.remove(extension)),
+            Event::Dialog { id, step: Step::Open } => {
+                let (width, height) = terminal::size().unwrap_or((80, 24));
+                let area = dialog::area(width, height);
+                self.dialog = Some(dialog::Open::new(id, area));
+                self.agent.send(Command::Dialog { id, input: DialogInput::Resize(area) });
+            }
+            Event::Dialog { id, step } => if let Some(open) = self.dialog.as_mut().filter(|open| open.id == id) {
+                match step {
+                    Step::Show(view) => open.view = view,
+                    _ => self.dialog = None,
+                }
+            },
             Event::Panel { extension, key, panel } => self.panels.set(extension, key, panel),
             Event::Idle(outcome) => {
                 if self.leaving.take().is_some() {
@@ -1084,6 +1120,7 @@ impl App {
         match input {
             Input::Key(key) if key.kind != KeyEventKind::Release => {
                 let previous_escape = self.last_escape.take();
+                let last_key = self.last_key.replace(Instant::now());
                 let control = key.modifiers.contains(KeyModifiers::CONTROL);
                 if control && key.code == KeyCode::Char('c') {
                     let picking = self.picker.is_some() || self.answers.is_some();
@@ -1095,6 +1132,12 @@ impl App {
                     return Ok(());
                 }
                 self.quit_asked = false;
+                if let Some(open) = &mut self.dialog {
+                    if let Some(press) = open.key(key, last_key) {
+                        self.agent.send(Command::Dialog { id: open.id, input: DialogInput::Key(press) });
+                    }
+                    return Ok(());
+                }
                 if self.leaving.is_some() {
                     if key.code == KeyCode::Esc {
                         self.stop();
@@ -1159,7 +1202,9 @@ impl App {
             }
             Input::Paste(text) => {
                 self.last_escape = None;
-                if let Some(picker) = &mut self.picker {
+                if let Some(open) = &self.dialog {
+                    self.agent.send(Command::Dialog { id: open.id, input: DialogInput::Paste(text) });
+                } else if let Some(picker) = &mut self.picker {
                     picker.paste(&text);
                 } else if let Some(answers) = &mut self.answers {
                     answers.paste(&text);
@@ -1213,7 +1258,10 @@ impl App {
     }
 
     fn interrupt(&mut self) {
-        if self.picker.take().is_some() || self.answers.take().is_some() || self.question.take().is_some() {
+        if let Some(open) = self.dialog.take() {
+            // It goes at once, whatever the extension does.
+            self.agent.send(Command::Dialog { id: open.id, input: DialogInput::Closed });
+        } else if self.picker.take().is_some() || self.answers.take().is_some() || self.question.take().is_some() {
         } else if !self.editor.is_empty() {
             self.editor.set("");
         } else if self.shell.is_some() {
@@ -1343,6 +1391,7 @@ impl App {
             && self.picker.is_none()
             && self.answers.is_none()
             && self.question.is_none()
+            && self.dialog.is_none()
             && !self.setup.shared.host.is_busy()
     }
 
@@ -1543,6 +1592,7 @@ impl App {
         self.setup.shared.host.stop();
         self.statuses.clear();
         self.panels.clear();
+        self.dialog = None;
         self.context = None;
         self.editor = Editor::new();
         self.note("Continuing from the session tree.", dim());

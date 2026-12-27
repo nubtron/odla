@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::Notify;
-use tokio::sync::mpsc::{WeakUnboundedSender, UnboundedSender};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel};
+use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
@@ -12,6 +12,7 @@ use tokio_util::task::task_tracker::TaskTrackerToken;
 use crate::agent::{Command, Event};
 use crate::config::{Config, ModelConfig};
 use crate::decision::DecisionModel;
+use crate::dialog::{Choices, Dialog, Input, Step};
 use crate::model::{Effort, ModelClient, Usage};
 use crate::provider::{ModelInfo, RigClient};
 use crate::tools::ToolOutput;
@@ -38,6 +39,17 @@ struct Shared {
     opened: Notify,
     /// Agents that this one started may have something to do.
     agents: Notify,
+    dialogs: Mutex<Dialogs>,
+    /// Only one is open at a time.
+    dialog_turn: Arc<tokio::sync::Mutex<()>>,
+    /// How many are open or wait for that.
+    asking: watch::Sender<usize>,
+}
+
+#[derive(Default)]
+struct Dialogs {
+    last: u64,
+    open: Option<(u64, UnboundedSender<Input>)>,
 }
 
 /// The calls that go on in the background.
@@ -107,7 +119,7 @@ pub struct RoleModel {
 
 impl Host {
     pub fn new(info: InfoSource) -> Self {
-        Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), info, jobs: Mutex::default(), opened: Notify::new(), agents: Notify::new() }) }
+        Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), info, jobs: Mutex::default(), opened: Notify::new(), agents: Notify::new(), dialogs: Mutex::default(), dialog_turn: Arc::default(), asking: watch::Sender::new(0) }) }
     }
 
     pub(crate) fn named(&self, name: &'static str) -> Self {
@@ -333,6 +345,68 @@ impl Host {
 
     pub fn close_panel(&self, key: impl Into<String>) {
         self.emit(Event::Panel { extension: self.name, key: key.into(), panel: None });
+    }
+
+    /// Open a dialog in place of the prompt, once no other is open. `None` when there
+    /// is nobody to ask, as in `odle "..."`: then do what is safe. A call does not
+    /// go on in the background while the user is asked. Do not open a second one
+    /// while you hold the first: it would wait for that.
+    pub async fn dialog(&self) -> Option<Dialog> {
+        Dialog::open(self).await
+    }
+
+    /// Ask for one of `choices`, below `about`. `None` when the user closes this, or
+    /// there is nobody to ask. For more than this, use [`Self::dialog`].
+    pub async fn ask(&self, about: impl Into<View>, mut choices: Choices) -> Option<usize> {
+        let about = about.into();
+        let mut dialog = self.dialog().await?;
+        loop {
+            dialog.show(about.clone().and(choices.view()));
+            match dialog.next().await {
+                Input::Key(press) if press.key == crate::dialog::Key::Esc => return None,
+                Input::Key(press) => if let Some(chosen) = choices.key(press) {
+                    return Some(chosen);
+                },
+                Input::Closed => return None,
+                Input::Paste(_) | Input::Resize(_) => {}
+            }
+        }
+    }
+
+    pub(crate) fn asking(&self) -> watch::Sender<usize> {
+        self.shared.asking.clone()
+    }
+
+    pub(crate) fn dialog_turn(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.shared.dialog_turn)
+    }
+
+    pub(crate) fn open_dialog(&self) -> (u64, UnboundedReceiver<Input>) {
+        let (tx, inputs) = unbounded_channel();
+        let id = {
+            let mut dialogs = self.shared.dialogs.lock().unwrap();
+            dialogs.last += 1;
+            dialogs.open = Some((dialogs.last, tx));
+            dialogs.last
+        };
+        self.step(id, Step::Open);
+        (id, inputs)
+    }
+
+    pub(crate) fn close_dialog(&self, id: u64) {
+        self.shared.dialogs.lock().unwrap().open.take_if(|(open, _)| *open == id);
+        self.step(id, Step::Close);
+    }
+
+    pub(crate) fn step(&self, id: u64, step: Step) {
+        self.emit(Event::Dialog { id, step });
+    }
+
+    /// What the user did in a dialog, unless it is closed by now.
+    pub(crate) fn dialog_input(&self, id: u64, input: Input) {
+        if let Some((_, inputs)) = self.shared.dialogs.lock().unwrap().open.as_ref().filter(|(open, _)| *open == id) {
+            let _ = inputs.send(input);
+        }
     }
 
     /// Tell the user something, but not the model.

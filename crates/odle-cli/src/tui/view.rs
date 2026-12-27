@@ -115,13 +115,16 @@ impl Panels {
 
     /// How soon they look different without being set again.
     pub fn moves(&self) -> Option<Duration> {
-        let every = |content: &Content| if *content == Content::Spinner { SPIN } else { Duration::from_secs(1) };
-        self.0.values().flat_map(|panel| panel.view.moving()).map(every).min()
+        self.0.values().filter_map(|panel| moves(&panel.view)).min()
     }
 }
 
+pub fn moves(view: &View) -> Option<Duration> {
+    view.moving().map(|content| if *content == Content::Spinner { SPIN } else { Duration::from_secs(1) }).min()
+}
+
 /// The first of `lines`, at most `most` with the one that says how many are left out.
-fn limited(mut lines: Vec<Line<'static>>, most: usize, width: usize) -> Vec<Line<'static>> {
+pub fn limited(mut lines: Vec<Line<'static>>, most: usize, width: usize) -> Vec<Line<'static>> {
     if lines.len() > most {
         let more = lines.len() - (most - 1);
         lines.truncate(most - 1);

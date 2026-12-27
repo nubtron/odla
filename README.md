@@ -441,6 +441,14 @@ and Markdown. The interface draws it, so an extension needs no change there.
 `close_panel(key)`, such as a summary or the state of a monitor. Spinners and the
 time since something started move by themselves.
 
+`host.ask(view, choices)` asks the user for one of some choices. For anything else,
+`host.dialog()` gives an extension the place of the prompt and all keys, until it
+drops it: it shows a `View`, waits for the next input, and shows another. In
+`crates/odle-core/src/dialog.rs` are buttons, lists, a text field and a canvas for
+diagrams to use there. Ctrl+C always closes a dialog, and `odle "..."` has nobody to
+ask, so an extension must know what to do without an answer. Keys count only after a
+short pause in typing, so that what is meant for the prompt does not answer.
+
 ### MCP servers
 
 They go in `~/.odle/mcp.json`, in the format of other clients, so entries can be

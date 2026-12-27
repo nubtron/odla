@@ -3,15 +3,14 @@
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
+use odle_core::dialog::Choices;
 use odle_core::trust;
 
-use super::{cut, dim, home_relative, text::clean};
+use super::{cut, dialog, dim, home_relative, text::clean, view};
 use crate::Setup;
 
 struct Choice {
-    label: String,
     trusted: bool,
     /// The directory to remember it for; `None` is until odle ends.
     at: Option<PathBuf>,
@@ -20,7 +19,7 @@ struct Choice {
 pub struct Question {
     about: Vec<String>,
     choices: Vec<Choice>,
-    at: usize,
+    labels: Choices,
 }
 
 pub enum Answer {
@@ -45,7 +44,7 @@ impl Question {
         }
         about.push("These tell the model what to do, and it runs commands as you.".into());
 
-        let choice = |label: String, trusted, at| Choice { label, trusted, at };
+        let choice = |label: String, trusted, at| (label, Choice { trusted, at });
         let mut choices = vec![choice("Trust".into(), true, Some(root.clone()))];
         let home = std::env::var_os("HOME").map(PathBuf::from).and_then(|home| home.canonicalize().ok());
         // All of one's home, with its downloads, is too much to trust at once.
@@ -55,15 +54,13 @@ impl Question {
         choices.push(choice("Trust, only this time".into(), true, None));
         choices.push(choice("Do not trust".into(), false, Some(root)));
         choices.push(choice("Do not trust, only this time".into(), false, None));
-        Self { about, choices, at: 0 }
+        let (labels, choices): (Vec<_>, _) = choices.into_iter().unzip();
+        Self { about, choices, labels: Choices::list(labels) }
     }
 
     pub fn lines(&self, width: usize) -> Vec<Line<'static>> {
         let about = self.about.iter().map(|line| Line::raw(clean(line)));
-        let choices = self.choices.iter().enumerate().map(|(at, choice)| {
-            let style = if at == self.at { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() };
-            Line::styled(format!("  {}", clean(&choice.label)), style)
-        });
+        let choices = view::lines(&self.labels.view(), width);
         let keys = Line::styled("Up and Down choose, Enter confirms, Esc decides later", dim());
         about.chain(choices).chain([keys]).map(|line| cut(line, width)).collect()
     }
@@ -74,21 +71,16 @@ impl Question {
         if !key.modifiers.is_empty() {
             return Ok(Answer::Wait);
         }
-        match key.code {
-            KeyCode::Up => self.at = self.at.saturating_sub(1),
-            KeyCode::Down => self.at = (self.at + 1).min(self.choices.len() - 1),
-            KeyCode::Esc => return Ok(Answer::Cancel),
-            KeyCode::Enter => {
-                let choice = &self.choices[self.at];
-                setup.trust = Some(choice.trusted);
-                if let Some(at) = &choice.at {
-                    trust::save(&setup.cwd, at, choice.trusted)?;
-                }
-                return Ok(Answer::Given);
-            }
-            _ => {}
+        if key.code == KeyCode::Esc {
+            return Ok(Answer::Cancel);
         }
-        Ok(Answer::Wait)
+        let Some(at) = dialog::press(key).and_then(|press| self.labels.key(press)) else { return Ok(Answer::Wait) };
+        let choice = &self.choices[at];
+        setup.trust = Some(choice.trusted);
+        if let Some(at) = &choice.at {
+            trust::save(&setup.cwd, at, choice.trusted)?;
+        }
+        Ok(Answer::Given)
     }
 }
 

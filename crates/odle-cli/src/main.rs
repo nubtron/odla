@@ -14,6 +14,7 @@ use odle_core::agent::{Agent, Command, CompactionModel, Config, Event, Outcome};
 use odle_core::message::{AssistantContent, Message, UserContent};
 use odle_core::config::{self, ModelConfig};
 use odle_core::context;
+use odle_core::dialog::{Input, Step};
 use odle_core::extension::{self, Extension, Host};
 use odle_core::settings::Settings;
 use odle_core::decision::DecisionModel;
@@ -600,6 +601,10 @@ async fn run(agent: &mut Agent, prompt: String) -> anyhow::Result<Outcome> {
                 stdout.flush()?;
             }
             Event::Prompt { .. } | Event::PromptsCancelled(_) | Event::ShellEnd { .. } | Event::Status { .. } | Event::Panel { .. } | Event::Restart(_) | Event::Delta(_) | Event::Spent(_) => {}
+            // Nobody is there to ask.
+            Event::Dialog { id, step } => if step == Step::Open {
+                agent.send(Command::Dialog { id, input: Input::Closed });
+            },
             Event::Reply { .. } => writeln!(stdout)?,
             Event::ToolStart(call) => {
                 let arguments: String = call.function.arguments_json().chars().take(200).collect();

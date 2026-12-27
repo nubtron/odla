@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::cache::CacheMiss;
 use crate::compaction::{self, Job, Judge, KEEP, Log, OUTAGE, Pending, Saved, TooSlow, WORTH_IT, cut_point, estimate, since};
 use crate::decision::DecisionModel;
+use crate::dialog::{Input, Step};
 use crate::extension::{CommandSpec, Extension, Hooks, Host, State};
 use crate::images;
 use crate::message::{Message, ToolCall, ToolFunction, ToolResultContent, UserContent};
@@ -62,6 +63,8 @@ pub enum Command {
     Shell { command: String, tell: bool },
     /// Stop that command. `Abort` leaves it alone.
     StopShell,
+    /// What the user did in the dialog `id`.
+    Dialog { id: u64, input: Input },
     /// Set the thinking level for new model requests.
     SetEffort(Effort),
     /// Sum up the conversation to free context. Ignored during other work.
@@ -110,6 +113,8 @@ pub enum Event {
     /// Show this near the prompt from now on, instead of what the extension had there
     /// under the same key. `None` takes it away.
     Panel { extension: &'static str, key: String, panel: Option<Panel> },
+    /// An extension asks the user something. One dialog is open at a time.
+    Dialog { id: u64, step: Step },
     /// The work waits for older messages to be summed up.
     Compacting,
     /// They are, taking the context from about `before` to `after` tokens.
@@ -311,6 +316,7 @@ impl Inbox {
                 self.prompts.push_back(Waiting { kind: PromptKind::Wake, text, images, is_result: true });
             }
             Command::Run { name, arguments } => hooks.command(name, arguments),
+            Command::Dialog { id, input } => hooks.host.dialog_input(id, input),
             Command::CancelSteering => self.cancel(false, hooks),
             Command::SetEffort(effort) => self.effort = effort,
             Command::Abort => self.cancel(true, hooks),
@@ -1122,9 +1128,16 @@ impl Worker {
                 }
             }
         };
-        tokio::select! {
-            () = news => true,
-            () = tokio::time::sleep(patience) => false,
+        tokio::pin!(news);
+        let mut asking = self.config.host.asking().subscribe();
+        loop {
+            // The user may take long to answer, and the call cannot go on before.
+            let _ = asking.wait_for(|count| *count == 0).await;
+            tokio::select! {
+                () = &mut news => return true,
+                () = tokio::time::sleep(patience) => return false,
+                Ok(_) = asking.wait_for(|count| *count > 0) => {}
+            }
         }
     }
 }

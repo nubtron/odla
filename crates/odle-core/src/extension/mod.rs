@@ -79,7 +79,8 @@ pub trait Extension: Send + Sync {
     async fn before_request(&self, _request: &mut Request) {}
 
     /// The first extension to block a call wins.
-    async fn tool_call(&self, _call: &ToolCall) -> Decision {
+    /// This can ask the user, with [`Host::ask`] or [`Host::dialog`].
+    async fn tool_call(&self, _call: &ToolCall, _host: &Host) -> Decision {
         Decision::Allow
     }
 
@@ -127,12 +128,13 @@ pub fn load(settings: &Settings, interactive: bool) -> (Vec<Arc<dyn Extension>>,
 #[derive(Clone)]
 pub(crate) struct Hooks {
     all: Arc<[(Arc<dyn Extension>, Host)]>,
+    pub host: Host,
     events: mpsc::UnboundedSender<Event>,
 }
 
 impl Hooks {
     pub fn new(extensions: &[Arc<dyn Extension>], host: &Host, events: mpsc::UnboundedSender<Event>) -> Self {
-        Self { all: extensions.iter().map(|one| (Arc::clone(one), host.named(one.name()))).collect(), events }
+        Self { all: extensions.iter().map(|one| (Arc::clone(one), host.named(one.name()))).collect(), host: host.clone(), events }
     }
 
     pub fn emit(&self, event: Event) {
@@ -180,8 +182,8 @@ impl Hooks {
     /// The call to run, if it is another one, or why it may not run.
     pub async fn tool_call(&self, call: &ToolCall) -> Result<Option<Box<ToolCall>>, String> {
         let mut changed: Option<Box<ToolCall>> = None;
-        for (extension, _) in &*self.all {
-            match extension.tool_call(changed.as_deref().unwrap_or(call)).await {
+        for (extension, host) in &*self.all {
+            match extension.tool_call(changed.as_deref().unwrap_or(call), host).await {
                 Decision::Allow => {}
                 Decision::Block(reason) => return Err(reason),
                 Decision::Change(call) => changed = Some(call),

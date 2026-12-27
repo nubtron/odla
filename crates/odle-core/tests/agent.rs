@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use odle_core::agent::{Agent, Command, CompactionModel, Config, Event, Outcome, PromptKind, Why};
 use odle_core::decision::DecisionModel;
+use odle_core::dialog::{Area, Choices, Input, Key, Step as DialogStep};
 use odle_core::extension::{CommandSpec, Decision, Extension, Host, woken};
 use odle_core::message::{AssistantContent, AssistantMessage, Message, ToolCall, UserContent};
 use odle_core::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage};
@@ -883,7 +884,7 @@ impl Extension for Guard {
         request.system.push_str(" guarded");
     }
 
-    async fn tool_call(&self, _: &ToolCall) -> Decision {
+    async fn tool_call(&self, _: &ToolCall, _: &Host) -> Decision {
         Decision::Block("not allowed".into())
     }
 }
@@ -936,7 +937,7 @@ impl Extension for NoWrites {
         "no-writes"
     }
 
-    async fn tool_call(&self, call: &ToolCall) -> Decision {
+    async fn tool_call(&self, call: &ToolCall, _: &Host) -> Decision {
         if call.function.name.as_str() == "write" { Decision::Block("no writes".into()) } else { Decision::Allow }
     }
 }
@@ -996,7 +997,7 @@ impl Extension for Busy {
         }
     }
 
-    async fn tool_call(&self, call: &ToolCall) -> Decision {
+    async fn tool_call(&self, call: &ToolCall, _: &Host) -> Decision {
         if self.hang {
             std::future::pending().await
         }
@@ -1145,13 +1146,17 @@ async fn each_request_starts_with_the_one_before() {
 
 /// Waits only a moment for calls, which then go on as jobs.
 fn impatient(tool_mode: ToolMode, patience: Duration, steps: Vec<Step>) -> (Fixture, Host) {
+    impatient_with(Vec::new(), tool_mode, patience, steps)
+}
+
+fn impatient_with(extensions: Vec<Arc<dyn Extension>>, tool_mode: ToolMode, patience: Duration, steps: Vec<Step>) -> (Fixture, Host) {
     let dir = tempfile::tempdir().unwrap();
     let session = Session::create_in(&dir.path().join("sessions"), Path::new("/p"));
     let (path, model) = (session.path.clone(), Script::new(100_000, steps));
     let host = Host::new(|_| None);
     let mut tools = tools::builtin(true);
     tools.push(Arc::new(tools::Jobs(host.clone())));
-    let config = Config { tool_mode, tools, host: host.clone(), patience: Some(patience), ..config(model.clone(), dir.path()) };
+    let config = Config { tool_mode, tools, extensions, host: host.clone(), patience: Some(patience), ..config(model.clone(), dir.path()) };
     (Fixture { agent: Agent::spawn(config, session, Vec::new()), model, path, dir }, host)
 }
 
@@ -1249,4 +1254,94 @@ async fn jobs_can_be_stopped_and_end_with_the_session() {
     assert!(host.has_jobs());
     tokio::time::timeout(Duration::from_secs(5), host.close()).await.expect("the job went on");
     assert!(!host.has_jobs());
+}
+
+/// Asks before each call with a path, and allows it if the answer is the first choice.
+struct Asks;
+
+#[async_trait]
+impl Extension for Asks {
+    fn name(&self) -> &'static str {
+        "asks"
+    }
+
+    async fn tool_call(&self, call: &ToolCall, host: &Host) -> Decision {
+        let Some(about) = call.function.arguments.get("path").and_then(|path| path.as_str()) else { return Decision::Allow };
+        match host.ask(about, Choices::buttons(["Yes", "No"]).keys("yn").at(1)).await {
+            Some(0) => Decision::Allow,
+            answer => Decision::Block(format!("answer: {answer:?}")),
+        }
+    }
+}
+
+impl Fixture {
+    /// Wait for the next dialog, and say that it can be shown.
+    async fn dialog(&mut self) -> u64 {
+        loop {
+            if let Event::Dialog { id, step: DialogStep::Open } = self.agent.next().await.unwrap() {
+                self.agent.send(Command::Dialog { id, input: Input::Resize(Area { width: 80, height: 20 }) });
+                return id;
+            }
+        }
+    }
+
+    fn press(&self, id: u64, key: Key) {
+        self.agent.send(Command::Dialog { id, input: Input::Key(key.into()) });
+    }
+}
+
+#[tokio::test]
+async fn an_extension_can_ask_about_a_call() {
+    let write = |path| Step::Call("write", json!({"path": path, "content": "hi"}));
+    let mut t = start(vec![write("a"), write("b"), write("c"), write("d"), Step::Say("ok")], vec![Arc::new(Asks)]);
+    t.agent.send(Command::Prompt("go".into()));
+    let first = t.dialog().await;
+    t.press(first, Key::Char('y'));
+    let second = t.dialog().await;
+    // An answer that comes late is not for the next question.
+    t.press(first, Key::Char('y'));
+    t.press(second, Key::Enter);
+    let third = t.dialog().await;
+    t.press(third, Key::Esc);
+    let fourth = t.dialog().await;
+    t.agent.send(Command::Dialog { id: fourth, input: Input::Closed });
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    let there = ["a", "b", "c", "d"].map(|name| t.dir.path().join(name).exists());
+    assert_eq!(there, [true, false, false, false]);
+    assert!(result(&t.saved()[4]).0.contains("answer: Some(1)"));
+}
+
+#[tokio::test]
+async fn dialogs_open_one_after_another_and_close_with_the_work() {
+    let reads = Step::Call("lua", json!({"code": "parallel({read, 'a'}, {read, 'b'})"}));
+    let (mut t, _host) = impatient_with(vec![Arc::new(Asks)], ToolMode::Lua, LONG, vec![reads]);
+    t.agent.send(Command::Prompt("go".into()));
+    let first = t.dialog().await;
+    t.press(first, Key::Enter);
+    let mut closed = false;
+    let second = loop {
+        match t.agent.next().await.unwrap() {
+            Event::Dialog { id, step: DialogStep::Close } if id == first => closed = true,
+            Event::Dialog { id, step: DialogStep::Open } => break id,
+            _ => {}
+        }
+    };
+    assert!(closed && second != first);
+    t.agent.send(Command::Abort);
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Aborted);
+    assert!(events.iter().any(|event| matches!(event, Event::Dialog { id, step: DialogStep::Close } if *id == second)));
+}
+
+#[tokio::test]
+async fn a_call_waits_for_the_user_however_long() {
+    let steps = vec![Step::Call("write", json!({"path": "a", "content": "hi"})), Step::Say("ok")];
+    let (mut t, host) = impatient_with(vec![Arc::new(Asks)], ToolMode::Separate, SHORT, steps);
+    t.agent.send(Command::Prompt("go".into()));
+    let id = t.dialog().await;
+    tokio::time::sleep(3 * SHORT).await;
+    assert!(!host.has_jobs());
+    t.press(id, Key::Char('y'));
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    assert!(t.dir.path().join("a").exists());
 }
