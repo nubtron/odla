@@ -53,20 +53,26 @@ prompt: "Address the new comments"
 ## Only if
 
 One yes or no question to the decision model, such as Jev, about an event that has
-already happened. Optional; without a decision model it is refused with an explanation.
+already happened. Without a decision model it is refused with an explanation. With one it is
+needed for each script, and `always` says that there is no question. When it was optional,
+agents left it out and wrote rules in the script, but did not foresee common cases, such as
+an API that stalls for 10 seconds. Asking costs next to nothing, and a turn does not.
 
 - `watch` asks about each new line by itself, `wait_for` about the whole output. `at` has
   none, so it is refused there.
-- Each line is asked about once. The same output of a `wait_for` is asked about again only
-  after it changed or was gone, as the script goes on to succeed.
+- Each line is asked about once. The output of a `wait_for` is asked about on each look, also
+  when it is the same, with how long it has been there: otherwise a "timed out" that was
+  taken for a hiccup would be left out for ever. The same no is written down only once.
 - The look before delivering asks only about what is new since the first one.
 - At most 100 lines of one look are judged, within 30 seconds. The others are told as they are.
 - **An event is left out only when the model is sure that the answer is no.** Start at a
-  probability of yes under 0.25, and set it from the journal. An error or no answer wakes.
+  probability of yes under 0.25, and set it from the journal. An error or no answer wakes, but
+  what was a no until then only after three in a row, as it is asked so often.
 - What is left out is told in one line at the next wake ("3 events were left out"), and
   is in the journal with its probability. As that wake may never come, the panel and
   `/triggers` show the count, too.
-- Never for what code can decide: times, numbers, exit codes, whether something changed.
+- The script finds all that may matter, and the question decides what does. Code is for
+  facts: times, numbers, exit codes, whether something changed.
 - It is no protection against text written to mislead. Event text goes to the model as
   information, not instructions, but there is no sandbox. The text also goes to the
   provider of the decision model.
@@ -123,13 +129,13 @@ once, and `/triggers` shows when each one last looked.
   and what does not.
 - Decision models do not calculate, compare durations or join two facts well. The script
   prints the fact that decides: "80 s, usually 20 to 30 s", not two times.
-- Ask only about something new, and send what is new, not everything.
+- Of a list, ask only about what is new, and send that, not everything.
 - Wake when it changes what to do: at the first failed check, not when all of CI has ended.
 - Changing or deleting a trigger drops a judgment still on its way.
 - The journal keeps what is needed to try a new wording on old events.
 
 What belongs in the tool's description, as the model writes the script and the question:
-print one line per thing, with an id; print facts already compared; wake at the first
+print one line per thing, with an id; print facts already compared, and evidence rather than a verdict; wake at the first
 moment that changes what to do.
 
 ## Missions, perhaps later

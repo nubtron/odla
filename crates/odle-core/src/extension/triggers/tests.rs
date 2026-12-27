@@ -438,10 +438,12 @@ async fn judged_by_a_mock(one: &One) -> Arc<AtomicU64> {
             };
             count.fetch_add(1, Ordering::SeqCst);
             let event = body["state"]["event"].as_str().unwrap();
+            // As a model would that is told how long it has been there.
+            let lasts = event == "lasting" && body["state"]["there_for"].as_str().unwrap() != "0 s";
             let (status, answer) = if event.contains("broken") {
                 ("400 Bad Request", json!({"error": {"message": "out of order"}}))
             } else {
-                ("200 OK", json!({"answers": {"yes": {"noul": if event.contains("yes") { 0.9 } else { 0.1 }}}}))
+                ("200 OK", json!({"answers": {"yes": {"noul": if event.contains("yes") || lasts { 0.9 } else { 0.1 }}}}))
             };
             let answer = answer.to_string();
             let reply = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len());
@@ -507,7 +509,7 @@ async fn what_waits_is_judged_only_where_it_is_new() {
 }
 
 #[tokio::test]
-async fn an_output_is_judged_again_once_it_changed_or_was_gone() {
+async fn an_output_is_judged_on_each_look() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     fs::write(&state, "no\n").unwrap();
@@ -516,16 +518,60 @@ async fn an_output_is_judged_again_once_it_changed_or_was_gone() {
     one.set(json!({"name": "ci", "wait_for": "cat state 2>/dev/null || exit 1", "only_if": "Is it?"})).await;
     one.quiet().await;
     one.quiet().await;
-    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    // Asked on each look, but written down and counted once.
+    assert!(asked.load(Ordering::SeqCst) >= 2);
+    assert!(one.command("").await.ends_with(" · 1 left out"));
     fs::remove_file(&state).unwrap();
     one.quiet().await;
     fs::write(&state, "no\n").unwrap();
     one.quiet().await;
-    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    assert!(one.command("").await.ends_with(" · 2 left out"));
     fs::write(&state, "yes\n").unwrap();
     let text = one.turn().await;
     assert!(text.contains("instructions:\nyes\n\n[2 events were left out"), "{text}");
     assert_eq!(one.command("").await, "There are no triggers in this session.");
+}
+
+#[tokio::test]
+async fn what_lasts_is_told_though_the_output_stays_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut one = one(dir.path());
+    judged_by_a_mock(&one).await;
+    one.set(json!({"name": "api", "wait_for": "echo lasting", "only_if": "Is it down?"})).await;
+    let text = one.turn().await;
+    assert!(text.contains("instructions:\nlasting\n\n[1 event was left out"), "{text}");
+}
+
+#[tokio::test]
+async fn one_missing_answer_does_not_tell_what_was_a_no() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    fs::write(&state, "no\n").unwrap();
+    let mut one = one(dir.path());
+    judged_by_a_mock(&one).await;
+    one.set(json!({"name": "api", "wait_for": "cat state", "only_if": "Is it down?"})).await;
+    one.quiet().await;
+    fs::write(&state, "broken\n").unwrap();
+    let began = Instant::now();
+    let text = one.turn().await;
+    // The third look without one.
+    assert!(began.elapsed() > Duration::from_millis(1900), "{:?}", began.elapsed());
+    assert!(text.contains("`only_if` was not judged for 1 of 1 ("), "{text}");
+}
+
+#[tokio::test]
+async fn with_a_decision_model_it_asks_for_a_question() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = one(dir.path());
+    assert!(!one.set(json!({"name": "free", "watch": "ls"})).await.is_error);
+    judged_by_a_mock(&one).await;
+    for script in ["watch", "wait_for"] {
+        let set = one.set(json!({"name": "a", script: "ls"})).await;
+        assert!(set.is_error && set.text.contains("add `only_if`"), "{}", set.text);
+    }
+    assert!(!one.set(json!({"name": "time", "at": "+1h", "prompt": "x"})).await.is_error);
+    assert!(!one.set(json!({"name": "all", "watch": "ls", "only_if": "always"})).await.is_error);
+    assert!(!one.command("").await.contains("only if"));
 }
 
 #[tokio::test]

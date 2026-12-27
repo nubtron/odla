@@ -57,6 +57,8 @@ const JUDGED: usize = 100;
 const AT_ONCE: usize = 16;
 /// How long that may take. What has no answer by then is told.
 const JUDGING: Duration = Duration::from_secs(30);
+/// As `only_if`: tell the agent each time, without a question.
+const ALWAYS: &str = "always";
 const HOUR: SignedDuration = SignedDuration::from_hours(1);
 /// How much of the journal `/triggers log` shows.
 const LOG: usize = 20;
@@ -244,6 +246,12 @@ impl State {
         self.judge.get_or_try_init(load).await
     }
 
+    /// Whether `only_if` can be answered.
+    async fn can_judge(&self, host: &Host) -> bool {
+        // Tests must not depend on the settings of who runs them.
+        if cfg!(test) { self.judge.get().is_some() } else { self.judge(host).await.is_ok() }
+    }
+
     fn session_start(self: &Arc<Self>, cwd: &Path, host: &Host) {
         let Some((_, file)) = host.session() else { return };
         let mut now = self.now.lock().unwrap();
@@ -333,7 +341,7 @@ impl State {
         self.stop(now, name);
         let (id, stop) = (self.ids.fetch_add(1, Ordering::Relaxed), CancellationToken::new());
         now.tasks.insert(name.into(), Task { id, stop: stop.clone() });
-        let tend = Tend { state: Arc::clone(self), host: host.clone(), name: name.into(), id, failing: false };
+        let tend = Tend { state: Arc::clone(self), host: host.clone(), name: name.into(), id, failing: false, there: None, unanswered: 0 };
         host.spawn_idle(until(stop, tend.run()));
     }
 
@@ -656,6 +664,14 @@ fn message(name: &str, spec: &Spec, due: &Due, left_out: usize) -> String {
     text.trim().into()
 }
 
+/// How long something was there, for the decision model, which is bad at calculating.
+fn lasted(time: SignedDuration) -> String {
+    match time.as_secs().max(0) {
+        seconds @ ..120 => format!("{seconds} s"),
+        seconds => format!("{} min", seconds / 60),
+    }
+}
+
 /// The task of one trigger.
 struct Tend {
     state: Arc<State>,
@@ -664,6 +680,10 @@ struct Tend {
     id: u64,
     /// Whether the agent knows that looks fail.
     failing: bool,
+    /// Since when a `WaitFor` was there on every look.
+    there: Option<Timestamp>,
+    /// How many times in a row there was no answer about something left out before.
+    unanswered: u32,
 }
 
 impl Tend {
@@ -727,14 +747,16 @@ impl Tend {
 
     /// What is left of `due` after the question about each of `events`, if anything.
     /// Those of `before` were judged already. All that is not surely a no stays.
-    async fn judge(&self, trigger: &Trigger, due: Due, events: Vec<String>, before: Option<&Due>) -> anyhow::Result<Option<Due>> {
+    /// What a `WaitFor` printed is asked about on each look, also when it is the same:
+    /// what is nothing at first may be a problem once it lasts.
+    async fn judge(&mut self, trigger: &Trigger, due: Due, events: Vec<String>, before: Option<&Due>) -> anyhow::Result<Option<Due>> {
         let Some(question) = &trigger.spec.only_if else { return Ok(Some(due)) };
         let lines = matches!(trigger.spec.when, When::Watch { .. });
         let known = self.trigger().and_then(|trigger| trigger.known).unwrap_or_default();
-        if !lines && known.contains(&hash(&events[0])) {
-            // The script goes on to succeed, with nothing new to ask about.
-            return Ok(None);
-        }
+        // What is due already was not a no.
+        let left_out_before = !lines && before.is_none() && !known.is_empty();
+        let there_for = self.there.filter(|_| !lines).map(|since| lasted(Timestamp::now().duration_since(since)));
+        let there_for = &there_for;
         let is_judged = |event: &String| before.is_some_and(|before| if lines { before.seen.contains(&hash(event)) } else { before.text == *event });
         let until = Instant::now() + JUDGING;
         let questions = Questions::from([("yes".into(), Question::Plain(question.clone()))]);
@@ -744,7 +766,11 @@ impl Tend {
         let asked: Vec<_> = events.iter().filter(|event| !is_judged(event) && !event.is_empty()).take(JUDGED).map(|event| async move {
             let model = model.as_ref().map_err(|error| format!("{error:#}"))?;
             let text: String = event.chars().take(TAIL).collect();
-            let answers = timeout_at(until, model.ask(&json!({"event": text}), questions)).await
+            let mut state = json!({"event": text});
+            if let Some(there_for) = there_for {
+                state["there_for"] = there_for.as_str().into();
+            }
+            let answers = timeout_at(until, model.ask(&state, questions)).await
                 .map_err(|_| format!("no answer within {} s", JUDGING.as_secs()))?.map_err(|error| format!("{error:#}"))?;
             let Some(Answer::YesNo(yes)) = answers.get("yes") else { return Err("no answer".to_owned()) };
             Ok((hash(event), What::Judged {
@@ -756,10 +782,14 @@ impl Tend {
         while let Some(answer) = answers.next().await {
             match answer {
                 Ok((hash, what)) => {
+                    judged.push(hash);
                     if matches!(what, What::Judged { left_out: true, .. }) {
                         out.push(hash);
+                        if !lines && known.contains(&hash) {
+                            // The same answer again, which would fill the journal.
+                            continue;
+                        }
                     }
-                    judged.push(hash);
                     self.record(what)?;
                 }
                 Err(why) => failure = Some(why),
@@ -768,9 +798,15 @@ impl Tend {
         drop(answers);
         let kept: Vec<String> = events.into_iter().filter(|event| !out.contains(&hash(event))).collect();
         if kept.is_empty() {
+            self.unanswered = 0;
             return Ok(None);
         }
         let unsure = kept.iter().filter(|event| !is_judged(event) && !judged.contains(&hash(event))).count();
+        self.unanswered = if unsure > 0 { self.unanswered + 1 } else { 0 };
+        if left_out_before && (1..FAILURES).contains(&self.unanswered) {
+            // It was a no until now, and is asked again at the next look.
+            return Ok(None);
+        }
         let mut due = if lines { new_lines(&kept) } else { due };
         if unsure > 0 {
             let why = failure.unwrap_or_else(|| if lines { format!("more than {JUDGED} at once") } else { "nothing was printed".into() });
@@ -803,7 +839,13 @@ impl Tend {
             if let (Some(left), Some(within)) = (left, within) && left <= SignedDuration::ZERO {
                 return Ok(Due { last: true, ..Due::new(Kind::Report, format!("it gave up, as nothing came within {within} s")) });
             }
-            match self.look(trigger).await {
+            let look = self.look(trigger).await;
+            match &look {
+                Look::Yes(..) => _ = self.there.get_or_insert_with(Timestamp::now),
+                Look::No(_) => self.there = None,
+                Look::First(_) | Look::Failed { .. } => {}
+            }
+            match look {
                 Look::Yes(due, events) if armed => {
                     (failures, self.failing) = (0, false);
                     if let Some(due) = self.judge(trigger, due, events, None).await? {
@@ -841,7 +883,7 @@ impl Tend {
     }
 
     /// Run the command, or tell the agent.
-    async fn deliver(&self, trigger: &Trigger, mut due: Due, fresh: bool) -> anyhow::Result<()> {
+    async fn deliver(&mut self, trigger: &Trigger, mut due: Due, fresh: bool) -> anyhow::Result<()> {
         while let Some(after) = due.after {
             let left = after.duration_since(Timestamp::now());
             if left <= SignedDuration::ZERO {
@@ -964,7 +1006,7 @@ impl Args {
         ensure!(self.only_if.is_none() || self.at.is_none(), "`only_if` is about what a script printed, and `at` has none");
         ensure!(self.only_if.as_ref().is_none_or(|question| !question.trim().is_empty()), "`only_if` is empty");
         ensure!(self.prompt.is_none() || self.run.is_none(), "give only one of `prompt` and `run`");
-        Ok(Spec { when, only_if: self.only_if.clone(), prompt: self.prompt.clone(), run: self.run.clone() })
+        Ok(Spec { when, only_if: self.only_if.clone().filter(|question| question.trim() != ALWAYS), prompt: self.prompt.clone(), run: self.run.clone() })
     }
 }
 
@@ -976,6 +1018,9 @@ impl Create {
         let spec = args.spec(&state.settings)?;
         if spec.only_if.is_some() {
             state.judge(host).await.context("`only_if` needs a decision model")?;
+        } else if args.only_if.is_none() && !matches!(spec.when, When::At(_)) && state.can_judge(host).await {
+            bail!("add `only_if`, a question that tells what is worth a turn from what is not, as a script also fires for \
+                   what you did not foresee. Or give `{ALWAYS}`, if each time is worth one whatever it printed");
         }
         let (mut seen, mut found) = (None, String::new());
         // A mistake in the script shows at once, and what is there now is known.
@@ -1044,7 +1089,9 @@ impl Tool for Create {
                         "description": "A bash script that exits with 0 when it is there, 1 to go on waiting, and another \
                                         code when it went wrong. Many commands exit with 1 on errors too, \
                                         so tell these apart. Let it succeed as soon as you could do something, such as \
-                                        at the first failed check. It should only look, not change anything"
+                                        at the first failed check. It should only look, not change anything. Print what shows \
+                                        how things are, such as the last lines of the log, not only that it happened: \
+                                        `only_if` and you go by that"
                     },
                     "watch": {
                         "type": "string",
@@ -1059,11 +1106,16 @@ impl Tool for Create {
                     "again": {"type": "boolean", "description": "With `wait_for`: go on, and fire each time it is there again"},
                     "only_if": {
                         "type": "string",
-                        "description": "With `watch` or `wait_for`: a yes or no question that a small, fast model answers about \
-                                        each new line, or about all that `wait_for` printed, such as `Does this comment ask \
-                                        for a change to the code?` It fires unless the answer is surely no. The model sees only \
-                                        that text, so print what it needs, and say in the question what counts and what does \
-                                        not. It cannot calculate or compare: let the script do that"
+                        "description": "With `watch` or `wait_for`, and needed there if the user has set a decision model: a yes \
+                                        or no question that this small, fast model answers before you are told, about each \
+                                        new line, or about all that `wait_for` printed. It costs next to nothing. Let the \
+                                        script find all that may matter, and leave it to the question what does, rather than \
+                                        code rules for each case: you will not foresee them all. Ask about what you want, such \
+                                        as `Does this comment ask for a change to the code?` or `Is this a problem that needs \
+                                        someone, not a short hiccup?` It fires unless the answer is surely no. What `wait_for` \
+                                        printed is asked about on each look, with how long it has been there. The model sees \
+                                        nothing else, so print what it needs. It cannot calculate or compare: let the script \
+                                        do that. `always` is for when each time is worth a turn, such as CI that ended"
                     },
                     "prompt": {"type": "string", "description": "What to tell you to do then"},
                     "run": {

@@ -92,6 +92,7 @@ quick; touch list; open
 key 'lua:print(pcall(trigger, "x", {watch = "cat list", only_if = "Is it?"}))' Enter; ok "without a decision model it is refused" "$(until_ 5 'needs a decision model: no `decision_model` is set' > /dev/null; sleep .1; n '• x ')" 0
 ok "and says so" "$([ "$(n 'needs a decision model: no `decision_model` is set')" -gt 0 ] && echo yes)" yes
 set_up "extensions.triggers = {every = 1} decision_model = 'jev/typesafe/jev-1.16' providers.jev = {api_key_command = 'echo the-key', decisions = {url = '$OPENROUTER_BASE_URL/decisions', format = 'system_one'}}"; open
+key 'lua:print(pcall(trigger, "x", {watch = "cat list"}))' Enter; ok "with one a question is asked for" "$(until_ 5 'add `only_if`, a question' > /dev/null; sleep .1; n '• x ')/$([ "$(n 'add `only_if`, a question')" -gt 0 ] && echo yes)" 0/yes; until_ 5 LAST-LINE > /dev/null; sleep .3
 key 'lua:trigger("list", {watch = "cat list", only_if = "Is it?", prompt = "Do it"})' Enter; until_ 5 '• list  watching' > /dev/null; until_ 5 LAST-LINE > /dev/null
 echo "nope 1" >> list; ok "a sure no is left out, and counted" "$(until_ 5 '• list  watching · 1 left out')/$(n 'fired')" 1/0
 echo "yes 2" >> list; ok "another wakes the agent" "$(until_ 5 'The trigger `list` fired: there is a new line.')" 1

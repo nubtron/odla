@@ -37,11 +37,14 @@ A mistake in one of these turns off only the extension it is about, and is shown
 
   With `only_if`, a yes or no question about what a script printed, a
   [decision model](models.md#a-decision-model) looks first: at each new line of a `watch`,
-  or at all that a `wait_for` printed. "Handle new comments on PR 42 that ask for a change"
+  or at all that a `wait_for` printed, on each look and with how long it has been there, so
+  that a short hiccup takes no turn but one that lasts does. Once a decision model is set,
+  the model has to give a question for each script, or `always`. "Handle new comments on PR 42 that ask for a change"
   then takes no turn for a "thanks!". Only a sure no, a probability of yes under 25%, is
   left out. How many were is shown above the prompt and told at the next turn, and
   `/triggers log` has what they said. Without an answer within 30 seconds, or with more than
-  100 new lines at once, the model is told anyway. The text goes to the provider of the
+  100 new lines at once, the model is told anyway; about what was a no until then, after
+  three looks without one. The text goes to the provider of the
   decision model. It is no protection against text that is written to mislead.
 
   Instead of a turn, one can `run` a command; the model is told only if it fails.
