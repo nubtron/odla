@@ -11,11 +11,10 @@ use anyhow::{Context, anyhow, bail, ensure};
 use rig_core::http_client::{self, DynHttpClient, HttpClientExt, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::sync::OnceCell;
 use tokio::time::{sleep, timeout};
 
 use crate::config::ModelConfig;
-use crate::provider;
+use crate::provider::{self, Key};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const TRIES: u32 = 4;
@@ -124,7 +123,7 @@ pub struct DecisionModel {
     config: ModelConfig,
     endpoint: Endpoint,
     http: DynHttpClient,
-    key: OnceCell<String>,
+    key: Key,
 }
 
 impl DecisionModel {
@@ -133,7 +132,7 @@ impl DecisionModel {
             format!("no `decisions` endpoint is set for the provider {} in init.lua", config.provider)
         })?;
         let http = provider::http(&config)?;
-        Ok(Self { config, endpoint, http, key: OnceCell::new() })
+        Ok(Self { key: Key::new(config.clone()), config, endpoint, http })
     }
 
     pub fn name(&self) -> &str {
@@ -158,14 +157,8 @@ impl DecisionModel {
     }
 
     async fn send(&self, body: &[u8]) -> anyhow::Result<Value> {
-        let key = self
-            .key
-            .get_or_try_init(|| async {
-                // A command that gets the key may wait for the user.
-                let config = self.config.clone();
-                tokio::task::spawn_blocking(move || config.api_key()).await?
-            })
-            .await?;
+        let mut key = self.key.get().await?;
+        let mut renewed = false;
         let mut tried = 0;
         loop {
             let request = Request::post(&self.endpoint.url)
@@ -175,7 +168,16 @@ impl DecisionModel {
             let sent = async { self.http.send(request).await?.into_body().await };
             let (error, again) = match timeout(TIMEOUT, sent).await {
                 Ok(Ok(reply)) => return Ok(serde_json::from_slice(&reply)?),
-                Ok(Err(error)) => (reason(&error), may_retry(&error)),
+                Ok(Err(error)) => {
+                    if !renewed
+                        && error.non_success_status().is_some_and(|status| status.as_u16() == 401)
+                        && let Some(new) = self.key.renew(&key).await?
+                    {
+                        (key, renewed) = (new, true);
+                        continue;
+                    }
+                    (reason(&error), may_retry(&error))
+                }
                 Err(_) => (anyhow!("no answer after {} s", TIMEOUT.as_secs()), true),
             };
             tried += 1;

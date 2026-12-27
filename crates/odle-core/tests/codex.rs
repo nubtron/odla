@@ -1,6 +1,6 @@
 //! The Codex and OpenRouter wires against a local server.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use odle_core::config::{Config, ModelConfig};
@@ -10,7 +10,30 @@ use odle_core::model::{Delta, Effort, ModelClient, Request, Verbosity};
 use odle_core::provider::{self, Auth, Endpoint, ModelInfo, RigClient};
 use odle_core::tools;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+
+/// The head of a request, in lower case, and its body.
+async fn read_request(socket: &mut TcpStream) -> (String, Vec<u8>) {
+    let mut bytes = Vec::new();
+    let (head, length) = loop {
+        socket.read_buf(&mut bytes).await.unwrap();
+        if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8(bytes[..end].to_vec()).unwrap().to_lowercase();
+            let length = head.lines().find_map(|l| l.strip_prefix("content-length: ")).unwrap().parse::<usize>().unwrap();
+            bytes.drain(..end + 4);
+            break (head, length);
+        }
+    };
+    while bytes.len() < length {
+        socket.read_buf(&mut bytes).await.unwrap();
+    }
+    (head, bytes)
+}
+
+async fn respond(socket: &mut TcpStream, status: &str, body: &str) {
+    let reply = format!("HTTP/1.1 {status}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+    socket.write_all(reply.as_bytes()).await.unwrap();
+}
 
 /// Answers one request with `body` and returns its head and JSON.
 async fn serve_once(status: &str, body: String) -> (String, tokio::task::JoinHandle<(String, Value)>) {
@@ -21,21 +44,8 @@ async fn serve_once(status: &str, body: String) -> (String, tokio::task::JoinHan
         // A client that failed before it got here would leave the test waiting.
         let accepted = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept()).await;
         let (mut socket, _) = accepted.expect("nothing connected").unwrap();
-        let mut bytes = Vec::new();
-        let (head, length) = loop {
-            socket.read_buf(&mut bytes).await.unwrap();
-            if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                let head = String::from_utf8(bytes[..end].to_vec()).unwrap().to_lowercase();
-                let length = head.lines().find_map(|l| l.strip_prefix("content-length: ")).unwrap().parse::<usize>().unwrap();
-                bytes.drain(..end + 4);
-                break (head, length);
-            }
-        };
-        while bytes.len() < length {
-            socket.read_buf(&mut bytes).await.unwrap();
-        }
-        let reply = format!("HTTP/1.1 {status}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
-        socket.write_all(reply.as_bytes()).await.unwrap();
+        let (head, bytes) = read_request(&mut socket).await;
+        respond(&mut socket, &status, &body).await;
         (head, serde_json::from_slice(&bytes).unwrap())
     });
     (url, task)
@@ -350,6 +360,104 @@ async fn a_gateway_gets_the_headers_set_for_it() {
         let types: Vec<_> = head.lines().filter(|line| line.starts_with("content-type:")).collect();
         assert_eq!(types, ["content-type: application/json; v=2"], "{vendor}");
     }
+}
+
+#[tokio::test]
+async fn a_gateway_can_get_the_key_as_a_bearer_token() {
+    for (vendor, own) in [("openai", "authorization"), ("anthropic", "x-api-key"), ("gcp.gemini", "x-goog-api-key")] {
+        for bearer in [false, true] {
+            let (url, served) = serve_once("401 Unauthorized", "{}".into()).await;
+            let mut model = Config::built_in().model("gateway/someone/new-model").unwrap();
+            model.vendor = vendor.into();
+            model.base_url = Some(url);
+            model.api_key_command = Some("echo key".into());
+            model.limits.max_output_tokens = Some(5000);
+            model.bearer = bearer;
+            configured(&model).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap_err();
+            let head = served.await.unwrap().0;
+            let is_bearer = bearer || own == "authorization";
+            assert_eq!(head.contains("authorization: bearer key"), is_bearer, "{vendor}: {head}");
+            assert_eq!(head.contains(&format!("{own}: key")), !is_bearer, "{vendor}: {head}");
+        }
+    }
+}
+
+/// Answers 401 to all keys but `good`, and returns the keys it got.
+async fn serve_key(good: &'static str, body: String) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    let seen = keys.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (head, _) = read_request(&mut socket).await;
+            let key = head.lines().find_map(|line| line.strip_prefix("authorization: bearer ")).unwrap().to_owned();
+            let (status, body) = if key == good { ("200 OK", &*body) } else { ("401 Unauthorized", "{}") };
+            seen.lock().unwrap().push(key);
+            respond(&mut socket, status, body).await;
+        }
+    });
+    (url, keys)
+}
+
+/// A command that prints `key-1`, then `key-2` and so on.
+fn counting(dir: &tempfile::TempDir) -> String {
+    let file = dir.path().join("count");
+    format!("echo x >> '{0}'; echo key-$(($(wc -l < '{0}')))", file.display())
+}
+
+#[tokio::test]
+async fn a_key_that_expired_is_asked_for_again() {
+    let text = json!({"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+        "content": [{"type": "output_text", "text": "Hello", "annotations": []}]});
+    let body = sse(&[
+        json!({"type": "response.output_item.done", "output_index": 0, "sequence_number": 0, "item": text}),
+        json!({"type": "response.completed", "sequence_number": 1, "response": {
+            "id": "resp_1", "object": "response", "created_at": 0, "status": "completed", "model": "gpt-6.2-sol", "output": [text],
+            "tools": [], "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2,
+                "input_tokens_details": {"cached_tokens": 0}, "output_tokens_details": {"reasoning_tokens": 0}}}}),
+    ]);
+    let mut model = Config::built_in().model("gateway/gpt-6.2-sol").unwrap();
+    model.vendor = "openai".into();
+    let ask = || request(vec![Message::user("hi")]);
+
+    let temp = tempfile::tempdir().unwrap();
+    let (url, keys) = serve_key("key-2", body.clone()).await;
+    model.base_url = Some(url);
+    model.api_key_command = Some(counting(&temp));
+    let client = configured(&model);
+    client.stream(ask(), &mut |_| {}).await.unwrap();
+    // The new one is kept.
+    client.stream(ask(), &mut |_| {}).await.unwrap();
+    assert_eq!(*keys.lock().unwrap(), ["key-1", "key-2", "key-2"]);
+
+    // Once for each request, and not when there is no other key.
+    let temp = tempfile::tempdir().unwrap();
+    for (command, tried) in [(counting(&temp), 2), ("echo key-1".into(), 1)] {
+        let (url, keys) = serve_key("none", body.clone()).await;
+        model.base_url = Some(url);
+        model.api_key_command = Some(command);
+        let error = configured(&model).stream(ask(), &mut |_| {}).await.unwrap_err();
+        assert!(error.message.contains("401") && !error.retryable, "{error}");
+        assert_eq!(keys.lock().unwrap().len(), tried);
+    }
+}
+
+#[tokio::test]
+async fn a_decision_model_asks_again_for_a_key_that_expired() {
+    let temp = tempfile::tempdir().unwrap();
+    let (url, keys) = serve_key("key-2", json!({"answers": {"fine": {"noul": 0.9}}}).to_string()).await;
+    let mut model = Config::built_in().model("openrouter/typesafe/jev-1.16").unwrap();
+    model.decisions.as_mut().unwrap().url = url;
+    model.api_key_env = "ODLE_TEST_UNSET".into();
+    model.api_key_command = Some(counting(&temp));
+    let model = DecisionModel::new(model).unwrap();
+    let questions = serde_json::from_value(json!({"fine": "Is it fine?"})).unwrap();
+    for _ in 0..2 {
+        model.ask(&json!("text"), &questions).await.unwrap();
+    }
+    assert_eq!(*keys.lock().unwrap(), ["key-1", "key-2", "key-2"]);
 }
 
 #[tokio::test]

@@ -14,7 +14,7 @@ use anyhow::{Context, bail};
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::future::BoxFuture;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use rig_core::catalog::{Catalog, ModelFacts, ModelSpec, ReasoningSupport};
 use rig_core::completion::options::{CacheRetention, Effort as RigEffort, GenerationOptions, Reasoning, Verbosity as RigVerbosity};
 use rig_core::completion::{CompletionRequest, FinishReason, ToolDefinition};
@@ -60,9 +60,31 @@ impl HttpMiddleware for ExtraHeaders {
     }
 }
 
-/// The shared client, which adds the headers set for the provider of `config`.
+/// Sends the key as a bearer token instead of in the vendor's own header. rig can
+/// do this for Claude's format, but not for Gemini's. The last header is Azure's.
+struct Bearer;
+
+impl HttpMiddleware for Bearer {
+    fn before_request_headers<'a>(&'a self, _: Exchange<'a>, headers: &'a mut HeaderMap) -> BoxFuture<'a, http_client::Result<()>> {
+        for name in ["x-api-key", "x-goog-api-key", "api-key"] {
+            if let Some(key) = headers.remove(name) {
+                let mut value = HeaderValue::from_bytes(&[b"Bearer ", key.as_bytes()].concat()).expect("it was a valid header");
+                value.set_sensitive(true);
+                headers.insert(AUTHORIZATION, value);
+            }
+        }
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The shared client, which sends the key and adds headers as set for the provider
+/// of `config`.
 pub(crate) fn http(config: &ModelConfig) -> anyhow::Result<DynHttpClient> {
-    let http = rig_reqwest::shared();
+    let mut http = rig_reqwest::shared();
+    // First, so that it leaves the headers of the user alone.
+    if config.bearer {
+        http = http.with_middleware(Bearer);
+    }
     if config.headers.is_empty() {
         return Ok(http);
     }
@@ -77,11 +99,51 @@ pub(crate) fn http(config: &ModelConfig) -> anyhow::Result<DynHttpClient> {
     Ok(http.with_middleware(ExtraHeaders(headers)))
 }
 
+/// The key of a provider, which may last only an hour or so when a command prints it.
+pub struct Key {
+    config: ModelConfig,
+    /// Locked while the command runs, so that requests at the same time run it once.
+    held: tokio::sync::Mutex<Option<String>>,
+}
+
+impl Key {
+    pub(crate) fn new(config: ModelConfig) -> Self {
+        Self { config, held: Default::default() }
+    }
+
+    /// The key, asked for when it is first needed.
+    pub(crate) async fn get(&self) -> anyhow::Result<String> {
+        let mut held = self.held.lock().await;
+        if held.is_none() {
+            *held = Some(self.ask().await?);
+        }
+        Ok(held.clone().expect("just set"))
+    }
+
+    /// Another key after the provider refused this one, or `None` if there is no other.
+    pub(crate) async fn renew(&self, refused: &str) -> anyhow::Result<Option<String>> {
+        let mut held = self.held.lock().await;
+        // Unless another request got a new one meanwhile.
+        if held.as_deref().is_none_or(|key| key == refused) {
+            *held = Some(self.ask().await.context("the key was refused, and there is no new one")?);
+        }
+        Ok(held.clone().filter(|key| key != refused))
+    }
+
+    async fn ask(&self) -> anyhow::Result<String> {
+        // A command that gets the key may wait for the user.
+        let config = self.config.clone();
+        tokio::task::spawn_blocking(move || config.api_key()).await?
+    }
+}
+
 #[derive(Clone)]
 pub enum Auth {
     /// The ChatGPT login made by `odle login`, refreshed as needed.
     ChatGpt(Authenticator),
     ApiKey(String),
+    /// The key that is set for a provider, got anew when it is refused.
+    Configured(Arc<Key>),
 }
 
 impl Auth {
@@ -96,13 +158,26 @@ impl Auth {
                     wait: None,
                 }
             }),
-            Self::ApiKey(key) => Ok(AuthContext {
-                api_key: key.clone().into(),
-                account_id: None,
-                api_base: None,
-            }),
+            Self::ApiKey(key) => Ok(with_key(key.clone())),
+            Self::Configured(key) => key.get().await.map(with_key).map_err(no_key),
         }
     }
+
+    /// Whether there is another credential than `refused` to try.
+    async fn renew(&self, refused: &AuthContext) -> Result<bool, ModelError> {
+        match self {
+            Self::Configured(key) => Ok(key.renew(refused.api_key.expose()).await.map_err(no_key)?.is_some()),
+            _ => Ok(false),
+        }
+    }
+}
+
+fn with_key(key: String) -> AuthContext {
+    AuthContext { api_key: key.into(), account_id: None, api_base: None }
+}
+
+fn no_key(error: anyhow::Error) -> ModelError {
+    ModelError::fatal(format!("{error:#}"))
 }
 
 fn authenticator(allow_device_flow: bool, show: impl Fn(DeviceCodePrompt) + Send + Sync + 'static) -> Authenticator {
@@ -280,13 +355,15 @@ impl RigClient {
     }
 
     /// The model `config` describes: `codex` with the ChatGPT login, others
-    /// with a key from the environment. `<PROVIDER>_BASE_URL` redirects any.
+    /// with a key from the environment or a command. `<PROVIDER>_BASE_URL` redirects any.
     pub fn from_config(config: &ModelConfig, info: Option<ModelInfo>) -> anyhow::Result<Self> {
         let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
         let auth = if config.provider == "codex" {
             Auth::ChatGpt(authenticator(false, |_| {}))
         } else {
-            Auth::ApiKey(config.api_key()?)
+            // Now, so that a missing key is an error before the first request.
+            let held = Some(config.api_key()?).into();
+            Auth::Configured(Arc::new(Key { config: config.clone(), held }))
         };
         let base_url = var(&variable(&config.provider, "BASE_URL")).or_else(|| config.base_url.clone());
         let info = info.map(|info| info.configured(config)).transpose()?;
@@ -301,12 +378,13 @@ impl RigClient {
         Ok(client)
     }
 
-    async fn connect(&self) -> Result<DynModel<Completion>, ModelError> {
+    /// The model, and the credential it is connected with.
+    async fn connect(&self) -> Result<(DynModel<Completion>, AuthContext), ModelError> {
         let context = self.auth.resolve(&rig_reqwest::shared()).await?;
         if let Some((held, model)) = &*self.connected.lock().unwrap()
             && *held == context
         {
-            return Ok(model.clone());
+            return Ok((model.clone(), context));
         }
         let unknown = || ModelError::fatal(format!("rig cannot connect to {}", self.endpoint.vendor));
         let (mut spec, catalog) = match &self.info {
@@ -333,8 +411,8 @@ impl RigClient {
         }
         let facts = ModelFacts::new(spec).with_catalog(catalog);
         let model = config.completion_model(&self.model, self.http.clone(), facts);
-        *self.connected.lock().unwrap() = Some((context, model.clone()));
-        Ok(model)
+        *self.connected.lock().unwrap() = Some((context.clone(), model.clone()));
+        Ok((model, context))
     }
 }
 
@@ -488,10 +566,19 @@ impl ModelClient for RigClient {
         on_delta: &mut (dyn FnMut(Delta) + Send),
     ) -> Result<Turn, ModelError> {
         let request = to_rig(&self.name, request, &self.limits, self.info.as_ref())?;
-        let model = self.connect().await?;
-        let mut stream = model.stream(request).map_err(failed)?;
+        let (model, used) = self.connect().await?;
+        let mut stream = model.stream(request.clone()).map_err(failed)?;
+        let mut next = stream.next().await;
+        // Nothing was shown yet, so with a new key it can start over.
+        if let Some(Err(error)) = &next
+            && error.report().http_status == Some(401)
+            && self.auth.renew(&used).await?
+        {
+            stream = self.connect().await?.0.stream(request).map_err(failed)?;
+            next = stream.next().await;
+        }
         let mut start = None;
-        while let Some(item) = stream.next().await {
+        while let Some(item) = next {
             start.get_or_insert_with(Instant::now);
             match item.map_err(failed)? {
                 Item::Event(StreamEvent::Text { text, .. }) => on_delta(Delta::Text(text)),
@@ -499,6 +586,7 @@ impl ModelClient for RigClient {
                 Item::Event(StreamEvent::Arguments { json, .. }) => on_delta(Delta::Arguments(json)),
                 _ => {}
             }
+            next = stream.next().await;
         }
         let response = stream.finish().await.map_err(failed)?;
         if let Some(error) = &response.error {

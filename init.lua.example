@@ -61,6 +61,8 @@
 --  vendor = "openrouter", -- the API it speaks
 --  base_url = "https://gateway.example/v1",
 --  api_key_env = "GATEWAY_KEY", -- MY_GATEWAY_API_KEY if not set
+--  api_key_command = "gateway-login --print-token", -- if that is not set; runs again when the key expires
+--  bearer = true, -- send the key as a bearer token, whatever the vendor does
 --  headers = {["X-Team"] = "platform"}, -- more headers for each request
 --  models = {
 --    ["some-model"] = {

@@ -45,6 +45,7 @@ providers["my-gateway"] = {
   vendor = "openrouter",               -- the API it speaks, by rig's name
   base_url = "https://gateway.example/v1",
   api_key_env = "GATEWAY_KEY",         -- MY_GATEWAY_API_KEY if not set
+  bearer = true,                       -- send the key as a bearer token, whatever the vendor does; see "Keys"
   session_header = "x-session-id",     -- if it wants the session's id in a header, to keep a conversation in one place
   headers = {                          -- more headers for each request; see "Headers"
     ["X-Team"] = "platform",
@@ -84,6 +85,26 @@ and Luna. Your `selectable_models` list replaces these choices. It controls only
 the picker: `/model provider/model` and `--model provider/model` still accept
 models outside the list. Switching models keeps your conversation and does not
 change `default_model` for new launches.
+
+## Keys
+
+The key of a provider is in the variable that `api_key_env` names, or else is what
+`api_key_command` prints. The command runs when a model is first used, and again when
+the provider answers 401, as it does to a token that expired. If that gives another
+key, the request is sent once more with it, and you see nothing of this. A key from
+the variable stays the same until Odle restarts.
+
+Claude's API gets the key in `x-api-key` and Gemini's in `x-goog-api-key`. A gateway
+may want `Authorization: Bearer` for these too, which `bearer = true` sends instead:
+
+```lua
+providers["my-gateway"] = {
+  vendor = "anthropic",
+  base_url = "https://gateway.example",
+  api_key_command = "gateway-login --print-token",
+  bearer = true,
+}
+```
 
 ## Headers
 
