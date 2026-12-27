@@ -252,8 +252,15 @@ impl Picker {
                 Span::styled("MCP servers  › ", bold), Span::raw(clean(query)), Span::styled("▏", accent),
                 Span::styled(if query.is_empty() { "type to search" } else { "" }, dim()),
             ]),
-            Some(query) if query.is_empty() => Line::styled("Session tree · ● current · type to filter · Enter selects · Esc cancels", dim()),
-            Some(query) => Line::styled(format!("Session tree: {}", clean(query)), dim()),
+            Some(query) if query.is_empty() => Line::from(vec![
+                Span::styled("Session tree", bold), Span::styled(" · ", dim()),
+                Span::styled("●", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)),
+                Span::styled(" current · type to filter · Enter selects · Esc cancels", dim()),
+            ]),
+            Some(query) => Line::from(vec![
+                Span::styled("Session tree", bold), Span::styled(": ", dim()),
+                Span::raw(clean(query)), Span::styled("▏", accent),
+            ]),
             None if matches!(self.choices.first(), Some(Choice::Leave)) => {
                 Line::styled("Another odle has this session open (Enter chooses, Esc cancels)", dim())
             }
@@ -264,7 +271,10 @@ impl Picker {
         };
         let mut lines = vec![cut(title, width)];
         if tree {
-            lines.push(cut(Line::styled("Alt+Enter also sums up the branch you leave, for the model", dim()), width));
+            lines.push(cut(Line::from(vec![
+                Span::styled("Alt+Enter", bold),
+                Span::styled(" also sums up the branch you leave, for the model", dim()),
+            ]), width));
         }
         if servers {
             lines.push(cut(Line::styled("They start when they are used", dim()), width));
@@ -315,7 +325,10 @@ impl Picker {
                     continue;
                 }
                 Choice::ServerAction(_, _, label) => label.clone(),
-                Choice::Node(_, label) => label.clone(),
+                Choice::Node(node, label) => {
+                    lines.push(cut(node_line(node, label, at == self.at), width));
+                    continue;
+                }
                 Choice::Leave => "Leave it alone".into(),
                 Choice::Fork(_) => "Fork it: go on in a copy with an id of its own".into(),
                 Choice::Session(session) => {
@@ -338,6 +351,71 @@ impl Picker {
         }
         lines
     }
+}
+
+/// One row of the session tree, as stored in [`Picker::tree`]: the marker and
+/// branch lines dim or in the accent, the current `●` green, and the label
+/// coloured by what it is ([`label_spans`]). The text is the stored one, unchanged.
+fn node_line(node: &TreeNode, shown: &str, selected: bool) -> Line<'static> {
+    let label = clean(&node.label).split_whitespace().collect::<Vec<_>>().join(" ");
+    let after = shown.char_indices().nth(2).map_or(shown.len(), |(at, _)| at);
+    let prefix = shown[after..].strip_suffix(&label).unwrap_or_default();
+    let mut spans = vec![
+        Span::styled(if selected { "→ " } else { "  " }, Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::styled(if node.current { "● " } else { "  " },
+            if node.current { Style::new().fg(Color::Green).add_modifier(Modifier::BOLD) } else { Style::new() }),
+    ];
+    // The arms of a fork in the accent, the lines they hang from dim.
+    for ch in prefix.chars() {
+        let style = match ch {
+            '├' | '└' | '─' => Style::new().fg(Color::Cyan),
+            '│' => dim(),
+            _ => Style::new(),
+        };
+        spans.push(Span::styled(ch.to_string(), style));
+    }
+    spans.extend(label_spans(&label, selected || node.current));
+    Line::from(spans)
+}
+
+/// A tree label in colours by kind: `You:` cyan, `Odle:` the blue of the model
+/// in the status bar, `Tools:` and `!` commands yellow (the counts after a tool
+/// name dim), summaries green, `System` red, and whatever an extension woke
+/// this with in magenta. Emphasised — the row chosen, or the current one — in bold.
+fn label_spans(label: &str, emph: bool) -> Vec<Span<'static>> {
+    let bold = |style: Style| if emph { style.add_modifier(Modifier::BOLD) } else { style };
+    let plain = |text: &str| Span::styled(text.to_owned(), bold(Style::new()));
+    let tag = |text: &str, color: Color| Span::styled(text.to_owned(), bold(Style::new().fg(color)));
+    if let Some(rest) = label.strip_prefix("Tools: ") {
+        let mut spans = vec![tag("Tools:", Color::Yellow), plain(" ")];
+        for (at, item) in rest.split(", ").enumerate() {
+            if at > 0 { spans.push(Span::styled(", ", dim())); }
+            match item.split_once(" ×") {
+                Some((name, count)) => {
+                    spans.push(tag(name, Color::Yellow));
+                    spans.push(Span::styled(format!(" ×{count}"), dim()));
+                }
+                None => spans.push(tag(item, Color::Yellow)),
+            }
+        }
+        return spans;
+    }
+    if matches!(label, "Summary" | "Tool result") {
+        return vec![tag(label, if label == "Summary" { Color::Green } else { Color::Yellow })];
+    }
+    for (name, color) in [("You", Color::Cyan), ("Odle", Color::Rgb(97, 145, 214)), ("Summary of a branch", Color::Green), ("System", Color::Red)] {
+        if let Some(rest) = label.strip_prefix(name).and_then(|rest| rest.strip_prefix(": ")) {
+            return vec![tag(&format!("{name}:"), color), plain(&format!(" {rest}"))];
+        }
+    }
+    if let Some(command) = label.strip_prefix('!') {
+        return vec![tag("!", Color::Yellow), plain(command)];
+    }
+    // What woke it, as `monitor: CI passed`: the extension that sent it.
+    if let Some((who, rest)) = label.split_once(": ").filter(|&(who, _)| !who.is_empty() && !who.contains(' ')) {
+        return vec![tag(&format!("{who}:"), Color::Magenta), plain(&format!(" {rest}"))];
+    }
+    vec![plain(label)]
 }
 
 /// Each word can match anywhere. Prefer contiguous text, then the fewest skipped characters.
@@ -386,6 +464,22 @@ mod tests {
         for _ in 0..8 { picker.key(KeyCode::Backspace.into()); }
         assert_eq!(picker.visible, [0, 1, 2]);
         assert_eq!(picker.at, 1);
+    }
+
+    #[test]
+    fn tree_labels_keep_their_text_and_colour_each_kind() {
+        let text = |spans: &[Span<'static>]| spans.iter().map(|span| span.content.to_string()).collect::<String>();
+        let tools = label_spans("Tools: read ×2, bash", false);
+        assert_eq!(text(&tools), "Tools: read ×2, bash");
+        assert_eq!(tools[0].style.fg, Some(Color::Yellow));
+        assert!(tools.iter().any(|span| span.style.fg == dim().fg));
+        let you = label_spans("You: make it pretty", true);
+        assert_eq!(text(&you), "You: make it pretty");
+        assert_eq!(you[0].style.fg, Some(Color::Cyan));
+        assert!(you[0].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(label_spans("Odle: done", false)[0].style.fg, Some(Color::Rgb(97, 145, 214)));
+        assert_eq!(text(&label_spans("monitor: CI passed", false)), "monitor: CI passed");
+        assert_eq!(label_spans("monitor: CI passed", false)[0].style.fg, Some(Color::Magenta));
     }
 
     fn row(name: &str, about: &str) -> ServerRow {

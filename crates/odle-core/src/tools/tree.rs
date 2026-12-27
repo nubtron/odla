@@ -57,11 +57,15 @@ fn add(lines: &mut Vec<Line>, agents: &[AgentPane], before: &str) {
             AgentState::Idle => ("idle", Style::DIM),
             AgentState::Ended => ("ended", Style::DIM),
         };
+        let strong = |style: Style| Style { bold: true, ..style };
         lines.push(Line(vec![
-            Span::new(format!("{before}{branch}"), Style::DIM),
-            format!("{} {} ", agent.kind, agent.pane).into(),
-            Span::new(state, style),
-            Span::new(format!(" · {}", agent.task), Style::DIM),
+            // The lines below an agent dim, the arm that holds it in the accent.
+            Span::new(before.to_owned(), Style::DIM),
+            Span::new(branch.to_owned(), Style::ACCENT),
+            Span::new(agent.kind.clone(), strong(Style::ACCENT)),
+            Span::new(format!(" {} ", agent.pane), Style::DIM),
+            Span::new(state, strong(style)),
+            Span::new(format!(" · {}", agent.task), Style::PLAIN),
         ]));
         add(lines, &agent.agents, &format!("{before}{below}"));
     }
