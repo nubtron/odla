@@ -70,9 +70,13 @@ pub trait Extension: Any + Send + Sync {
         Ok(String::new())
     }
 
-    /// An agent starts, on a new session or an old one. Another model for the
-    /// same session is another agent.
+    /// A session is opened, a new one or an old one. This comes once until it is left,
+    /// for which there is [`Host::when_left`].
     fn session_start(&self, _session_id: &str, _cwd: &Path, _host: &Host) {}
+
+    /// Another agent goes on with the session, as after a change of the model. What the
+    /// last one was told and had not taken up is lost.
+    fn agent_replaced(&self, _host: &Host) {}
 
     /// See all that the agent does, each part of a reply included. This is not
     /// async so that it cannot make the agent wait.
@@ -208,8 +212,13 @@ impl Hooks {
     }
 
     pub fn session_start(&self, session_id: &str, cwd: &Path) {
+        let Some(is_new) = self.host.starts(&self.events, session_id) else { return };
         for (extension, host) in &*self.all {
-            extension.session_start(session_id, cwd, host);
+            if is_new {
+                extension.session_start(session_id, cwd, host);
+            } else {
+                extension.agent_replaced(host);
+            }
         }
     }
 

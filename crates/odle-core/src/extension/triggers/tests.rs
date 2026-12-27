@@ -257,7 +257,6 @@ async fn it_goes_on_when_the_session_is_opened_again() {
 
     // Another one with the same session leaves them alone.
     let mut second = one(dir.path());
-    second.triggers.session_start("replaced", dir.path(), &second.host);
     let notes = std::iter::from_fn(|| second.events.try_recv().ok()).filter(|event| matches!(event, Event::Note(_)));
     assert_eq!(notes.count(), 1);
     assert!(second.command("").await.contains("and runs them") && second.command("run list").await.contains("Another odle"));
@@ -295,7 +294,7 @@ async fn a_prompt_that_is_dropped_is_written_down() {
     // With another model there is another agent, which was not told.
     one.set(json!({"name": "now", "at": "+0s", "prompt": "Go"})).await;
     one.told().await;
-    one.triggers.session_start("s", dir.path(), &one.host);
+    one.triggers.agent_replaced(&one.host);
     assert!(one.turn().await.contains("Go"));
 }
 

@@ -86,6 +86,8 @@ struct Link {
     extensions: Option<Weak<Loaded>>,
     /// The id and the file of the session it works on.
     session: Option<(String, PathBuf)>,
+    /// The id of the one that extensions were told of, until it is left.
+    started: Option<String>,
     state: State,
     /// The model wants older messages summed up.
     compact: bool,
@@ -212,6 +214,14 @@ impl Host {
         }
     }
 
+    /// The agent that sends its events to `from` starts. Says whether its session was
+    /// just opened. `None` when another one took its place already.
+    pub(super) fn starts(&self, from: &UnboundedSender<Event>, session_id: &str) -> Option<bool> {
+        let mut link = self.shared.link.lock().unwrap();
+        link.agent.as_ref().and_then(|(_, events)| events.upgrade()).filter(|events| events.same_channel(from))?;
+        Some(link.started.replace(session_id.into()).as_deref() != Some(session_id))
+    }
+
     /// These see what [`Host::count`] tells.
     pub(super) fn watched_by(&self, extensions: Weak<Loaded>) {
         self.shared.link.lock().unwrap().extensions = Some(extensions);
@@ -285,6 +295,7 @@ impl Host {
     pub fn stop(&self) {
         let mut link = self.shared.link.lock().unwrap();
         link.env.clear();
+        link.started = None;
         std::mem::take(&mut link.cancel).cancel();
     }
 
@@ -314,8 +325,7 @@ impl Host {
 
     /// Do `work` once the session that is open now is left, such as to write down what
     /// is not saved yet. It has a second, which an exit or a reload waits for; another
-    /// session opens meanwhile, so take along what `work` needs of this one. Call this
-    /// once for a session: `session_start` also comes for another model.
+    /// session opens meanwhile, so take along what `work` needs of this one.
     pub fn when_left(&self, work: impl Future<Output = ()> + Send + 'static) {
         let left = self.left();
         self.shared.idle.spawn(async move {
@@ -558,8 +568,11 @@ impl Host {
     }
 
     /// The model for quick judgments, if the user set one.
-    pub fn decision_model(&self) -> anyhow::Result<Option<DecisionModel>> {
-        Config::load()?.decision_model()?.map(|model| DecisionModel::new(model, self.clone())).transpose()
+    pub async fn decision_model(&self) -> anyhow::Result<Option<DecisionModel>> {
+        let host = self.clone();
+        // This runs init.lua.
+        let load = || Config::load()?.decision_model()?.map(|model| DecisionModel::new(model, host)).transpose();
+        tokio::task::spawn_blocking(load).await?
     }
 }
 
@@ -616,6 +629,26 @@ mod tests {
         // The host does not keep them.
         drop(hooks);
         assert!(host.extension::<One>().is_none());
+    }
+
+    #[test]
+    fn a_session_starts_once_until_it_is_left() {
+        let host = Host::new(|_| None);
+        let attach = |session| {
+            let (commands, events) = (unbounded_channel(), unbounded_channel());
+            host.attach(&commands.0, &events.0, session, Path::new("s.jsonl"));
+            events.0
+        };
+        // One that was replaced before it could start says nothing.
+        let (early, first) = (attach("s"), attach("s"));
+        assert_eq!((host.starts(&early, "s"), host.starts(&first, "s")), (None, Some(true)));
+        let other_model = attach("s");
+        assert_eq!(host.starts(&other_model, "s"), Some(false));
+        host.stop();
+        let again = attach("s");
+        assert_eq!(host.starts(&again, "s"), Some(true));
+        let other = attach("t");
+        assert_eq!((host.starts(&other, "t"), host.starts(&again, "s")), (Some(true), None));
     }
 
     #[test]

@@ -100,12 +100,9 @@ struct Told {
 
 #[derive(Default)]
 struct Now {
-    session: String,
     cwd: PathBuf,
     /// Where the journal is, or would be.
     path: PathBuf,
-    /// Cancelled when the session was left, and with it the tasks.
-    left: CancellationToken,
     /// Opened by the first trigger.
     journal: Option<Journal>,
     /// Another odle has the same session open, and runs its triggers.
@@ -169,8 +166,18 @@ impl Extension for Triggers {
         }
     }
 
-    fn session_start(&self, session_id: &str, cwd: &Path, host: &Host) {
-        self.0.session_start(session_id, cwd, host);
+    fn session_start(&self, _: &str, cwd: &Path, host: &Host) {
+        self.0.session_start(cwd, host);
+    }
+
+    fn agent_replaced(&self, host: &Host) {
+        let mut now = self.0.now.lock().unwrap();
+        now.working = false;
+        for told in std::mem::take(&mut now.told) {
+            if self.0.is(&now, &told.name, told.id) {
+                note(host, self.0.record(&mut now, &told.name, What::Due(told.due)));
+            }
+        }
     }
 
     fn on_event(&self, event: &Event, host: &Host) {
@@ -233,30 +240,16 @@ impl State {
 
     /// The model that answers `only_if`.
     async fn judge(&self, host: &Host) -> anyhow::Result<&DecisionModel> {
-        let host = host.clone();
-        // This runs init.lua.
-        let load = || async { tokio::task::spawn_blocking(move || host.decision_model()).await??.context("no `decision_model` is set in init.lua") };
+        let load = || async { host.decision_model().await?.context("no `decision_model` is set in init.lua") };
         self.judge.get_or_try_init(load).await
     }
 
-    fn session_start(self: &Arc<Self>, session_id: &str, cwd: &Path, host: &Host) {
-        // An agent that was replaced at once, as when an old session is opened, says
-        // this when there is another already.
-        let Some((_, file)) = host.session().filter(|(open, _)| open == session_id) else { return };
+    fn session_start(self: &Arc<Self>, cwd: &Path, host: &Host) {
+        let Some((_, file)) = host.session() else { return };
         let mut now = self.now.lock().unwrap();
-        now.working = false;
-        if now.session == session_id && !now.left.is_cancelled() {
-            // Only the agent is another. What the last one did not take up is lost.
-            for told in std::mem::take(&mut now.told) {
-                if self.is(&now, &told.name, told.id) {
-                    note(host, self.record(&mut now, &told.name, What::Due(told.due)));
-                }
-            }
-            return;
-        }
         let path = journal::beside(&file);
         // This closes the journal there was, which may be the same.
-        *now = Now { session: session_id.into(), cwd: cwd.into(), path, left: host.left(), ..Now::default() };
+        *now = Now { cwd: cwd.into(), path, ..Now::default() };
         if now.path.exists() {
             note(host, self.open(&mut now, host));
         }

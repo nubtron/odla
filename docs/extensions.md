@@ -131,7 +131,8 @@ refuse what the user runs with `!`.
 `host.when_left(work)` does something once the session is left, such as to write down what
 is not saved yet: at an exit, `/new`, `/resume` or `/reload`, or on going elsewhere in the
 tree, but not when only the model changes. It has a second. An exit and a reload wait for it.
-Call it once for each session, as `session_start` also comes for another model.
+Its counterpart is `session_start`. After a change of the model, `agent_replaced` comes
+instead: what `host.wake` or `host.queue` gave the last agent may be lost.
 
 A tool says with `show` how its calls look, and can give its result a `view`, as `edit`
 does with what it changed. `tool_result` can set that for the tools of others, too.
