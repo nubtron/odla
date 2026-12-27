@@ -23,7 +23,7 @@ providers.codex = {
   defaults = {cache_minutes = 30},     -- for all of its models; see sessions.md
   models = {
     ["gpt-6.2-sol"] = {
-      short_name = "Sol-6.2",          -- for the status bar; else the end of the model's name
+      short_name = "Sol",              -- for the status bar; else made from the name, here Sol-6.2
       default_effort = "high",         -- override the thinking default for this model
     },
   },
