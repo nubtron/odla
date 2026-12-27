@@ -84,12 +84,12 @@ Only these need an optimised build, with the profile of `/reload-quick`:
 ```sh
 cargo build --profile quick
 scripts/check-tui.sh target/quick/odle reload reload-tool   # when reloading is concerned
-scripts/measure-memory.sh target/quick/odle   # when memory may change; compare with
-                                                # the same profile
+scripts/measure-memory.sh target/quick/odle   # when memory may change; its limits are
+                                                # loose, so compare with the same profile
 ```
 
-The scripts can run at the same time. `check-tui.sh` prints PASS or FAIL for each
-check and always exits with the same status, so read its output. With a debug
+The scripts can run at the same time. They print PASS or FAIL for each
+check and always exit with the same status, so read their output. With a debug
 build, a stand-in for Cargo does the reload. In it, wait for what should
 appear (`ok`, `await`, `idle`) rather than sleep. The scripts use a mock server
 and no quota. Do not send prompts to a real model from a test or script without

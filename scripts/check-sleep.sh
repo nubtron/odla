@@ -63,6 +63,11 @@ ok "it is wrapped again" "$(shown %0 '› hello')/$(shown %0 LAST-LINE)/$(shown 
 message)
 hello %0; before=$(ls "$T/home/run"); X new-window -d -c "$T/two" "bash --norc"; open %1; asleep %0
 say %1 /agents; ok "others see it" "$(until_is 5 1 shown %1 "idle · $T/one · last asked: hello")/$(runs %0)" 1/odle-ghost
+# About 1 MB; an odle takes 3 or more. Only now, as it has surely started once it answered.
+if command -v footprint > /dev/null; then
+    kb=$(footprint -f bytes "$(pid %0)" | awk '/Footprint: /{sub(/.*Footprint: /,""); print int($1/1024); exit}')
+    ok "it takes little memory: ${kb:-0} KB" "$([ "${kb:-0}" -gt 0 ] && [ "$kb" -le 2000 ] && echo yes)" yes
+fi
 say %1 'lua:print(agent_send("%0", "ping one"))'
 ok "a message wakes it" "$(until_is 5 1 shown %0 'ping one')/$(until_is 5 2 shown %0 LAST-LINE)" 1/2
 ok "the sender knows" "$(until_is 5 2 shown %1 '  Delivered.')" 2
