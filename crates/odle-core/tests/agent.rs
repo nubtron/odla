@@ -1,7 +1,7 @@
 //! The loop against a scripted model.
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1690,6 +1690,38 @@ impl Extension for NoCommands {
 
     async fn tool_call(&self, call: &ToolCall, _: &Host) -> Decision {
         if call.function.name.as_str() == "bash" { Decision::Block("no commands".into()) } else { Decision::Allow }
+    }
+}
+
+/// Notes each call, and whether a script made it.
+#[derive(Default)]
+struct Origins(Mutex<Vec<(String, bool, Option<PathBuf>)>>);
+
+#[async_trait]
+impl Extension for Origins {
+    fn name(&self) -> &'static str {
+        "origins"
+    }
+
+    async fn tool_call(&self, call: &ToolCall, host: &Host) -> Decision {
+        self.0.lock().unwrap().push((call.function.name.to_string(), host.in_script(), host.cwd()));
+        Decision::Allow
+    }
+}
+
+#[tokio::test]
+async fn an_extension_knows_where_a_call_comes_from() {
+    for (tool_mode, step, expected) in [
+        (ToolMode::Lua, Step::Call("lua", json!({"code": "bash('true')"})), vec![("lua", false), ("bash", true)]),
+        (ToolMode::Separate, Step::Call("bash", json!({"command": "true"})), vec![("bash", false)]),
+    ] {
+        let origins = Arc::new(Origins::default());
+        let mut t = start_with(tool_mode, vec![step, Step::Say("ok")], vec![origins.clone()]);
+        t.agent.send(Command::Prompt("go".into()));
+        t.until_idle().await;
+        let cwd = Some(t.dir.path().to_path_buf());
+        let expected: Vec<_> = expected.into_iter().map(|(tool, in_script)| (tool.to_string(), in_script, cwd.clone())).collect();
+        assert_eq!(*origins.0.lock().unwrap(), expected);
     }
 }
 

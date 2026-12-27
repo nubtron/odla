@@ -244,6 +244,12 @@ impl Host {
         }).ok())
     }
 
+    /// Whether a script of the model made the current call, not the model itself. Like
+    /// [`Self::waiting`], this has to be asked where the call runs; else it is `false`.
+    pub fn in_script(&self) -> bool {
+        CALL.try_with(|call| call.in_script()).unwrap_or(false)
+    }
+
     /// What the call waits for, or those in it.
     pub(crate) fn waits(&self, call: &Call) -> Option<String> {
         self.shared.calls.lock().unwrap().waits(call)

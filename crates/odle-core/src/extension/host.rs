@@ -86,6 +86,7 @@ struct Link {
     extensions: Option<Weak<Loaded>>,
     /// The id and the file of the session it works on.
     session: Option<(String, PathBuf)>,
+    cwd: Option<PathBuf>,
     /// The id of the one that extensions were told of, until it is left.
     started: Option<String>,
     state: State,
@@ -183,12 +184,13 @@ impl Host {
         Self { name, shared: Arc::clone(&self.shared) }
     }
 
-    pub(crate) fn attach(&self, commands: &UnboundedSender<Command>, events: &UnboundedSender<Event>, session_id: &str, file: &Path) {
+    pub(crate) fn attach(&self, commands: &UnboundedSender<Command>, events: &UnboundedSender<Event>, session_id: &str, file: &Path, cwd: &Path) {
         let mut link = self.shared.link.lock().unwrap();
         link.agent = Some((commands.downgrade(), events.downgrade()));
         // Another agent goes on with the same session after a change of the model or branch.
         let cost = link.state.cost.filter(|_| link.session.as_ref().is_some_and(|(id, _)| id == session_id));
         link.session = Some((session_id.into(), file.into()));
+        link.cwd = Some(cwd.into());
         (link.state, link.compact) = (State { cost, ..State::default() }, false);
     }
 
@@ -289,6 +291,12 @@ impl Host {
     /// before the first message.
     pub fn session(&self) -> Option<(String, PathBuf)> {
         self.shared.link.lock().unwrap().session.clone()
+    }
+
+    /// The working directory of the session, which its tools go by. `None` before an
+    /// agent starts.
+    pub fn cwd(&self) -> Option<PathBuf> {
+        self.shared.link.lock().unwrap().cwd.clone()
     }
 
     /// Stop what extensions do in the background, as the session is left.
@@ -636,7 +644,7 @@ mod tests {
         let host = Host::new(|_| None);
         let attach = |session| {
             let (commands, events) = (unbounded_channel(), unbounded_channel());
-            host.attach(&commands.0, &events.0, session, Path::new("s.jsonl"));
+            host.attach(&commands.0, &events.0, session, Path::new("s.jsonl"), Path::new("/"));
             events.0
         };
         // One that was replaced before it could start says nothing.
@@ -655,12 +663,12 @@ mod tests {
     fn the_cost_is_that_of_the_session() {
         let (host, (commands, _c), (events, _e)) = (Host::new(|_| None), unbounded_channel(), unbounded_channel());
         let file = Path::new("s.jsonl");
-        host.attach(&commands, &events, "s", file);
+        host.attach(&commands, &events, "s", file, Path::new("/"));
         host.used(CallKind::Branch, "a/b", &Usage::new().cost(crate::model::Cost::from_total(0.25)));
         // Another agent goes on, as after a change of the model.
-        host.attach(&commands, &events, "s", file);
+        host.attach(&commands, &events, "s", file, Path::new("/"));
         assert_eq!(host.state().cost, Some(0.25));
-        host.attach(&commands, &events, "t", file);
+        host.attach(&commands, &events, "t", file, Path::new("/"));
         assert_eq!(host.state().cost, None);
     }
 
@@ -686,7 +694,7 @@ mod tests {
     #[tokio::test]
     async fn what_an_extension_asks_a_model_is_counted() {
         let (host, (commands, _c), (events, mut told)) = (Host::new(|_| None), unbounded_channel(), unbounded_channel());
-        host.attach(&commands, &events, "s", Path::new("s.jsonl"));
+        host.attach(&commands, &events, "s", Path::new("s.jsonl"), Path::new("/"));
         let model = Counted { client: Arc::new(Once::default()), host: host.clone() };
         let request = Request { system: String::new(), messages: Vec::new(), tools: Vec::new(), effort: Effort::Low, session_id: String::new() };
         model.stream(request.clone(), &mut |_| {}).await.unwrap();

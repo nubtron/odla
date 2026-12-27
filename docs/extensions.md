@@ -110,7 +110,9 @@ support that; tmux passes it on with `set -as terminal-features ",*:hyperlinks"`
 
 `host.state()` gives what the session uses now: its model and effort, the size of its
 context and from where on that is summed up, what it cost, and whether the project is
-trusted. It is a copy to read: changing it changes nothing.
+trusted. It is a copy to read: changing it changes nothing. `host.cwd()` is its working
+directory. In `tool_call`, `host.in_script()` says whether a Lua script made the call, not
+the model itself.
 
 `host.extension::<T>()` gives another extension by its type, to use what it offers, or
 `None` when it is off. `Agents` lists the other odles that are open with `peers()`, and

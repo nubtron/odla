@@ -738,7 +738,7 @@ mod tests {
         let (command_tx, commands) = mpsc::unbounded_channel();
         let (event_tx, events) = mpsc::unbounded_channel();
         let host = Host::new(|_| None).named(NAME);
-        host.attach(&command_tx, &event_tx, session, &dir.join(format!("{session}.jsonl")));
+        host.attach(&command_tx, &event_tx, session, &dir.join(format!("{session}.jsonl")), dir);
         let agents = Agents(Arc::new(State {
             settings: Settings { limit: 2 },
             dir: dir.join("run"),

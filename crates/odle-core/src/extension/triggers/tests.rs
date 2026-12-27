@@ -32,7 +32,7 @@ fn one_without_session(dir: &Path) -> One {
     let (command_tx, commands) = mpsc::unbounded_channel();
     let (event_tx, events) = mpsc::unbounded_channel();
     let host = Host::new(|_| None).named(NAME);
-    host.attach(&command_tx, &event_tx, "s", &dir.join("s.jsonl"));
+    host.attach(&command_tx, &event_tx, "s", &dir.join("s.jsonl"), dir);
     let triggers = Triggers(State::new(Settings { every: 1, limit: 3, ..Settings::default() }));
     One { triggers, host, commands, _links: (command_tx, event_tx), events, dir: dir.into() }
 }

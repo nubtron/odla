@@ -224,7 +224,7 @@ impl Agent {
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (event_tx, events) = mpsc::unbounded_channel();
         let mut tools = config.tools.clone();
-        config.host.attach(&commands, &event_tx, &session.id, &session.path);
+        config.host.attach(&commands, &event_tx, &session.id, &session.path, &config.cwd);
         config.host.spent_before(session.cost);
         let hooks = Hooks::new(&config.extensions, &config.host, event_tx);
         let extra = hooks.commands();
