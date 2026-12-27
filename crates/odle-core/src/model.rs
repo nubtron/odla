@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::message::Message;
 use crate::tools::ToolSpec;
 
+pub use rig_core::catalog::Pricing;
 pub use rig_core::completion::{Cost, Usage};
 
 /// How much a model writes, apart from what it thinks.
@@ -146,6 +147,11 @@ pub trait ModelClient: Send + Sync {
     /// Sum up older messages when the context is larger than this.
     fn compact_at(&self) -> Option<u64> {
         self.context_window().map(compaction_limit)
+    }
+
+    /// What it costs, when known.
+    fn price(&self) -> Option<Pricing> {
+        None
     }
 
     /// How long the provider remembers a conversation, to read it for less.

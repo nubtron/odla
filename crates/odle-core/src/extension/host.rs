@@ -27,7 +27,7 @@ use crate::dialog::{Choices, Dialog, Input, Step};
 use crate::extension::{Extension, LOOKING, Loaded};
 use crate::mcp::Servers;
 use crate::message::{ToolCall, ToolFunction};
-use crate::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage};
+use crate::model::{Delta, Effort, ModelClient, ModelError, Pricing, Request, Turn, Usage};
 use crate::provider::{ModelInfo, RigClient};
 use crate::session::Session;
 use crate::tools::{Env, Mcp, Tool, ToolCtx, ToolOutput, mcp, tmux};
@@ -124,6 +124,20 @@ pub struct State {
     pub cost: Option<f64>,
 }
 
+/// One request to a model; see [`super::Extension::model_called`].
+#[derive(Clone, Debug)]
+pub struct ModelCall {
+    /// Of this request only: each retry has its own.
+    pub id: u64,
+    pub kind: CallKind,
+    /// As in [`Event::Used`].
+    pub model: String,
+    /// In dollars for a million tokens, when known.
+    pub price: Option<Pricing>,
+    /// The most tokens that the model can read, when known.
+    pub context_window: Option<u64>,
+}
+
 /// A model that has a role in `init.lua`, ready to use.
 #[derive(Clone)]
 pub struct RoleModel {
@@ -151,12 +165,16 @@ impl ModelClient for Counted {
         self.client.compact_at()
     }
 
+    fn price(&self) -> Option<Pricing> {
+        self.client.price()
+    }
+
     fn cache_lifetime(&self) -> Option<Duration> {
         self.client.cache_lifetime()
     }
 
     async fn stream(&self, request: Request, on_delta: &mut (dyn FnMut(Delta) + Send)) -> Result<Turn, ModelError> {
-        let result = self.client.stream(request, on_delta).await;
+        let result = self.host.stream(CallKind::Extension, self.name(), &*self.client, request, on_delta).await;
         let usage = match &result {
             Ok(turn) => Some(&turn.usage),
             Err(error) => error.usage.as_deref(),
@@ -259,6 +277,26 @@ impl Host {
             *self.shared.link.lock().unwrap().state.cost.get_or_insert_default() += cost.total;
         }
         self.tell(Event::Used { kind, model: model.into(), usage: *usage });
+    }
+
+    /// Call `client` once, and show the extensions what is sent and what comes back.
+    /// This does not count what it takes. `name` is the one to count it for.
+    pub(crate) async fn stream(&self, kind: CallKind, name: &str, client: &dyn ModelClient, request: Request, on_delta: &mut (dyn FnMut(Delta) + Send)) -> Result<Turn, ModelError> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let call = ModelCall { id, kind, model: name.into(), price: client.price(), context_window: client.context_window() };
+        self.each_extension(|extension, host| extension.model_called(&call, &request, host));
+        let result = client.stream(request, on_delta).await;
+        self.each_extension(|extension, host| extension.model_replied(&call, &result, host));
+        result
+    }
+
+    fn each_extension(&self, one: impl Fn(&dyn Extension, &Host)) {
+        // They may use the host, so this must not be locked meanwhile.
+        let all = self.shared.link.lock().unwrap().extensions.as_ref().and_then(Weak::upgrade);
+        for (extension, host) in all.iter().flat_map(|all| all.iter()) {
+            one(&**extension, host);
+        }
     }
 
     pub(crate) fn ask_to_compact(&self, compact: bool) {
@@ -534,10 +572,7 @@ impl Host {
 
     /// The extensions, and the front end.
     fn tell(&self, event: Event) {
-        let extensions = self.shared.link.lock().unwrap().extensions.as_ref().and_then(Weak::upgrade);
-        for (extension, host) in extensions.iter().flat_map(|all| all.iter()) {
-            extension.on_event(&event, host);
-        }
+        self.each_extension(|extension, host| extension.on_event(&event, host));
         self.emit(event);
     }
 
@@ -757,10 +792,32 @@ mod tests {
         }
     }
 
+    /// The id of each call at its start, and at its end with whether it went well.
+    #[derive(Default)]
+    struct Seen(Mutex<Vec<(u64, Option<bool>)>>);
+
+    impl Extension for Seen {
+        fn name(&self) -> &'static str {
+            "seen"
+        }
+
+        fn model_called(&self, call: &ModelCall, _: &Request, _: &Host) {
+            assert_eq!((call.kind, call.model.as_str()), (CallKind::Extension, "a/b"));
+            self.0.lock().unwrap().push((call.id, None));
+        }
+
+        fn model_replied(&self, call: &ModelCall, result: &Result<Turn, ModelError>, _: &Host) {
+            self.0.lock().unwrap().push((call.id, Some(result.is_ok())));
+        }
+    }
+
     #[tokio::test]
     async fn what_an_extension_asks_a_model_is_counted() {
         let (host, (commands, _c), (events, mut told)) = (Host::new(|_| None), unbounded_channel(), unbounded_channel());
         host.attach(&commands, &events, "s", Path::new("s.jsonl"), Path::new("/"));
+        let seen = Arc::new(Seen::default());
+        let extensions: [Arc<dyn Extension>; 1] = [seen.clone()];
+        let _hooks = Hooks::new(&extensions, &host, unbounded_channel().0);
         let model = Counted { client: Arc::new(Once::default()), host: host.clone() };
         let request = Request { system: String::new(), messages: Vec::new(), tools: Vec::new(), effort: Effort::Low, session_id: String::new() };
         model.stream(request.clone(), &mut |_| {}).await.unwrap();
@@ -770,6 +827,9 @@ mod tests {
         }
         assert!(told.try_recv().is_err());
         assert_eq!(host.state().cost, Some(0.5));
+        // Each once, and told apart.
+        let seen = seen.0.lock().unwrap();
+        assert!(matches!(seen[..], [(a, None), (b, Some(true)), (c, None), (d, Some(false))] if a == b && c == d && a != c), "{seen:?}");
     }
 
     const SHORT: Duration = Duration::from_millis(50);

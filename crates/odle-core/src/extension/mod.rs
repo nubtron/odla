@@ -19,12 +19,12 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 pub use agents::{Agents, Delivery, Peer, restart_others};
-pub use host::{Host, JOBS, RoleModel, RunningCall, State as SessionState, Waiting, woken};
+pub use host::{Host, JOBS, ModelCall, RoleModel, RunningCall, State as SessionState, Waiting, woken};
 pub(crate) use host::{Call, Running, State, from};
 
 use crate::agent::Event;
 use crate::message::ToolCall;
-use crate::model::{Effort, Request};
+use crate::model::{Effort, ModelError, Request, Turn};
 use crate::settings::Settings;
 use crate::tools::{Tool, ToolOutput};
 
@@ -88,6 +88,16 @@ pub trait Extension: Any + Send + Sync {
     /// See all that the agent does, each part of a reply included. This is not
     /// async so that it cannot make the agent wait.
     fn on_event(&self, _event: &Event, _host: &Host) {}
+
+    /// See what is sent to a model, as all extensions left it: the next request of the
+    /// conversation, a summary, `ask`, or what an extension asks. Only questions to
+    /// decision models do not come here. Like [`Self::on_event`], this must be quick.
+    fn model_called(&self, _call: &ModelCall, _request: &Request, _host: &Host) {}
+
+    /// The end of that call: the whole reply with what it took, or why there is none.
+    /// It does not come for a call that is stopped, as by the user. What was spent in
+    /// all is easier to get from [`Event::Used`], which comes after this.
+    fn model_replied(&self, _call: &ModelCall, _result: &Result<Turn, ModelError>, _host: &Host) {}
 
     /// Other Markdown to show for a part of a reply, such as with links added. Extensions
     /// after this one get that. The session and the model keep the original.

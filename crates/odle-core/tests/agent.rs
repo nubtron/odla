@@ -10,9 +10,9 @@ use serde_json::json;
 use odle_core::agent::{Agent, CallKind, Command, CompactionModel, Config, Event, Outcome, PromptKind, Why};
 use odle_core::decision::DecisionModel;
 use odle_core::dialog::{Area, Choices, Input, Key, Step as DialogStep};
-use odle_core::extension::{CommandSpec, Decision, Extension, Host, RunningCall, SessionState, woken};
+use odle_core::extension::{CommandSpec, Decision, Extension, Host, ModelCall, RunningCall, SessionState, woken};
 use odle_core::message::{AssistantContent, AssistantMessage, Message, ToolCall, UserContent};
-use odle_core::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage};
+use odle_core::model::{Delta, Effort, ModelClient, ModelError, Pricing, Request, Turn, Usage};
 use odle_core::session::{self, Session};
 use odle_core::tools::{self, ToolMode};
 use odle_core::view::View;
@@ -53,6 +53,10 @@ impl ModelClient for Script {
 
     fn context_window(&self) -> Option<u64> {
         Some(self.window)
+    }
+
+    fn price(&self) -> Option<Pricing> {
+        Some(Pricing::new(2.0, 10.0))
     }
 
     fn cache_lifetime(&self) -> Option<Duration> {
@@ -893,6 +897,95 @@ async fn an_extension_sees_what_every_call_of_a_model_took() {
     let (before, after) = (host.state(), again.state());
     assert!(before.cost >= Some(0.5) && before.context >= 310, "{before:?}");
     assert_eq!((after.cost, after.context), (before.cost, before.context));
+}
+
+/// Says what the input of each call was made of, and what came back.
+#[derive(Default)]
+struct Tokens(Mutex<Vec<String>>);
+
+#[async_trait]
+impl Extension for Tokens {
+    fn name(&self) -> &'static str {
+        "tokens"
+    }
+
+    fn model_called(&self, call: &ModelCall, request: &Request, host: &Host) {
+        assert!(host.session().is_some());
+        assert_eq!((call.price.unwrap().input, call.context_window), (2.0, Some(1000)));
+        let parts: Vec<String> = request.messages.iter().map(|message| match &**message {
+            Message::User { content } => match &content[0] {
+                UserContent::ToolResult(result) => format!("result of {}", result.call),
+                _ => "user".into(),
+            },
+            Message::Assistant(message) => match message.tool_calls().next() {
+                Some(call) => format!("{} is {}", call.id, call.function.name.as_str()),
+                None => "reply".into(),
+            },
+            _ => "other".into(),
+        }).collect();
+        let has_read = request.tools.iter().any(|tool| tool.name == "read");
+        self.0.lock().unwrap().push(format!("{:?} {} {has_read}: {}", call.kind, request.system, parts.join(", ")));
+    }
+
+    fn model_replied(&self, call: &ModelCall, result: &Result<Turn, ModelError>, _: &Host) {
+        let said = match result {
+            Ok(Turn { message: Message::Assistant(message), usage, .. }) => format!("{:?} {:?}", message.text(), usage.input_tokens),
+            Ok(_) => unreachable!(),
+            Err(error) => error.message.clone(),
+        };
+        self.0.lock().unwrap().push(format!("{:?} -> {said}", call.kind));
+    }
+
+    fn on_event(&self, event: &Event, _: &Host) {
+        if let Event::Used { kind, .. } = event {
+            self.0.lock().unwrap().push(format!("{kind:?} counted"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_extension_sees_what_is_sent_to_a_model_and_what_comes_back() {
+    let steps = vec![Step::Call("read", json!({"path": "f"})), Step::Fill("one", 50), Step::Fail(false), Step::Fill("S", 70), Step::Hang];
+    let tokens = Arc::new(Tokens::default());
+    // Even what an extension after it changes.
+    let mut t = start(steps, vec![tokens.clone(), Arc::new(Reworded)]);
+    let told = || std::mem::take(&mut *tokens.0.lock().unwrap());
+    t.agent.send(Command::Prompt("go".into()));
+    t.until_idle().await;
+    let call = "user, call_1 is read, result of call_1";
+    assert_eq!(told(), [
+        "Reply reworded true: user", "Reply -> \"\" None", "Reply counted",
+        &format!("Reply reworded true: {call}"), "Reply -> \"one\" Some(50)", "Reply counted",
+    ]);
+    t.agent.send(Command::Prompt("more".into()));
+    t.until_idle().await;
+    assert_eq!(told(), [&format!("Reply reworded true: {call}, reply, user"), "Reply -> boom"]);
+    t.agent.send(Command::Compact);
+    t.until_idle().await;
+    let all = told();
+    assert!(all[0].starts_with("Compaction test true: user"), "{all:?}");
+    assert_eq!(all[1..], ["Compaction -> \"S\" Some(70)", "Compaction counted"]);
+    // One that is stopped has no end.
+    t.agent.send(Command::Prompt("wait".into()));
+    while tokens.0.lock().unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    t.agent.send(Command::Abort);
+    assert_eq!(t.until_idle().await.1, Outcome::Aborted);
+    assert_eq!(told().len(), 1);
+}
+
+struct Reworded;
+
+#[async_trait]
+impl Extension for Reworded {
+    fn name(&self) -> &'static str {
+        "reworded"
+    }
+
+    async fn before_request(&self, request: &mut Request) {
+        request.system = "reworded".into();
+    }
 }
 
 /// Whether it is for the conversation or a summary.

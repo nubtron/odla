@@ -280,16 +280,16 @@ pub(crate) async fn call(
     model: &dyn ModelClient,
     request: Request,
     patience: Duration,
-    lost: &(dyn Fn(&Usage) + Sync),
+    told: &Told<'_>,
     on_delta: &mut (dyn FnMut(Delta) + Send),
     on_retry: OnRetry<'_>,
 ) -> Result<Turn, ModelError> {
     let mut attempt = 0;
     let mut down = None;
     loop {
-        let result = model.stream(request.clone(), on_delta).await;
+        let result = told.host.stream(told.kind, told.name, model, request.clone(), on_delta).await;
         if let Err(ModelError { usage: Some(usage), .. }) = &result {
-            lost(usage);
+            told.used(usage);
         }
         match result {
             Err(mut error) if error.retryable => {
@@ -307,6 +307,21 @@ pub(crate) async fn call(
             }
             result => return result,
         }
+    }
+}
+
+/// Who is told of a call of a model, and what about.
+pub(crate) struct Told<'a> {
+    pub host: &'a Host,
+    pub kind: CallKind,
+    /// The model's.
+    pub name: &'a str,
+}
+
+impl Told<'_> {
+    /// Count a call that made no message of the conversation.
+    pub fn used(&self, usage: &Usage) {
+        self.host.used(self.kind, self.name, usage);
     }
 }
 
@@ -345,14 +360,14 @@ pub(crate) struct Job {
 impl Job {
     pub async fn run(self, patience: Duration, on_retry: OnRetry<'_>) -> anyhow::Result<(String, Usage)> {
         let Self { model, request, mut messages, ask, separate, kind, host } = self;
-        let used = |usage: &Usage| host.used(kind, model.name(), usage);
+        let told = Told { host: &host, kind, name: model.name() };
         let mut attempt = 0;
         let turn = loop {
             let messages_now = match ask {
                 Some(ask) => messages.iter().cloned().chain([Arc::new(Message::user(ask))]).collect(),
                 None => vec![Arc::new(Message::user(transcript(&messages)))],
             };
-            let turn = call(&*model, Request { messages: messages_now, ..request.clone() }, patience, &used, &mut |_| {}, on_retry).await;
+            let turn = call(&*model, Request { messages: messages_now, ..request.clone() }, patience, &told, &mut |_| {}, on_retry).await;
             attempt += 1;
             // As after a change to a model that takes less.
             if !matches!(&turn, Err(error) if error.overflow) || attempt > SMALLER {
@@ -369,7 +384,7 @@ impl Job {
             turn?
         };
         // Also paid for when it is of no use.
-        used(&turn.usage);
+        told.used(&turn.usage);
         let text = match &turn.message {
             Message::Assistant(message) => message.text(),
             _ => String::new(),

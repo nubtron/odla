@@ -100,6 +100,15 @@ does, change or block calls, work in the background, and give the agent somethin
 tells it the tokens and cost of every call of a model, with what the call was for,
 also of those that an extension makes with `host.model(role)` or `host.decision_model()`.
 
+To see where tokens go, `model_called` gets each request as it is sent: the system prompt,
+the tools and all messages, with what the call is for, the model's price and its context
+window. `model_replied` gets the whole reply with its usage, or the error. Both have the same
+`id`, as several calls can run at once; each retry has its own, and a call that is stopped has
+no end. Questions to a decision model only come as `Event::Used`. The provider counts tokens
+only for a request as a whole, so what a part of it took is an estimate by its length.
+`context::load` and `skills::load` give the instruction files and skills that are in the
+system prompt.
+
 With `keys` it can suggest a key for a command, as `("alt+r", "/recap")`, in the form that
 [`init.lua`](usage.md#keys) has. The user can set that key to something else or turn it
 off, and choose another for the command. If odle or an extension before it uses the key

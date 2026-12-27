@@ -16,7 +16,7 @@ use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 use crate::cache::CacheMiss;
-use crate::compaction::{self, Job, Judge, KEEP, Log, OUTAGE, Pending, Saved, TooSlow, WORTH_IT, cut_point, estimate, since};
+use crate::compaction::{self, Job, Judge, KEEP, Log, OUTAGE, Pending, Saved, Told, TooSlow, WORTH_IT, cut_point, estimate, since};
 use crate::decision::DecisionModel;
 use crate::dialog::{Input, Step};
 use crate::extension::{self, Call, CommandSpec, Extension, Hooks, Host, Loaded, Running, State};
@@ -1090,11 +1090,6 @@ impl Worker {
         }
     }
 
-    /// Count a call that was to give the next message of the conversation, but did not.
-    fn lost(&self, usage: &Usage) {
-        self.config.host.used(CallKind::Reply, &self.config.model_name, usage);
-    }
-
     /// One model reply, retried when that can help. `None` when aborted.
     async fn reply(&self) -> Result<Option<Turn>, ModelError> {
         let mut request = self.request(self.messages.clone());
@@ -1103,13 +1098,13 @@ impl Worker {
             () = self.cancel.cancelled() => return Ok(None),
             () = self.hooks.before_request(&mut request) => {}
         }
-        let lost = |usage: &Usage| self.lost(usage);
+        let told = Told { host: &self.config.host, kind: CallKind::Reply, name: &self.config.model_name };
         let mut on_delta = |delta| self.emit(Event::Delta(delta));
         let mut on_retry = |attempt, wait, error| self.emit(Event::Retry { attempt, wait, error });
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => Ok(None),
-            result = compaction::call(&*self.config.model, request, OUTAGE, &lost, &mut on_delta, &mut on_retry) => result.map(Some),
+            result = compaction::call(&*self.config.model, request, OUTAGE, &told, &mut on_delta, &mut on_retry) => result.map(Some),
         }
     }
 

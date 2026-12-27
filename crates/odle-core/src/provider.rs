@@ -35,7 +35,7 @@ pub use rig_core::providers::registry::Format as Protocol;
 
 use crate::config::{Limits, ModelConfig, variable};
 use crate::images;
-use crate::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage, Verbosity, compaction_limit};
+use crate::model::{Delta, Effort, ModelClient, ModelError, Pricing, Request, Turn, Usage, Verbosity, compaction_limit};
 use crate::paths;
 use crate::secrets::SealedStore;
 
@@ -390,8 +390,7 @@ impl RigClient {
     /// such as ChatGPT's, even when the model has a price.
     fn priced(&self, mut usage: Usage) -> Usage {
         if usage.cost.is_none() {
-            let listed = || self.info.as_ref()?.spec.pricing;
-            usage.cost = self.limits.price.map(Into::into).or_else(listed).and_then(|price| price.cost(&usage));
+            usage.cost = self.price().and_then(|price| price.cost(&usage));
         }
         usage
     }
@@ -571,6 +570,11 @@ impl ModelClient for RigClient {
 
     fn compact_at(&self) -> Option<u64> {
         self.context_window().map(compaction_limit).into_iter().chain(self.limits.compact_at).min()
+    }
+
+    fn price(&self) -> Option<Pricing> {
+        let listed = || self.info.as_ref()?.spec.pricing;
+        self.limits.price.map(Into::into).or_else(listed)
     }
 
     fn cache_lifetime(&self) -> Option<Duration> {
