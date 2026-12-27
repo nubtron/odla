@@ -24,7 +24,8 @@ until_(){ local end=$((SECONDS+$1)); while [ "$(n "$2")" = 0 ] && [ $SECONDS -lt
 # left <seconds>: how many run that sleep so long, once there are none or after 5 s
 left(){ local end=$((SECONDS+5)); while pgrep -f "sleep $1" > /dev/null && [ $SECONDS -lt $end ]; do sleep .1; done; pgrep -f "sleep $1" | wc -l | tr -d ' '; }
 gone(){ local end=$((SECONDS+$1)); while [ "$(n "$2")" != 0 ] && [ $SECONDS -lt $end ]; do sleep .1; done; n "$2"; }
-open(){ X kill-session -t s 2>/dev/null; X new-session -d -s s -x 150 -y 50 "$B" "$@"; until_ 5 'glm-5.3-flash · ' > /dev/null; }
+# The server stays when its last session ends: a new one could reach it while it exits.
+open(){ X kill-session -t s 2>/dev/null; X new-session -d -s s -x 150 -y 50 "$B" "$@" \; set -g exit-empty off; until_ 5 'glm-5.3-flash · ' > /dev/null; }
 
 quick(){ set_up 'extensions.triggers = {every = 1}'; }
 journal(){ cat "$T"/home/sessions/*/*.triggers | grep -c "$1"; }
