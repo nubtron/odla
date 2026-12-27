@@ -11,6 +11,7 @@ mod local;
 mod pr_guard;
 mod triggers;
 
+use std::any::Any;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -47,8 +48,10 @@ pub struct CommandSpec {
 ///
 /// The agent runs on one thread, along with the interface. So work that takes
 /// long goes to [`Host::spawn`], and what blocks to `tokio::task::spawn_blocking`.
+///
+/// It is [`Any`] for [`Host::extension`].
 #[async_trait]
-pub trait Extension: Send + Sync {
+pub trait Extension: Any + Send + Sync {
     /// Also the name of its settings in `init.lua`.
     fn name(&self) -> &'static str;
 

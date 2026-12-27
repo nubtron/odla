@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use crate::agent::{CallKind, Command, Event};
 use crate::config::{Config, ModelConfig};
 use crate::decision::DecisionModel;
 use crate::dialog::{Choices, Dialog, Input, Step};
-use crate::extension::Loaded;
+use crate::extension::{Extension, Loaded};
 use crate::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage};
 use crate::provider::{ModelInfo, RigClient};
 use crate::tools::{Env, ToolOutput};
@@ -205,6 +206,16 @@ impl Host {
     /// These see what [`Host::used`] tells.
     pub(super) fn watched_by(&self, extensions: Weak<Loaded>) {
         self.shared.link.lock().unwrap().extensions = Some(extensions);
+    }
+
+    /// Another extension, to use what it offers. `None` when it is off or has no use
+    /// here.
+    pub fn extension<T: Extension>(&self) -> Option<Arc<T>> {
+        let all = self.shared.link.lock().unwrap().extensions.as_ref().and_then(Weak::upgrade)?;
+        all.iter().find_map(|(one, _)| {
+            let one: Arc<dyn Any + Send + Sync> = Arc::clone(one) as _;
+            one.downcast().ok()
+        })
     }
 
     /// Count a call of `model`, and tell the extensions and the front end.
@@ -589,6 +600,30 @@ pub fn woken(message: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_extension_finds_another_by_its_type() {
+        struct One(u32);
+        struct Two;
+        impl Extension for One {
+            fn name(&self) -> &'static str {
+                "one"
+            }
+        }
+        impl Extension for Two {
+            fn name(&self) -> &'static str {
+                "two"
+            }
+        }
+        let host = Host::new(|_| None);
+        assert!(host.extension::<One>().is_none());
+        let hooks = super::super::Hooks::new(&[Arc::new(One(7))], &host, unbounded_channel().0);
+        assert_eq!(host.named("two").extension::<One>().unwrap().0, 7);
+        assert!(host.extension::<Two>().is_none());
+        // The host does not keep them.
+        drop(hooks);
+        assert!(host.extension::<One>().is_none());
+    }
 
     #[test]
     fn the_cost_is_that_of_the_session() {

@@ -94,6 +94,9 @@ support that; tmux passes it on with `set -as terminal-features ",*:hyperlinks"`
 context and from where on that is summed up, what it cost, and whether the project is
 trusted. It is a copy to read: changing it changes nothing.
 
+`host.extension::<T>()` gives another extension by its type, to use what it offers, or
+`None` when it is off.
+
 `host.set_env(env)` changes the environment of all commands of the session, also in tmux
 panes and with `!`, such as to use a project's virtual environment. `user_command` can
 refuse what the user runs with `!`.
