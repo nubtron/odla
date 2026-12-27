@@ -20,8 +20,15 @@ const RESUME: &str = "@odle_session_resurrect_v1";
 pub struct Pane(Option<String>);
 
 impl Pane {
-    pub fn new() -> Self {
+    /// `works` is whether it starts with a prompt. If it were ready until that is
+    /// sent, the agent that started this one could take it to have nothing to do,
+    /// and report before it has the reply.
+    pub fn new(works: bool) -> Self {
         let pane = Self(tmux::pane());
+        if works {
+            pane.working();
+            return pane;
+        }
         pane.tmux(|id| {
             let mut args = vec!["set", "-p", "-t", id, STATUS, "ready"];
             // After a reload, the agent that started this one may still ask for it.

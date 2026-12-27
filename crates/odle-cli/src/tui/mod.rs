@@ -177,7 +177,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
             Err(error) => problem = Some(error),
         }
     }
-    let mut app = App::new(setup)?;
+    let mut app = App::new(setup, prompt.is_some())?;
     if let Some(error) = problem {
         app.note(&format!("{error:#}"), Style::new().fg(Color::Red));
     }
@@ -469,10 +469,10 @@ fn width() -> usize {
 }
 
 impl App {
-    fn new(setup: Setup) -> anyhow::Result<Self> {
+    fn new(setup: Setup, works: bool) -> anyhow::Result<Self> {
         let session = Session::create(&setup.cwd);
         let path = session.path.clone();
-        let pane = Pane::new();
+        let pane = Pane::new(works);
         pane.session(&session);
         let agent = Agent::spawn(Self::agent_config(&setup)?, session, Vec::new());
         let branch = status::branch(&setup.cwd);

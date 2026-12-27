@@ -42,6 +42,9 @@ if [ "$2" = scout ]; then
     echo 'roles: {scout: openrouter/z-ai/small}' > "$T/home/models.yaml"
     # The model of a scout is not that of the environment.
     run="ODLE_MODEL=openrouter/z-ai/glm-5.3-flash $run"
+    # Notes what each pane says of itself, in order.
+    mkdir "$T/bin"; printf '#!/bin/sh\necho "$TMUX_PANE $*" >> %s\nexec %s "$@"\n' "$T/calls" "$(command -v tmux)" > "$T/bin/tmux"; chmod +x "$T/bin/tmux"
+    run="PATH=$T/bin:\$PATH $run"
 fi
 X send-keys -t %0 "clear; $run" Enter; until_is 5 ready status >/dev/null
 
@@ -129,7 +132,7 @@ END
 ok "its request starts like its parent's, for the cache" "$same" "True True True True"
 X send-keys -t "$child" -l 'lua:pcall(agent, "more")'; X send-keys -t "$child" Enter
 ok "it starts no others" "$(until_is 5 1 its 'you cannot start agents. Do the work')" 1
-for _ in $(seq 50); do [ "$(X show-options -pqv -t "$child" @odle_status)" = ready ] && break; sleep .1; done
+until_is 5 ready opt "$child" @pi_agent_status >/dev/null
 X send-keys -t "$child" -l 'lua:tmux_run("echo fork=${ODLE_FORK-none}; sleep 20")'; X send-keys -t "$child" Enter
 all(){ for p in $(X list-panes -a -F '#{pane_id}'); do X capture-pane -p -t "$p"; done | grep -c '^fork=none'; }
 ok "what it starts is not taken for one" "$(until_is 5 1 all)" 1
@@ -144,6 +147,8 @@ ok "a scout reports" "$(until_is 15 1 shown 'The agent you started')" 1; until_i
 child=$(X list-panes -a -f '#{&&:#{==:#{@odle_owner},%0},#{@odle_result}}' -F '#{pane_id}')
 seen(){ X capture-pane -p -J -t "$child" -S - | grep -cE "$1"; }
 ok "it has only its own servers, and does not edit or start others" "$(seen 'found\s+b\s+nil\s+nil\s+nil\s+nil\s+false.*there is web')" 1
+# Its parent would take one that is ready, without a reply, to have nothing to do.
+ok "it works from its start" "$(grep "^$child " "$T/calls" | grep -oE '@pi_agent_status [a-z]+' | head -1)" "@pi_agent_status working"
 ok "its model is the one with that role" "$(grep -l 'z-ai/small' "$T"/home/sessions/*/*.jsonl | wc -l | tr -d ' ')" 1
 say 'lua:local ask = [[lua:print("found", mcp.web.search_issues{text = "c"}.data.found[1])]] scout(ask) scout(ask)'
 ok "scouts share a key, so its command runs once" "$(until_is 20 3 shown 'The agent you started')/$(grep -c x "$T/asked")" 3/1
