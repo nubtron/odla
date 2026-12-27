@@ -6,11 +6,12 @@
 --   check()     raises an error once the script has to stop
 --   exit(code)  makes `check` do that
 --   show(value) is a value as `print` shows it
+--   image(name) shows the model an image; false if there are too many
 --   names, cwd (nil if the process's own)
 local host = ...
 local error, ipairs, next, type, select, tostring = error, ipairs, next, type, select, tostring
 local setmetatable, getmetatable = setmetatable, getmetatable
-local pack, unpack, concat = table.pack, table.unpack, table.concat
+local pack, unpack, concat, rawget, rawlen = table.pack, table.unpack, table.concat, rawget, rawlen
 local open, tmpfile, tmpname, remove = io.open, io.tmpfile, os.tmpname, os.remove
 
 local output, input = io.output, io.input
@@ -64,11 +65,27 @@ local command = {
   end,
 }
 
+-- What `read` gives for an image: { path = }. The rest is for showing it.
+local image_of = setmetatable({}, { __mode = "k" })
+local image = { __tostring = function(value) return image_of[value].text end }
+
+-- The text for an image, which the model is shown.
+local function look(value)
+  local found = image_of[value]
+  if host.image(found.name) then return found.text end
+  return found.text .. " [Not shown: there are too many]"
+end
+
 local answer = { __tostring = function(result) return result.text end }
 
 -- Always one value: a second one would end up as an argument in calls such as
 -- table.insert(list, bash("ls")).
 local function value(name, result)
+  if name == "read" and result.image then
+    local found = setmetatable(result.data, image)
+    image_of[found] = { name = result.image, text = result.text }
+    return found
+  end
   if name == "mcp" then return setmetatable({ text = result.text, data = result.data }, answer) end
   if result.data ~= nil then return result.data end
   if result.code == nil then return result.text end
@@ -209,8 +226,48 @@ end
 
 function print(...)
   local texts = pack(...)
-  for i = 1, texts.n do texts[i] = host.show(texts[i]) end
+  for i = 1, texts.n do texts[i] = image_of[texts[i]] and look(texts[i]) or host.show(texts[i]) end
   stdout:write(concat(texts, "\t"), "\n")
+end
+
+-- All of a value as Lua would write it, and what it cannot write, too. Images in it are
+-- shown. Nothing of the value is called, as `__index` and the like may do anything.
+local function written(value, within)
+  if type(value) == "string" then return (("%q"):format(value):gsub("\\\n", "\\n")) end
+  if type(value) ~= "table" then return tostring(value) end
+  if image_of[value] then return look(value) end
+  if within[value] then return "<itself>" end
+  within[value] = true
+  local parts, keys, length = {}, {}, rawlen(value)
+  for i = 1, length do parts[i] = written(rawget(value, i), within) end
+  for key in next, value do
+    local listed = math.type(key) == "integer" and key >= 1 and key <= length
+    if not listed then
+      local plain = type(key) == "string" and key:find("^[%a_][%w_]*$")
+      keys[#keys + 1] = { plain and key or "[" .. written(key, within) .. "]", key }
+    end
+  end
+  -- Numbers in their order, then the others by name.
+  table.sort(keys, function(a, b)
+    local x, y = type(a[2]) == "number", type(b[2]) == "number"
+    if x and y then return a[2] < b[2] end
+    if x ~= y then return x end
+    return a[1] < b[1]
+  end)
+  for _, key in ipairs(keys) do parts[#parts + 1] = key[1] .. " = " .. written(rawget(value, key[2]), within) end
+  within[value] = nil
+  return "{" .. concat(parts, ", ") .. "}"
+end
+
+function inspect(...)
+  local values = pack(...)
+  for i = 1, values.n do
+    local value = values[i]
+    local meta = type(value) == "table" and getmetatable(value)
+    -- A text as it is, and what a tool returned as `print` shows it.
+    local plain = type(value) == "string" or (meta == command or meta == answer)
+    stdout:write(plain and tostring(value) or written(value, {}), "\n")
+  end
 end
 
 -- Commands go through `bash`, so they are shown and can be stopped.

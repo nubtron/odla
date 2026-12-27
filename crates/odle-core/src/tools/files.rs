@@ -136,6 +136,12 @@ impl Tool for Read {
         // What is wrong with a file that cannot be opened is said below.
         if images::is_image(&path).await.unwrap_or_default() {
             return match images::keep(&path).await {
+                // A script decides if it is shown, and can use the file otherwise.
+                Ok(name) if ctx.whole => ToolOutput {
+                    images: vec![name],
+                    data: Some(Arc::new(json!({"path": path}))),
+                    ..ToolOutput::ok(format!("[Image {}]", args.path)).shown(View::default())
+                },
                 Ok(name) => ToolOutput { images: vec![name], ..ToolOutput::ok(format!("[You are shown the image {}]", args.path)).shown(View::default()) },
                 Err(error) => ToolOutput::error(format!("{}: {error}", args.path)),
             };

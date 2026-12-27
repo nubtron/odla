@@ -194,7 +194,7 @@ shell(){
 png(){ python3 -I -c 'import struct,sys,zlib
 f,w,h=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); c=lambda t,d: struct.pack(">I",len(d))+t+d+struct.pack(">I",zlib.crc32(t+d))
 open(f,"wb").write(b"\x89PNG\r\n\x1a\n"+c(b"IHDR",struct.pack(">IIBBBBB",w,h,8,2,0,0,0))+c(b"IDAT",zlib.compress((b"\0"+b"\x40\x80\xff"*w)*h))+c(b"IEND",b""))' "$@"; }
-look(){ if [ -n "$mode" ]; then keys -l "call:read {\"path\":\"$1\"}"; else keys -l "lua:read('$1')"; fi; keys Enter; }
+look(){ if [ -n "$mode" ]; then keys -l "call:read {\"path\":\"$1\"}"; else keys -l "lua:inspect(read('$1'))"; fi; keys Enter; }
 
 images(){
     png $T/work/small.png 30 20; png $T/work/large.png 3000 1500; png "$T/work/Screenshot at 1.02.03"$'\xe2\x80\xaf'"PM.png" 40 40
@@ -204,9 +204,9 @@ images(){
     look 'Screenshot at 1.02.03 PM.png'; idle 3; ok "a screenshot is found by its plain name" 'n "SAW 40x40"' 1
     if command -v sips magick convert > /dev/null; then look large.png; idle 4; ok "a large one is made smaller" 'n "SAW 2000x1000"' 1; else look small.png; idle 4; fi
     if [ -z "$mode" ]; then
-        keys -l 'lua:print("two") parallel({read, "small.png"}, {read, "Screenshot at 1.02.03 PM.png"})'; keys Enter; idle 5
-        ok "a script can show several" 'n "SAW 30x20 40x40"' 1
-        keys -l 'lua:read("small.png") error("oh no")'; keys Enter; idle 6; ok "also when it fails" 'n "oh no]" "SAW 30x20"' 1/4
+        keys -l 'lua:local all = parallel({read, "large.png"}, {read, "small.png"}, {read, "Screenshot at 1.02.03 PM.png"}) inspect("two", {all[2], all[3]})'; keys Enter; idle 5
+        ok "a script chooses which to show" 'n "SAW 30x20 40x40"' 1
+        keys -l 'lua:inspect(read("small.png")) error("oh no")'; keys Enter; idle 6; ok "also when it fails" 'n "oh no]" "SAW 30x20"' 1/4
     fi
     printf '#!/bin/sh\n[ ! -e "%s/work/copied" ] || cp "%s/work/small.png" "$2"\n' "$T" "$T" > $T/bin/osascript; chmod +x $T/bin/osascript
     keys C-v; ok "there may be none to paste" 'n "There is no image in the clipboard"' 1

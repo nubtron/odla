@@ -26,6 +26,10 @@ doesn't apply. `bash` also takes `cwd`. Nonzero exits return a `code` as usual
 unless `check = true` asks to raise an error instead. So does a command stopped at its
 `timeout`: `timed_out` is true, `code` is 124, and `output` has what it printed until then.
 
+`print` works as usual, with tables as JSON. `inspect(...)` shows the model all of each value,
+one a line: also tables that JSON cannot hold, such as with functions or with themselves in
+them, and [images](#images). Only what a script prints, inspects or returns reaches the model.
+
 `parallel({read, "a"}, {bash, "make"}, ...)` runs calls at the same time. Calls of `write`
 and `edit` for the same file still run one after another, in that order, so none is lost.
 A call that fails raises an error, and the results of the others are gone. With
@@ -92,3 +96,13 @@ pixels on a side, or larger than 3.5 MB, is first made smaller, with `sips` on m
 and ImageMagick elsewhere. Copies are kept in `~/.odle/images`, which sessions
 refer to: without them, an old conversation goes on without its images. A model that
 does not see images gets a note in their place. The interface does not draw them.
+
+In a script, `read` returns an image as a value with its `path`. The model sees only those
+that the script inspects, prints or returns, 20 at most, so it can go through many and look at
+one. `inspect` also finds them within tables:
+
+```lua
+local shots = {}
+for _, name in ipairs(glob("shots/*.png")) do shots[name] = read(name) end
+inspect("before and after", {shots["shots/1.png"], shots["shots/9.png"]})
+```

@@ -63,6 +63,8 @@ pub fn spec(tools: &[ToolSpec]) -> ToolSpec {
              - workspace(dir): returns read, write, edit, glob and bash scoped to dir, e.g. workspace(dir).read(\"a\").\n\
              - Lua globals (including functions and tables) persist across calls in this live session, not after reload or resume. \
              Use local for scratch data. Retaining over 8 MiB resets Lua.\n\
+             - inspect(...): show yourself values, one a line, with all that is in them: tables also where print has no \
+             JSON for them, and images.\n\
              - json.decode(text), json.encode(value)\n\n\
              Standard library available. Quote code with [=[...]=], as ]] ends [[. Tables print as JSON. Of output over {} KB, or {} KB if the script calls read, you get the start and the end, and a file with all of it. Failed calls raise errors.",
             functions.join("\n"),
@@ -82,7 +84,8 @@ fn describe(tool: &ToolSpec) -> String {
     // What these return to a script differs from what they return to the model.
     match tool.name.as_str() {
         "read" => "- read(path, {offset=, limit=}): the text of a file, all of it unless given a first line and a \
-                   number of lines. An image (PNG, JPEG, GIF or WebP) is shown to you after the script."
+                   number of lines. Of an image (PNG, JPEG, GIF or WebP), a table with its path, which you see only if \
+                   you inspect, print or return it."
             .into(),
         "write" => "- write(path, content): create a file or replace all of its content. Missing directories are \
                     created."
@@ -220,10 +223,25 @@ struct Job {
     id: u64,
     code: String,
     output: PathBuf,
+    images: Images,
     /// Calls to run together. Closed when the script ends.
     calls: mpsc::UnboundedSender<Vec<Call>>,
     stop: CancellationToken,
     end: oneshot::Sender<End>,
+}
+
+/// The names of the images that a script shows, in order.
+type Images = Arc<Mutex<Vec<String>>>;
+
+/// Show one more, once. `false` if there are too many.
+fn add_image(images: &Images, name: String) -> bool {
+    let mut images = images.lock().unwrap();
+    let known = images.contains(&name);
+    let fits = known || images.len() < MAX_IMAGES;
+    if fits && !known {
+        images.push(name);
+    }
+    fits
 }
 
 /// How a script ended, and whether its globals are gone.
@@ -328,7 +346,8 @@ where
     let stop = Stop { id, token: CancellationToken::new(), messages: engine.messages.clone() };
     let (calls_tx, mut batches) = mpsc::unbounded_channel();
     let (end_tx, mut end) = oneshot::channel();
-    let job = Job { id, code: args.code, output: output.path().to_owned(), calls: calls_tx, stop: stop.token.clone(), end: end_tx };
+    let images = Images::default();
+    let job = Job { id, code: args.code, output: output.path().to_owned(), images: Arc::clone(&images), calls: calls_tx, stop: stop.token.clone(), end: end_tx };
     if engine.messages.send(Message::Start(job)).is_err() {
         runtime.forget(&engine);
         return ToolOutput::error("Lua thread stopped; globals reset");
@@ -337,8 +356,9 @@ where
     // What has been changed, for a script that fails halfway.
     let mut done = Vec::new();
     let mut shown = Vec::new();
-    let mut images = Vec::new();
     let mut reads_files = false;
+    // Images that the script got, and may show itself.
+    let mut got = 0;
     let mut reset = None;
     let failure = loop {
         tokio::select! {
@@ -360,16 +380,26 @@ where
                 };
                 let labels: Vec<String> = calls.iter().map(label).collect();
                 let reads: Vec<bool> = calls.iter().map(|(name, _)| tools.iter().any(|tool| tool.spec().name == *name && tool.read_only())).collect();
-                reads_files |= calls.iter().any(|(name, _)| name == "read");
+                let own: Vec<bool> = calls.iter().map(|(name, _)| name == "read").collect();
+                reads_files |= own.contains(&true);
                 let results = call(calls).await;
                 for ((label, read), result) in labels.into_iter().zip(reads).zip(&results) {
                     if !read && (!result.is_error || result.exit_code.is_some() || result.timed_out) {
                         done.push(label);
                     }
                 }
-                for result in results.iter().filter(|result| !result.images.is_empty()) {
+                for (result, own) in results.iter().zip(own).filter(|(result, _)| !result.images.is_empty()) {
+                    if own {
+                        got += 1;
+                        continue;
+                    }
                     shown.push(result.text.clone());
-                    images.extend(result.images.iter().cloned());
+                    for name in &result.images {
+                        if !add_image(&images, name.clone()) {
+                            shown.push(format!("[No more than {MAX_IMAGES} images are shown]"));
+                            break;
+                        }
+                    }
                 }
                 let _ = engine.messages.send(Message::Results(id, results));
             }
@@ -397,10 +427,9 @@ where
         if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
         text += reset;
     }
-    if images.len() > MAX_IMAGES {
-        images.truncate(MAX_IMAGES);
-        shown.truncate(MAX_IMAGES);
-        shown.push(format!("[No more than {MAX_IMAGES} images are shown]"));
+    let images = std::mem::take(&mut *images.lock().unwrap());
+    if got > 0 && images.is_empty() && !whole {
+        shown.push(format!("[Read {got} image{}, but showed none: inspect(image) does]", if got == 1 { "" } else { "s" }));
     }
     if failure.is_none() && text.is_empty() && shown.is_empty() && !whole {
         return ToolOutput::ok("[The script printed nothing]");
@@ -481,6 +510,7 @@ struct Running {
     id: u64,
     calls: mpsc::UnboundedSender<Vec<Call>>,
     stop: CancellationToken,
+    images: Images,
     /// Set by os.exit.
     exit: Cell<Option<i32>>,
 }
@@ -600,6 +630,8 @@ impl State {
             host.set("cwd", cwd)?;
         }
         host.set("show", lua.create_function(|lua, value: LuaValue| show(lua, &value))?)?;
+        let of = Rc::clone(scripts);
+        host.set("image", lua.create_function(move |_, name: String| Ok(add_image(&of.now()?.images, name)))?)?;
         let pause = lua.create_table()?;
         host.set("pause", &pause)?;
         let of = Rc::clone(scripts);
@@ -655,7 +687,7 @@ impl State {
         };
         match load() {
             Ok((coroutine, place)) => {
-                let running = Rc::new(Running { id: job.id, calls: job.calls, stop: job.stop, exit: Cell::new(None) });
+                let running = Rc::new(Running { id: job.id, calls: job.calls, stop: job.stop, images: job.images, exit: Cell::new(None) });
                 self.go_on(Script { running, coroutine, place, end: job.end }, None)
             }
             Err(error) => {
@@ -731,6 +763,7 @@ fn tables(lua: &Lua, results: Vec<ToolOutput>) -> mlua::Result<Vec<Table>> {
             table.set("code", if result.timed_out { Some(124) } else { result.exit_code })?;
             table.set("timed_out", result.timed_out)?;
             table.set("path", result.output_path)?;
+            table.set("image", result.images.into_iter().next())?;
             Ok(table)
         })
         .collect()
@@ -974,6 +1007,27 @@ mod tests {
         "#;
         let text = ok(dir.path(), code).await;
         assert!(text.starts_with("4\ttext\tnil\ttrue\texit code 3\t4\n2\t0\t0\nfalse\tread: none: "), "{text}");
+    }
+
+    #[tokio::test]
+    async fn inspect_shows_all_of_a_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = r#"
+            local t = {1, "a\nb\"", nil, 4, x = {}, ["a b"] = true, [0.5] = 1/2, [10] = false, f = print}
+            t.x.back = t
+            setmetatable(t, {__index = error, __pairs = error, __len = error})
+            inspect("as it\nis", nil, 3, t)
+            inspect(bash("echo hi; exit 2"), {bash("true")}, {{}, {}})
+            inspect()
+        "#;
+        let text = ok(dir.path(), code).await;
+        let (function, rest) = text.split_once("f = ").and_then(|(_, rest)| rest.split_once(", x")).unwrap();
+        assert!(function.starts_with("function: "), "{text}");
+        assert_eq!(
+            text,
+            format!("as it\nis\nnil\n3\n{{1, \"a\\nb\\\"\", nil, 4, [0.5] = 0.5, [10] = false, [\"a b\"] = true, f = {function}, x{rest}")
+        );
+        assert_eq!(rest, " = {back = <itself>}}\nhi\n\n[exit code 2]\n{{code = 0, output = \"\", truncated = false}}\n{{}, {}}\n");
     }
 
     #[tokio::test]
