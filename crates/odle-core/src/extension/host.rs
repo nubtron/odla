@@ -255,18 +255,10 @@ impl Host {
 
     /// Count a call of `model`, and tell the extensions and the front end.
     pub(crate) fn count(&self, kind: CallKind, model: &str, usage: &Usage) {
-        let extensions = {
-            let mut link = self.shared.link.lock().unwrap();
-            if let Some(cost) = &usage.cost {
-                *link.state.cost.get_or_insert_default() += cost.total;
-            }
-            link.extensions.as_ref().and_then(Weak::upgrade)
-        };
-        let event = Event::Used { kind, model: model.into(), usage: *usage };
-        for (extension, host) in extensions.iter().flat_map(|all| all.iter()) {
-            extension.on_event(&event, host);
+        if let Some(cost) = &usage.cost {
+            *self.shared.link.lock().unwrap().state.cost.get_or_insert_default() += cost.total;
         }
-        self.emit(event);
+        self.tell(Event::Used { kind, model: model.into(), usage: *usage });
     }
 
     pub(crate) fn ask_to_compact(&self, compact: bool) {
@@ -525,7 +517,7 @@ impl Host {
     }
 
     pub(crate) fn step(&self, id: u64, step: Step) {
-        self.emit(Event::Dialog { id, step });
+        self.tell(Event::Dialog { id, step });
     }
 
     /// What the user did in a dialog, unless it is closed by now.
@@ -540,6 +532,16 @@ impl Host {
         self.emit(Event::Note(text.into()));
     }
 
+    /// The extensions, and the front end.
+    fn tell(&self, event: Event) {
+        let extensions = self.shared.link.lock().unwrap().extensions.as_ref().and_then(Weak::upgrade);
+        for (extension, host) in extensions.iter().flat_map(|all| all.iter()) {
+            extension.on_event(&event, host);
+        }
+        self.emit(event);
+    }
+
+    /// Only the front end.
     fn emit(&self, event: Event) {
         let events = self.shared.link.lock().unwrap().agent.as_ref().and_then(|(_, events)| events.upgrade());
         if let Some(events) = events {

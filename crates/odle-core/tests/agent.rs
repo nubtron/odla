@@ -1597,6 +1597,41 @@ async fn dialogs_open_one_after_another_and_close_with_the_work() {
     assert!(events.iter().any(|event| matches!(event, Event::Dialog { id, step: DialogStep::Close } if *id == second)));
 }
 
+/// Notes what the agent does, as one that tells another program would see it.
+#[derive(Default)]
+struct Sees(Mutex<Vec<&'static str>>);
+
+impl Extension for Sees {
+    fn name(&self) -> &'static str {
+        "sees"
+    }
+
+    fn on_event(&self, event: &Event, _: &Host) {
+        self.0.lock().unwrap().push(match event {
+            Event::Prompt { .. } => "prompt",
+            Event::Dialog { step: DialogStep::Open, .. } => "open",
+            Event::Dialog { step: DialogStep::Close, .. } => "close",
+            Event::Idle(_) => "idle",
+            _ => return,
+        });
+    }
+}
+
+#[tokio::test]
+async fn an_extension_sees_the_dialogs_of_another() {
+    let write = |path| Step::Call("write", json!({"path": path, "content": "hi"}));
+    let sees = Arc::new(Sees::default());
+    let mut t = start(vec![write("a"), write("b")], vec![Arc::new(Asks), sees.clone()]);
+    t.agent.send(Command::Prompt("go".into()));
+    let first = t.dialog().await;
+    assert_eq!(*sees.0.lock().unwrap(), ["prompt", "open"]);
+    t.press(first, Key::Char('y'));
+    t.dialog().await;
+    t.agent.send(Command::Abort);
+    assert_eq!(t.until_idle().await.1, Outcome::Aborted);
+    assert_eq!(*sees.0.lock().unwrap(), ["prompt", "open", "close", "open", "close", "idle"]);
+}
+
 #[tokio::test]
 async fn a_call_waits_for_the_user_however_long() {
     let steps = vec![Step::Call("write", json!({"path": "a", "content": "hi"})), Step::Say("ok")];

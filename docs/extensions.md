@@ -175,6 +175,11 @@ diagrams to use there. Ctrl+C always closes a dialog, and `odle "..."` has nobod
 ask, so an extension must know what to do without an answer. Keys count only after a
 short pause in typing, so that what is meant for the prompt does not answer.
 
+Every extension sees in `on_event` when a dialog opens and closes, whichever asked:
+`Event::Dialog` with `Step::Open` and `Step::Close`. With `Event::Prompt` and `Event::Idle`,
+one can tell another program whether odle works, is done or needs you. What you open
+yourself, such as `/model`, is not a dialog.
+
 When a call waits for something outside the terminal, such as an approval in a chat
 channel, hold `host.waiting("approval in #ops")` meanwhile, in `tool_call` or a tool.
 The call still becomes a [job](usage.md#long-calls), so that you and the model can go on,

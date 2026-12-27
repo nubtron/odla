@@ -122,7 +122,8 @@ pub enum Event {
     /// Show this near the prompt from now on, instead of what the extension had there
     /// under the same key. `None` takes it away.
     Panel { extension: &'static str, key: String, panel: Option<Panel> },
-    /// An extension asks the user something. One dialog is open at a time.
+    /// An extension asks the user something. One dialog is open at a time. All
+    /// extensions see this, so that one can tell others that the user is needed.
     Dialog { id: u64, step: Step },
     /// The work waits for older messages to be summed up.
     Compacting,
