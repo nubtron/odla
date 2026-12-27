@@ -21,11 +21,12 @@ pub enum Action {
     Stash,
     PasteImage,
     ToggleResults,
+    ToggleThinking,
     Exit,
 }
 
 /// Each with its name in `init.lua`, and what /help says that its key does.
-const ACTIONS: [(Action, &str, &str); 9] = [
+const ACTIONS: [(Action, &str, &str); 10] = [
     (Action::Submit, "submit", "sends or steers"),
     (Action::Newline, "newline", "inserts a newline"),
     (Action::FollowUp, "follow-up", "queues a follow-up"),
@@ -34,10 +35,11 @@ const ACTIONS: [(Action, &str, &str); 9] = [
     (Action::Stash, "stash", "stashes what you typed until you have sent something else, or brings it back"),
     (Action::PasteImage, "paste-image", "pastes an image, as the path of a file that the model can look at"),
     (Action::ToggleResults, "toggle-results", "hides or shows what tools gave"),
+    (Action::ToggleThinking, "toggle-thinking", "shows or hides what the model thinks"),
     (Action::Exit, "exit", "exits when nothing is typed"),
 ];
 
-const DEFAULTS: [(&str, &str); 12] = [
+const DEFAULTS: [(&str, &str); 13] = [
     ("enter", "submit"),
     ("shift+enter", "newline"),
     // For terminals that do not tell Shift+Enter from Enter.
@@ -50,6 +52,7 @@ const DEFAULTS: [(&str, &str); 12] = [
     ("ctrl+alt+s", "stash"),
     ("ctrl+v", "paste-image"),
     ("ctrl+o", "toggle-results"),
+    ("ctrl+t", "toggle-thinking"),
     ("ctrl+d", "exit"),
     ("ctrl+l", "/model"),
 ];

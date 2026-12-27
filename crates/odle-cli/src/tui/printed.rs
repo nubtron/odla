@@ -1,6 +1,6 @@
 //! What was printed for good, kept to print it again when the width changes, as the
-//! terminal cannot wrap text again that was wrapped here, and to hide or show what
-//! tools gave.
+//! terminal cannot wrap text again that was wrapped here, and to show more or less
+//! of the work.
 
 use std::collections::VecDeque;
 
@@ -8,7 +8,7 @@ use odle_core::view::View;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::{VIEW_ROWS, about_lines, cut, dim, markdown, prompt_lines, text::{clean, wrap}, view};
+use super::{VIEW_ROWS, about_lines, cut, dim, markdown, prompt_lines, thought_lines, text::{clean, wrap}, view};
 
 /// Bytes to keep, as many sessions are open at once.
 const KEPT: usize = 256 * 1024;
@@ -27,10 +27,26 @@ pub enum Output {
     View(View),
 }
 
+/// What is shown of the work, besides the calls.
+#[derive(Clone, Copy, Debug)]
+pub struct Shows {
+    /// What the model's calls gave.
+    pub results: bool,
+    pub thinking: bool,
+}
+
+impl Default for Shows {
+    fn default() -> Self {
+        Self { results: true, thinking: false }
+    }
+}
+
 pub enum Item {
     Prompt(String),
     /// Markdown, and what an extension shows instead.
     Reply { text: String, shown: Option<String> },
+    /// Markdown that the model thought.
+    Thought(String),
     Note(String, Style),
     /// Lines that are cut off where they do not fit.
     List(Vec<Line<'static>>),
@@ -38,11 +54,15 @@ pub enum Item {
 }
 
 impl Item {
-    /// With `hide`, without what the model's calls gave.
-    fn lines(&self, width: usize, hide: bool) -> Vec<Line<'static>> {
+    fn is_shown(&self, shows: Shows) -> bool {
+        shows.thinking || !matches!(self, Self::Thought(_))
+    }
+
+    fn lines(&self, width: usize, shows: Shows) -> Vec<Line<'static>> {
         match self {
             Self::Prompt(text) => prompt_lines(text, width, Style::new().add_modifier(Modifier::BOLD)),
             Self::Reply { text, shown } => markdown::render(shown.as_ref().unwrap_or(text), width),
+            Self::Thought(text) => thought_lines(text, width),
             Self::Note(text, style) => {
                 clean(text).lines().flat_map(|line| wrap(&Line::styled(line.to_owned(), *style), width, &[])).collect()
             }
@@ -50,7 +70,7 @@ impl Item {
             Self::Tool { name, about, dot, output, by_user } => {
                 let mut lines = about_lines(name, about, width, *dot);
                 // The user ran a command to see what it says.
-                if hide && !by_user {
+                if !shows.results && !by_user {
                     return lines;
                 }
                 match output {
@@ -79,7 +99,7 @@ impl Item {
         let line = |line: &Line| size_of::<Row>() + line.spans.iter().map(|span| size_of::<Span>() + span.content.len()).sum::<usize>();
         size_of::<Self>()
             + match self {
-                Self::Prompt(text) | Self::Note(text, _) => text.len(),
+                Self::Prompt(text) | Self::Thought(text) | Self::Note(text, _) => text.len(),
                 Self::Reply { text, shown } => text.len() + shown.as_ref().map_or(0, String::len),
                 Self::List(lines) => lines.iter().map(line).sum(),
                 Self::Tool { name, about, output, .. } => {
@@ -104,14 +124,20 @@ impl Printed {
         self.items.is_empty()
     }
 
-    /// Keep `item`, and return the lines to print for it.
-    pub fn add(&mut self, item: Item, width: usize, hide: bool) -> Vec<Line<'static>> {
-        let lines = spaced(self.items.back(), &item, width, hide);
+    /// Keep `item`, and return the lines to print for it: none if it is not shown.
+    pub fn add(&mut self, item: Item, width: usize, shows: Shows) -> Vec<Line<'static>> {
+        let lines = if item.is_shown(shows) {
+            spaced(self.items.iter().rev().find(|item| item.is_shown(shows)), &item, width, shows)
+        } else {
+            Vec::new()
+        };
         self.size += item.size();
         self.items.push_back(item);
         while self.size > KEPT && self.items.len() > 1 {
-            self.size -= self.items.pop_front().map_or(0, |item| item.size());
-            self.dropped = true;
+            // What is hidden must not take the room of what can be seen.
+            let hidden = self.items.iter().position(|item| !item.is_shown(shows));
+            self.size -= self.items.remove(hidden.unwrap_or(0)).map_or(0, |item| item.size());
+            self.dropped |= hidden.is_none();
         }
         lines
     }
@@ -123,7 +149,7 @@ impl Printed {
         for item in self.items.iter().rev() {
             match item {
                 Item::Reply { text, .. } => pieces.push(text.as_str()),
-                Item::Note(..) => {}
+                Item::Note(..) | Item::Thought(_) => {}
                 _ if pieces.is_empty() => {}
                 _ => break,
             }
@@ -133,15 +159,15 @@ impl Printed {
     }
 
     /// Everything kept, for another width or with other things shown.
-    pub fn lines(&self, width: usize, hide: bool) -> Vec<Line<'static>> {
+    pub fn lines(&self, width: usize, shows: Shows) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         if self.dropped {
             lines.push(cut(Line::styled("Earlier output is not shown. /log has the whole session.", dim()), width));
             lines.push(Line::default());
         }
         let mut before = None;
-        for item in &self.items {
-            lines.extend(spaced(before, item, width, hide));
+        for item in self.items.iter().filter(|item| item.is_shown(shows)) {
+            lines.extend(spaced(before, item, width, shows));
             before = Some(item);
         }
         lines
@@ -149,8 +175,8 @@ impl Printed {
 }
 
 /// The lines of `item`, after an empty one unless it is a tool that follows another.
-fn spaced(before: Option<&Item>, item: &Item, width: usize, hide: bool) -> Vec<Line<'static>> {
-    let mut lines = item.lines(width, hide);
+fn spaced(before: Option<&Item>, item: &Item, width: usize, shows: Shows) -> Vec<Line<'static>> {
+    let mut lines = item.lines(width, shows);
     let tools = matches!((before, item), (Some(Item::Tool { .. }), Item::Tool { .. }));
     if before.is_some() && !tools {
         lines.insert(0, Line::default());
@@ -161,6 +187,8 @@ fn spaced(before: Option<&Item>, item: &Item, width: usize, hide: bool) -> Vec<L
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const HIDDEN: Shows = Shows { results: false, thinking: false };
 
     fn text(lines: &[Line]) -> Vec<String> {
         lines.iter().map(Line::to_string).collect()
@@ -178,15 +206,15 @@ mod tests {
     #[test]
     fn wraps_again_at_another_width() {
         let mut printed = Printed::default();
-        let mut wide = printed.add(reply("- one two three"), 40, false);
-        wide.extend(printed.add(tool("aaa bbb ccc ddd"), 40, false));
-        wide.extend(printed.add(tool("x"), 40, false));
-        assert_eq!(text(&printed.lines(40, false)), text(&wide));
+        let mut wide = printed.add(reply("- one two three"), 40, Shows::default());
+        wide.extend(printed.add(tool("aaa bbb ccc ddd"), 40, Shows::default()));
+        wide.extend(printed.add(tool("x"), 40, Shows::default()));
+        assert_eq!(text(&printed.lines(40, Shows::default())), text(&wide));
         assert_eq!(
-            text(&printed.lines(9, false)),
+            text(&printed.lines(9, Shows::default())),
             ["• one two", "  three", "", "● bash ls", "  aaa bbb", "  ccc ddd", "  aaa bb…", "● bash ls", "  x", "  x"]
         );
-        assert_eq!(text(&printed.lines(40, false)), text(&wide));
+        assert_eq!(text(&printed.lines(40, Shows::default())), text(&wide));
     }
 
     #[test]
@@ -195,11 +223,11 @@ mod tests {
         let item = |about: View, output| Item::Tool { name: "deploy".into(), about, dot: Style::new(), output, by_user: false };
         let drawing = || View::drawing(vec!["┌─────────┐".into(), "└─────────┘".into()]);
         let shown = item(View::from("to production"), Output::View(View::text("done\nin 3 s", Look::GOOD)));
-        assert_eq!(text(&shown.lines(14, false)), ["● deploy to", "  production", "  done", "  in 3 s"]);
-        assert_eq!(text(&item(drawing(), Output::View(View::default())).lines(10, false)), ["● deploy", "  ┌──────…", "  └──────…"]);
-        assert_eq!(text(&item(View::default(), Output::View(drawing())).lines(20, false)), ["● deploy", "  ┌─────────┐", "  └─────────┘"]);
+        assert_eq!(text(&shown.lines(14, Shows::default())), ["● deploy to", "  production", "  done", "  in 3 s"]);
+        assert_eq!(text(&item(drawing(), Output::View(View::default())).lines(10, Shows::default())), ["● deploy", "  ┌──────…", "  └──────…"]);
+        assert_eq!(text(&item(View::default(), Output::View(drawing())).lines(20, Shows::default())), ["● deploy", "  ┌─────────┐", "  └─────────┘"]);
         let long = Output::View(View::from("x\n".repeat(50)));
-        assert_eq!(text(&item(View::default(), long).lines(20, false)).last().unwrap(), "  … 35 more lines");
+        assert_eq!(text(&item(View::default(), long).lines(20, Shows::default())).last().unwrap(), "  … 35 more lines");
     }
 
     #[test]
@@ -212,12 +240,31 @@ mod tests {
             output: Output::View(View::from("out")),
             by_user,
         };
-        let mut hidden = printed.add(item("bash", false), 40, true);
-        hidden.extend(printed.add(item("!", true), 40, true));
+        let mut hidden = printed.add(item("bash", false), 40, HIDDEN);
+        hidden.extend(printed.add(item("!", true), 40, HIDDEN));
         assert_eq!(text(&hidden), ["● bash ls", "● ! ls", "  out"]);
-        assert_eq!(text(&printed.lines(40, true)), text(&hidden));
+        assert_eq!(text(&printed.lines(40, HIDDEN)), text(&hidden));
         // They are still there.
-        assert_eq!(text(&printed.lines(40, false)), ["● bash ls", "  out", "● ! ls", "  out"]);
+        assert_eq!(text(&printed.lines(40, Shows::default())), ["● bash ls", "  out", "● ! ls", "  out"]);
+    }
+
+    #[test]
+    fn thinking_is_kept_while_it_is_hidden() {
+        let all = Shows { results: true, thinking: true };
+        let thought = |text: &str| Item::Thought(text.into());
+        let mut printed = Printed::default();
+        printed.add(tool("x"), 40, Shows::default());
+        assert!(printed.add(thought("so **then**"), 40, Shows::default()).is_empty());
+        // Calls stay together, as if there was nothing between them.
+        assert_eq!(text(&printed.add(tool("y"), 40, Shows::default()))[0], "● bash ls");
+        assert_eq!(text(&printed.lines(40, Shows::default())).len(), 6);
+        let lines = text(&printed.lines(40, all));
+        assert_eq!(lines[2..6], ["  x", "", "so then", ""]);
+        // It goes before anything that can be seen.
+        printed.add(thought(&"x".repeat(KEPT)), 40, Shows::default());
+        printed.add(reply("end"), 40, Shows::default());
+        assert!(!printed.dropped && printed.size < KEPT);
+        assert_eq!(text(&printed.lines(40, all)).len(), 8);
     }
 
     #[test]
@@ -233,10 +280,10 @@ mod tests {
             tool("x"),
             Item::Prompt("next".into()),
         ] {
-            printed.add(item, 40, false);
+            printed.add(item, 40, Shows::default());
         }
         assert_eq!(printed.last_reply(), ["one", "two"]);
-        let lines = text(&printed.lines(40, false));
+        let lines = text(&printed.lines(40, Shows::default()));
         assert!(lines.contains(&"ONE".into()) && !lines.contains(&"one".into()));
     }
 
@@ -244,14 +291,14 @@ mod tests {
     fn keeps_a_limited_amount() {
         let mut printed = Printed::default();
         for at in 0..100 {
-            printed.add(Item::Note(format!("{at} {}", "x".repeat(KEPT / 10)), Style::new()), 80, false);
+            printed.add(Item::Note(format!("{at} {}", "x".repeat(KEPT / 10)), Style::new()), 80, Shows::default());
         }
         assert!(printed.size <= KEPT && printed.items.len() > 5);
-        let lines = text(&printed.lines(KEPT, false));
+        let lines = text(&printed.lines(KEPT, Shows::default()));
         assert!(lines[0].starts_with("Earlier output"));
         assert!(lines.last().is_some_and(|line| line.starts_with("99 ")));
         // One that is larger than that is still kept.
-        printed.add(Item::Prompt("x".repeat(2 * KEPT)), 80, false);
+        printed.add(Item::Prompt("x".repeat(2 * KEPT)), 80, Shows::default());
         assert_eq!(printed.items.len(), 1);
     }
 }

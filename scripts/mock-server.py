@@ -53,6 +53,12 @@ class H(http.server.BaseHTTPRequestHandler):
             elif last['role']=='tool' and 'Reload requested.' in said:
                 time.sleep(1)
                 c({"content":"MOCK-RELOAD-FINAL"});c({},"stop")
+            # Thinks, and with `ponder on` for long.
+            elif last['role']=='user' and 'ponder' in t:
+                for part in ["**First** thought\n\n","Second ","thought"]: c({"reasoning":part})
+                if 'ponder on' in t:
+                    for i in range(200): c({"reasoning":" more%d"%i});time.sleep(.05)
+                c({"content":"MOCK-PONDERED\n\nLAST-LINE"});c({},"stop")
             elif 'slow' in t:
                 for i in range(200): c({"content":"word%d "%i});time.sleep(.05)
                 c({},"stop")

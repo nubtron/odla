@@ -61,6 +61,7 @@ use menu::Menu;
 use pane::Pane;
 use picker::{Choice, Picker};
 use printed::{Item, Output, Printed, Row};
+pub use printed::Shows;
 use screen::Screen;
 pub use sleep::Woken;
 use sleep::Seen;
@@ -493,12 +494,15 @@ struct App {
     done: Vec<Line<'static>>,
     printed: Printed,
     /// The width at the last draw, and when to print everything again, for it or for
-    /// what is shown of tools.
+    /// what is shown of the work.
     width: u16,
     reflow_at: Option<Instant>,
     /// The part of the reply that is not printed yet.
     reply: String,
+    /// The part of what the model thinks that is not printed yet.
     thought: String,
+    /// What else it does, next to the spinner.
+    doing: Option<&'static str>,
     /// Each with what is shown of it.
     running: Vec<(ToolCall, View)>,
     /// The command that the user runs, and whether the model is told.
@@ -572,6 +576,7 @@ impl App {
             reflow_at: None,
             reply: String::new(),
             thought: String::new(),
+            doing: None,
             running: Vec::new(),
             shell: None,
             pending: Vec::new(),
@@ -781,7 +786,7 @@ impl App {
     // Printing
 
     fn add(&mut self, item: Item) {
-        self.done.extend(self.printed.add(item, width(), self.setup.shared.hide_results));
+        self.done.extend(self.printed.add(item, width(), self.setup.shared.shows));
     }
 
     fn note(&mut self, text: &str, style: Style) {
@@ -813,6 +818,15 @@ impl App {
         let shown = self.agent.show_reply(&text).map(|shown| clean(&shown));
         if !markdown::render(shown.as_ref().unwrap_or(&text), width()).is_empty() {
             self.add(Item::Reply { text, shown });
+        }
+    }
+
+    /// Keep the finished blocks of the thinking, or all of it, also while it is hidden.
+    fn print_thought(&mut self, all: bool) {
+        let end = if all { self.thought.len() } else { markdown::last_block(&self.thought) };
+        let text: String = self.thought.drain(..end).collect();
+        if !text.trim().is_empty() {
+            self.add(Item::Thought(text));
         }
     }
 
@@ -863,6 +877,10 @@ impl App {
                                 self.reply = clean(&text.text);
                                 self.print_reply(true);
                             }
+                            AssistantContent::Reasoning(reasoning) => {
+                                self.thought = clean(&reasoning.text);
+                                self.print_thought(true);
+                            }
                             AssistantContent::ToolCall(call) => {
                                 self.add_tool(call, Style::new(), Output::Rows(Vec::new()));
                             }
@@ -898,7 +916,7 @@ impl App {
             // Before that, there is nothing to gain from clearing the terminal.
             if !self.printed.is_empty() {
                 screen.clear();
-                done = self.printed.lines(size.0.max(1).into(), self.setup.shared.hide_results);
+                done = self.printed.lines(size.0.max(1).into(), self.setup.shared.shows);
             }
         }
         screen.title(self.title.as_ref().map(|(_, title)| title.as_str()))?;
@@ -921,6 +939,11 @@ impl App {
         }
         if !self.reply.is_empty() {
             lines.extend(markdown::render(&self.reply, width));
+            lines.push(Line::default());
+        }
+        let thinks = self.setup.shared.shows.thinking;
+        if thinks && !self.thought.trim().is_empty() {
+            lines.extend(thought_lines(&self.thought, width));
             lines.push(Line::default());
         }
         for (call, about) in &self.running {
@@ -950,7 +973,9 @@ impl App {
             if let Some(speed) = self.speed.span() {
                 spans.extend([Span::styled(" · ", yellow), speed]);
             }
-            if let Some(thought) = self.thought.lines().rev().find(|line| !line.trim().is_empty()) {
+            // It is not needed twice.
+            let thought = self.thought.lines().rev().find(|line| !thinks && !line.trim().is_empty());
+            if let Some(thought) = self.doing.or(thought) {
                 spans.push(Span::styled(format!(" · {}", thought.trim().trim_matches('*')), yellow));
             }
             lines.push(cut(Line::from(spans), width));
@@ -1022,8 +1047,11 @@ impl App {
         if self.stash.is_some() {
             parts.push(vec![Span::styled("prompt stashed", dim())]);
         }
-        if self.setup.shared.hide_results {
+        if !self.setup.shared.shows.results {
             parts.push(vec![Span::styled("results hidden", dim())]);
+        }
+        if self.setup.shared.shows.thinking {
+            parts.push(vec![Span::styled("thinking shown", dim())]);
         }
         parts.extend(self.speed.span().map(|span| vec![span]));
         parts.extend(self.context.map(|(used, _)| vec![Span::styled(status::tokens(used), dim())]));
@@ -1071,19 +1099,29 @@ impl App {
             }
             Event::Delta(Delta::Text(text)) => {
                 self.speed.delta(&text);
-                self.thought.clear();
+                if !text.is_empty() {
+                    self.doing = None;
+                    self.print_thought(true);
+                }
                 self.reply.push_str(&clean(&text));
                 self.print_reply(false);
             }
             Event::Delta(Delta::Reasoning(text)) => {
                 self.speed.delta(&text);
+                // What it said before that is complete.
+                if !text.trim().is_empty() {
+                    self.doing = None;
+                    self.print_reply(true);
+                }
                 self.thought.push_str(&clean(&text));
+                self.print_thought(false);
             }
             Event::Delta(Delta::Arguments(json)) => self.speed.delta(&json),
             Event::Reply { usage, time, miss } => {
                 self.speed.reply(&usage, time);
-                self.thought.clear();
+                self.doing = None;
                 self.print_reply(true);
+                self.print_thought(true);
                 if let Some(used) = usage.context_tokens() {
                     self.context = Some((used, self.setup.context_window()));
                 }
@@ -1128,14 +1166,15 @@ impl App {
                 self.speed.drop_reply();
                 self.reply.clear();
                 self.thought.clear();
+                self.doing = None;
                 self.note(&format!("Trying again in {} s ({attempt}): {error}", wait.as_secs()), Style::new().fg(Color::Yellow));
             }
             Event::Compacting => {
-                self.thought = format!("Summing up the {}", if self.leaving.is_some() { "branch" } else { "conversation" });
+                self.doing = Some(if self.leaving.is_some() { "Summing up the branch" } else { "Summing up the conversation" });
             }
             Event::Left { summary, waiting } => self.left(summary, waiting),
             Event::Compacted { before, after, why } => {
-                self.thought.clear();
+                self.doing = None;
                 self.context = Some((after, self.setup.context_window()));
                 let size = |tokens: u64| if tokens < 1000 { "<1k".into() } else { format!("{}k", tokens / 1000) };
                 let why = match why {
@@ -1181,7 +1220,8 @@ impl App {
                 }
                 self.speed.drop_reply();
                 self.print_reply(true);
-                self.thought.clear();
+                self.print_thought(true);
+                self.doing = None;
                 self.running.clear();
                 if outcome != Outcome::Done && self.reload.take_if(|reload| reload.by_model).is_some() {
                     self.note("Reload request cancelled.", dim());
@@ -1337,7 +1377,11 @@ impl App {
             Action::Stash => self.toggle_stash(),
             Action::PasteImage => self.paste_image = true,
             Action::ToggleResults => {
-                self.setup.shared.hide_results ^= true;
+                self.setup.shared.shows.results ^= true;
+                self.reflow_at = Some(Instant::now());
+            }
+            Action::ToggleThinking => {
+                self.setup.shared.shows.thinking ^= true;
                 self.reflow_at = Some(Instant::now());
             }
             Action::Exit => self.quit = true,
@@ -1795,7 +1839,7 @@ impl App {
     fn left(&mut self, summary: Option<String>, waiting: Vec<String>) {
         let Some(node) = self.leaving.take() else { return };
         self.working = None;
-        self.thought.clear();
+        self.doing = None;
         self.pane.idle(Some(&format!("done {}", self.session.display())));
         if summary.is_none() {
             self.note("There was nothing to sum up.", dim());
@@ -1843,6 +1887,15 @@ fn prompt_lines(prompt: &str, width: usize, style: Style) -> Vec<Line<'static>> 
         // Quotes, as from /reply, stand back behind what the user says.
         let style = if line.starts_with('>') { dim() } else { style };
         lines.extend(wrap(&Line::from(vec![mark, Span::styled(line.to_owned(), style)]), width, &hang));
+    }
+    lines
+}
+
+/// What the model thinks, to tell apart from what it says.
+fn thought_lines(text: &str, width: usize) -> Vec<Line<'static>> {
+    let mut lines = markdown::render(text, width);
+    for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
+        span.style = span.style.patch(dim().add_modifier(Modifier::ITALIC));
     }
     lines
 }

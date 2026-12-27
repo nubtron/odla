@@ -5,8 +5,8 @@
 # side by side, each with its own tmux, home and mock server.
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1") || exit 1; shift
 mode=; [ "$1" != separate ] || { mode=separate; shift; }
-sections=${*:-basics results shell jobs images stash keymap reply models compaction reload reload-tool reload-late tree fork}
-for s in $sections; do case $s in basics|results|shell|jobs|images|stash|keymap|reply|models|compaction|reload|reload-tool|reload-late|tree|fork) ;; *) echo "FAIL no section $s"; exit 1;; esac; done
+sections=${*:-basics results thinking shell jobs images stash keymap reply models compaction reload reload-tool reload-late tree fork}
+for s in $sections; do case $s in basics|results|thinking|shell|jobs|images|stash|keymap|reply|models|compaction|reload|reload-tool|reload-late|tree|fork) ;; *) echo "FAIL no section $s"; exit 1;; esac; done
 unset ODLE_RELOAD_FROM
 reload=/reload-quick; [[ $B != */release/* ]] || reload=/reload
 
@@ -158,6 +158,20 @@ results(){
     keys Escape; await 'n Stopped.' 1; keys "$reload" Enter
     LIMIT=$build ok "it stays after a reload" 'n "Reloaded Odle." "results hidden"' 1/1
     keys "usetool" Enter; idle 3; ok "for new results, too" 'n "  9"' 0
+}
+
+thinking(){
+    keys "ponder" Enter; idle 1; ok "thinking is not shown" 'n MOCK-PONDERED "First thought" "Second thought"' 1/0/0
+    keys "a draft" C-t; ok "Ctrl+T shows that of before" 'n "First thought" "Second thought" "› a draft" " · thinking shown"' 1/1/1/1
+    ok "above the reply" 'all | grep -E "thought|PONDERED" | xargs' "First thought Second thought MOCK-PONDERED"
+    keys C-c; await 'n "› a draft"' 0; keys "ponder" Enter; idle 2; ok "and new thinking, once" 'n "First thought" "Second thought"' 2/2
+    keys "ponder on" Enter; await 'n "more3 "' 1; ok "as it comes, and not twice" 'n "First thought" "Second thought more0"' 3/1
+    keys C-t; ok "Ctrl+T hides it" 'n "First thought" "› ponder" "thinking shown"' 0/3/0
+    ok "but for the last line, next to the spinner" 'all | grep -cE "^[◐◓◑◒] .* · Second thought"' 1
+    keys Escape; await 'n Stopped.' 1; keys C-t; ok "what was stopped is shown, too" 'n "First thought" "Second thought more0"' 3/1
+    keys "$reload" Enter; LIMIT=$build ok "it stays after a reload" 'n "Reloaded Odle." "thinking shown"' 1/1
+    keys C-l; await 'n "Enter select"' 1; keys Escape; await 'n "Enter select"' 0
+    keys C-t; ok "off again" 'n "thinking shown" "First thought"' 0/0; keys C-t; ok "that of before the reload comes back" 'n "thinking shown" "First thought"' 1/2
 }
 
 shell(){

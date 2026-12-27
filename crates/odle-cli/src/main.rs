@@ -89,6 +89,9 @@ struct Cli {
     /// Start with the results of tools hidden; how /reload keeps that
     #[arg(long, hide = true)]
     hide_results: bool,
+    /// Start with the thinking shown, likewise
+    #[arg(long, hide = true)]
+    show_thinking: bool,
     /// What the odle left that slept in this process
     #[arg(long, hide = true, value_parser = |text: &str| serde_json::from_str::<tui::Woken>(text))]
     woken: Option<tui::Woken>,
@@ -145,8 +148,8 @@ struct Shared {
     host: Host,
     /// What is wrong with the settings of these.
     problems: Vec<String>,
-    /// Whether the interface leaves out what tools gave.
-    hide_results: bool,
+    /// What the interface shows of the work.
+    shows: tui::Shows,
 }
 
 impl Shared {
@@ -158,7 +161,7 @@ impl Shared {
         let problems = mcp.problems.iter().cloned().chain(more).chain(approval::problem()).collect();
         let (mcp, types) = (Arc::new(mcp), Arc::new(types));
         let host = Host::with_mcp(model_info, Arc::clone(&mcp));
-        let shared = Self { mcp, other_mcp, interactive, types, agent, exclude_tools, extensions, host, problems, hide_results: false };
+        let shared = Self { mcp, other_mcp, interactive, types, agent, exclude_tools, extensions, host, problems, shows: tui::Shows::default() };
         shared.check_excluded()?;
         Ok(shared)
     }
@@ -529,7 +532,7 @@ async fn odle() -> anyhow::Result<()> {
         }),
     };
     let mut shared = Shared::new(&cwd, interactive, types, agent, cli.exclude_tools)?;
-    shared.hide_results = cli.hide_results;
+    shared.shows = tui::Shows { results: !cli.hide_results, thinking: cli.show_thinking };
     let (mcp, host) = (Arc::clone(&shared.mcp), shared.host.clone());
     let setup = Setup::new(model, &config, effort, cwd, shared, trust)?;
     let before = match cli.woken {
