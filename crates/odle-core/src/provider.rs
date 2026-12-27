@@ -589,6 +589,7 @@ impl ModelClient for RigClient {
     ) -> Result<Turn, ModelError> {
         let request = to_rig(&self.name, request, &self.limits, self.info.as_ref())?;
         let (model, used) = self.connect().await?;
+        let mut asked = Instant::now();
         let mut stream = model.stream(request.clone()).map_err(failed)?;
         let mut next = stream.next().await;
         // Nothing was shown yet, so with a new key it can start over.
@@ -596,15 +597,21 @@ impl ModelClient for RigClient {
             && error.report().http_status == Some(401)
             && self.auth.renew(&used).await?
         {
-            stream = self.connect().await?.0.stream(request).map_err(failed)?;
+            let model = self.connect().await?.0;
+            asked = Instant::now();
+            stream = model.stream(request).map_err(failed)?;
             next = stream.next().await;
         }
         let mut start = None;
+        let mut reasoned = 0;
         while let Some(item) = next {
             start.get_or_insert_with(Instant::now);
             match item.map_err(failed)? {
                 Item::Event(StreamEvent::Text { text, .. }) => on_delta(Delta::Text(text)),
-                Item::Event(StreamEvent::Reasoning { text, .. }) => on_delta(Delta::Reasoning(text)),
+                Item::Event(StreamEvent::Reasoning { text, .. }) => {
+                    reasoned += text.chars().count() as u64;
+                    on_delta(Delta::Reasoning(text));
+                }
                 Item::Event(StreamEvent::Arguments { json, .. }) => on_delta(Delta::Arguments(json)),
                 _ => {}
             }
@@ -615,6 +622,17 @@ impl ModelClient for RigClient {
             return Err(ModelError::fatal(error.clone()));
         }
         let usage = self.priced(response.usage);
+        let mut time = start.map(|start| start.elapsed()).unwrap_or_default();
+        // Nothing comes while the model reasons in secret, but those tokens count, so
+        // their time does too. About four characters are a token.
+        let hidden = usage.reasoning_tokens.unwrap_or_default().saturating_sub(reasoned / 4);
+        let secret = hidden * 4 > usage.output_tokens.unwrap_or_default();
+        // Some hosts hold a reply back and send it at once. Then the time it took to
+        // arrive says nothing about the model.
+        let whole = asked.elapsed();
+        if secret || time * 10 < whole {
+            time = whole;
+        }
         let message = response.message().ok_or_else(|| ModelError {
             message: format!("{} sent an empty reply", self.model),
             retryable: true,
@@ -625,7 +643,7 @@ impl ModelClient for RigClient {
         Ok(Turn {
             truncated: response.finish_reason() == Some(FinishReason::Length),
             usage,
-            time: start.map(|start| start.elapsed()).unwrap_or_default(),
+            time,
             message,
         })
     }

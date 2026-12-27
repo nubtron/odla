@@ -35,7 +35,8 @@ it are the model with the size of its context window, the effort (`min`, `L`, `M
 branch, shortened when there is little room. Then come the output speed (an estimate in
 green during a reply), the tokens in use, how much of the last request came from the
 provider's cache, and what extensions show. While the agent works, the speed is also
-next to the spinner. When 20k tokens or more that
+next to the spinner. For a reply with hidden reasoning, or one that arrives all
+at once, it is counted from the request on, as nothing shows when the model began. When 20k tokens or more that
 should have come from the cache did not, a line says so, and why if that is known.
 The session file keeps the token counts and cost of each reply, as `usage`, and other
 calls that cost something as entries of the type `spent`. Older versions of Odle cannot

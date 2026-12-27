@@ -1,6 +1,7 @@
 //! The Codex and OpenRouter wires against a local server.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use odle_core::config::{Config, ModelConfig, Price};
@@ -125,6 +126,47 @@ async fn codex_streams_and_replays_encrypted_reasoning() {
         assert_eq!(sent[part], after[part]);
     }
     assert!(head.contains("session-id: session-1") && head_after.contains("session-id: session-1"), "{head}");
+}
+
+/// The speed is the tokens over this time, so it must not leave out when they were made.
+#[tokio::test]
+async fn the_time_of_a_reply_has_what_the_model_did_unseen() {
+    const THINKS: Duration = Duration::from_millis(600);
+    let chunk = |delta: Value| format!("data: {}\n\n", json!({"id": "c1", "object": "chat.completion.chunk", "created": 1,
+        "model": "m", "choices": [{"index": 0, "delta": delta, "finish_reason": null}]}));
+    let shown = &*"word".repeat(1000);
+    // The first sign of the reply is what comes after `THINKS`, and the rest follows `pause` later.
+    for (text, tokens, pause, whole) in [
+        // Hidden reasoning, or a few words about it.
+        ("", 1000, 200, true), ("Hm.", 1000, 200, true),
+        // All of it is there, or there was next to none.
+        (shown, 1000, 200, false), ("", 1, 200, false), ("", 0, 200, false),
+        // Held back, and sent at once.
+        (shown, 1000, 0, true), ("", 0, 0, true),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mut body = if text.is_empty() { String::new() } else { chunk(json!({"reasoning": text})) };
+        body += &chunk(json!({"role": "assistant", "content": "Yo"}));
+        let rest = format!("data: {}\n\ndata: [DONE]\n\n", json!({"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "m",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": tokens + 100, "total_tokens": tokens + 101,
+                "completion_tokens_details": {"reasoning_tokens": tokens}}}));
+        let served = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.unwrap();
+            tokio::time::sleep(THINKS).await;
+            socket.write_all(body.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+            socket.write_all(rest.as_bytes()).await.unwrap();
+        });
+        let turn = client("openrouter", "z-ai/glm-5.3-flash", url).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap();
+        served.await.unwrap();
+        assert_eq!(turn.usage.reasoning_tokens.unwrap_or_default(), tokens);
+        assert_eq!(turn.time >= THINKS, whole, "{} characters for {tokens} tokens, {pause} ms: {:?}", text.len(), turn.time);
+    }
 }
 
 #[tokio::test]

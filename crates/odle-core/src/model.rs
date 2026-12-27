@@ -99,7 +99,8 @@ pub enum Delta {
 pub struct Turn {
     pub message: Message,
     pub usage: Usage,
-    /// From the first sign of the reply to its end.
+    /// From the first sign of the reply to its end, or from the request when the
+    /// model reasoned without showing it, or the reply came all at once.
     pub time: Duration,
     /// The reply hit the output limit, so its last part may be cut short.
     pub truncated: bool,
