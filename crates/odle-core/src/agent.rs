@@ -16,7 +16,7 @@ use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 use crate::cache::CacheMiss;
-use crate::compaction::{self, Job, Judge, KEEP, Log, OUTAGE, Pending, Saved, Told, TooSlow, WORTH_IT, cut_point, estimate, since};
+use crate::compaction::{self, Job, Judge, KEEP, Log, PATIENT, Pending, Saved, Told, TooSlow, WORTH_IT, cut_point, estimate, since};
 use crate::decision::DecisionModel;
 use crate::dialog::{Input, Step};
 use crate::extension::{self, Call, CommandSpec, Extension, Hooks, Host, Loaded, Running, State};
@@ -677,7 +677,7 @@ impl Worker {
             let written = tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => return Ok(Outcome::Aborted),
-                written = self.transcript_job(CallKind::Branch, compaction::SUMMARIZE_BRANCH, &left).run(OUTAGE, &mut on_retry) => written,
+                written = self.transcript_job(CallKind::Branch, compaction::SUMMARIZE_BRANCH, &left).run(PATIENT, &mut on_retry) => written,
             };
             summary = Some(written?.0);
         }
@@ -931,7 +931,7 @@ impl Worker {
         let written = tokio::select! {
             biased;
             () = self.cancel.cancelled() => return Ok(Compaction::Aborted),
-            written = self.job(cut).run(OUTAGE, &mut on_retry) => written,
+            written = self.job(cut).run(PATIENT, &mut on_retry) => written,
         };
         self.replace(cut, &written?.0, why, None)?;
         Ok(Compaction::Done)
@@ -1127,7 +1127,7 @@ impl Worker {
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => Ok(None),
-            result = compaction::call(&*self.config.model, request, OUTAGE, &told, &mut on_delta, &mut on_retry) => result.map(Some),
+            result = compaction::call(&*self.config.model, request, PATIENT, &told, &mut on_delta, &mut on_retry) => result.map(Some),
         }
     }
 

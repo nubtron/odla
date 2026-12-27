@@ -703,6 +703,15 @@ fn log(session: &Path) -> anyhow::Result<()> {
     }
 }
 
+/// How long until the next try, which may be hours when a provider asks for that.
+fn length(wait: Duration) -> String {
+    match wait.as_secs() {
+        0..10 => format!("{:.1} s", wait.as_secs_f64()),
+        seconds @ 10..120 => format!("{seconds} s"),
+        seconds => format!("{} min", seconds.div_ceil(60)),
+    }
+}
+
 /// Send one prompt and print what happens. Replies go to stdout, the rest to
 /// stderr. Ctrl-C stops the work.
 async fn run(agent: &mut Agent, prompt: String) -> anyhow::Result<Outcome> {
@@ -737,7 +746,7 @@ async fn run(agent: &mut Agent, prompt: String) -> anyhow::Result<Outcome> {
                 eprintln!("  failed: {}", output.text.trim_end().lines().last().unwrap_or_default());
             }
             Event::ToolEnd { .. } | Event::BecameJob { .. } => {}
-            Event::Retry { attempt, wait, error } => eprintln!("\nretry {attempt} in {} s: {error}", wait.as_secs()),
+            Event::Retry { attempt, wait, error } => eprintln!("\nretry {attempt} in {}: {error}", length(wait)),
             Event::Compacting => eprintln!("summing up the conversation"),
             Event::Compacted { .. } | Event::Left { .. } => {}
             Event::Warning(text) => eprintln!("warning: {text}"),

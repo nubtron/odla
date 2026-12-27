@@ -1176,7 +1176,7 @@ impl App {
                 self.reply.clear();
                 self.thought.clear();
                 self.doing = None;
-                self.note(&format!("Trying again in {} s ({attempt}): {error}", wait.as_secs()), Style::new().fg(Color::Yellow));
+                self.note(&format!("Trying again in {} ({attempt}): {error}", crate::length(wait)), Style::new().fg(Color::Yellow));
             }
             Event::Compacting => {
                 self.doing = Some(if self.leaving.is_some() { "Summing up the branch" } else { "Summing up the conversation" });

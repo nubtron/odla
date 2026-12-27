@@ -12,7 +12,7 @@ use odle_core::decision::DecisionModel;
 use odle_core::dialog::{Area, Choices, Input, Key, Step as DialogStep};
 use odle_core::extension::{CommandSpec, Decision, Extension, Host, ModelCall, RunningCall, SessionState, woken};
 use odle_core::message::{AssistantContent, AssistantMessage, Message, ToolCall, UserContent};
-use odle_core::model::{Delta, Effort, ModelClient, ModelError, Pricing, Request, Turn, Usage};
+use odle_core::model::{Delta, Effort, ModelClient, ModelError, Pricing, Request, Retry, Turn, Usage};
 use odle_core::session::{self, Session};
 use odle_core::tools::{self, ToolMode};
 use odle_core::view::View;
@@ -21,9 +21,9 @@ enum Step {
     Say(&'static str),
     Call(&'static str, serde_json::Value),
     Calls(Vec<(&'static str, serde_json::Value)>),
-    Fail(bool),
+    Fail(Retry),
     /// The provider asks to wait so many seconds.
-    Busy(u64),
+    Busy(Option<u64>),
     Overflow,
     /// An empty reply that took this many tokens.
     Empty(u64),
@@ -85,14 +85,14 @@ impl ModelClient for Script {
                 let message = Message::Assistant(AssistantMessage::new(calls.collect()));
                 return Ok(Turn { message, usage, time: Duration::ZERO, truncated: false });
             }
-            Step::Fail(retryable) => return Err(ModelError { message: "boom".into(), retryable, overflow: false, wait: None, usage: None }),
+            Step::Fail(retry) => return Err(ModelError { retry, ..ModelError::fatal("boom") }),
             Step::Busy(wait) => {
-                return Err(ModelError { message: "busy".into(), retryable: true, overflow: false, wait: Some(Duration::from_secs(wait)), usage: None });
+                return Err(ModelError { retry: Retry::IfTold, wait: wait.map(Duration::from_secs), ..ModelError::fatal("busy") });
             }
-            Step::Overflow => return Err(ModelError { message: "too long".into(), retryable: false, overflow: true, wait: None, usage: None }),
+            Step::Overflow => return Err(ModelError { overflow: true, ..ModelError::fatal("too long") }),
             Step::Empty(tokens) => {
                 let usage = Some(Box::new(usage.input_tokens(tokens)));
-                return Err(ModelError { message: "empty".into(), retryable: true, overflow: false, wait: None, usage });
+                return Err(ModelError { retry: Retry::Soon, usage, ..ModelError::fatal("empty") });
             }
             Step::Fill(text, tokens) => {
                 usage = usage.input_tokens(tokens).output_tokens(0).total_tokens(tokens);
@@ -367,7 +367,7 @@ async fn cancelling_steering_leaves_the_active_request_and_follow_ups_alone() {
 // which the tests would need their own build of nearly every dependency.
 #[tokio::test]
 async fn retries_only_what_can_succeed() {
-    let mut t = start(vec![Step::Fail(true), Step::Say("ok"), Step::Fail(false)], vec![]);
+    let mut t = start(vec![Step::Fail(Retry::Soon), Step::Say("ok"), Step::Fail(Retry::Never)], vec![]);
     t.agent.send(Command::Prompt("go".into()));
     let (events, outcome) = t.until_idle().await;
     assert_eq!(outcome, Outcome::Done);
@@ -377,15 +377,26 @@ async fn retries_only_what_can_succeed() {
 }
 
 #[tokio::test]
-async fn waits_as_long_as_asked_but_not_for_hours() {
-    let mut t = start(vec![Step::Busy(3), Step::Say("ok"), Step::Busy(3 * 3600)], vec![]);
+async fn a_model_that_fails_is_tried_five_more_times() {
+    let mut steps: Vec<Step> = (0..6).map(|_| Step::Fail(Retry::Soon)).collect();
+    steps.push(Step::Say("too late"));
+    let mut t = start(steps, vec![]);
+    t.agent.send(Command::Prompt("go".into()));
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Failed("boom".into()));
+    assert_eq!(events.iter().filter(|e| matches!(e, Event::Retry { .. })).count(), 5);
+}
+
+#[tokio::test]
+async fn waits_as_long_as_a_busy_provider_asks_and_only_then() {
+    let mut t = start(vec![Step::Busy(Some(3)), Step::Say("ok"), Step::Busy(None)], vec![]);
     let started = std::time::Instant::now();
     t.agent.send(Command::Prompt("go".into()));
     let (events, outcome) = t.until_idle().await;
     assert_eq!(outcome, Outcome::Done);
     assert!(started.elapsed() >= Duration::from_secs(3));
     assert!(events.iter().any(|e| matches!(e, Event::Retry { wait, .. } if wait.as_secs() == 3)));
-    assert_eq!(t.turn("go").await.0, Outcome::Failed("busy (it asks to wait 180 minutes)".into()));
+    assert_eq!(t.turn("go").await.0, Outcome::Failed("busy".into()));
 }
 
 #[tokio::test]
@@ -465,7 +476,7 @@ async fn an_overflow_is_summed_up_once() {
 
 #[tokio::test]
 async fn compacts_when_asked_and_survives_a_failure() {
-    let mut t = start(vec![Step::Say("one"), Step::Fail(false), Step::Say("S"), Step::Say("two")], vec![]);
+    let mut t = start(vec![Step::Say("one"), Step::Fail(Retry::Never), Step::Say("S"), Step::Say("two")], vec![]);
     t.agent.send(Command::Compact);
     assert!(matches!(&t.until_idle().await.0[..], [Event::Warning(_)]));
     t.agent.send(Command::Prompt("go".into()));
@@ -552,7 +563,7 @@ async fn a_separate_model_compacts_automatically_and_on_overflow() {
 
 #[tokio::test]
 async fn manual_compaction_sends_a_transcript_and_keeps_history_on_failure() {
-    let summary = Script::new(1000, vec![Step::Fail(false), Step::Say("S")]);
+    let summary = Script::new(1000, vec![Step::Fail(Retry::Never), Step::Say("S")]);
     let steps = vec![Step::Call("bash", json!({"command": "printf tool-output"})), Step::Say("done")];
     let mut t = fixture(ToolMode::Separate, steps, vec![], Some(CompactionModel {
         client: summary.clone(), effort: Effort::Low,
@@ -579,7 +590,7 @@ async fn manual_compaction_sends_a_transcript_and_keeps_history_on_failure() {
 
 #[tokio::test]
 async fn sums_up_only_the_branch_that_is_left() {
-    let steps = vec![Step::Say("ready"), Step::Say("tried"), Step::Fail(false), Step::Hang, Step::Say("S")];
+    let steps = vec![Step::Say("ready"), Step::Say("tried"), Step::Fail(Retry::Never), Step::Hang, Step::Say("S")];
     let mut t = start(steps, vec![]);
     for prompt in ["start", "try"] {
         assert_eq!(t.turn(prompt).await.0, Outcome::Done);
@@ -673,7 +684,7 @@ async fn a_summary_that_is_not_done_is_waited_for_and_survives_an_abort() {
 #[tokio::test]
 async fn a_summary_that_failed_is_written_again_at_the_limit_only() {
     let steps = vec![Step::Fill("one", 440), Step::Fill("two", 450), Step::Fill("three", 600), Step::Say("four")];
-    let (mut t, writer) = with_writer(steps, vec![Step::Fail(false), Step::Say("S")], None, None);
+    let (mut t, writer) = with_writer(steps, vec![Step::Fail(Retry::Never), Step::Say("S")], None, None);
     t.turn(&"a".repeat(1600)).await;
     t.turn("second").await;
     t.logged("boom", 1).await;
@@ -982,7 +993,7 @@ impl Extension for Tokens {
 
 #[tokio::test]
 async fn an_extension_sees_what_is_sent_to_a_model_and_what_comes_back() {
-    let steps = vec![Step::Call("read", json!({"path": "f"})), Step::Fill("one", 50), Step::Fail(false), Step::Fill("S", 70), Step::Hang];
+    let steps = vec![Step::Call("read", json!({"path": "f"})), Step::Fill("one", 50), Step::Fail(Retry::Never), Step::Fill("S", 70), Step::Hang];
     let tokens = Arc::new(Tokens::default());
     // Even what an extension after it changes.
     let mut t = start(steps, vec![tokens.clone(), Arc::new(Reworded)]);

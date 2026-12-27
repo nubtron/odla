@@ -19,6 +19,7 @@ use rig_core::catalog::{Catalog, ModelFacts, ModelSpec, ReasoningSupport};
 use rig_core::completion::options::{CacheRetention, Effort as RigEffort, GenerationOptions, Reasoning, Verbosity as RigVerbosity};
 use rig_core::completion::{CompletionRequest, FinishReason, ToolDefinition};
 use rig_core::driver::DynModel;
+use rig_core::error::{ErrorKind, ErrorReport, ProviderError};
 use rig_core::http_client::{self, DynHttpClient, Exchange, HttpMiddleware};
 use rig_core::message::Message;
 use rig_core::operation::Completion;
@@ -35,7 +36,7 @@ pub use rig_core::providers::registry::Format as Protocol;
 
 use crate::config::{Limits, ModelConfig, variable};
 use crate::images;
-use crate::model::{Delta, Effort, ModelClient, ModelError, Pricing, Request, Turn, Usage, Verbosity, compaction_limit};
+use crate::model::{Delta, Effort, ModelClient, ModelError, Pricing, Request, Retry, Turn, Usage, Verbosity, compaction_limit};
 use crate::paths;
 use crate::secrets::SealedStore;
 
@@ -150,14 +151,10 @@ impl Auth {
     async fn resolve(&self, http: &DynHttpClient) -> Result<AuthContext, ModelError> {
         match self {
             Self::ChatGpt(auth) => auth.auth_context(http).await.map_err(|error| {
+                let offline = is_offline(&error);
                 let report = rig_core::client::signed_in::failed_sign_in(error);
-                ModelError {
-                    message: format!("{}. Run `odle login`", report.message),
-                    retryable: report.retryable,
-                    overflow: false,
-                    wait: None,
-                    usage: None,
-                }
+                let error = to_error(report, offline);
+                ModelError { message: format!("{}. Run `odle login`", error.message), ..error }
             }),
             Self::ApiKey(key) => Ok(with_key(key.clone())),
             Self::Configured(key) => key.get().await.map(with_key).map_err(no_key),
@@ -518,20 +515,40 @@ fn to_rig(name: &str, request: Request, limits: &Limits, info: Option<&ModelInfo
     Ok(out)
 }
 
-fn failed(error: rig_core::error::ProviderError) -> ModelError {
-    let report = error.report();
+fn failed(error: ProviderError) -> ModelError {
+    // Its `source` leaves this one out.
+    let offline = matches!(&error, ProviderError::Http(error) if is_offline(&**error));
+    to_error(error.report(), offline)
+}
+
+/// Whether there was no connection at all, as opposed to one that broke.
+fn is_offline(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| error.source())
+        .filter_map(|error| error.downcast_ref::<reqwest::Error>())
+        .any(reqwest::Error::is_connect)
+}
+
+fn to_error(report: ErrorReport, offline: bool) -> ModelError {
     let overflow = is_overflow(&report.message);
     let now = SystemTime::now();
     let mut wait = report.retry_after(now);
-    let mut retryable = report.retryable && !overflow;
-    // A ChatGPT plan that is used up looks like any other 429, but says when it is not.
-    if matches!(report.code.as_deref(), Some("usage_limit_reached" | "usage_not_included")) {
+    let code = report.code.as_deref();
+    let mut retry = match report.http_status {
+        _ if !report.retryable || overflow => Retry::Never,
+        _ if offline => Retry::Online,
+        Some(429) => Retry::IfTold,
+        _ if code == Some("server_is_overloaded") => Retry::IfTold,
+        _ => Retry::Soon,
+    };
+    let quick = report.kind == ErrorKind::Http || report.http_status.is_some_and(|status| status >= 500);
+    // A ChatGPT plan that is used up looks like any other 429. It says when it is not.
+    if matches!(code, Some("usage_limit_reached" | "usage_not_included")) {
         let body = report.provider_response_json().ok().flatten();
         let resets = body.as_ref().and_then(|body| body.pointer("/error/resets_at")?.as_u64());
         wait = resets.map(|at| (SystemTime::UNIX_EPOCH + Duration::from_secs(at)).duration_since(now).unwrap_or_default());
-        retryable &= wait.is_some();
+        retry = Retry::Never;
     }
-    ModelError { message: report.message, retryable, overflow, wait, usage: None }
+    ModelError { message: report.message, retry, quick, overflow, wait, usage: None }
 }
 
 /// Providers have no common code for a request that is too long, only words.
@@ -605,8 +622,12 @@ impl ModelClient for RigClient {
         let mut start = None;
         let mut reasoned = 0;
         while let Some(item) = next {
+            let item = item.map_err(|error| {
+                let error = failed(error);
+                ModelError { quick: error.quick && start.is_none(), ..error }
+            })?;
             start.get_or_insert_with(Instant::now);
-            match item.map_err(failed)? {
+            match item {
                 Item::Event(StreamEvent::Text { text, .. }) => on_delta(Delta::Text(text)),
                 Item::Event(StreamEvent::Reasoning { text, .. }) => {
                     reasoned += text.chars().count() as u64;
@@ -634,11 +655,9 @@ impl ModelClient for RigClient {
             time = whole;
         }
         let message = response.message().ok_or_else(|| ModelError {
-            message: format!("{} sent an empty reply", self.model),
-            retryable: true,
-            overflow: false,
-            wait: None,
+            retry: Retry::Soon,
             usage: Some(Box::new(usage)),
+            ..ModelError::fatal(format!("{} sent an empty reply", self.model))
         })?;
         Ok(Turn {
             truncated: response.finish_reason() == Some(FinishReason::Length),

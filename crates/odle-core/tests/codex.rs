@@ -8,7 +8,7 @@ use odle_core::config::{Config, ModelConfig, Price};
 use odle_core::decision::DecisionModel;
 use odle_core::extension::Host;
 use odle_core::message::Message;
-use odle_core::model::{Delta, Effort, ModelClient, Request, Verbosity};
+use odle_core::model::{Delta, Effort, ModelClient, Request, Retry, Verbosity};
 use odle_core::provider::{self, Auth, Endpoint, ModelInfo, RigClient};
 use odle_core::tools;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -192,12 +192,26 @@ async fn openrouter_uses_chat_completions() {
 
 #[tokio::test]
 async fn a_server_error_can_be_retried_and_a_bad_key_cannot() {
-    for (status, retryable) in [("503 Service Unavailable", true), ("401 Unauthorized", false)] {
+    for (status, retry) in [("503 Service Unavailable", Retry::Soon), ("429 Too Many Requests", Retry::IfTold), ("401 Unauthorized", Retry::Never)] {
         let (url, _served) = serve_once(status, "{\"error\":{\"message\":\"no\"}}".into()).await;
         let error = client("chatgpt", "gpt-6.2-sol", url).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap_err();
-        assert_eq!(error.retryable, retryable, "{status}: {error}");
+        assert_eq!((error.retry, error.quick), (retry, status.starts_with('5')), "{status}: {error}");
         assert!(!error.overflow);
     }
+}
+
+#[tokio::test]
+async fn no_connection_is_told_from_a_broken_one() {
+    // Nobody listens there any more.
+    let url = format!("http://{}", TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap());
+    let error = client("chatgpt", "gpt-6.2-sol", url).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap_err();
+    assert_eq!((error.retry, error.quick), (Retry::Online, true), "{error}");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { drop(listener.accept().await) });
+    let error = client("chatgpt", "gpt-6.2-sol", url).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap_err();
+    assert_eq!((error.retry, error.quick), (Retry::Soon, true), "{error}");
 }
 
 #[tokio::test]
@@ -208,15 +222,15 @@ async fn a_provider_can_say_how_long_to_wait() {
         error.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         json!({"error": error}).to_string()
     };
-    for (status, body, retryable, wait) in [
-        ("429 Too Many Requests\r\nretry-after: 45", "{\"error\":{\"message\":\"no\"}}".to_owned(), true, Some(45)),
+    for (status, body, retry, wait) in [
+        ("429 Too Many Requests\r\nretry-after: 45", "{\"error\":{\"message\":\"no\"}}".to_owned(), Retry::IfTold, Some(45)),
         // A plan that is used up.
-        ("429 Too Many Requests", limit(json!({"resets_at": soon})), true, Some(7200)),
-        ("429 Too Many Requests", limit(json!({})), false, None),
+        ("429 Too Many Requests", limit(json!({"resets_at": soon})), Retry::Never, Some(7200)),
+        ("429 Too Many Requests", limit(json!({})), Retry::Never, None),
     ] {
         let (url, _served) = serve_once(status, body).await;
         let error = client("chatgpt", "gpt-6.2-sol", url).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap_err();
-        assert_eq!(error.retryable, retryable, "{error}");
+        assert_eq!(error.retry, retry, "{error}");
         assert_eq!(error.wait.map(|wait| wait.as_secs().div_ceil(15) * 15), wait, "{error}");
     }
 }
@@ -227,7 +241,7 @@ async fn a_request_that_is_too_long_is_recognized() {
         "message": "Your input exceeds the context window of this model."}});
     let (url, _served) = serve_once("400 Bad Request", body.to_string()).await;
     let error = client("chatgpt", "gpt-6.2-sol", url).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap_err();
-    assert!(error.overflow && !error.retryable, "{error}");
+    assert!(error.overflow && error.retry == Retry::Never, "{error}");
 }
 
 /// Whichever API and format it is, also through a gateway: what comes after the
@@ -482,7 +496,7 @@ async fn a_key_that_expired_is_asked_for_again() {
         model.base_url = Some(url);
         model.api_key_command = Some(command);
         let error = configured(&model).stream(ask(), &mut |_| {}).await.unwrap_err();
-        assert!(error.message.contains("401") && !error.retryable, "{error}");
+        assert!(error.message.contains("401") && error.retry == Retry::Never, "{error}");
         assert_eq!(keys.lock().unwrap().len(), tried);
     }
 }
@@ -677,7 +691,7 @@ async fn a_price_that_is_set_goes_before_the_catalogs() {
 async fn an_empty_reply_says_what_it_took() {
     let (url, _served) = serve_once("200 OK", completed(json!([]), a_million_each())).await;
     let error = client("chatgpt", "gpt-6.2-sol", url).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap_err();
-    assert!(error.retryable && error.message.contains("empty reply"), "{error:?}");
+    assert!(error.retry == Retry::Soon && error.message.contains("empty reply"), "{error:?}");
     let usage = error.usage.unwrap();
     assert!(usage.output_tokens == Some(1_000_000) && usage.cost.is_some_and(|cost| cost.total > 0.0), "{usage:?}");
 }

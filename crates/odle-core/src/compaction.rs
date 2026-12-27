@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 use std::fmt::Write;
+use std::hash::{BuildHasher, RandomState};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,16 +24,20 @@ use crate::agent::{CallKind, Why};
 use crate::decision::{Answer, Answers, DecisionModel, Full, Question, Questions};
 use crate::extension::{Host, woken};
 use crate::message::{AssistantContent, Message, ToolResultContent, UserContent};
-use crate::model::{Delta, ModelClient, ModelError, Request, Turn, Usage, compaction_limit};
+use crate::model::{Delta, ModelClient, ModelError, Request, Retry, Turn, Usage, compaction_limit};
 use crate::session::{self, is_summary, summary_message};
 use crate::skills;
 
-/// How long to go on trying while the provider or the network is down.
-pub(crate) const OUTAGE: Duration = Duration::from_secs(15 * 60);
-/// The same for what nobody waits for or sees: four times, over 30 seconds.
+/// How long to go on trying: as long as there is no connection or the provider asks
+/// to wait. Else [`TRIES`] ends it.
+pub(crate) const PATIENT: Duration = Duration::MAX;
+/// The same for what nobody waits for or sees.
 pub(crate) const BRIEF: Duration = Duration::from_secs(40);
-/// The longest pause between two tries, unless the provider asks for more.
-const PAUSE: Duration = Duration::from_secs(60);
+/// How often to try again after an error, and before each of those when no reply had begun.
+const TRIES: u32 = 5;
+const QUICK: u32 = 4;
+/// The longest pause without a connection. A longer one asked for is told in minutes.
+const LONG: Duration = Duration::from_secs(60);
 /// So many of the latest messages of the user and the agent stay as they were written.
 const QUOTED: usize = 6;
 /// The most recent messages kept as they are, in tokens.
@@ -274,8 +279,9 @@ fn smaller(messages: &[Arc<Message>], window: Option<u64>) -> Option<Vec<Arc<Mes
     Some(summary.cloned().into_iter().chain([Arc::new(Message::user(LEFT_OUT))]).chain(messages[from..].iter().cloned()).collect())
 }
 
-/// Call `model`, again when that can help, until it was down for `patience`. `lost` is
-/// told what a try took that gave no reply; what the reply took is in the [`Turn`].
+/// Call `model`, again when that can help, with the limits of codex but for at most
+/// `patience`. [`Told`] hears what a try took that gave no reply; what the reply took
+/// is in the [`Turn`].
 pub(crate) async fn call(
     model: &dyn ModelClient,
     request: Request,
@@ -284,29 +290,51 @@ pub(crate) async fn call(
     on_delta: &mut (dyn FnMut(Delta) + Send),
     on_retry: OnRetry<'_>,
 ) -> Result<Turn, ModelError> {
-    let mut attempt = 0;
+    // The quick tries come anew with each of the others.
+    let (mut quick, mut tries, mut offline) = (0, 0, 0);
     let mut down = None;
     loop {
         let result = told.host.stream(told.kind, told.name, model, request.clone(), on_delta).await;
         if let Err(ModelError { usage: Some(usage), .. }) = &result {
             told.used(usage);
         }
-        match result {
-            Err(mut error) if error.retryable => {
-                let down = *down.get_or_insert_with(Instant::now);
-                let pause = pause(attempt + 1, error.wait);
-                if down.elapsed() + pause > patience {
-                    if let Some(wait) = error.wait.filter(|wait| *wait > PAUSE) {
-                        let _ = write!(error.message, " (it asks to wait {} minutes)", wait.as_secs().div_ceil(60));
-                    }
-                    return Err(error);
-                }
-                attempt += 1;
-                on_retry(attempt, pause, error.message);
-                tokio::time::sleep(pause).await;
-            }
+        let mut error = match result {
+            Err(error) => error,
             result => return result,
+        };
+        let down = *down.get_or_insert_with(Instant::now);
+        let silent = error.quick && quick < QUICK;
+        let pause = match error.retry {
+            Retry::Never => None,
+            _ if silent => {
+                quick += 1;
+                Some(error.wait.unwrap_or_else(|| backoff(quick)))
+            }
+            Retry::Online => {
+                offline += 1;
+                Some(reconnect(offline))
+            }
+            Retry::IfTold if error.wait.is_none() => None,
+            _ if tries == TRIES => None,
+            _ => {
+                tries += 1;
+                Some(error.wait.unwrap_or_else(|| backoff(tries)))
+            }
+        };
+        let Some(pause) = pause.filter(|pause| down.elapsed().saturating_add(*pause) <= patience) else {
+            if let Some(wait) = error.wait.filter(|wait| *wait > LONG) {
+                let _ = write!(error.message, " (it asks to wait {} minutes)", wait.as_secs().div_ceil(60));
+            }
+            return Err(error);
+        };
+        if !silent {
+            quick = 0;
         }
+        // Nothing was shown of a reply before a quick one, and it is soon over.
+        if !silent || error.wait.is_some() {
+            on_retry(tries + offline + u32::from(silent), pause, error.message);
+        }
+        tokio::time::sleep(pause).await;
     }
 }
 
@@ -328,9 +356,16 @@ impl Told<'_> {
 /// Told the number of the next try, how long until then, and what went wrong.
 pub(crate) type OnRetry<'a> = &'a mut (dyn FnMut(u32, Duration, String) + Send);
 
-/// How long to wait before the retry with this number, from 1.
-fn pause(attempt: u32, asked: Option<Duration>) -> Duration {
-    Duration::from_secs(1 << attempt.min(6)).min(PAUSE).max(asked.unwrap_or_default())
+/// How long to wait before the retry with this number, from 1: 0.2 seconds and then
+/// twice as long each time. It varies by a tenth, as many sessions may fail at once.
+fn backoff(attempt: u32) -> Duration {
+    let vary = RandomState::new().hash_one(attempt) % 201;
+    Duration::from_micros((200 << (attempt - 1)) * (900 + vary))
+}
+
+/// The same while there is no connection: 5 seconds and longer, up to a minute.
+fn reconnect(attempt: u32) -> Duration {
+    Duration::from_secs(5 << (attempt - 1).min(4)).min(LONG)
 }
 
 /// How often a request for a summary that is too long is made smaller.
@@ -710,9 +745,11 @@ mod tests {
 
     #[test]
     fn retries_wait_longer_each_time() {
-        let waits: Vec<u64> = (1..9).map(|attempt| pause(attempt, None).as_secs()).collect();
-        assert_eq!(waits, [2, 4, 8, 16, 32, 60, 60, 60]);
-        assert_eq!(pause(1, Some(Duration::from_secs(300))).as_secs(), 300);
-        assert_eq!(pause(3, Some(Duration::ZERO)).as_secs(), 8);
+        for (attempt, wait) in (1..).zip([200, 400, 800, 1600, 3200]) {
+            let near = wait * 9 / 10..=wait * 11 / 10;
+            assert!(near.contains(&backoff(attempt).as_millis()), "{attempt}");
+        }
+        let waits: Vec<u64> = (1..8).map(|attempt| reconnect(attempt).as_secs()).collect();
+        assert_eq!(waits, [5, 10, 20, 40, 60, 60, 60]);
     }
 }

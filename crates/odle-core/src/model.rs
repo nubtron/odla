@@ -106,11 +106,24 @@ pub struct Turn {
     pub truncated: bool,
 }
 
+/// When the same request may succeed, as codex sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retry {
+    Never,
+    /// Only if the provider said how long to wait: it has too much to do.
+    IfTold,
+    Soon,
+    /// Once there is a connection again.
+    Online,
+}
+
 #[derive(Clone, Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct ModelError {
     pub message: String,
-    pub retryable: bool,
+    pub retry: Retry,
+    /// No reply had begun, so a few quick tries come first.
+    pub quick: bool,
     /// The request holds more than the model can read.
     pub overflow: bool,
     /// How long the provider asks to wait before the next request.
@@ -121,7 +134,7 @@ pub struct ModelError {
 
 impl ModelError {
     pub fn fatal(message: impl Into<String>) -> Self {
-        Self { message: message.into(), retryable: false, overflow: false, wait: None, usage: None }
+        Self { message: message.into(), retry: Retry::Never, quick: false, overflow: false, wait: None, usage: None }
     }
 }
 

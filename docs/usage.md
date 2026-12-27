@@ -67,10 +67,17 @@ When the terminal or tmux pane gets wider or narrower, the conversation is wrapp
 again. This clears the scrollback, also of what was there before odle started.
 When stdin is not a terminal, each line of it is a prompt.
 
-When the provider or the network is down, odle tries again after 2, 4, 8, 16 and 32
-seconds and then each minute, for 15 minutes. It waits longer if the provider says so,
-but fails at once if that is beyond the 15 minutes, as with a plan that is used up.
-**Esc** stops it.
+When a request fails, odle tries again as [codex](https://github.com/openai/codex) does:
+
+- After most errors five times, waiting 0.2 seconds and then twice as long each time, or
+  as long as the provider asks, however long that is. When the server failed before it
+  began to reply, four quick tries come before each of these, without a message.
+- After "too many requests" only if the provider says how long to wait.
+- Without a connection until there is one, after 5, 10, 20 and 40 seconds and then each
+  minute.
+- Not at all when a plan is used up: it says when that ends, if the provider does.
+
+**Esc** stops it. Summaries written ahead and `ask` give up after 40 seconds.
 
 A model that makes the same call again and again is told so from the third on, and
 the 20th ends the turn. Calls that take ten seconds or more do not count, as they
