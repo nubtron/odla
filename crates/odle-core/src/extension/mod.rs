@@ -6,6 +6,7 @@
 
 pub(crate) mod agents;
 mod host;
+mod pr_guard;
 mod triggers;
 
 use std::path::Path;
@@ -90,7 +91,11 @@ pub trait Extension: Send + Sync {
 /// Makes an extension from its settings. `None` when it has no use here.
 type Load = fn(&Loader) -> anyhow::Result<Option<Arc<dyn Extension>>>;
 
-const BUILT_IN: &[(&str, Load)] = &[(agents::NAME, agents::load), (triggers::NAME, triggers::load)];
+const BUILT_IN: &[(&str, Load)] = &[(agents::NAME, agents::load), (triggers::NAME, triggers::load), (pr_guard::NAME, pr_guard::load)];
+
+/// Those that forbid something. When the file with the settings cannot be read, they
+/// are on, and see to it that nothing gets past them.
+const STRICT: &[&str] = &[pr_guard::NAME];
 
 /// What an extension can go by when it is made.
 pub struct Loader<'a> {
@@ -112,8 +117,8 @@ impl Loader<'_> {
 pub fn load(settings: &Settings, interactive: bool) -> (Vec<Arc<dyn Extension>>, Vec<String>) {
     let mut found = Vec::new();
     let mut problems = settings.problems(BUILT_IN.iter().map(|(name, _)| *name));
-    for (name, load) in BUILT_IN {
-        if !settings.enabled(name) {
+    for (name, load) in BUILT_IN.iter() {
+        if !settings.enabled(name, STRICT.contains(name)) {
             continue;
         }
         match load(&Loader { settings, name, interactive }) {

@@ -384,9 +384,11 @@ These are parts of odle that can be turned off, or set up in
 ```lua
 extensions.triggers = {every = 60} -- seconds; `extensions.triggers = false` turns it off
 extensions.agents = {limit = 50}   -- messages; see below
+extensions["pr-guard"] = {allowed = {"me/my-project"}} -- off unless set; see below
 ```
 
-A mistake in one of these turns off only the extension it is about, and is shown at the start.
+A mistake in one of these turns off only the extension it is about, and is shown at the start
+(`pr-guard` stays on, and refuses all).
 
 - `triggers` tell the model at a time or when something happens outside, without spending
   turns on looking. Ask for them in plain words: "every weekday at 9, sum up my open
@@ -430,6 +432,14 @@ A mistake in one of these turns off only the extension it is about, and is shown
   its receiver ends, changes the session or is stopped with Esc. They go through a
   socket for each odle in `~/.odle/run`, which only you can use. It works on macOS and
   Linux, WSL included, between odles with the same `ODLE_HOME`.
+
+- `pr-guard` keeps pull requests to the repositories in `allowed`. The model opens them
+  with `create_pull_request`, which runs `gh`. For any other repository, a dialog shows
+  what would be opened where, and you allow it once or deny it, with a reason if you
+  like. Commands that open a pull request, and anything that makes a repository or a
+  fork, are refused. With a mistake in its settings, or in `init.lua` as a whole, it
+  refuses all pull requests. It goes by the text of a call, against accidents: a
+  command put together from pieces, or in a file that is run, gets past it. What you run with `!` is up to you.
 
 To add one, implement `Extension` in a module of `crates/odle-core/src/extension`
 and add it to the list there. It can offer tools and commands, see what the agent

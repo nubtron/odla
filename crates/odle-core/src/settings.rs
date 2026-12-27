@@ -52,17 +52,18 @@ impl Settings {
             Err(error) => Self {
                 extensions: BTreeMap::new(),
                 secrets: Secrets::default(),
-                broken: Some(format!("All extensions are off, because of a mistake: {error:#}")),
+                broken: Some(format!("Extensions are off, because of a mistake: {error:#}")),
             },
         }
     }
 
-    /// Nothing is on while it is not known what the user turned off.
-    pub fn enabled(&self, extension: &str) -> bool {
-        self.broken.is_none() && self.extensions.get(extension) != Some(&Value::Bool(false))
+    /// While it is not known what the user turned off, only what is `strict` is on.
+    pub fn enabled(&self, extension: &str, strict: bool) -> bool {
+        (strict || self.broken.is_none()) && self.extensions.get(extension) != Some(&Value::Bool(false))
     }
 
     pub fn of<T: DeserializeOwned + Default>(&self, extension: &str) -> anyhow::Result<T> {
+        anyhow::ensure!(self.broken.is_none(), "it cannot be read");
         match self.extensions.get(extension) {
             None | Some(Value::Null | Value::Bool(true)) => Ok(T::default()),
             Some(value) => Ok(T::deserialize(value)?),
@@ -104,6 +105,13 @@ mod tests {
     }
 
     #[test]
+    fn the_guard_is_on_once_it_is_set_up() {
+        for on in ["{allowed = {'a/b'}}", "{allowed = {}}", "{alowed = {'a/b'}}"] {
+            assert_eq!(loaded(&format!("extensions['pr-guard'] = {on}")), (vec!["agents", "triggers", "pr-guard"], vec![]), "{on}");
+        }
+    }
+
+    #[test]
     fn secrets_are_plain_only_if_asked() {
         let file = tempfile::NamedTempFile::new().unwrap();
         for (text, secrets) in [("", Secrets::Keychain), ("secrets = 'plain'", Secrets::Plain), ("secrets = 'plan'", Secrets::Keychain)] {
@@ -119,8 +127,9 @@ mod tests {
             ("extensions.triggers = {every = 0}", vec!["agents"], "1 or more"),
             ("extensions.trigers = {every = 5}", vec!["agents", "triggers"], "no extension trigers"),
             ("extensions.monitor = {every = 5}", vec!["agents", "triggers"], "now part of triggers"),
-            ("secrets = 'none'", vec![], "All extensions are off"),
-            ("extensions = = 1", vec![], "All extensions are off"),
+            // It stays on, to refuse all, and says so itself.
+            ("secrets = 'none'", vec!["pr-guard"], "Extensions are off"),
+            ("extensions = = 1", vec!["pr-guard"], "Extensions are off"),
         ] {
             let (found, problems) = loaded(text);
             assert_eq!(found, on, "{text}");

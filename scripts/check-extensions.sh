@@ -1,10 +1,10 @@
 #!/bin/bash
 # Checks extensions and their settings in the interface, against a mock server.
-# Usage: scripts/check-extensions.sh path/to/odle [section...]   (all: fire keep settings)
+# Usage: scripts/check-extensions.sh path/to/odle [section...]   (all: fire keep settings guard)
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); shift
 # Each section has a home of its own, as they count what is in the sessions there.
 if [ $# != 1 ]; then
-  out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; sections=${*:-fire keep settings}
+  out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; sections=${*:-fire keep settings guard}
   for section in $sections; do "$here/check-extensions.sh" "$B" "$section" > "$out/$section" 2>&1 & done; wait
   for section in $sections; do cat "$out/$section"; done; exit
 fi
@@ -68,6 +68,37 @@ key /reload Enter; sleep .5; echo c >> list; ok "and after a reload that fails" 
 key "/triggers pause" Enter; ok "they can be paused" "$(until_ 3 ' · 2 paused')" 1; echo d >> list; sleep 1.5; ok "and are quiet then" "$(journal '"event":"started"')" 2
 key "/triggers resume" Enter; for _ in $(seq 50); do [ "$(journal '"event":"started"')" = 3 ] && break; sleep .1; done; ok "until they go on" "$(journal '"event":"started"')" 3
 sleep .5; key "/triggers delete old" Enter; key C-d; ok "the exit stops the scripts" "$(left 77.2$$)" 0
+}
+
+# With a `gh` that only notes what it is asked.
+guard(){
+mkdir "$T/bin"; printf '#!/bin/sh\necho "$@" >> "%s/asked"\necho https://github.test/pull/1\n' "$T" > "$T/bin/gh"; chmod +x "$T/bin/gh"; export PATH="$T/bin:$PATH"
+asked(){ cat "$T/asked" 2>/dev/null | grep -c -- "--repo=$1"; }
+pr(){ key "lua:print(pcall(create_pull_request, {repository='$1', base='main', head='feat/x', title='Add x', body='line one\\nline two'}))" Enter; }
+said(){ cat "$T"/home/sessions/*/*.jsonl | grep -cF -- "$1"; }
+# answered <n>: wait for that many replies
+answered(){ local end=$((SECONDS+8)); while [ "$(cat "$T"/home/sessions/*/*.jsonl 2>/dev/null | grep -c LAST-LINE)" -lt $1 ] && [ $SECONDS -lt $end ]; do sleep .1; done; sleep .3; }
+guarded(){ set_up "extensions['pr-guard'] = $1"; }; guarded "{allowed = {'me/mine'}}"; open
+pr me/mine; answered 1; ok "an allowed repository is not asked about" "$(asked me/mine)/$(n 'not in your list')" 1/0
+key "lua:print(pcall(bash, 'gh pr create --fill'))" Enter; answered 2; ok "a command is refused" "$(grep -cE "^(pr|repo) " "$T/asked")/$(said 'opened only with the tool')" 1/1
+key "lua:print(os.execute('gh repo create me/new'))" Enter; answered 3; ok "also in a script, and a repository" "$(grep -cE "^(pr|repo) " "$T/asked")/$(said 'does not allow new repositories')" 1/1
+pr you/yours; ok "another one is asked about" "$(until_ 5 'not in your list')$(n '│ you/yours')$(n '─▶')" 111
+ok "with its text" "$(shot | grep -c '^Add x$')/$(shot | grep -c '^line two')" 1/1; X resize-window -x 29 -y 30; sleep .4
+ok "it is drawn for the width there is" "$(n '─▶')/$(shot | grep -c 'feat/x ▶ you/yours')" 0/1; X resize-window -x 150 -y 50; sleep .7
+key Enter; answered 4; ok "Enter denies" "$(asked you/yours)/$(said 'The user refused this pull request to you/yours. Do')" 0/1
+pr you/yours; until_ 5 'not in your list' > /dev/null; sleep .7; key w; until_ 2 'Why not?' > /dev/null; key 'Wrong one' Enter; answered 5
+ok "the model is told why" "$(asked you/yours)/$(said 'to you/yours: Wrong one')" 0/1
+pr you/yours; until_ 5 'not in your list' > /dev/null; key C-c; answered 6; ok "Ctrl+C denies" "$(asked you/yours)/$(n 'not in your list')" 0/0
+key 'lua:bash("sleep 2") create_pull_request({repository="you/yours", base="main", head="x", title="t", body="b"})' Enter; for _ in $(seq 60); do [ "$(n 'not in your list')" = 1 ] && break; key y; sleep .05; done; key y Enter; sleep .3
+ok "what is typed when it opens does not answer" "$(n 'not in your list')/$(asked you/yours)" 1/0; sleep .7
+key y; answered 7; ok "y allows it once" "$(asked you/yours)" 1; ok "and the draft is still there" "$(shot | grep -c '^› y')" 1; key C-c
+pr you/yours; ok "the next one is asked about again" "$(until_ 5 'not in your list')" 1; key C-c; sleep .3
+"$B" "lua:print(pcall(create_pull_request, {repository='you/yours', base='main', head='x', title='t', body='b'}))" > /dev/null 2>&1; ok "where nobody is there it is refused" "$(asked you/yours)/$(said 'is not there to ask')" 1/1
+try_mine(){ "$B" "lua:print(pcall(create_pull_request, {repository='me/mine', base='main', head='x', title='t', body='b'}))" > "$T/out" 2>&1; }
+guarded "{alowed = {'me/mine'}}"; try_mine; ok "with settings that are wrong, all are refused" "$(asked me/mine)/$(said 'init.lua is wrong')" 1/1
+set_up "= = 1"; try_mine; ok "with a file that is wrong, odle does not even start" "$(asked me/mine)/$(grep -c "unexpected symbol" "$T/out")" 1/1
+guarded "{allowed = {}}"; try_mine; ok "with an empty list, all are asked about" "$(asked me/mine)/$(said 'allows no pull requests to me/mine')" 1/1
+set_up; "$B" 'lua:print("is", create_pull_request)' > /dev/null 2>&1; ok "without settings there is no guard" "$(said 'is\tnil')" 1
 }
 
 settings(){
