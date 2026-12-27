@@ -32,8 +32,13 @@ pub enum When {
     At(Schedule),
     /// Until `script` exits with 0. With `within`, only for so many seconds.
     WaitFor { script: String, every: u64, within: Option<u64>, again: bool },
-    /// Until `script` prints a line that it did not print before.
-    Watch { script: String, every: u64 },
+    /// Until `script` prints a line that it did not print before. It is for bash, or Lua.
+    Watch {
+        script: String,
+        every: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        lua: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -336,7 +341,7 @@ mod tests {
     }
 
     fn watch() -> What {
-        What::Created { spec: Spec { when: When::Watch { script: "ls".into(), every: 5 }, only_if: None, prompt: None, run: None } }
+        What::Created { spec: Spec { when: When::Watch { script: "ls".into(), every: 5, lua: false }, only_if: None, prompt: None, run: None } }
     }
 
     fn due() -> What {

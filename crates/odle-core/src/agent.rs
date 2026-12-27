@@ -1270,7 +1270,7 @@ impl Caller {
     /// Run a script. Its calls are shown, and pass the extensions, like others.
     fn run_script<'a>(&'a self, script: &'a ToolCall, stop: &'a CancellationToken) -> BoxFuture<'a, ToolOutput> {
         let mut count = 0;
-        lua::run(script.function.arguments_value(), &self.tools, &self.cwd, &self.lua, stop, move |calls| {
+        lua::run(script.function.arguments_value(), &self.tools, &self.cwd, &self.lua, stop, false, move |calls| {
             let calls: Vec<ToolCall> = calls
                 .into_iter()
                 .map(|(name, arguments)| {

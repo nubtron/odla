@@ -574,6 +574,10 @@ impl Host {
         self.run_mcp(json!({"server": server, "tool": tool, "arguments": arguments}))
     }
 
+    pub(crate) fn has_mcp(&self) -> bool {
+        !self.shared.mcp.is_empty()
+    }
+
     pub(crate) fn mcp(&self) -> Mcp {
         Mcp { servers: Arc::clone(&self.shared.mcp), decisions: None }
     }

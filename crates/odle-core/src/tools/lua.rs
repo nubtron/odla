@@ -24,7 +24,7 @@ use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::bash::Output;
-use super::{MAX_BYTES, Tool, ToolOutput, ToolSpec, parse};
+use super::{MAX_BYTES, MAX_WHOLE, Tool, ToolOutput, ToolSpec, parse};
 
 pub const NAME: &str = "lua";
 /// The longest a script may compute between two calls.
@@ -290,13 +290,15 @@ fn start(tools: Vec<ToolSpec>, cwd: PathBuf) -> std::io::Result<Engine> {
 }
 
 /// Run the script in `arguments`. `call` runs tools, together, and returns
-/// their results in the same order.
+/// their results in the same order. With `whole`, what it printed is not for the
+/// model: all of it, without notes, but for the error if there is one.
 pub async fn run<F, R>(
     arguments: Value,
     tools: &[Arc<dyn Tool>],
     cwd: &Path,
     runtime: &Runtime,
     cancel: &CancellationToken,
+    whole: bool,
     mut call: F,
 ) -> ToolOutput
 where
@@ -381,8 +383,8 @@ where
             reset = Some("[Lua globals reset]\n");
         }
     }
-    let mut text = printed(output.path()).unwrap_or_else(|error| format!("[Could not get the output: {error}]"));
-    if let Some(reset) = reset {
+    let mut text = printed(output.path(), if whole { MAX_WHOLE } else { MAX_BYTES }).unwrap_or_else(|error| format!("[Could not get the output: {error}]"));
+    if let Some(reset) = reset.filter(|_| !whole) {
         if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
         text += reset;
     }
@@ -391,7 +393,7 @@ where
         shown.truncate(MAX_IMAGES);
         shown.push(format!("[No more than {MAX_IMAGES} images are shown]"));
     }
-    if failure.is_none() && text.is_empty() && shown.is_empty() {
+    if failure.is_none() && text.is_empty() && shown.is_empty() && !whole {
         return ToolOutput::ok("[The script printed nothing]");
     }
     if (failure.is_some() || !shown.is_empty()) && !text.is_empty() && !text.ends_with('\n') {
@@ -406,7 +408,7 @@ where
         text.push('\n');
     }
     text += &format!("[{failure}]");
-    if !done.is_empty() {
+    if !done.is_empty() && !whole {
         let hidden = done.len().saturating_sub(20);
         done.drain(..hidden);
         let more = if hidden > 0 { format!("{hidden} earlier calls, ") } else { String::new() };
@@ -415,10 +417,10 @@ where
     ToolOutput { images, ..ToolOutput::error(text) }
 }
 
-/// What was printed to the file at `path`, cut like the output of a command.
-fn printed(path: &Path) -> std::io::Result<String> {
+/// What was printed to the file at `path`, cut to `max` like the output of a command.
+fn printed(path: &Path, max: usize) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
-    let mut output = Output::new(MAX_BYTES);
+    let mut output = Output::new(max);
     let mut buffer = vec![0; 16 * 1024];
     loop {
         match file.read(&mut buffer)? {
@@ -757,7 +759,7 @@ mod tests {
     async fn in_session(runtime: &Runtime, dir: &Path, code: &str, cancel: &CancellationToken) -> ToolOutput {
         let tools = builtin(false);
         let ctx = ToolCtx { cwd: dir.into(), env: Default::default(), cancel: cancel.clone(), whole: true };
-        run(json!({"code": code}), &tools, dir, runtime, cancel, |calls| {
+        run(json!({"code": code}), &tools, dir, runtime, cancel, false, |calls| {
             futures::future::join_all(calls.into_iter().map(|(name, arguments)| {
                 let tool = tools.iter().find(|tool| tool.spec().name == name).unwrap();
                 tool.run(arguments, &ctx)

@@ -16,20 +16,21 @@ use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
+use futures::future::join_all;
 use futures::{FutureExt, StreamExt, stream};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{OnceCell, watch};
-use tokio::time::{Instant, sleep, timeout_at};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use super::host::until;
 use super::{CommandSpec, Extension, Host, Loader, woken};
 use crate::agent::{Event, Outcome, PromptKind};
 use crate::decision::{Answer, DecisionModel, Question, Questions};
-use crate::tools::{Bash, Env, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument};
+use crate::tools::{Bash, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, lua, mcp};
 use crate::view::{Line, Place, Span, Style, View};
 use journal::{All, Due, Journal, Kind, Opened, Phase, Record, Spec, Trigger, What, When, apply, hash};
 use when::Schedule;
@@ -516,7 +517,7 @@ fn describe(spec: &Spec) -> String {
         When::At(Schedule::Once(_)) => "once".into(),
         When::At(Schedule::Cron(cron)) => format!("at {cron}"),
         When::WaitFor { script, every, .. } => format!("waits for `{script}` every {every} s"),
-        When::Watch { script, every } => format!("watches `{script}` every {every} s"),
+        When::Watch { script, every, .. } => format!("watches `{script}` every {every} s"),
     };
     let when = spec.only_if.as_ref().map_or(when.clone(), |question| format!("{when} · only if: {question}"));
     match (&spec.run, &spec.prompt) {
@@ -592,10 +593,14 @@ fn new_lines(new: &[String]) -> Due {
 }
 
 /// Run the script of `when` once. `known` are the lines seen so far.
-async fn look(when: &When, known: Option<&[u64]>, cwd: &Path, env: Env, seconds: u64) -> Look {
+async fn look(when: &When, known: Option<&[u64]>, cwd: &Path, host: &Host, seconds: u64) -> Look {
     let (When::WaitFor { script, .. } | When::Watch { script, .. }) = when else { return Look::No(String::new()) };
-    let ctx = ToolCtx { cwd: cwd.into(), env, cancel: CancellationToken::new(), whole: true };
-    let output = Bash::default().run(json!({"command": script, "timeout": seconds}), &ctx).await;
+    let ctx = ToolCtx { cwd: cwd.into(), env: host.env(), cancel: CancellationToken::new(), whole: true };
+    let output = if matches!(when, When::Watch { lua: true, .. }) {
+        in_lua(script, &ctx, host, seconds).await
+    } else {
+        Bash::default().run(json!({"command": script, "timeout": seconds}), &ctx).await
+    };
     let text = tail(&output.text).to_owned();
     match (when, output.exit_code) {
         (When::WaitFor { .. }, Some(0)) => {
@@ -615,6 +620,26 @@ async fn look(when: &When, known: Option<&[u64]>, cwd: &Path, env: Env, seconds:
         }
         (_, Some(code)) => Look::Failed { why: format!("the script failed (exit code {code})"), text },
         (_, None) => Look::Failed { why: "the script did not finish".into(), text },
+    }
+}
+
+/// Run `script` in a Lua of its own, which is gone after it: a trigger should hold
+/// nothing between two looks.
+async fn in_lua(script: &str, ctx: &ToolCtx, host: &Host, seconds: u64) -> ToolOutput {
+    let bash = Bash::default();
+    let tools: [Arc<dyn Tool>; 2] = [Arc::new(Bash::default()), Arc::new(host.mcp())];
+    let runtime = lua::Runtime::default();
+    let run = lua::run(json!({"code": script}), &tools, &ctx.cwd, &runtime, &ctx.cancel, true, |calls| {
+        join_all(calls.into_iter().map(|(name, arguments)| match name.as_str() {
+            mcp::NAME => host.run_mcp(arguments),
+            _ => bash.run(arguments, ctx),
+        }))
+    });
+    // What it does ends when it is dropped.
+    match timeout(Duration::from_secs(seconds), run).await {
+        // As the program `lua` ends.
+        Ok(output) => ToolOutput { exit_code: Some(output.is_error.into()), ..output },
+        Err(_) => ToolOutput::error(String::new()),
     }
 }
 
@@ -697,7 +722,7 @@ impl Tend {
     async fn look(&self, trigger: &Trigger) -> Look {
         let cwd = self.state.now.lock().unwrap().cwd.clone();
         let known = self.trigger().and_then(|trigger| trigger.known);
-        let look = look(&trigger.spec.when, known.as_deref(), &cwd, self.host.env(), self.state.settings.check_timeout).await;
+        let look = look(&trigger.spec.when, known.as_deref(), &cwd, &self.host, self.state.settings.check_timeout).await;
         let mut now = self.state.now.lock().unwrap();
         let got = look.got();
         let before = now.looked.insert(self.name.clone(), (Timestamp::now(), got.clone()));
@@ -912,6 +937,8 @@ struct Args {
     at: Option<String>,
     wait_for: Option<String>,
     watch: Option<String>,
+    #[serde(default)]
+    lua: bool,
     every: Option<u64>,
     within: Option<u64>,
     again: Option<bool>,
@@ -936,10 +963,11 @@ impl Args {
                 within: self.within.map(|within| within.clamp(1, 365 * 24 * 3600)),
                 again: self.again.unwrap_or_default(),
             },
-            (None, None, Some(script)) => When::Watch { script: script.clone(), every },
+            (None, None, Some(script)) => When::Watch { script: script.clone(), every, lua: self.lua },
             _ => bail!("give one of `at`, `wait_for` and `watch`"),
         };
         ensure!(self.wait_for.is_some() || (self.within.is_none() && self.again.is_none()), "`within` and `again` are for `wait_for`");
+        ensure!(self.watch.is_some() || !self.lua, "`lua` is for `watch`");
         ensure!(self.only_if.is_none() || self.at.is_none(), "`only_if` is about what a script printed, and `at` has none");
         ensure!(self.only_if.as_ref().is_none_or(|question| !question.trim().is_empty()), "`only_if` is empty");
         ensure!(self.prompt.is_none() || self.run.is_none(), "give only one of `prompt` and `run`");
@@ -959,7 +987,7 @@ impl Create {
         let (mut seen, mut found) = (None, String::new());
         // A mistake in the script shows at once, and what is there now is known.
         if !matches!(spec.when, When::At(_)) {
-            let first = look(&spec.when, None, &ctx.cwd, ctx.env.clone(), state.settings.check_timeout);
+            let first = look(&spec.when, None, &ctx.cwd, host, state.settings.check_timeout);
             // A `WaitFor` can do without, and its script may itself wait.
             let limit = if matches!(spec.when, When::WaitFor { .. }) { FIRST } else { Duration::MAX };
             let look = tokio::select! {
@@ -1002,7 +1030,7 @@ impl Create {
 #[async_trait]
 impl Tool for Create {
     fn spec(&self) -> ToolSpec {
-        ToolSpec {
+        let mut spec = ToolSpec {
             name: "trigger".into(),
             description: "Tell you something, or run a command, at a time or when something happens outside, such as CI \
                           ending or a new comment. It reaches you during other work, or starts a new turn. Use it rather than wait or look again and again. Give one of \
@@ -1053,7 +1081,18 @@ impl Tool for Create {
                 },
                 "required": ["name"]
             }),
+        };
+        // Of use only for these.
+        if self.1.has_mcp() {
+            spec.parameters["properties"]["lua"] = json!({
+                "type": "boolean",
+                "description": "With `watch`: the script is Lua, not bash, to look with an MCP server: `for _, item in \
+                                ipairs(mcp.server.tool{key = \"value\"}.data.items) do print(item.id, item.title) end`. It has \
+                                `mcp`, `bash` and the standard library, and starts anew each time. Try the calls \
+                                yourself first"
+            });
         }
+        spec
     }
 
     fn show(&self, arguments: &Map<String, Value>) -> View {

@@ -22,6 +22,19 @@ A mistake in one of these turns off only the extension it is about, and is shown
     sees what the first look printed, as many commands exit with 1 on errors too.
   - `watch`: when a script prints lines that it did not print before
 
+  A `watch` can also be in Lua, to look with an [MCP server](mcp.md) without the model:
+
+  ```lua
+  for _, item in ipairs(mcp.tracker.search{query = "is:open"}.data.items) do
+    print(item.id, item.title)
+  end
+  ```
+
+  Ask for it in the same way: "tell me when the tracker has a new issue". Its calls use the
+  session's connection and sign-in, and extensions such as `pr-guard` see them. Each look
+  starts anew, without globals of the last one. A server that is looked at more often than
+  every ten minutes does not stop.
+
   With `only_if`, a yes or no question about what a script printed, a
   [decision model](models.md#a-decision-model) looks first: at each new line of a `watch`,
   or at all that a `wait_for` printed. "Handle new comments on PR 42 that ask for a change"

@@ -578,3 +578,38 @@ async fn the_limit_leaves_alone_what_is_worked_on() {
     assert!(one.turn().await.contains("Drink"));
     one.quiet().await;
 }
+
+#[tokio::test]
+async fn a_watch_can_be_in_lua() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut one = one(dir.path());
+    let refused = one.set(json!({"name": "x", "wait_for": "print(1)", "lua": true})).await;
+    assert_eq!(refused.text, "`lua` is for `watch`");
+    let broken = one.set(json!({"name": "x", "watch": "print('before') error('oops')", "lua": true})).await;
+    assert!(broken.text.contains("the script failed (exit code 1): before\n") && broken.text.contains("oops"), "{}", broken.text);
+    // Nothing printed is no line, and a long list is not cut, which would look like new lines.
+    let script = "for i = 1, 9000 do print('line ' .. i) end for line in io.lines('list') do print(line) end";
+    fs::write(dir.path().join("list"), "").unwrap();
+    let empty = one.set(json!({"name": "empty", "watch": "bash('true')", "lua": true})).await;
+    assert!(empty.text.contains("It prints 0 lines now"), "{}", empty.text);
+    one.command("delete empty").await;
+    let set = one.set(json!({"name": "list", "watch": script, "lua": true, "prompt": "Look"})).await;
+    assert!(set.text.contains("It prints 9000 lines now"), "{}", set.text);
+    one.quiet().await;
+    fs::write(dir.path().join("list"), "new\n").unwrap();
+    let text = one.turn().await;
+    assert!(text.contains("there is a new line.\n\nLook\n\n") && text.contains("instructions:\nnew\n</from>"), "{text}");
+}
+
+#[tokio::test]
+async fn a_lua_script_that_takes_too_long_is_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new(|_| None);
+    for script in ["while true do end", "bash('sleep 1; touch late')"] {
+        let when = When::Watch { script: script.into(), every: 1, lua: true };
+        let Look::Failed { why, .. } = look(&when, None, dir.path(), &host, 0).await else { panic!("{script}") };
+        assert_eq!(why, "the script did not finish");
+    }
+    sleep(Duration::from_millis(1500)).await;
+    assert!(!dir.path().join("late").exists());
+}

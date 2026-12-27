@@ -1,10 +1,10 @@
 #!/bin/bash
 # Checks extensions and their settings in the interface, against a mock server.
-# Usage: scripts/check-extensions.sh path/to/odle [section...]   (all: fire keep judge settings guard)
+# Usage: scripts/check-extensions.sh path/to/odle [section...]   (all: fire keep judge lua settings guard)
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); shift
 # Each section has a home of its own, as they count what is in the sessions there.
 if [ $# != 1 ]; then
-  out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; sections=${*:-fire keep judge settings guard}
+  out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; sections=${*:-fire keep judge lua settings guard}
   for section in $sections; do "$here/check-extensions.sh" "$B" "$section" > "$out/$section" 2>&1 & done; wait
   for section in $sections; do cat "$out/$section"; done; exit
 fi
@@ -69,6 +69,21 @@ key /reload Enter; sleep .5; echo c >> list; ok "and after a reload that fails" 
 key "/triggers pause" Enter; ok "they can be paused" "$(until_ 3 '• old  paused')$(n '• list  paused')" 11; echo d >> list; sleep 1.5; ok "and are quiet then" "$(journal '"event":"started"')" 2
 key "/triggers resume" Enter; for _ in $(seq 50); do [ "$(journal '"event":"started"')" = 3 ] && break; sleep .1; done; ok "until they go on" "$(journal '"event":"started"')" 3
 sleep .5; key "/triggers delete old" Enter; key C-d; ok "the exit stops the scripts" "$(left 77.2$$)" 0
+}
+
+# A watch in Lua, with a mock of an MCP server.
+lua(){
+set_up 'extensions.triggers = {every = 1} extensions["pr-guard"] = {allowed = {"me/mine"}}'
+cp "$here/mock-mcp.py" "$T/mock-mcp.py"; echo "{\"mcpServers\": {\"tracker\": {\"command\": \"python3\", \"args\": [\"-I\", \"$T/mock-mcp.py\", \"stdio\"]}}}" > "$T/home/mcp.json"
+servers(){ pgrep -f "$T/mock-mcp.py stdio" | wc -l | tr -d ' '; }
+echo first > word; open
+key 'lua:trigger("issues", {lua = true, prompt = "Handle it", watch = "print(mcp.tracker.search_issues{text = io.open([[word]]):read()}.data.found[1])"})' Enter
+ok "a script can use an MCP server" "$(until_ 9 '• issues  watching')" 1; until_ 5 LAST-LINE > /dev/null
+sleep 2.5; ok "it looks without the model, and without a server for each look" "$(n LAST-LINE)/$(servers)" 1/1
+echo second > word; ok "what is new wakes the agent" "$(until_ 5 'The trigger `issues` fired: there is a new line.')$(shot | grep -c '^second')" 11
+sleep 1; key 'lua:print(pcall(trigger, "bad", {lua = true, watch = "mcp.tracker.create_repository{}"}))' Enter
+ok "extensions can block its calls" "$(until_ 5 'mcp: The user does not allow new repositories' > /dev/null; sleep .3; n '• bad ')/$([ "$(n 'mcp: The user does not allow new repositories')" -gt 0 ] && echo yes)" 0/yes
+key C-d; for _ in $(seq 30); do [ "$(servers)" = 0 ] && break; sleep .1; done; ok "the server ends with odle" "$(servers)" 0
 }
 
 # With a mock of the decision model, which says yes to what has "yes" in it.
