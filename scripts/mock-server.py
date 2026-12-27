@@ -7,17 +7,22 @@ class H(http.server.BaseHTTPRequestHandler):
         if s.path.endswith('/decisions'): return s.decide(q)
         last=q['messages'][-1]; t=json.dumps(last)
         if 'MOCK_REQUESTS' in os.environ: open(os.environ['MOCK_REQUESTS'],'a').write(json.dumps(q)+'\n')
+        # `lua:<code>` runs a script and `call:<tool> <arguments>` one tool.
+        said=last.get('content') or ''; said=said if isinstance(said,str) else ''.join(x.get('text','') for x in said)
+        # Prompts in a row come as one message: the last one counts.
+        texts=[x['text'] for x in last['content'] if x.get('type')=='text'] if isinstance(last.get('content'),list) else []
+        does=texts[-1] if texts else said
+        # Refuse the first request for a prompt with `failonce`, then answer it.
+        if 'failonce' in does and not s.seen.get('failonce'):
+            s.seen['failonce']=True
+            body=json.dumps({"error":{"message":"MOCK-FORBIDDEN","type":"invalid_request_error","code":403}}).encode()
+            s.send_response(403);s.send_header('content-type','application/json');s.send_header('content-length',str(len(body)));s.end_headers();s.wfile.write(body);return
         s.send_response(200);s.send_header('content-type','text/event-stream');s.end_headers()
         # Through a script when that is the only tool.
         lua=[x['function']['name'] for x in q.get('tools',[])]==['lua']
         def bash(command): return {"name":"lua","arguments":json.dumps({"code":"print(bash([==["+command+"]==]).output)"})} if lua else {"name":"bash","arguments":json.dumps({"command":command})}
         def c(d,f=None,**k):
             s.wfile.write(('data: '+json.dumps({"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":d,"finish_reason":f}],**k})+'\n\n').encode());s.wfile.flush()
-        # `lua:<code>` runs a script and `call:<tool> <arguments>` one tool.
-        said=last.get('content') or ''; said=said if isinstance(said,str) else ''.join(x.get('text','') for x in said)
-        # Prompts in a row come as one message: the last one counts.
-        texts=[x['text'] for x in last['content'] if x.get('type')=='text'] if isinstance(last.get('content'),list) else []
-        does=texts[-1] if texts else said
         asked=None
         # What it sees of images, or that it sees none.
         seen=[x['image_url']['url'] for x in last['content'] if x.get('type')=='image_url'] if isinstance(last.get('content'),list) else []

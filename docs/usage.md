@@ -15,6 +15,7 @@ In the interactive prompt, where you can [change the keys](#keys):
 - **`!git status`** runs a command and shows the model its output, with your next prompt or during the current turn. **`!!git status`** keeps it from the model. It runs at once, also while the agent works, for as long as it takes; **Esc** stops it. A prompt sent meanwhile to an idle agent waits for the output of a `!` command.
 - **`/reply`** answers the last reply part by part, also while the agent works. It shows the paragraphs and list items of that reply: type below the marked one, and go to others with ↑/↓, Tab or Page Up/Down. **Enter** sends all answers as one prompt, each below a quote of its part, and **Alt+Enter** queues them. **Esc** moves them to the prompt, to add to them there; Ctrl+C drops them.
 - **`/new`** or **`/clear`** starts a new session when idle. Use `/resume` to return to a previous session.
+- **`/retry`** asks for the reply that failed or was stopped, without adding a message. When none is missing it says so.
 - **`/fork-tmux`** goes on in a [copy of the session](sessions.md) too, in a new tmux pane.
 - **`/sleep`** takes less memory until the next key or message; see [Sleeping](#sleeping).
 - **Ctrl+C** twice, **Ctrl+D** in the empty editor or **`/quit`** exits, and prints the command that resumes the session: `odle --session <id>`, for the same directory.
@@ -77,7 +78,7 @@ When a request fails, odle tries again as [codex](https://github.com/openai/code
   minute.
 - Not at all when a plan is used up: it says when that ends, if the provider does.
 
-**Esc** stops it. Summaries written ahead and `ask` give up after 40 seconds.
+**Esc** stops it. Summaries written ahead and `ask` give up after 40 seconds. When a request has given up, as with a 403, `/retry` sends it again, without adding the message you would otherwise have to type.
 
 A model that makes the same call again and again is told so from the third on, and
 the 20th ends the turn. Calls that take ten seconds or more do not count, as they

@@ -72,6 +72,9 @@ pub enum Command {
     SetEffort(Effort),
     /// Sum up the conversation to free context. Ignored during other work.
     Compact,
+    /// Reply again to what is already there, without a new prompt: what a failed
+    /// or stopped turn still waits for. Ignored during other work.
+    Retry,
     /// Sum up what the conversation has and `TreeNode` has not, to go there with
     /// [`Event::Left`]. Ignored during other work.
     Leave(TreeNode),
@@ -393,7 +396,7 @@ impl Inbox {
             }
             Command::Abort => self.cancel(true, hooks),
             // These are not for the work in progress.
-            Command::Compact | Command::Leave(_) | Command::Shell { .. } | Command::StopShell => {}
+            Command::Compact | Command::Retry | Command::Leave(_) | Command::Shell { .. } | Command::StopShell => {}
         }
     }
 
@@ -486,6 +489,7 @@ impl Shell {
 enum Task {
     Turns,
     Compact,
+    Retry,
     Leave(TreeNode),
 }
 
@@ -533,6 +537,10 @@ impl Worker {
                             task = Task::Compact;
                             break;
                         }
+                        Some(Command::Retry) => {
+                            task = Task::Retry;
+                            break;
+                        }
                         Some(Command::Leave(node)) => {
                             task = Task::Leave(node);
                             break;
@@ -559,7 +567,7 @@ impl Worker {
             let hooks = self.hooks.clone();
             let news = Arc::clone(&self.news);
             let mut connected = true;
-            let (turns, leaves) = (matches!(task, Task::Turns), matches!(task, Task::Leave(_)));
+            let (turns, leaves) = (matches!(task, Task::Turns | Task::Retry), matches!(task, Task::Leave(_)));
             let outcome = {
                 let work = self.work(task);
                 tokio::pin!(work);
@@ -639,7 +647,8 @@ impl Worker {
             return Outcome::Failed(format!("{error:#}"));
         }
         let outcome = match task {
-            Task::Turns => self.turns().await,
+            Task::Turns => self.turns(false).await,
+            Task::Retry => self.turns(true).await,
             Task::Compact => self.compact_now().await,
             Task::Leave(node) => self.leave(&node).await,
         };
@@ -805,6 +814,17 @@ impl Worker {
     /// Whether the last turn came to its end.
     fn ends_with_reply(&self) -> bool {
         matches!(self.messages.last().map(|message| &**message), Some(Message::Assistant(reply)) if reply.tool_calls().next().is_none())
+    }
+
+    /// Whether the conversation waits for a reply: a prompt or tool results last,
+    /// or a reply whose calls have none yet. [`Worker::answer_cut_off`] runs
+    /// before a turn, so the last of these is results by then.
+    fn awaiting_reply(&self) -> bool {
+        match self.messages.last().map(|message| &**message) {
+            Some(Message::User { .. }) => true,
+            Some(Message::Assistant(reply)) => reply.tool_calls().next().is_some(),
+            _ => false,
+        }
     }
 
     /// Whether the break was too long for the provider.
@@ -990,11 +1010,14 @@ impl Worker {
         });
     }
 
-    async fn turns(&mut self) -> anyhow::Result<Outcome> {
+    /// With `retry`, reply to what is already there instead of taking a prompt:
+    /// a turn that failed or was stopped left its prompt, or the results of its
+    /// calls, waiting for a reply.
+    async fn turns(&mut self, retry: bool) -> anyhow::Result<Outcome> {
         // Left from a turn that was stopped.
         self.config.host.take_compact();
         let mut starting = true;
-        let mut needs_reply = false;
+        let mut needs_reply = retry;
         // For the log: whether the provider still knew the conversation.
         let mut idle = self.replied.map(since);
         // The calls of the last reply, and how often they came in a row.
@@ -1004,7 +1027,12 @@ impl Worker {
                 return Ok(Outcome::Aborted);
             }
             self.add_ran()?;
-            let mut prompt = self.inbox.lock().unwrap().take(starting);
+            if starting && retry && !self.awaiting_reply() {
+                self.emit(Event::Warning("There is nothing to retry.".into()));
+                return Ok(Outcome::Done);
+            }
+            // A retry adds nothing, so a prompt waiting still waits.
+            let mut prompt = if starting && retry { None } else { self.inbox.lock().unwrap().take(starting) };
             if prompt.is_none() && !needs_reply {
                 return Ok(Outcome::Done);
             }

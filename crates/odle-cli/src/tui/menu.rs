@@ -16,6 +16,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("clear", "Start a new session (alias for /new)"),
     ("tree", "Browse and branch this session (Esc Esc)"),
     ("reply", "Answer the last reply part by part"),
+    ("retry", "Reply again without adding a prompt"),
     ("resume", "Choose a session to continue"),
     ("fork-tmux", "Go on in a copy of this session too, in a new tmux pane"),
     ("reload", "Rebuild and install Odle, then reopen this session once free (all, force)"),
