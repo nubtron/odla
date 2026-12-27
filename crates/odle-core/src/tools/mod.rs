@@ -9,6 +9,7 @@ pub mod lua;
 mod mcp;
 mod session;
 pub mod tmux;
+pub(crate) mod tree;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

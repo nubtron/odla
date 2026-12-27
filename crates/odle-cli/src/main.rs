@@ -599,7 +599,7 @@ async fn run(agent: &mut Agent, prompt: String) -> anyhow::Result<Outcome> {
                 write!(stdout, "{text}")?;
                 stdout.flush()?;
             }
-            Event::Prompt { .. } | Event::PromptsCancelled(_) | Event::ShellEnd { .. } | Event::Status { .. } | Event::Restart(_) | Event::Delta(_) | Event::Spent(_) => {}
+            Event::Prompt { .. } | Event::PromptsCancelled(_) | Event::ShellEnd { .. } | Event::Status { .. } | Event::Panel { .. } | Event::Restart(_) | Event::Delta(_) | Event::Spent(_) => {}
             Event::Reply { .. } => writeln!(stdout)?,
             Event::ToolStart(call) => {
                 let arguments: String = call.function.arguments_json().chars().take(200).collect();

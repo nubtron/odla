@@ -111,6 +111,16 @@ fn codes(style: Style) -> String {
         Some(Color::DarkGray) => Some("90"),
         _ => None,
     }.map(str::to_owned));
+    codes.extend(match style.bg {
+        Some(Color::Red) => Some("41"),
+        Some(Color::Green) => Some("42"),
+        Some(Color::Yellow) => Some("43"),
+        Some(Color::Blue) => Some("44"),
+        Some(Color::Magenta) => Some("45"),
+        Some(Color::Cyan) => Some("46"),
+        Some(Color::DarkGray) => Some("100"),
+        _ => None,
+    }.map(str::to_owned));
     for (color, code) in [(style.fg, 38), (style.bg, 48)] {
         if let Some(Color::Rgb(red, green, blue)) = color {
             codes.push(format!("{code};2;{red};{green};{blue}"));

@@ -214,6 +214,7 @@ impl Extension for Agents {
                 }
             }
             Event::Compacting => now.me.working = true,
+            Event::ToolEnd { call, .. } if call.function.name.as_str() == SEND => host.look_for_agents(),
             Event::Idle(outcome) => {
                 now.me.working = false;
                 if let (Some(parent), Some(by_user)) = (&self.0.parent, now.turn.take()) {
@@ -539,6 +540,8 @@ impl Tool for List {
     }
 }
 
+const SEND: &str = "agent_send";
+
 struct Send(Arc<State>, Host);
 
 #[derive(Deserialize)]
@@ -557,7 +560,7 @@ impl Tool for Send {
             ""
         };
         ToolSpec {
-            name: "agent_send".into(),
+            name: SEND.into(),
             description: format!(
                 "Send a message to another agent that is open. It gets it with its next step, or as a new turn, and an \
                  answer reaches you the same way: do other work or end your turn rather than wait for it. An agent \

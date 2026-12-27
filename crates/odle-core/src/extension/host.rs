@@ -15,6 +15,7 @@ use crate::decision::DecisionModel;
 use crate::model::{Effort, ModelClient, Usage};
 use crate::provider::{ModelInfo, RigClient};
 use crate::tools::ToolOutput;
+use crate::view::{Panel, Place, View};
 
 /// How an extension acts on the session that is open, from anywhere and at any
 /// time. A front end makes one and gives it to each agent it starts, so what
@@ -35,6 +36,8 @@ struct Shared {
     jobs: Mutex<Jobs>,
     /// A command or an agent was started in a tmux pane.
     opened: Notify,
+    /// Agents that this one started may have something to do.
+    agents: Notify,
 }
 
 /// The calls that go on in the background.
@@ -104,7 +107,7 @@ pub struct RoleModel {
 
 impl Host {
     pub fn new(info: InfoSource) -> Self {
-        Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), info, jobs: Mutex::default(), opened: Notify::new() }) }
+        Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), info, jobs: Mutex::default(), opened: Notify::new(), agents: Notify::new() }) }
     }
 
     pub(crate) fn named(&self, name: &'static str) -> Self {
@@ -307,9 +310,29 @@ impl Host {
         &self.shared.opened
     }
 
+    pub(crate) fn agents_may_work(&self) -> &Notify {
+        &self.shared.agents
+    }
+
+    /// Look which agents work, to show them.
+    pub(crate) fn look_for_agents(&self) {
+        self.shared.agents.notify_one();
+    }
+
     /// Show a few words for as long as they hold. Each extension has one place.
     pub fn status(&self, text: Option<String>) {
         self.emit(Event::Status { extension: self.name, text });
+    }
+
+    /// Show `view` near the prompt until [`Self::close_panel`], or until the session is
+    /// left. An extension can have several, each with a `key`, which also orders
+    /// them; the same key replaces what is there. Long ones are cut off.
+    pub fn panel(&self, key: impl Into<String>, place: Place, view: impl Into<View>) {
+        self.emit(Event::Panel { extension: self.name, key: key.into(), panel: Some(Panel { place, view: view.into() }) });
+    }
+
+    pub fn close_panel(&self, key: impl Into<String>) {
+        self.emit(Event::Panel { extension: self.name, key: key.into(), panel: None });
     }
 
     /// Tell the user something, but not the model.

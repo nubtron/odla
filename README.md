@@ -435,6 +435,12 @@ To add one, implement `Extension` in a module of `crates/odle-core/src/extension
 and add it to the list there. It can offer tools and commands, see what the agent
 does, change or block calls, work in the background, and wake the agent.
 
+What it shows is data, a `View` of `crates/odle-core/src/view.rs`: styled lines, code
+and Markdown. The interface draws it, so an extension needs no change there.
+`host.panel(key, place, view)` keeps one above or below the prompt until
+`close_panel(key)`, such as a summary or the state of a monitor. Spinners and the
+time since something started move by themselves.
+
 ### MCP servers
 
 They go in `~/.odle/mcp.json`, in the format of other clients, so entries can be

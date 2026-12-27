@@ -1,6 +1,5 @@
 //! The interactive terminal interface.
 
-mod agents;
 mod answers;
 mod clipboard;
 mod code;
@@ -17,6 +16,7 @@ mod shell;
 mod status;
 mod text;
 mod trust;
+mod view;
 
 use std::collections::BTreeMap;
 use std::io::{Stdout, Write, stdout};
@@ -43,11 +43,11 @@ use odle_core::session::{Session, TreeNode, branch_message, branch_summary, is_s
 use odle_core::skills;
 use odle_core::tools::ToolOutput;
 use odle_core::tools::tmux::{self, quote};
+use odle_core::view::Place;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
 use crate::{Asked, Setup, not_restored, open_page};
-use agents::Agents;
 use answers::Answers;
 use code::Code;
 use editor::Editor;
@@ -59,6 +59,7 @@ use screen::Screen;
 use status::Speed;
 use text::{clean, wrap};
 use trust::{Answer, Question};
+use view::Panels;
 
 const FRAME: Duration = Duration::from_millis(33);
 /// How long the width must stay the same before everything is printed again, so
@@ -198,7 +199,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     let mut dirty = false;
     while !app.quit {
         // Nothing wakes an idle session.
-        let wait = if dirty { Some(FRAME) } else { app.working.map(|_| SPIN) };
+        let wait = if dirty { Some(FRAME) } else { app.working.map(|_| SPIN).or_else(|| app.panels.moves()) };
         let next = wait.map(|wait| drawn + wait).into_iter().chain(app.reflow_at).min();
         tokio::select! {
             input = inputs.recv() => match input {
@@ -210,7 +211,6 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                 Some(event) => app.event(event),
                 None => anyhow::bail!("the agent stopped unexpectedly"),
             },
-            () = app.agents.changed() => {}
             () = until(next) => {
                 app.draw(&mut screen)?;
                 drawn = Instant::now();
@@ -404,8 +404,6 @@ struct App {
     setup: Setup,
     pane: Pane,
     agent: Agent,
-    /// Those that work for this one.
-    agents: Agents,
     session: PathBuf,
     /// A reload that waits until this session is free.
     reload: Option<Reload>,
@@ -459,6 +457,7 @@ struct App {
     branch: Option<String>,
     /// What extensions show.
     statuses: BTreeMap<&'static str, String>,
+    panels: Panels,
     quit_asked: bool,
     quit: bool,
 }
@@ -479,14 +478,10 @@ impl App {
         pane.session(&session);
         let agent = Agent::spawn(Self::agent_config(&setup)?, session, Vec::new());
         let branch = status::branch(&setup.cwd);
-        let agents = Agents::new();
-        // Some may be left from before a reload.
-        agents.look();
         Ok(Self {
             setup,
             pane,
             agent,
-            agents,
             session: path,
             reload: None,
             build: None,
@@ -519,6 +514,7 @@ impl App {
             speed: Speed::default(),
             branch,
             statuses: BTreeMap::new(),
+            panels: Panels::default(),
             quit_asked: false,
             quit: false,
         })
@@ -534,6 +530,7 @@ impl App {
         // What extensions do belongs to the session that is left.
         self.setup.shared.host.stop();
         self.statuses.clear();
+        self.panels.clear();
         self.replay(&history);
         self.session = session.path.clone();
         self.pane.session(&session);
@@ -863,9 +860,9 @@ impl App {
             lines.extend(question.lines(width));
             return lines;
         }
-        let agents = self.agents.lines(width, height);
-        if !agents.is_empty() {
-            lines.extend(agents);
+        let above = self.panels.lines(Place::Above, width, height);
+        if !above.is_empty() {
+            lines.extend(above);
             lines.push(Line::default());
         }
         let room = width.saturating_sub(2).max(1);
@@ -877,6 +874,9 @@ impl App {
         if let Some(menu) = &self.menu {
             // Leave room for the name being typed and the status.
             lines.extend(menu.lines(width, height.saturating_sub(3)));
+        } else {
+            // The menu needs the room while it is open.
+            lines.extend(self.panels.lines(Place::Below, width, height));
         }
         lines.push(cut(self.status(), width));
         lines
@@ -984,9 +984,6 @@ impl App {
                         Err(error) => self.note(&format!("{error:#}"), Style::new().fg(Color::Red)),
                     }
                 }
-                if matches!(call.function.name.as_str(), "agent" | "scout" | "agent_send") {
-                    self.agents.look();
-                }
                 self.running.retain(|running| running.id != call.id);
                 self.branch = status::branch(&self.setup.cwd);
                 let color = if output.is_error { Color::Red } else { Color::Green };
@@ -1030,6 +1027,7 @@ impl App {
             }
             Event::Status { extension, text: Some(text) } => drop(self.statuses.insert(extension, clean(&text))),
             Event::Status { extension, text: None } => drop(self.statuses.remove(extension)),
+            Event::Panel { extension, key, panel } => self.panels.set(extension, key, panel),
             Event::Idle(outcome) => {
                 if self.leaving.take().is_some() {
                     self.unstash();
@@ -1326,8 +1324,6 @@ impl App {
             self.working = Some(Instant::now());
             self.branch = status::branch(&self.setup.cwd);
             self.pane.working();
-            // The user may have given one more to do in its own pane.
-            self.agents.look();
         }
     }
 
@@ -1546,6 +1542,7 @@ impl App {
         // What extensions do belongs to the branch that is left.
         self.setup.shared.host.stop();
         self.statuses.clear();
+        self.panels.clear();
         self.context = None;
         self.editor = Editor::new();
         self.note("Continuing from the session tree.", dim());

@@ -22,6 +22,7 @@ pub mod settings;
 pub mod skills;
 pub mod tools;
 pub mod trust;
+pub mod view;
 
 /// The conversation types. They are rig's, because each message also carries
 /// the provider's own items (Codex's encrypted reasoning, for one), which have

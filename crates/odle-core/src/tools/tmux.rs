@@ -291,7 +291,7 @@ async fn place(owner: &str, cwd: &Path, script: &Path) -> anyhow::Result<String>
 
 /// An agent that was started here, with those that it started.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AgentPane {
+pub(crate) struct AgentPane {
     pub pane: String,
     /// The name of its [`Kind`].
     pub kind: String,
@@ -302,7 +302,7 @@ pub struct AgentPane {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AgentState {
+pub(crate) enum AgentState {
     Starting,
     Working,
     /// It has a reply that was not collected yet.
@@ -317,7 +317,7 @@ pub enum AgentState {
 /// The agents that work for the one in the pane `owner`, those that wait for
 /// their own, and those with a result that is not collected yet. None when
 /// nobody works.
-pub async fn working_agents(owner: &str) -> anyhow::Result<Vec<AgentPane>> {
+pub(crate) async fn working_agents(owner: &str) -> anyhow::Result<Vec<AgentPane>> {
     let [only, format] = agents_format();
     let (agents, working) = tree(&tmux(&["list-panes", "-a", "-f", &only, "-F", &format]).await?, owner);
     Ok(if working { agents } else { Vec::new() })
@@ -387,6 +387,7 @@ impl Opener {
         let _one = self.opening.lock().await;
         let opened = open(&self.pane, cwd, command, &job).await;
         self.host.opened().notify_one();
+        self.host.look_for_agents();
         match opened {
             Ok(pane) => ToolOutput::ok(pane),
             Err(error) => ToolOutput::error(format!("Could not open a pane: {error:#}")),

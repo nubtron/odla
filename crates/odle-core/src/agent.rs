@@ -23,7 +23,8 @@ use crate::message::{Message, ToolCall, ToolFunction, ToolResultContent, UserCon
 use crate::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage, compaction_limit};
 use crate::session::{Session, TreeNode, Used, ran_message};
 use crate::skills;
-use crate::tools::{Bash, Tool, ToolCtx, ToolMode, ToolOutput, ToolSpec, lua, tmux};
+use crate::view::Panel;
+use crate::tools::{Bash, Tool, ToolCtx, ToolMode, ToolOutput, ToolSpec, lua, tmux, tree};
 
 /// How much longer a call gets once something came in. Most end within that, and
 /// need not become jobs.
@@ -106,6 +107,9 @@ pub enum Event {
     Restart(PathBuf),
     /// What to show of an extension from now on; one text for each.
     Status { extension: &'static str, text: Option<String> },
+    /// Show this near the prompt from now on, instead of what the extension had there
+    /// under the same key. `None` takes it away.
+    Panel { extension: &'static str, key: String, panel: Option<Panel> },
     /// The work waits for older messages to be summed up.
     Compacting,
     /// They are, taking the context from about `before` to `after` tokens.
@@ -410,6 +414,7 @@ impl Worker {
         self.hooks.session_start(&self.session.id, &self.config.cwd);
         // In `odle "..."`, the model waits for them itself.
         let _panes = self.config.patience.map(|_| AbortOnDropHandle::new(tokio::spawn(tmux::report(self.config.host.clone()))));
+        let _agents = self.config.patience.map(|_| AbortOnDropHandle::new(tokio::spawn(tree::show(self.config.host.clone()))));
         self.resume().await;
         // A prompt that is there already goes on with the conversation.
         if commands.is_empty() && self.ends_with_reply() {
@@ -457,6 +462,8 @@ impl Worker {
                     },
                 }
             }
+            // The user may have given one more to do in its own pane.
+            self.config.host.look_for_agents();
             // It was about the task before.
             self.judging = JoinSet::new();
             self.cancel = CancellationToken::new();
