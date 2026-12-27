@@ -16,7 +16,7 @@ use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 
 use super::background::{keep_reading, stop_foreground};
-use super::{MAX_BYTES, MAX_LINES, MAX_WHOLE, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, in_cwd};
+use super::{MAX_LINES, MAX_PRINTED, MAX_WHOLE, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, in_cwd};
 use crate::extension::go_to_background;
 use crate::view::View;
 
@@ -60,7 +60,7 @@ impl Tool for Bash {
                 "Run a bash command in the working directory. Returns stdout and stderr together, up to \
                  {MAX_LINES} lines or {} KB; of longer output, the start and the end, and a file with all of it. \
                  What it starts with & goes on after it, also at the timeout.",
-                MAX_BYTES / 1024
+                MAX_PRINTED / 1024
             ),
             parameters: json!({
                 "type": "object",
@@ -162,7 +162,7 @@ async fn run(args: &BashArgs, ctx: &ToolCtx) -> std::io::Result<ToolOutput> {
         }
     };
     tokio::pin!(deadline);
-    let mut output = Output::new(if ctx.whole { MAX_WHOLE } else { MAX_BYTES });
+    let mut output = Output::new(if ctx.whole { MAX_WHOLE } else { MAX_PRINTED });
     let mut buffer = vec![0; 16 * 1024];
     let mut open = true;
     ctx.printed.push(&[]);
@@ -216,7 +216,7 @@ async fn run(args: &BashArgs, ctx: &ToolCtx) -> std::io::Result<ToolOutput> {
         End::Cancelled => false,
     };
     if !to_script {
-        output.max = MAX_BYTES;
+        output.max = MAX_PRINTED;
     }
     let (text, output_path) = output.finish_with_path()?;
     Ok(match end {
@@ -250,7 +250,7 @@ fn still_running(background: &[Pid]) -> String {
 /// The start and the end of the output, with everything in a file once it is too long.
 pub(super) struct Output {
     max: usize,
-    /// All of it, or once that is too much, at least `max / 2` bytes from each end.
+    /// All of it, or once that is too much, at least what [`ends`] says from each end.
     kept: Vec<u8>,
     /// How much there was in all.
     bytes: usize,
@@ -259,7 +259,7 @@ pub(super) struct Output {
 
 impl Output {
     /// Keeps `max` bytes, and unless `max` is for a script, [`MAX_LINES`] lines:
-    /// half from the start, half from the end.
+    /// see [`ends`].
     pub(super) fn new(max: usize) -> Self {
         Self { max, kept: Vec::new(), bytes: 0, spill: None }
     }
@@ -273,7 +273,8 @@ impl Output {
             self.start_spill()?;
         }
         if self.kept.len() > self.max * 4 {
-            self.kept.drain(self.max / 2..self.kept.len() - self.max / 2);
+            let (start, end) = ends(self.max);
+            self.kept.drain(start..self.kept.len() - end);
         }
         Ok(())
     }
@@ -299,8 +300,9 @@ impl Output {
             return Ok((String::from_utf8_lossy(&self.kept).into_owned(), None));
         };
         let (_, path) = file.keep().map_err(|error| error.error)?;
-        let start = first(&self.kept, self.max / 2, max_lines / 2);
-        let end = last(&self.kept, self.max / 2, max_lines / 2);
+        let ((start, end), (start_lines, end_lines)) = (ends(self.max), ends(max_lines));
+        let start = first(&self.kept, start, start_lines);
+        let end = last(&self.kept, end, end_lines);
         let line = start.iter().filter(|byte| **byte == b'\n').count() + 1;
         let cut = self.bytes - start.len() - end.len();
         let start = String::from_utf8_lossy(start);
@@ -314,6 +316,11 @@ impl Output {
         );
         Ok((text, Some(path)))
     }
+}
+
+/// How much of `max` is for the start and for the end, where errors are more often.
+fn ends(max: usize) -> (usize, usize) {
+    (max / 3, max - max / 3)
 }
 
 /// Up to `max` bytes and `lines` lines from the start of `text`. They are whole
@@ -437,13 +444,16 @@ mod tests {
 
     #[tokio::test]
     async fn long_output_keeps_both_ends_and_saves_all() {
-        let out = bash("seq 1 300000").await;
-        assert!(out.text.len() <= MAX_BYTES + 300 && out.text.starts_with("1\n2\n") && out.text.ends_with("\n300000\n"));
+        let out = bash("seq 100001 400000").await;
+        assert!(out.text.len() <= MAX_PRINTED + 300 && out.text.starts_with("100001\n100002\n") && out.text.ends_with("\n400000\n"));
         let lines: Vec<&str> = out.text.lines().collect();
         let note = lines.iter().position(|line| line.starts_with('[')).unwrap();
-        assert!(note == MAX_LINES / 2 && lines.len() == MAX_LINES + 1, "{note} {}", lines.len());
-        assert!(lines[note].contains("from line 1001 on"), "{}", lines[note]);
-        assert_eq!((lines[note - 1], lines[note + 1]), ("1000", "299001"));
+        assert!(lines[note].contains(&format!("from line {} on", note + 1)), "{}", lines[note]);
+        // Two thirds are from the end, in whole lines.
+        let start: usize = lines[..note].iter().map(|line| line.len() + 1).sum();
+        let end: usize = lines[note + 1..].iter().map(|line| line.len() + 1).sum();
+        assert!((MAX_PRINTED / 3 - 10..=MAX_PRINTED / 3).contains(&start), "{start}");
+        assert!((MAX_PRINTED * 2 / 3 - 10..=MAX_PRINTED * 2 / 3).contains(&end), "{end}");
         let path = lines[note].rsplit(' ').next().unwrap().trim_end_matches(']');
         assert_eq!(std::fs::read_to_string(path).unwrap().lines().count(), 300_000);
         std::fs::remove_file(path).unwrap();
@@ -465,7 +475,7 @@ mod tests {
         let ctx = ToolCtx { whole: true, ..ctx() };
         for (command, size) in [("seq 1 300000", 1_988_895), ("yes | head -c 70000000", 70_000_000)] {
             let out = Bash::default().run(json!({"command": format!("{command}; exit 3"), "check": true}), &ctx).await;
-            assert!(out.is_error && out.text.len() <= MAX_BYTES + 300, "{}", out.text.len());
+            assert!(out.is_error && out.text.len() <= MAX_PRINTED + 300, "{}", out.text.len());
             let note = out.text.lines().find(|line| line.contains("were cut here")).unwrap();
             let path = note.rsplit(' ').next().unwrap().trim_end_matches(']');
             assert_eq!(std::fs::metadata(path).unwrap().len(), size);

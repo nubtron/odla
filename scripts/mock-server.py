@@ -11,6 +11,8 @@ class H(http.server.BaseHTTPRequestHandler):
         # Through a script when that is the only tool.
         lua=[x['function']['name'] for x in q.get('tools',[])]==['lua']
         def bash(command): return {"name":"lua","arguments":json.dumps({"code":"print(bash([==["+command+"]==]).output)"})} if lua else {"name":"bash","arguments":json.dumps({"command":command})}
+        # As much as a script may show once it reads a file; `bash` by itself shows less.
+        def big(command): return {"name":"lua","arguments":json.dumps({"code":"read('/dev/null') print(bash([==["+command+"]==]).output)"})} if lua else bash(command)
         def c(d,f=None,**k):
             s.wfile.write(('data: '+json.dumps({"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":d,"finish_reason":f}],**k})+'\n\n').encode());s.wfile.flush()
         # `lua:<code>` runs a script and `call:<tool> <arguments>` one tool.
@@ -47,7 +49,7 @@ class H(http.server.BaseHTTPRequestHandler):
             elif asked:
                 c({"role":"assistant","tool_calls":[{"index":0,"id":"call_%d"%time.time_ns(),"type":"function","function":asked}]});c({},"tool_calls")
             elif last['role']!='tool' and 'bigtool' in t:
-                c({"role":"assistant","tool_calls":[{"index":0,"id":"call_%d"%time.time_ns(),"type":"function","function":bash("seq 1 9000 | tr '\\n' ' ' | fold -w 200; echo "+str(time.time_ns()))}]});c({},"tool_calls")
+                c({"role":"assistant","tool_calls":[{"index":0,"id":"call_%d"%time.time_ns(),"type":"function","function":big("seq 1 9000 | tr '\\n' ' ' | fold -w 200; echo "+str(time.time_ns()))}]});c({},"tool_calls")
             elif last['role']!='tool' and 'usetool' in t:
                 c({"role":"assistant","tool_calls":[{"index":0,"id":"call_%d"%time.time_ns(),"type":"function","function":bash("printf '\\033[31mred\\033[0m\\n'; seq 1 9")}]});c({},"tool_calls")
             elif last['role']=='tool' and 'Reload requested.' in said:

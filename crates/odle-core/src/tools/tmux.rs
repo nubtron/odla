@@ -21,7 +21,7 @@ use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep, timeout};
 
 use super::bash::Output;
-use super::{Env, MAX_BYTES, MAX_WHOLE, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, in_cwd};
+use super::{Env, MAX_PRINTED, MAX_WHOLE, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, in_cwd};
 use crate::view::View;
 use crate::extension::{Host, from};
 use crate::message::Message;
@@ -820,7 +820,7 @@ async fn screen(pane: &str, whole: bool) -> anyhow::Result<String> {
     if text.is_empty() {
         return Ok(String::new());
     }
-    let mut output = Output::new(if whole { MAX_WHOLE } else { MAX_BYTES });
+    let mut output = Output::new(if whole { MAX_WHOLE } else { MAX_PRINTED });
     output.push(text.as_bytes())?;
     output.push(b"\n")?;
     Ok(output.finish()?)

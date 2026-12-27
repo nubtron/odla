@@ -24,7 +24,7 @@ use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::bash::Output;
-use super::{MAX_BYTES, MAX_WHOLE, Tool, ToolOutput, ToolSpec, parse};
+use super::{MAX_BYTES, MAX_PRINTED, MAX_WHOLE, Tool, ToolOutput, ToolSpec, parse};
 
 pub const NAME: &str = "lua";
 /// The longest a script may compute between two calls.
@@ -63,8 +63,9 @@ pub fn spec(tools: &[ToolSpec]) -> ToolSpec {
              - Lua globals (including functions and tables) persist across calls in this live session, not after reload or resume. \
              Use local for scratch data. Retaining over 8 MiB resets Lua.\n\
              - json.decode(text), json.encode(value)\n\n\
-             Standard library available. Quote code with [=[...]=], as ]] ends [[. Tables print as JSON. Of output over {} KB you get the start and the end, and a file with all of it. Failed calls raise errors.",
+             Standard library available. Quote code with [=[...]=], as ]] ends [[. Tables print as JSON. Of output over {} KB, or {} KB if the script calls read, you get the start and the end, and a file with all of it. Failed calls raise errors.",
             functions.join("\n"),
+            MAX_PRINTED / 1024,
             MAX_BYTES / 1024
         ),
         parameters: json!({
@@ -336,6 +337,7 @@ where
     let mut done = Vec::new();
     let mut shown = Vec::new();
     let mut images = Vec::new();
+    let mut reads_files = false;
     let mut reset = None;
     let failure = loop {
         tokio::select! {
@@ -357,6 +359,7 @@ where
                 };
                 let labels: Vec<String> = calls.iter().map(label).collect();
                 let reads: Vec<bool> = calls.iter().map(|(name, _)| tools.iter().any(|tool| tool.spec().name == *name && tool.read_only())).collect();
+                reads_files |= calls.iter().any(|(name, _)| name == "read");
                 let results = call(calls).await;
                 for ((label, read), result) in labels.into_iter().zip(reads).zip(&results) {
                     if !read && (!result.is_error || result.exit_code.is_some() || result.timed_out) {
@@ -386,7 +389,9 @@ where
             reset = Some("[Lua globals reset]\n");
         }
     }
-    let mut text = printed(output.path(), if whole { MAX_WHOLE } else { MAX_BYTES }).unwrap_or_else(|error| format!("[Could not get the output: {error}]"));
+    // Files are read to be seen, where the middle of what a command prints seldom matters.
+    let max = if whole { MAX_WHOLE } else if reads_files { MAX_BYTES } else { MAX_PRINTED };
+    let mut text = printed(output.path(), max).unwrap_or_else(|error| format!("[Could not get the output: {error}]"));
     if let Some(reset) = reset.filter(|_| !whole) {
         if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
         text += reset;
@@ -893,6 +898,15 @@ mod tests {
             os.remove(r.path)
         "#;
         assert_eq!(ok(dir.path(), code).await, "17000000\n");
+    }
+
+    #[tokio::test]
+    async fn more_is_shown_of_files_than_of_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f"), format!("{}\n", "x".repeat(34)).repeat(1000)).unwrap();
+        assert_eq!(ok(dir.path(), "io.write(read('f'))").await.len(), 35_000);
+        let cut = ok(dir.path(), "io.write(bash('cat f').output)").await;
+        assert!(cut.contains("were cut here") && cut.len() < MAX_PRINTED + 300, "{}", cut.len());
     }
 
     #[tokio::test]

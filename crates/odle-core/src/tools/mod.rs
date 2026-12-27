@@ -37,6 +37,8 @@ pub use session::{Compact, History, Status};
 /// told how to get the rest: a conversation keeps every result in memory.
 pub const MAX_BYTES: usize = 50 * 1024;
 pub const MAX_LINES: usize = 2000;
+/// The most of what a command or script prints, which is rarely all of interest.
+pub const MAX_PRINTED: usize = 12 * 1024;
 
 /// How the model gets to use the tools.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
