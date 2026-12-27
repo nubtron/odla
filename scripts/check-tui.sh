@@ -33,7 +33,7 @@ idle(){ await replies $1; await spin 0; }
 pid(){ ps -ww -t "$tty" -o pid=,command= | awk -v bin="$B" '$2 == bin {print $1; exit}'; }
 resumed(){ ps -ww -p "${before:-0}" -o command= | grep -cF -- "$1"; }
 raw(){ stty -a < /dev/$tty | grep -c -- -icanon; }
-start(){ keys "clear; $1$run $2" Enter; await 'n "glm-5.3-flash · "' 1; await raw 1; }
+start(){ keys "clear; $1$run $2" Enter; await 'n "glm-5.3-flash 1M "' 1; await raw 1; }
 leave(){ before=$(pid); keys C-c C-c; ok "exits" 'ps -p ${before:-0} -o pid= | wc -l | tr -d " "' 0; }
 installed(){ cksum < "$T/install/bin/odle"; }
 
@@ -82,9 +82,9 @@ EOF
 }
 
 basics(){
-    ok "one status at start" 'n "glm-5.3-flash · "' 1
+    ok "one status at start" 'n "glm-5.3-flash 1M "' 1
     keys "hello" Enter; idle 1; keys "usetool" Enter; idle 2
-    ok "the status has the context, the speed and the cache" 'all | grep -cE "^ +1% .*glm-5.3-flash · medium · [0-9]+ tok/s · 20.1k/[^ ]+ · cache 75%"' 1
+    ok "the status has the context, the speed and the cache" 'all | grep -cE "^ +1% .*glm-5.3-flash 1M M · …/work · [0-9]+ tok/s · 20.1k · cache 75%"' 1
     resize 38 24; resize 30 24; resize 100 24
     # Without joining rows: these are wrapped by odle, not by tmux.
     ok "text is wrapped again for the new width" '$X capture-pane -p -S - | grep -cF "wrap when the pane is narrow, with code in it."' 2
@@ -92,7 +92,7 @@ basics(){
     ok "at words in a narrow pane" '$X capture-pane -p -S - | grep -c "^  .*narrow pane *$"' 2
     ok "the scrollback has no old copy" 'n "● bash printf" "› hello"' 1/1
     resize 100 24
-    ok "one status after resizes" 'n "glm-5.3-flash · "' 1
+    ok "one status after resizes" 'n "glm-5.3-flash 1M "' 1
     ok "replies" 'n LAST-LINE' 2; ok "the command is shown" 'n "● bash printf"' 1
     [ -n "$mode" ] || ok "and the script" 'n "● lua print"' 1
     ok "prompt once" 'n "› hello"' 1
@@ -106,9 +106,9 @@ basics(){
     keys "slow one" Enter; await 'n "word0 "' 1; keys "queued next" M-Enter "steer now" Enter
     ok "follow-up and steering are pending" 'n "[queued] queued next" "[steering] steer now"' 1/1
     keys M-Up; ok "Alt+Up recalls only steering" 'n "› steer now" "[steering] steer now" "[queued] queued next"' 1/0/1
-    keys C-c S-Tab; ok "Shift+Tab changes thinking while working" 'n "glm-5.3-flash · high"' 1
-    keys S-Tab S-Tab; ok "and reaches the highest level" 'n "glm-5.3-flash · max"' 1
-    keys S-Tab S-Tab; ok "thinking wraps around" 'n "glm-5.3-flash · low"' 1
+    keys C-c S-Tab; ok "Shift+Tab changes thinking while working" 'n "glm-5.3-flash 1M H ·"' 1
+    keys S-Tab S-Tab; ok "and reaches the highest level" 'n "glm-5.3-flash 1M Max ·"' 1
+    keys S-Tab S-Tab; ok "thinking wraps around" 'n "glm-5.3-flash 1M L ·"' 1
     resize 50 20; resize 90 20
     ok "streamed text once" 'n "word0 "' 1; ok "one spinner" spin 1
     ok "with the speed next to it" 'all | grep -cE "^[◐◓◑◒] [0-9]+s · [0-9]+ tok/s"' 1
@@ -116,10 +116,10 @@ basics(){
     keys C-c; keys "line one" S-Enter "line two" C-j "line three"
     ok "Shift+Enter and Ctrl+J insert newlines" 'n "  line two" "  line three"' 1/1
     resize 90 5; resize 90 30
-    ok "one status after a very short pane" 'n "glm-5.3-flash · "' 1
+    ok "one status after a very short pane" 'n "glm-5.3-flash 1M "' 1
     keys C-c; await 'n "  line two"' 0; keys "/resume" Enter; ok picker 'n "now  hello"' 1
     keys Escape; await 'n "now  hello"' 0; keys "/nope" Enter; ok "unknown command" 'n "There is no command or skill /nope"' 1
-    leave; ok "the prompt line is clean" 'n "glm-5.3-flash · "' 0
+    leave; ok "the prompt line is clean" 'n "glm-5.3-flash 1M "' 0
     keys "clear" Enter; sleep .3; $X clear-history; start "" -c
     ok "continue shows history once" 'n "› usetool"' 1; ok "and the skill as typed" 'n "› /try-me now" SKILL-BODY' 1/0
     leave; ok "exiting says how to resume" 'n "To resume this session:"' 1
@@ -133,11 +133,11 @@ jobs(){
     call(){ if [ -n "$mode" ]; then keys -l "call:bash {\"command\":\"$1\"}"; else keys -l "lua:print(bash([[$1]]).output)"; fi; keys Enter; }
     call "until [ -e go ]; do sleep .1; done; echo job-is-over"; await 'n "● bash until"' 1
     keys "look at this" Enter; ok "a message does not wait for a call" 'logged "goes on in the background as job 1, as a message came in"' 1
-    idle 1; ok "which goes on, as the status says" 'n " · 1 job · "' 1
+    idle 1; ok "which goes on, as the status says" 'n "/work · " " · 1 job"' 1/1
     keys "/jobs" Enter; ok "jobs are listed" 'n "Job 1 ("' 1
     touch $T/work/go; idle 2; ok "its result starts a turn" 'logged "Job 1 ("' 1
     # In Lua, once for the command and once for the script.
-    ok "and is shown" 'all | grep -c "^  job-is-over *$"' $([ -n "$mode" ] && echo 1 || echo 2); ok "and the status has no job" 'n " · 1 job · "' 0
+    ok "and is shown" 'all | grep -c "^  job-is-over *$"' $([ -n "$mode" ] && echo 1 || echo 2); ok "and the status has no job" 'n " · 1 job"' 0
     rm $T/work/go; call "until [ -e go ]; do sleep .1; done"; await spin 1; keys "and this" Enter; idle 3
     keys "/reload" Enter; ok "a reload waits for jobs" 'n "Reloads when this session is free"' 1; keys Escape; await 'n "Reloads when"' 0
     keys "/jobs stop 2" Enter; idle 4; ok "a job can be stopped" 'logged "failed after"' 1
@@ -202,11 +202,11 @@ reply(){
 
 stash(){
     keys C-s; ok "nothing to stash" 'n "There is no prompt to stash"' 1
-    keys "my draft" S-Enter "- line two" C-s; ok "Ctrl+S stashes" 'n "› my draft" "low · prompt stashed" "medium · prompt stashed"' 0/0/1
+    keys "my draft" S-Enter "- line two" C-s; ok "Ctrl+S stashes" 'n "› my draft" "1M M ·" "work · prompt stashed"' 0/1/1
     keys C-s; ok "Ctrl+S in an empty editor brings it back" 'n "› my draft" "  - line two" "prompt stashed"' 1/1/0
     keys C-s; await 'n "prompt stashed"' 1; keys "other" C-s
     ok "a second stash keeps both" 'n "already stashed" "› other" "prompt stashed"' 1/1/1
-    keys C-c "/effort low" Enter; ok "it comes back after a command" 'n "flash · low" "› my draft" "prompt stashed"' 1/1/0
+    keys C-c "/effort low" Enter; ok "it comes back after a command" 'n "flash 1M L ·" "› my draft" "prompt stashed"' 1/1/0
     keys C-s "hello" Enter; ok "and after a prompt" 'n "› hello" "› my draft" "prompt stashed"' 1/1/0; idle 1
     keys C-s; await 'n "prompt stashed"' 1; keys "/tree" Enter; ok "it waits for the picker" 'n "Session tree" "prompt stashed"' 1/0
     keys Up Enter; ok "a prompt from the tree is not replaced" 'n "Continuing from the session tree" "› my draft" "prompt stashed"' 1/0/1
@@ -220,14 +220,14 @@ stash(){
 
 models(){
     keys "usetool" Enter; idle 1; keys "/effort off" Enter; ok "/effort says what the model takes" 'n "Use /effort minimal, low, medium, high, xhigh or max."' 1
-    keys "/effort low" Enter; await 'n "glm-5.3-flash · low"' 1
+    keys "/effort low" Enter; await 'n "glm-5.3-flash 1M L ·"' 1
     keys "/model" Enter
     ok "built-in picker shows one model per Codex family" 'n codex/gpt-6.2-sol codex/gpt-6.3-astra codex/gpt-6.1-terra codex/gpt-6-luna codex/gpt-6.1-sol codex/gpt-6.2-astra' 1/1/1/1/0/0
     keys Escape; await 'n codex/gpt-6.2-sol' 0; configure; keys "/model" Enter
     ok "model picker rereads the configured list" 'n openrouter/picker-alpha openrouter/picker-beta codex/gpt-6.2-sol' 1/1/0
     keys 'DOES-NOT-MATCH' Enter; ok "model picker handles no match" 'n "No matching models"' 1
     keys Escape; await 'n "No matching models"' 0
-    ok "cancelling picker keeps model and effort" 'n "glm-5.3-flash · low"' 1
+    ok "cancelling picker keeps model and effort" 'n "glm-5.3-flash 1M L ·"' 1
     keys '/m' Tab Down
     ok "Tab on /m opens the picker ready for arrows" 'n "✓ openrouter/z-ai/glm" "→   openrouter/picker-alpha"' 1/1
     keys Up 'pkrbt'
@@ -239,21 +239,21 @@ models(){
     keys Escape; await 'n "picker-beta"' 0
     keys '/mc' Tab; ok "Tab on /mc lists the servers" 'n "There are no MCP servers in" "› /mcp"' 1/0
     keys 'unsent draft' C-l 'PICKER-' Down Enter
-    ok "Ctrl+L filters and selects with the configured effort" 'n "picker-beta · high" "› unsent draft"' 1/1
+    ok "Ctrl+L filters and selects with the configured effort" 'n "picker-beta 1M H ·" "› unsent draft"' 1/1
     keys C-c 'after model switch' Enter; idle 2
     ok "model switch keeps the conversation" 'grep -l "after model switch" "$T"/home/sessions/*/*.jsonl | xargs grep -l usetool | wc -l | tr -d " "' 1
-    keys '/model openrouter/not-in-picker' Enter; ok "explicit model can be outside the picker" 'n "not-in-picker · medium"' 1
+    keys '/model openrouter/not-in-picker' Enter; ok "explicit model can be outside the picker" 'n "not-in-picker 1M M ·"' 1
     keys C-l 'unconfigured' Enter
-    ok "an unusable model leaves the active model unchanged" 'n "set ODLE_PICKER_UNCONFIGURED_API_KEY" "not-in-picker · medium"' 1/1
+    ok "an unusable model leaves the active model unchanged" 'n "set ODLE_PICKER_UNCONFIGURED_API_KEY" "not-in-picker 1M M ·"' 1/1
     keys '/effort low' Enter 'with another model' Enter; idle 3; leave
-    keys "clear; ${run% -m *} -c" Enter; ok "a session goes on with its model and effort" 'n "not-in-picker · low"' 1; await raw 1
-    keys '/model openrouter/picker-beta' Enter; await 'n "picker-beta · high"' 1; keys '/new' Enter; await 'n "New session."' 1
-    keys '/resume' Enter; await 'n "Resume a session"' 1; keys Enter; ok "also after /resume" 'n "not-in-picker · low"' 1; leave
-    start "" "-e max -c"; ok "what is asked for comes first" 'n "glm-5.3-flash · max"' 1; leave
+    keys "clear; ${run% -m *} -c" Enter; ok "a session goes on with its model and effort" 'n "not-in-picker 1M L ·"' 1; await raw 1
+    keys '/model openrouter/picker-beta' Enter; await 'n "picker-beta 1M H ·"' 1; keys '/new' Enter; await 'n "New session."' 1
+    keys '/resume' Enter; await 'n "Resume a session"' 1; keys Enter; ok "also after /resume" 'n "not-in-picker 1M L ·"' 1; leave
+    start "" "-e max -c"; ok "what is asked for comes first" 'n "glm-5.3-flash 1M Max ·"' 1; leave
     keys "clear; ${run% -m *} -m openrouter/picker-alpha -r" Enter; await 'n "Resume a session"' 1; keys Enter
-    ok "also for a session that is picked" 'n "picker-alpha · medium"' 1; leave
+    ok "also for a session that is picked" 'n "picker-alpha 1M M ·"' 1; leave
     sed -i.bak 's/not-in-picker/x/; s#"openrouter/x"#"odle-picker-unconfigured/x"#' "$T"/home/sessions/*/*.jsonl; echo 'default_model = "openrouter/picker-beta"' >> "$T/home/init.lua"
-    keys "clear; ${run% -m *} -c" Enter; ok "without its key, the default is used" 'n "Could not go on with odle-picker-unconfigured/x" "picker-beta · high"' 1/1
+    keys "clear; ${run% -m *} -c" Enter; ok "without its key, the default is used" 'n "Could not go on with odle-picker-unconfigured/x" "picker-beta 1M H ·"' 1/1
 }
 
 compaction(){
@@ -308,14 +308,14 @@ reload(){
     ok "the new Odle says it reloaded" 'all | grep -cF "Reloaded Odle."' $((said + 1))
     keys "after reload" Enter; idle 3
     ok "reloaded Odle accepts prompts in the same session" 'grep -l "after reload" "$T"/home/sessions/*/*.jsonl | xargs grep -l usetool | wc -l | tr -d " "' 1
-    ok "reload preserves thinking effort" '$X capture-pane -p | grep -cF "glm-5.3-flash · high"' 1
+    ok "reload preserves thinking effort" '$X capture-pane -p | grep -cF "glm-5.3-flash 1M H ·"' 1
     leave; $X clear-history; start "export ODLE_RELOAD_FROM='$T/work'; " -c
     keys "/reload" Enter; ok "failed reload shows diagnostics" 'n "Cargo install failed"' 1
     ok "failed reload leaves installed Odle unchanged" installed "$was"
     keys "/help" Enter; ok "failed reload leaves Odle usable" 'n "Enter sends or steers"' 1
     keys "/compact" Enter
     ok "/compact uses the configured model and sends it the older history" 'logged MOCK-COMPACTION-SUMMARY' 1
-    ok "/compact keeps the active model and effort" 'n "glm-5.3-flash · high"' 1
+    ok "/compact keeps the active model and effort" 'n "glm-5.3-flash 1M H ·"' 1
     keys 'please reload Odle' Enter; ok "the reload tool uses the same Cargo error path" 'n "Cargo install failed"' 2
     ok "a failed tool-triggered reload leaves the installed Odle unchanged" installed "$was"
 }
@@ -343,7 +343,7 @@ reload-late(){
 
 fork(){
     keys "hello" Enter; idle 1; leave
-    local id=$(all | sed -n 's/^odle --session //p') held='$X capture-pane -p -t other | grep -c "glm-5.3-flash · "'
+    local id=$(all | sed -n 's/^odle --session //p') held='$X capture-pane -p -t other | grep -c "glm-5.3-flash 1M "'
     # Another odle, which has the session open.
     $X new-window -d -n other "$run --session $id"; await "$held" 1
     keys "clear; $run --session $id" Enter; ok "a session is open in one odle at a time" 'n "With --fork, you go on in a copy."' 1

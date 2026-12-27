@@ -25,7 +25,7 @@ until_(){ local end=$((SECONDS+$1)); while [ "$(n "$2")" = 0 ] && [ $SECONDS -lt
 left(){ local end=$((SECONDS+5)); while pgrep -f "sleep $1" > /dev/null && [ $SECONDS -lt $end ]; do sleep .1; done; pgrep -f "sleep $1" | wc -l | tr -d ' '; }
 gone(){ local end=$((SECONDS+$1)); while [ "$(n "$2")" != 0 ] && [ $SECONDS -lt $end ]; do sleep .1; done; n "$2"; }
 # The server stays when its last session ends: a new one could reach it while it exits.
-open(){ X kill-session -t s 2>/dev/null; X new-session -d -s s -x 150 -y 50 "$B" "$@" \; set -g exit-empty off; until_ 5 'glm-5.3-flash · ' > /dev/null; }
+open(){ X kill-session -t s 2>/dev/null; X new-session -d -s s -x 150 -y 50 "$B" "$@" \; set -g exit-empty off; until_ 5 'glm-5.3-flash 1M ' > /dev/null; }
 
 quick(){ set_up 'extensions.triggers = {every = 1}'; }
 journal(){ cat "$T"/home/sessions/*/*.triggers | grep -c "$1"; }
@@ -37,7 +37,7 @@ ok "it returns at once" "$(until_ 5 'The trigger `ci` is set.' > /dev/null; slee
 ok "a panel shows it" "$(until_ 3 '• ci  waiting')" 1
 until_ 3 LAST-LINE > /dev/null; key /triggers Enter; ok "/triggers lists it" "$(until_ 3 'ci · waits for `echo look')" 1
 sleep 1.5; ok "it looks more than once" "$([ "$(wc -l < looks)" -gt 1 ] && echo yes)" yes; ok "without the model" "$(n LAST-LINE)" 1
-key "/model flash" Enter; ok "a role is a model" "$(until_ 5 'small · ')" 1
+key "/model flash" Enter; ok "a role is a model" "$(until_ 5 'small 1M ')" 1
 sleep .3; ok "it goes on with another model" "$(n '• ci  waiting')" 1
 touch there; ok "the agent is woken" "$(until_ 5 'The trigger `ci` fired: it is there (exit code 0).')" 1
 ok "with what to do and what was printed" "$(shot | grep -c '^Merge it')$(shot | grep -c '^it is green')" 11

@@ -1,4 +1,4 @@
-//! The status bar: how full the context is, the cost, model, effort and speed.
+//! The status bar: how full the context is, the cost, model, effort, directory and speed.
 
 use std::fs;
 use std::path::Path;
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use odle_core::cache::CacheMiss;
-use odle_core::model::Usage;
+use odle_core::model::{Effort, Usage};
 
 use super::dim;
 
@@ -84,8 +84,46 @@ pub fn bar(context: Option<(u64, Option<u64>)>, cost: Option<f64>) -> Vec<Span<'
     vec![part(full, Color::Rgb(0, 0, 0), fill), part(empty, Color::Rgb(235, 235, 235), Color::Rgb(55, 55, 55))]
 }
 
-pub fn model(name: &str) -> Span<'static> {
-    Span::styled(name.to_owned(), Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+/// Such as `Sol-6.2 500k XH`. The colors here and of the directory are muted, and
+/// of a middle brightness, to be readable on a dark and on a light background.
+pub fn model(name: &str, window: Option<u64>, effort: Option<Effort>) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::styled(name.to_owned(), Style::new().fg(Color::Rgb(97, 145, 214)).add_modifier(Modifier::BOLD))];
+    spans.extend(window.map(|window| Span::styled(format!(" {}", size(window)), dim())));
+    if let Some(effort) = effort {
+        let (label, style) = level(effort);
+        spans.extend([Span::raw(" "), Span::styled(label, style)]);
+    }
+    spans
+}
+
+/// A short name for the effort, in a color that is hotter the more it is.
+fn level(effort: Effort) -> (&'static str, Style) {
+    let (label, color) = match effort {
+        Effort::Off => return ("off", dim()),
+        Effort::Minimal => ("min", Color::Rgb(120, 140, 160)),
+        Effort::Low => ("L", Color::Rgb(110, 160, 100)),
+        Effort::Medium => ("M", Color::Rgb(196, 160, 60)),
+        Effort::High => ("H", Color::Rgb(222, 125, 50)),
+        Effort::XHigh => ("XH", Color::Rgb(220, 70, 70)),
+        Effort::Max => ("Max", Color::Rgb(165, 100, 220)),
+    };
+    (label, Style::new().fg(color).add_modifier(Modifier::BOLD))
+}
+
+/// The directory and its Git branch. To fit in `room` columns, the first
+/// directories of the path are left out, but never the last one.
+pub fn place(path: &str, branch: Option<&str>, room: usize) -> Vec<Span<'static>> {
+    let branch = branch.map(|branch| Span::styled(format!(" ({branch})"), dim()));
+    let room = room.saturating_sub(branch.as_ref().map_or(0, Span::width));
+    let mut shown = path.to_owned();
+    let mut rest = path;
+    while Span::raw(shown.as_str()).width() > room {
+        let Some((_, end)) = rest.split_once('/').filter(|(_, end)| !end.is_empty()) else { break };
+        rest = end;
+        shown = format!("…/{rest}");
+    }
+    let path = Span::styled(shown, Style::new().fg(Color::Rgb(70, 155, 145)));
+    [path].into_iter().chain(branch).collect()
 }
 
 /// The percentage of the request that came from the cache, if the provider tells.
@@ -115,6 +153,11 @@ pub fn tokens(count: u64) -> String {
         _ => return count.to_string(),
     };
     format!("{}{unit}", format!("{size:.1}").trim_end_matches(".0"))
+}
+
+/// The size of a context window, such as `272k` and `1M`: rounded more than [`tokens`].
+fn size(window: u64) -> String {
+    tokens(if window < 1_000_000 { (window + 500) / 1000 * 1000 } else { window })
 }
 
 /// The Git branch that `directory` is on. Reads Git's files, as this is asked
@@ -151,6 +194,26 @@ mod tests {
     fn token_counts_are_short() {
         let counts = [999, 1000, 84_640, 272_000, 999_999, 1_000_000, 1_250_000];
         assert_eq!(counts.map(tokens), ["999", "1k", "84.6k", "272k", "1M", "1M", "1.2M"]);
+    }
+
+    #[test]
+    fn the_model_has_its_window_and_effort() {
+        let text = |window, effort| model("Sol", window, effort).iter().map(|span| span.content.as_ref()).collect::<String>();
+        assert_eq!(text(Some(500_000), Some(Effort::XHigh)), "Sol 500k XH");
+        assert_eq!(text(Some(1_048_576), Some(Effort::High)), "Sol 1M H");
+        assert_eq!(text(Some(262_144), None), "Sol 262k");
+        assert_eq!(text(Some(999_999), None), "Sol 1M");
+        assert_eq!(text(None, Some(Effort::Max)), "Sol Max");
+    }
+
+    #[test]
+    fn a_long_path_loses_its_start() {
+        let text = |path, branch, room| place(path, branch, room).iter().map(|span| span.content.as_ref()).collect::<String>();
+        assert_eq!(text("~/repos/odle", Some("main"), 19), "~/repos/odle (main)");
+        assert_eq!(text("~/repos/odle", Some("main"), 18), "…/odle (main)");
+        assert_eq!(text("/a/bc/def", None, 8), "…/bc/def");
+        assert_eq!(text("~/repos/odle", None, 0), "…/odle");
+        assert_eq!(text("/", None, 0), "/");
     }
 
     #[test]

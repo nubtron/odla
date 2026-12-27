@@ -32,8 +32,8 @@ saved(){ python3 -I -c 'import json,sys; print(*(k.removeprefix(sys.argv[2])+"="
 
 case $2 in
 asking)
-open plain; ok "nothing to ask about" "$(sees 'glm-5.3-flash · ')/$(n 'Do you trust')" 1/0
-open one/sub; ok "asks first" "$(sees 'Do you trust')/$(n 'glm-5.3-flash · ')" 1/0
+open plain; ok "nothing to ask about" "$(sees 'glm-5.3-flash 1M ')/$(n 'Do you trust')" 1/0
+open one/sub; ok "asks first" "$(sees 'Do you trust')/$(n 'glm-5.3-flash 1M ')" 1/0
 ok "says what there is" "$(n 'It has AGENTS.md, .agents/skills.')" 1
 keys x Escape; ok "Esc leaves the files out" "$(sees 'Not used, as you')/$(n 'Instructions:')/$(saved)" 1/0/
 open one; sees 'Do you trust' > /dev/null; keys C-c; sleep .3; ok "Ctrl+C exits" "$(X list-panes 2>/dev/null | grep -vc dead)" 0

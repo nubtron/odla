@@ -21,10 +21,12 @@ In the interactive prompt:
 The bar at the bottom shows how full the context is and, inside it, what the replies
 cost since the session was opened, at list prices, also with a ChatGPT plan. That has
 the replies the model [asked for](scripts.md#the-session-itself), too. Next to
-it are the model, the effort, the output speed (an estimate in green during a reply),
-the tokens in use, how much of the last request came from the provider's cache, what
-extensions show, and the directory with its Git branch. While the agent works, the
-speed is also next to the spinner. When 20k tokens or more that
+it are the model with the size of its context window, the effort (`min`, `L`, `M`, `H`,
+`XH` or `Max`, in a hotter color the higher it is), and the directory with its Git
+branch, shortened when there is little room. Then come the output speed (an estimate in
+green during a reply), the tokens in use, how much of the last request came from the
+provider's cache, and what extensions show. While the agent works, the speed is also
+next to the spinner. When 20k tokens or more that
 should have come from the cache did not, a line says so, and why if that is known.
 The session file keeps the token counts of each reply, as `usage`.
 

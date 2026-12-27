@@ -922,42 +922,35 @@ impl App {
             // The menu needs the room while it is open.
             lines.extend(self.panels.lines(Place::Below, width, height));
         }
-        lines.push(cut(self.status(), width));
+        lines.push(cut(self.status(width), width));
         lines
     }
 
-    fn status(&self) -> Line<'static> {
+    fn status(&self, width: usize) -> Line<'static> {
         if self.quit_asked {
             return Line::styled("Press Ctrl+C again to exit", dim());
         }
-        let mut parts = vec![vec![status::model(self.setup.model.short_name())]];
-        if !self.setup.efforts.is_empty() {
-            parts.push(vec![Span::styled(self.setup.effort.name(), dim())]);
-        }
+        let effort = (!self.setup.efforts.is_empty()).then_some(self.setup.effort);
+        let mut spans = status::bar(self.context, self.cost);
+        spans.push(Span::raw(" "));
+        spans.extend(status::model(self.setup.model.short_name(), self.setup.context_window(), effort));
+
+        let mut parts = Vec::new();
         if self.stash.is_some() {
             parts.push(vec![Span::styled("prompt stashed", dim())]);
         }
         parts.extend(self.speed.span().map(|span| vec![span]));
-        match self.context {
-            Some((used, Some(window))) => {
-                parts.push(vec![Span::styled(format!("{}/{}", status::tokens(used), status::tokens(window)), dim())]);
-            }
-            Some((used, None)) => parts.push(vec![Span::styled(status::tokens(used), dim())]),
-            None => {}
-        }
+        parts.extend(self.context.map(|(used, _)| vec![Span::styled(status::tokens(used), dim())]));
         parts.extend(self.cached.map(|percent| vec![Span::styled(format!("cache {percent}%"), dim())]));
-        // Before what may be cut off in a narrow pane.
         parts.extend(self.statuses.values().map(|line| view::status(line).collect()));
-        let mut place = home_relative(&self.setup.cwd);
-        if let Some(branch) = &self.branch {
-            place += &format!(" ({})", clean(branch));
-        }
-        parts.push(vec![Span::styled(place, dim())]);
-        let mut spans = status::bar(self.context, self.cost);
-        for (at, part) in parts.into_iter().enumerate() {
-            spans.push(if at == 0 { Span::raw(" ") } else { Span::styled(" · ", dim()) });
-            spans.extend(part);
-        }
+        let separator = || Span::styled(" · ", dim());
+        let after: Vec<Span> = parts.into_iter().flat_map(|part| [separator()].into_iter().chain(part)).collect();
+
+        spans.push(separator());
+        let taken: usize = spans.iter().chain(&after).map(Span::width).sum();
+        let branch = self.branch.as_deref().map(clean);
+        spans.extend(status::place(&clean(&home_relative(&self.setup.cwd)), branch.as_deref(), width.saturating_sub(taken)));
+        spans.extend(after);
         Line::from(spans)
     }
 
