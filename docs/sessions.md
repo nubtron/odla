@@ -60,6 +60,7 @@ used later. From 60,000 tokens on, or a quarter of the limit if that is less:
 |---|---|
 | at 85% of the limit | at the limit |
 | when you are away for 5/6 of `cache_minutes` | when you are back after `cache_minutes` |
+| `summarize_after` minutes after the last reply, if you set it | in any of the other cases |
 | when the decision model finds the task done | when it finds that your next prompt starts another |
 
 `/compact` also uses one that is written. A second `/compact` in a row does nothing.
@@ -70,7 +71,18 @@ then, if it has no summary yet, and the time you were away goes on counting.
 After `cache_minutes` without a request, the provider has forgotten the conversation,
 and reading all of it again costs full price. It is set to 30 for recent OpenAI
 models: what OpenAI's API promises, and a guess for a ChatGPT plan. For others it is
-not known, and breaks do nothing until you set it; 0 turns it off.
+not known, and nothing is done about breaks until you set it; 0 turns it off.
+
+`summarize_after` in `init.lua` is a timer of your own, for any model. It is off unless
+you set it. It has to be less than [`sleep_after`](usage.md#sleeping), as a session that
+sleeps writes nothing:
+
+```lua
+summarize_after = 10                       -- minutes; 0 is never
+summarize_after_unknown_cache_only = true  -- not for models that have `cache_minutes`
+```
+
+With the second line, it is only for models whose `cache_minutes` is not set, or 0.
 
 The last row needs a `decision_model`. After a reply it is sent the start of your last
 five messages, the end of the reply and the start of the last 20 tool calls, and with

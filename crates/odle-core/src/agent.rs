@@ -194,6 +194,8 @@ pub struct Config {
     pub compaction_model: Option<CompactionModel>,
     /// Says where the conversation can be summed up. It is sent parts of it.
     pub judge: Option<Arc<DecisionModel>>,
+    /// How long after a reply to write a summary for later, whatever the provider remembers.
+    pub summarize_after: Option<Duration>,
     /// Where to note what was summed up and why.
     pub compaction_log: Option<PathBuf>,
     pub tools: Vec<Arc<dyn Tool>>,
@@ -261,6 +263,7 @@ impl Agent {
             judge_failed: false,
             replied: None,
             idled: false,
+            timed: false,
             reported: session.reported,
             config,
             session,
@@ -330,8 +333,10 @@ struct Worker {
     judge_failed: bool,
     /// When the provider last had the conversation.
     replied: Option<SystemTime>,
-    /// A summary was considered since then.
+    /// A summary was considered since then, as the provider was about to forget it.
     idled: bool,
+    /// The same for `summarize_after`.
+    timed: bool,
 }
 
 /// Something for the model to read.
@@ -514,12 +519,13 @@ impl Worker {
                 if waiting && !shell.awaited {
                     break;
                 }
-                let forgets = self.forgets_in();
+                let due = self.summary_due();
                 tokio::select! {
                     Some(judged) = self.judging.join_next() => self.judged(judged),
-                    () = tokio::time::sleep(forgets.unwrap_or_default()), if forgets.is_some() => {
-                        self.idled = true;
-                        self.prepare("idle");
+                    () = tokio::time::sleep(due.unwrap_or_default().0), if due.is_some() => {
+                        let timer = due.is_some_and(|(_, timer)| timer);
+                        *(if timer { &mut self.timed } else { &mut self.idled }) = true;
+                        self.prepare(if timer { "timer" } else { "idle" });
                     }
                     Some(ended) = shell.ended() => self.inbox.lock().unwrap().ended(ended, &self.hooks),
                     command = commands.recv() => match command {
@@ -586,7 +592,7 @@ impl Worker {
             if !connected || (leaves && done) {
                 return;
             }
-            self.idled = false;
+            (self.idled, self.timed) = (false, false);
             if done && turns {
                 self.judge_end();
             }
@@ -767,9 +773,10 @@ impl Worker {
             let reply = self.messages.iter().rposition(|message| matches!(**message, Message::Assistant(_)));
             self.replied = reply.and_then(|at| crate::session::time(self.session.ids()[at]));
         }
-        // When it is forgotten already, a summary saves nothing until there is a
-        // prompt, and the user may only want to look.
+        // When it is forgotten already, or the timer is over, a summary saves nothing
+        // until there is a prompt, and the user may only want to look.
         self.idled = self.is_forgotten();
+        self.timed = self.config.summarize_after.zip(self.replied).is_some_and(|(after, replied)| since(replied) >= after);
         if self.cut_off().is_some() {
             self.emit(Event::Warning("Odle ended during the last call, so it is not known how far that got. \
                 The model is told to check, with your next prompt.".into()));
@@ -805,12 +812,15 @@ impl Worker {
         self.config.model.cache_lifetime().zip(self.replied).is_some_and(|(lifetime, replied)| since(replied) >= lifetime)
     }
 
-    /// How long until the provider forgets the conversation, less the time to sum it
-    /// up. `None` when that is not known, or there is nothing to do about it.
-    fn forgets_in(&self) -> Option<Duration> {
-        let lifetime = self.config.model.cache_lifetime()?;
-        let replied = self.replied.filter(|_| !self.idled && self.context() >= self.worth_it())?;
-        Some((lifetime * 5 / 6).saturating_sub(since(replied)))
+    /// How long until a summary is due if nothing happens, and whether that is for
+    /// `summarize_after`. Else the provider is about to forget the conversation, less
+    /// the time to sum it up. `None` when there is nothing to wait for.
+    fn summary_due(&self) -> Option<(Duration, bool)> {
+        let replied = self.replied.filter(|_| self.context() >= self.worth_it())?;
+        let forgets = self.config.model.cache_lifetime().filter(|_| !self.idled).map(|lifetime| (lifetime * 5 / 6, false));
+        let timer = self.config.summarize_after.filter(|_| !self.timed).map(|after| (after, true));
+        let (after, timer) = forgets.into_iter().chain(timer).min()?;
+        Some((after.saturating_sub(since(replied)), timer))
     }
 
     /// Ask whether the task is done.

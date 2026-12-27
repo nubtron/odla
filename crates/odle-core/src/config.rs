@@ -35,6 +35,11 @@ const DECISION: &str = "decision";
 /// In minutes.
 const SLEEP_AFTER: f64 = 30.0;
 
+/// `None` for 0, which is never.
+fn minutes(minutes: f64) -> Option<Duration> {
+    Duration::try_from_secs_f64(minutes * 60.0).ok().filter(|time| !time.is_zero())
+}
+
 /// One file. A misspelled key is an error, not ignored.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -45,6 +50,9 @@ struct File {
     compaction_model: Option<String>,
     decision_model: Option<String>,
     compact_at_checkpoints: Option<bool>,
+    /// In minutes; 0 is never.
+    summarize_after: Option<f64>,
+    summarize_after_unknown_cache_only: Option<bool>,
     /// In minutes; 0 is never.
     sleep_after: Option<f64>,
     /// Models by what they are for. These names go wherever a model is named.
@@ -361,10 +369,19 @@ impl Config {
         self.files.iter().rev().find_map(|file| file.compact_at_checkpoints).unwrap_or(true)
     }
 
+    /// How long after the last reply of `model` to write a summary for later, if ever.
+    /// This does not depend on when its provider forgets the conversation.
+    pub fn summarize_after(&self, model: &ModelConfig) -> Option<Duration> {
+        let unknown_only = self.files.iter().rev().find_map(|file| file.summarize_after_unknown_cache_only).unwrap_or(false);
+        if unknown_only && model.limits.cache_minutes.is_some_and(|minutes| minutes > 0.0) {
+            return None;
+        }
+        minutes(self.files.iter().rev().find_map(|file| file.summarize_after)?)
+    }
+
     /// How long an odle is idle before a smaller program waits in its place, if ever.
     pub fn sleep_after(&self) -> Option<Duration> {
-        let minutes = self.files.iter().rev().find_map(|file| file.sleep_after).unwrap_or(SLEEP_AFTER);
-        Duration::try_from_secs_f64(minutes * 60.0).ok().filter(|time| !time.is_zero())
+        minutes(self.files.iter().rev().find_map(|file| file.sleep_after).unwrap_or(SLEEP_AFTER))
     }
 
     /// The model that has `role`: the user's choice, else the one that goes with
@@ -528,6 +545,23 @@ mod tests {
         .unwrap();
         assert_eq!((minutes(&own, "codex/gpt-6.2-sol"), minutes(&own, "a/b")), (Some(0.0), Some(7.5)));
         assert!(!own.compact_at_checkpoints());
+    }
+
+    #[test]
+    fn a_timer_for_summaries_can_leave_out_models_with_a_known_cache() {
+        let after = |text: &str, name: &str| {
+            let config = config(text).unwrap();
+            config.summarize_after(&config.model(name).unwrap())
+        };
+        let (known, unknown, ten) = ("codex/gpt-6.2-sol", "a/b", Some(Duration::from_secs(600)));
+        assert_eq!((after("", known), after("", unknown)), (None, None));
+        assert_eq!((after("summarize_after = 0", unknown), after("summarize_after_unknown_cache_only = true", unknown)), (None, None));
+        assert_eq!((after("summarize_after = 10", known), after("summarize_after = 10", unknown)), (ten, ten));
+        let only = "summarize_after = 10\nsummarize_after_unknown_cache_only = true\n";
+        assert_eq!((after(only, known), after(only, unknown)), (None, ten));
+        // 0 turns the other timer off, so this one is all there is.
+        assert_eq!(after(&format!("{only}providers.codex = {{defaults = {{cache_minutes = 0}}}}"), known), ten);
+        assert_eq!(after(&format!("{only}providers.a = {{defaults = {{cache_minutes = 5}}}}"), unknown), None);
     }
 
     #[test]

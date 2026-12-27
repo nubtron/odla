@@ -335,6 +335,9 @@ EOF
     ok "and used after that" 'n "Summed up the conversation after a long break: 20k → "' 1
     ok "the log is private and has no text" 'ls -l $T/home/compactions.jsonl | cut -c1-10; grep -c bigtool $T/home/compactions.jsonl' $'-rw-------\n0'
     ok "without questions when they are turned off" 'grep -c judged $T/home/compactions.jsonl' $asked
+    leave; $X clear-history; set_up "compact_at_checkpoints = false; summarize_after = 0.03; summarize_after_unknown_cache_only = true"; start
+    keys "hello" Enter; idle 9; keys "usetool" Enter; idle 10; keys "bigtool yes" Enter; idle 11
+    ok "one is written after summarize_after" 'grep -c "\"on\":\"timer\"" $T/home/compactions.jsonl' 1; ok "all of it" written 3
 }
 
 reload(){

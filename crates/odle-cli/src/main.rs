@@ -256,6 +256,8 @@ struct Setup {
     decisions: Option<Arc<DecisionModel>>,
     /// They also say where to sum up the conversation.
     checkpoints: bool,
+    /// How long after a reply to write a summary for later.
+    summarize_after: Option<Duration>,
     /// How long it is idle before it sleeps.
     sleep_after: Option<Duration>,
     shared: Shared,
@@ -305,7 +307,8 @@ impl Setup {
         let info = model_info(&model);
         let efforts = provider::efforts(&model, info.as_ref());
         let effort = effort.within(&efforts).unwrap_or(effort);
-        Ok(Self { info, model, shared, compaction_model, decisions, checkpoints: config.compact_at_checkpoints(), sleep_after: config.sleep_after(), effort, efforts, cwd, trust })
+        let summarize_after = config.summarize_after(&model);
+        Ok(Self { summarize_after, info, model, shared, compaction_model, decisions, checkpoints: config.compact_at_checkpoints(), sleep_after: config.sleep_after(), effort, efforts, cwd, trust })
     }
 
     fn trusted(&self) -> bool {
@@ -364,6 +367,7 @@ impl Setup {
             model_name: self.model.name.clone(),
             compaction_model: self.compaction_model.clone(),
             judge: self.decisions.clone().filter(|_| self.checkpoints),
+            summarize_after: self.summarize_after,
             compaction_log: Some(odle_core::paths::compactions()),
             tools: self.tools()?,
             tool_mode: self.model.limits.tools.unwrap_or_default(),

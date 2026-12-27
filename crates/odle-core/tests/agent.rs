@@ -155,6 +155,7 @@ fn config(model: Arc<Script>, cwd: &Path) -> Config {
         model_name: "a/model".into(),
         compaction_model: None,
         judge: None,
+        summarize_after: None,
         compaction_log: Some(cwd.join("log")),
         tools: tools::builtin(false),
         tool_mode: ToolMode::Separate,
@@ -1111,6 +1112,31 @@ async fn a_break_goes_on_through_a_reload() {
     reopen(&mut t, &writer, None);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(writer.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_summary_can_be_written_after_a_time_of_ones_own() {
+    let steps = vec![Step::Fill("one", 300), Step::Say("two")];
+    let (mut t, writer) = with_writer(steps, vec![Step::Say("S")], None, None);
+    let timer = |t: &mut Fixture, after| {
+        let (session, history) = Session::open(&t.path).unwrap();
+        let compaction_model = Some(CompactionModel { client: writer.clone(), effort: Effort::Low });
+        let config = Config { compaction_model, summarize_after: Some(after), ..config(t.model.clone(), t.dir.path()) };
+        t.agent = Agent::spawn(config, session, history);
+    };
+    t.turn(&"a".repeat(1000)).await;
+    // To open one after that time costs nothing.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    timer(&mut t, Duration::from_millis(50));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(writer.requests.lock().unwrap().is_empty());
+
+    timer(&mut t, Duration::from_millis(1500));
+    t.logged(WRITTEN, 1).await;
+    assert!(t.logged("started", 1).await.contains(r#""on":"timer""#));
+    // It is there for later, and coming back is no reason to use it.
+    assert_eq!(t.turn("back").await, (Outcome::Done, vec![]));
+    assert_eq!(writer.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
