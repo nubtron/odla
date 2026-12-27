@@ -101,7 +101,8 @@ id=$(X capture-pane -p -J -t %0 -S - | sed -n 's/.*(pane %1, session \([0-9a-f-]
 say %0 "lua:parallel({agent_send, \"$id\", \"are you back\"}, {agent_send, \"$id\", \"and still there\"})"
 ok "one that was closed is opened again, once" "$(until_is 15 "%2 " panes)/$(until_is 10 1 shown %2 'are you back')" "%2 /1"
 ok "with all it knew" "$(until_is 5 1 shown %2 '› say hello')/$(shown %2 'a follow-up')" 1/1
-ok "for the one that started it" "$(until_is 5 2 shown %2 'A message from the agent that started you')" 2
+# One is from before.
+ok "for the one that started it" "$(until_is 5 3 shown %2 'A message from the agent that started you')" 3
 back(){ [ "$(shown %0 "The agent you started (pane %2, session $id")" -gt 0 ] && echo yes; }
 ok "which gets its reply" "$(until_is 10 yes back)" yes
 until_is 5 ready status %2 > /dev/null; until_is 5 ready status %0 > /dev/null
