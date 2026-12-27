@@ -8,10 +8,11 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, bail};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
 use crate::cache::{CacheMiss, Previous};
+use crate::config::SCOUT;
 use crate::extension::{from, woken};
 use crate::message::{Message, UserContent};
 use crate::model::{Effort, Usage};
@@ -70,9 +71,23 @@ pub struct Used {
 pub struct Starter {
     /// The session of that one.
     pub session: String,
-    /// Whether the agent is a scout.
-    #[serde(default)]
-    pub scout: bool,
+    /// The type of the agent; `None` if it is one like its starter. It was `scout`
+    /// or not before there were others.
+    #[serde(default, alias = "scout", deserialize_with = "agent_type", skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+
+fn agent_type<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Is {
+        Scout(bool),
+        Type(String),
+    }
+    Ok(match Is::deserialize(from)? {
+        Is::Scout(scout) => scout.then(|| SCOUT.into()),
+        Is::Type(name) => Some(name),
+    })
 }
 
 /// The session of an agent that another one started.
@@ -80,7 +95,8 @@ pub struct Starter {
 pub(crate) struct AgentSession {
     pub path: PathBuf,
     pub cwd: PathBuf,
-    pub scout: bool,
+    /// See [`Starter::agent`].
+    pub agent: Option<String>,
     /// See [`Session::fork`].
     pub fork: bool,
 }
@@ -488,7 +504,7 @@ impl Session {
             if let Entry::Session { cwd, forked, starter: Some(by), .. } = serde_json::from_str(&header)?
                 && by.session == starter
             {
-                return Ok(Some(AgentSession { path, cwd, scout: by.scout, fork: forked.is_some() }));
+                return Ok(Some(AgentSession { path, cwd, agent: by.agent, fork: forked.is_some() }));
             }
         }
         Ok(None)
@@ -692,7 +708,7 @@ impl Session {
              it was doing to it, unless the user says otherwise. What it started in the background and its triggers stay \
              with it, and nothing of that is reported here.", index.id)));
         let message = note.cloned().unwrap_or_else(copied);
-        let starter = note.map(|_| Box::new(Starter { session: index.id, scout: false }));
+        let starter = note.map(|_| Box::new(Starter { session: index.id, agent: None }));
         let header = Entry::Session { version: VERSION, id: new.id, cwd: new.cwd, forked: Some(id), starter };
         let note = Entry::Message { id, parent, message, used: None, usage: None };
         let (header, note) = (serde_json::to_vec(&header)?, serde_json::to_vec(&note)?);
@@ -802,16 +818,20 @@ mod tests {
         let mut one = Session::create_in(root.path(), Path::new("/p"));
         one.append(&Message::user("one")).unwrap();
         let mut scout = Session::create_in(root.path(), Path::new("/other"));
-        scout.starter = Some(Box::new(Starter { session: one.id.clone(), scout: true }));
+        scout.starter = Some(Box::new(Starter { session: one.id.clone(), agent: Some("scout".into()) }));
         scout.append(&Message::user("two")).unwrap();
         let fork = Session::fork_in(root.path(), &one.path, Path::new("/p"), Some(&Message::user("note"))).unwrap();
 
         let find = |starter: &str, id: &str| Session::started_by_in(root.path(), starter, id).unwrap();
-        let found = AgentSession { path: scout.path.clone(), cwd: "/other".into(), scout: true, fork: false };
+        let found = AgentSession { path: scout.path.clone(), cwd: "/other".into(), agent: Some("scout".into()), fork: false };
         assert_eq!(find(&one.id, &scout.id), Some(found));
-        let found = AgentSession { path: fork.clone(), cwd: "/p".into(), scout: false, fork: true };
+        let found = AgentSession { path: fork.clone(), cwd: "/p".into(), agent: None, fork: true };
         assert_eq!(find(&one.id, fork.file_stem().unwrap().to_str().unwrap()), Some(found));
         assert_eq!((find("another", &scout.id), find(&one.id, &one.id), find(&one.id, "%5")), (None, None, None));
+
+        let read = |text: &str| serde_json::from_str::<Starter>(text).unwrap().agent;
+        assert_eq!(read(r#"{"session": "a", "scout": true}"#).as_deref(), Some("scout"));
+        assert_eq!((read(r#"{"session": "a", "scout": false}"#), read(r#"{"session": "a"}"#)), (None, None));
     }
 
     #[test]

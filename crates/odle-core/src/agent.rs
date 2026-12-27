@@ -188,6 +188,8 @@ pub struct Config {
     pub compaction_log: Option<PathBuf>,
     pub tools: Vec<Arc<dyn Tool>>,
     pub tool_mode: ToolMode,
+    /// Tools not to offer, also of extensions; see [`tools::without`].
+    pub exclude_tools: Vec<String>,
     pub extensions: Vec<Arc<dyn Extension>>,
     pub host: Host,
     pub effort: Effort,
@@ -221,10 +223,11 @@ impl Agent {
         let hooks = Hooks::new(&config.extensions, &config.host, event_tx);
         let extra = hooks.commands();
         tools.extend(hooks.tools());
+        let mode = tools::without(&config.exclude_tools, &mut tools, config.tool_mode);
         let names: Vec<ToolSpec> = tools.iter().map(|tool| tool.spec()).collect();
         let shown = names.iter().map(|spec| spec.name.clone()).zip(tools.iter().cloned()).collect();
         let worker = Worker {
-            specs: match config.tool_mode {
+            specs: match mode {
                 ToolMode::Separate => names.clone(),
                 ToolMode::Lua => vec![lua::spec(&names)],
             },
@@ -232,7 +235,7 @@ impl Agent {
                 lua: lua::Runtime::default(),
                 names: names.into_iter().map(|spec| spec.name).collect(),
                 tools,
-                mode: config.tool_mode,
+                mode,
                 cwd: config.cwd.clone(),
                 hooks: hooks.clone(),
             }),

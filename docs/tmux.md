@@ -1,7 +1,8 @@
 # odle in tmux
 
 odle leaves to tmux what would otherwise need code and memory of its own. In a
-tmux pane, the model gets two more tools, and `scout` once [set up](mcp.md#scouts):
+tmux pane, the model gets two more tools, `scout` once [set up](mcp.md#scouts), and your own
+[types of agents](agents.md):
 
 - `tmux_run` starts a command in a pane, for servers and long builds. The model does
   not wait: when the command ends, it is told the exit code and the output, during
@@ -15,10 +16,10 @@ tmux pane, the model gets two more tools, and `scout` once [set up](mcp.md#scout
   is opened again when the model [asks it more](extensions.md). Nothing is closed that you
   are looking at, nor an agent that you wrote to yourself or that still runs something.
 - `agent` gives a task to another odle in a pane, where you can follow and steer it. Its
-  last reply reaches its parent [by itself](extensions.md), once its own scouts are done.
+  last reply reaches its parent [by itself](extensions.md), once the agents that it started are done.
   If something else that it started still runs, the reply says so, and another follows.
   An agent that is quit before that is told too. It has the model and effort its
-  parent's session was opened with, and starts no agents itself, only [scouts](mcp.md#scouts).
+  parent's session was opened with, and starts no agents like itself, only those with a [type](agents.md).
   With `cwd`, it works in another directory, such as another repository, and uses the
   instructions and skills from there besides your own, if you
   [trust](sessions.md#trusting-a-project) that project.
@@ -29,7 +30,7 @@ tmux pane, the model gets two more tools, and `scout` once [set up](mcp.md#scout
 `odle "..."` has no later turn to be told anything in. There, `tmux_wait` waits for a
 pane and returns its output and exit code, or the reply of the agent in it.
 
-While agents or scouts work, a tree above the prompt shows them, each below the one
+While agents work, a tree above the prompt shows them, each below the one
 that started it, with its pane, its status and its task:
 
 ```

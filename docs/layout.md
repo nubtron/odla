@@ -9,7 +9,7 @@
   - `mcp`: MCP servers and signing in to them, on top of
     [rmcp](https://github.com/modelcontextprotocol/rust-sdk)
   - `init`: running `init.lua`
-  - `config`: what it and `models.lua` say about models
+  - `config`: what it and `models.lua` say about models and types of agents
   - `context`: instruction files
   - `skills`: finding skills, and adding one to a prompt
   - `trust`: which projects may bring instructions and skills

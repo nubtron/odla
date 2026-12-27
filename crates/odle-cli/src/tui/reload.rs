@@ -96,9 +96,7 @@ pub fn arguments(setup: &Setup, session: &Path) -> Vec<OsString> {
     if session.exists() {
         arguments.extend(["--session".into(), session.into()]);
     }
-    if setup.shared.scout {
-        arguments.push("--scout".into());
-    }
+    arguments.extend(setup.shared.arguments().map(Into::into));
     if setup.trust.is_some() {
         arguments.push(setup.trust_argument().into());
     }

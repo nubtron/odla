@@ -38,7 +38,7 @@ const FORK: &str = "ODLE_FORK";
 /// What such an agent is told between that conversation and its task.
 const FORKED: &str = "You are another agent now, started by the one in the conversation above with a copy of it.\n\
 It goes on itself with what the user asked for there, and with what runs in the background. Do only the task that \
-follows. Your last reply goes to it by itself, once your scouts are done. You cannot start agents, only scouts.";
+follows. Your last reply goes to it by itself, once the agents you started are done. You cannot use `agent`.";
 /// What an odle last came to, on its own pane: `done` and its session's file,
 /// or `failed` and the error. Not set while it works.
 pub const RESULT: &str = "@odle_result";
@@ -80,7 +80,7 @@ const RARELY: Duration = Duration::from_secs(10);
 
 /// An agent that this one can start, as a tool.
 pub struct Kind {
-    pub name: &'static str,
+    pub name: String,
     /// What to use it for. How to is added.
     pub about: String,
     /// The command that starts it, to which the task is added.
@@ -447,8 +447,8 @@ pub(crate) async fn reopen(host: &Host, agent: &AgentSession, cwd: &Path, messag
     ensure!(agent.cwd.is_dir(), "its directory {} is gone", agent.cwd.display());
     let program = std::env::current_exe()?;
     let mut words = vec![program.as_os_str(), OsStr::new("-i")];
-    if agent.scout {
-        words.push(OsStr::new("--scout"));
+    if let Some(name) = &agent.agent {
+        words.extend([OsStr::new("--agent"), OsStr::new(name)]);
     }
     if trust::root(&agent.cwd) == trust::root(cwd) {
         words.push(OsStr::new(if host.state().trusted { "--approve" } else { "--no-approve" }));
@@ -461,7 +461,7 @@ pub(crate) async fn reopen(host: &Host, agent: &AgentSession, cwd: &Path, messag
         command.extend(quote(word));
     }
     let session = host.session().map(|(id, _)| id).unwrap_or_default();
-    let about = about(if agent.scout { "scout" } else { "agent" }, message);
+    let about = about(agent.agent.as_deref().unwrap_or("agent"), message);
     let job = Job { session, about, is_agent: true, is_fork: agent.fork, report: true, env: Env::new() };
     let pane = open(&owner, &agent.cwd, &command, &job).await?;
     host.opened().notify_one();
@@ -610,7 +610,7 @@ impl Tool for Agent {
             "works in the same directory and "
         };
         ToolSpec {
-            name: self.kind.name.into(),
+            name: self.kind.name.clone(),
             description: format!(
                 "{} It runs in a new tmux pane. Returns the pane's id without waiting; {}. It {place}knows nothing of \
                  this conversation, so tell it all it needs. {}",
@@ -666,7 +666,7 @@ impl Tool for Agent {
             command.push(b' ');
             command.extend(quote(word));
         }
-        let output = self.opener.open(&cwd, &command, about(self.kind.name, &args.task), true, fork, Env::new()).await;
+        let output = self.opener.open(&cwd, &command, about(&self.kind.name, &args.task), true, fork, Env::new()).await;
         if output.is_error && let Some(Ok(copy)) = copy {
             let _ = std::fs::remove_file(copy);
         }

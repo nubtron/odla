@@ -76,6 +76,17 @@
 --  },
 --}
 
+-- Agents ---------------------------------------------------------------------------
+
+-- Types of agents that the model can start in tmux, besides `scout`; see docs/agents.md.
+-- MCP servers go to all of them, unless mcp.json excludes one.
+--agents.reviewer = {
+--  about = "Review a change and report what is wrong with it.",
+--  model = "worker", -- a role or provider/model; that of the odle that starts it if not set
+--  prompt = "You review changes. Report only what is wrong, with file and line.",
+--  exclude_tools = {"write", "edit", "bash"}, -- without `bash` also no other way to run commands
+--}
+
 -- Extensions -----------------------------------------------------------------------
 
 -- `false` turns one off. The numbers are the defaults.

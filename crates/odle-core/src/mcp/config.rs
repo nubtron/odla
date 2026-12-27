@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::keys;
+use crate::config::MAIN;
 
 const TIMEOUT: u64 = 60;
 
@@ -37,8 +38,12 @@ pub struct ServerConfig {
     pub oauth: OAuth,
     /// What the server is for; the model sees it before it connects.
     pub description: Option<String>,
-    /// Only scouts get it; see [`super::Servers::split_scouts`].
-    pub scout: bool,
+    /// The types of agents that do not get it, of which an odle without one is
+    /// `main`; see [`super::Servers::split`].
+    #[serde(alias = "exclude_agents")]
+    pub exclude_agents: Vec<String>,
+    /// What said that before: not for `main`.
+    scout: bool,
     /// Seconds a call may take.
     timeout: Option<u64>,
     enabled: Option<bool>,
@@ -96,7 +101,10 @@ fn check(name: &str, entry: Value) -> anyhow::Result<ServerConfig> {
     // `mcp.help` is a function in scripts.
     ensure!(name != "help", "it needs another name");
     ensure!(entry["type"] != "sse", "`sse` is not supported; many such servers also have an address that ends in /mcp");
-    let config: ServerConfig = serde_json::from_value(entry)?;
+    let mut config: ServerConfig = serde_json::from_value(entry)?;
+    if config.scout && !config.excludes(MAIN) {
+        config.exclude_agents.push(MAIN.into());
+    }
     ensure!(config.command.is_some() != config.url.is_some(), "it needs either a `command` or a `url`");
     if let Some(url) = &config.url {
         let url: reqwest::Url = url.parse().context("the `url` is not an address")?;
@@ -113,6 +121,10 @@ fn is_private(url: &reqwest::Url) -> bool {
 impl ServerConfig {
     pub fn timeout(&self) -> Duration {
         Duration::from_secs(self.timeout.unwrap_or(TIMEOUT))
+    }
+
+    pub fn excludes(&self, agent: &str) -> bool {
+        self.exclude_agents.iter().any(|name| name == agent)
     }
 
     /// Whether the user keeps `tool` from the model. An exact name wins over
@@ -183,6 +195,11 @@ mod tests {
         assert_eq!(problems.len(), 4, "{problems:?}");
         let jira = &servers["jira"];
         assert!(jira.hides("delete_issue") && !jira.hides("delete_mine") && !jira.hides("search"));
+        let (servers, _) = read(
+            r#"{"mcpServers": {"old": {"command": "x", "scout": true}, "new": {"command": "x", "excludeAgents": ["scout"]}}}"#,
+        );
+        let excludes = |name: &str| (servers[name].excludes("main"), servers[name].excludes("scout"));
+        assert_eq!((excludes("old"), excludes("new")), ((true, false), (false, true)));
         assert_eq!(read("{").1.len(), 1);
         assert_eq!(load(Path::new("/no/such/file")).1.len(), 0);
     }

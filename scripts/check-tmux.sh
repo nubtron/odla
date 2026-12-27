@@ -5,7 +5,7 @@
 # Its parts do not depend on each other, so they run at the same time.
 if [ $# = 1 ]; then
     out=$(mktemp -d)
-    for part in status jobs agent fork fork-tmux scout popups separate; do "$0" "$1" $part > "$out/$part" 2>&1 & done
+    for part in status jobs agent fork fork-tmux scout types popups separate; do "$0" "$1" $part > "$out/$part" 2>&1 & done
     wait; cat "$out"/*; rm -r "$out"; exit
 fi
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir -p "$T/work" "$T/home"
@@ -36,9 +36,14 @@ over(){ [ -e "$T/over" ] && echo yes; }
 popup(){ O capture-pane -p | grep -cF -- "$1"; }
 
 [ "$2" != separate ] || echo 'defaults.tools = "separate"' > "$T/home/init.lua"
+if [ "$2" = types ]; then
+    server="\"command\": \"python3\", \"args\": [\"-I\", \"$here/mock-mcp.py\", \"stdio\"]"
+    echo "{\"mcpServers\": {\"open\": {$server}, \"private\": {$server, \"excludeAgents\": [\"reviewer\"]}, \"typo\": {$server, \"excludeAgents\": [\"reviwer\"]}}}" > "$T/home/mcp.json"
+    echo 'agents.reviewer = {about = "Reviews a change.", model = "openrouter/z-ai/small", prompt = "You review.", exclude_tools = {"write", "edit", "bash"}}' > "$T/home/init.lua"
+fi
 if [ "$2" = scout ]; then
     server="\"command\": \"python3\", \"args\": [\"-I\", \"$here/mock-mcp.py\", \"stdio\"]"
-    echo "{\"mcpServers\": {\"web\": {$server, \"scout\": true, \"description\": \"Finds pages\", \"env\": {\"KEY\": \"!echo x >> $T/asked; echo k\"}}, \"own\": {$server}}}" > "$T/home/mcp.json"
+    echo "{\"mcpServers\": {\"web\": {$server, \"excludeAgents\": [\"main\"], \"description\": \"Finds pages\", \"env\": {\"KEY\": \"!echo x >> $T/asked; echo k\"}}, \"own\": {$server, \"excludeAgents\": [\"scout\"]}}}" > "$T/home/mcp.json"
     echo 'roles.scout = "openrouter/z-ai/small"' > "$T/home/init.lua"
     # The model of a scout is not that of the environment.
     run="ODLE_MODEL=openrouter/z-ai/glm-5.3-flash $run"
@@ -150,7 +155,7 @@ ok "closed and opened again, it is still one" "$(until_is 5 $((before + 1)) its 
 scout)
 lines(){ X capture-pane -p -J -t %0 -S - | grep -cE "$1"; }
 say 'lua:print("mine", pcall(mcp.web.fail)) print("own", mcp.own.search_issues{text = "a"}.data.found[1])'
-ok "only scouts have the servers for scouts" "$(until_is 8 1 lines '^ +mine +false.*there is own$')/$(until_is 5 1 lines '^ +own +a$')" 1/1
+ok "scouts and others have the servers that do not exclude them" "$(until_is 8 1 lines '^ +mine +false.*there is own$')/$(until_is 5 1 lines '^ +own +a$')" 1/1
 until_is 5 ready status >/dev/null
 say 'lua:scout([[lua:print("found", mcp.web.search_issues{text = "b"}.data.found[1], write, edit, tmux_run, scout, pcall(mcp.own.fail))]])'
 ok "a scout reports" "$(until_is 15 1 shown 'The agent you started')" 1; until_is 5 ready status >/dev/null
@@ -184,6 +189,22 @@ until_is 5 ready status >/dev/null
 say 'lua:agent([==[lua:scout("slow one")]==])'
 ok "who works is shown below who started it" "$(until_is 10 1 lines '^└─ agent %[0-9]+ [a-z]+ · lua:scout')/$(until_is 10 1 lines '^   └─ scout %[0-9]+ working · slow one$')" 1/1
 ok "until the work is done" "$(until_is 25 0 lines '^ *└─ ')" 0
+;;
+types)
+ok "a server that excludes an unknown type is for nobody" "$(until_is 5 1 shown 'there is no type of agent `reviwer`')" 1
+say 'lua:print("kinds", scout, type(reviewer)) reviewer("hello")'
+ok "an agent of the user's own type reports" "$(until_is 15 1 shown 'The agent you started')" 1; until_is 5 ready status >/dev/null
+ok "one that is built in needs a server for it" "$(X capture-pane -p -J -t %0 -S - | grep -cE '^ *kinds +nil +function$')" 1
+python3 -I - "$T/requests" > "$T/seen" <<'END'
+import json,sys
+all=[json.loads(line) for line in open(sys.argv[1])]
+own=next(q for q in all if 'You review.' in json.dumps(q)); names={t['function']['name'] for t in own['tools']}
+print(own['model'], sorted(names & {'write','edit','bash','lua','tmux_run','trigger','agent','reviewer','read','mcp'}), 'private' in json.dumps(own['tools']), 'open' in json.dumps(own['tools']))
+END
+ok "with its model, prompt, tools and servers" "$(cat "$T/seen")" "z-ai/small ['mcp', 'read'] False True"
+once 'hello'; X send-keys -t other "clear; $run --exclude-tools bsh hi; $run --agent nobody hi" Enter
+said(){ X capture-pane -p -J -t other | grep -cF -- "$1"; }
+ok "an unknown tool or type is an error" "$(until_is 8 1 said 'there is no tool `bsh`')/$(until_is 8 1 said 'there is no type of agent `nobody`')" 1/1
 ;;
 fork-tmux)
 say "/fork-tmux"; ok "an empty session is not forked" "$(until_is 5 1 shown 'There is nothing in this session yet.')" 1

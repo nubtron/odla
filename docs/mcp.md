@@ -75,39 +75,47 @@ Nothing asks before a tool is used, whatever it does: hide those that the model
 should not have, or leave them out of `scope`. Resources, prompts and the old SSE
 transport are not supported.
 
-## Scouts
+## Which agents get a server
 
-A scout is an odle with a small model that looks something up and reports the
-facts with their sources. The searches fill its context, not yours. It has the
-servers in `mcp.json` with `"scout": true`, and no other odle does. Your own
-sessions see only the names and descriptions of these, and never start them:
+Every [type of agent](agents.md) gets a server, unless the server excludes it. An odle
+without a type, such as your own, is `main`:
 
 ```json
 {
   "mcpServers": {
     "brave": {
-      "scout": true,
+      "excludeAgents": ["main"],
       "description": "Web search",
       "command": "npx", "args": ["-y", "@brave/brave-search-mcp-server@2.2.0"],
       "env": {"BRAVE_API_KEY": "!op read op://vault/brave/key"}
-    }
+    },
+    "gmail": {"excludeAgents": ["scout"], "url": "https://mcp.example.com/mcp"}
   }
 }
 ```
 
-With at least one such server, and in tmux, the model gets `scout(task)`. Like
-`agent`, it opens a pane that you can follow, and the report comes by itself, during
-other work or as a new turn. Several can run at once. An agent can start scouts too, and gets
-their reports itself.
+A new server reaches scouts too, which read pages that strangers wrote: exclude `scout`
+from those with something private. A server that excludes a type that does not exist is
+for nobody, and odle says so at the start. `"scout": true`, from before there were other
+types, is the same as excluding `main`.
+
+An odle sees only the names and descriptions of the servers that others have, and never
+starts them. `/mcp` marks them, such as `not for main`; `odle mcp` tries them and
+`odle mcp login` signs in.
+
+## Scouts
+
+A scout is an odle with a small model that looks something up and reports the facts with
+their sources. The searches fill its context, not yours. In tmux, the model gets
+`scout(task)` once there is a server that scouts have and `main` does not, or once
+`init.lua` sets something for `agents.scout`. Several can run at once. An agent can start
+scouts too, and gets their reports itself.
 
 The model can ask a scout or another agent more with `agent_send`. It still knows what
 it found, also after its pane was closed, and its answer comes back like the first.
 
 A scout uses the model with the [role](models.md#roles) `scout`. It reads your instruction
-files, but no skills, and has none of your other servers. It gets no tools to edit
-files or to start agents. That is not a sandbox: it still has `bash`, and is only
-told to change nothing.
+files, but no skills. It gets no tools to edit files or to start agents. That is not a
+sandbox: it still has `bash`, and is only told to change nothing.
 
-`odle --scout "when was tmux 3.6 released?"` does the same from a shell. A scout
-lists such a server in `/mcp` like any other, and other sessions mark it `scouts
-only`; `odle mcp` tries it and `odle mcp login` signs in.
+`odle --agent scout "when was tmux 3.6 released?"` does the same from a shell.

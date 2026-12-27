@@ -172,6 +172,32 @@ pub fn builtin(patient: bool) -> Vec<Arc<dyn Tool>> {
     vec![Arc::new(Read), Arc::new(Write), Arc::new(Edit), Arc::new(Glob), Arc::new(Bash { patient })]
 }
 
+/// All that odle can have, also those that only some have: outside tmux, say, there
+/// is no `tmux_run`. Types of agents are tools as well, and extensions of the user's own
+/// can have more.
+pub const NAMES: [&str; 23] = [
+    "agent", "agent_send", "agents", "ask", "bash", "compact", "create_pull_request", "decide", "edit", "glob", "history", "jobs", "lua", "mcp",
+    "read", "reload", "status", "tmux_run", "tmux_wait", "trigger", "trigger_delete", "triggers", "write",
+];
+
+/// Leave out the `excluded` of the `tools`, and what would do the same: without `bash`,
+/// nothing runs commands, and without `mcp`, no trigger looks with a server. Scripts can write files and load C code by themselves, so
+/// without `bash` there are none. With it, a file can be written anyway.
+pub(crate) fn without(excluded: &[String], tools: &mut Vec<Arc<dyn Tool>>, mode: ToolMode) -> ToolMode {
+    let is_out = |name: &str| excluded.iter().any(|excluded| excluded == name);
+    let no_commands = is_out("bash");
+    tools.retain(|tool| {
+        let name = tool.spec().name;
+        let is_same = match name.as_str() {
+            "tmux_run" => no_commands,
+            "trigger" => no_commands || is_out(mcp::NAME),
+            _ => false,
+        };
+        !is_out(&name) && !is_same
+    });
+    if no_commands || is_out(lua::NAME) { ToolMode::Separate } else { mode }
+}
+
 /// Cut `text` as other output is, unless it is for a script.
 pub(crate) fn fit(text: String, whole: bool) -> std::io::Result<String> {
     if whole {

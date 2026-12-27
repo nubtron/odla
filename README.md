@@ -40,6 +40,7 @@ start with. MCP servers are in `~/.odle/mcp.json`. Sessions and sign-ins are kep
 - [Sessions and instructions](docs/sessions.md): `AGENTS.md`, skills, summing up, trust, secrets
 - [Scripts and tools](docs/scripts.md): code mode in Lua, `history` and `ask`, images
 - [odle in tmux](docs/tmux.md): commands and other agents in panes
+- [Types of agents](docs/agents.md): scouts, your own, leaving out tools
 - [Extensions](docs/extensions.md): triggers, messages between agents, `pr-guard`, your own
 - [MCP servers and scouts](docs/mcp.md): setting them up, signing in, looking things up
 - [Layout of the code](docs/layout.md)

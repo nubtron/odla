@@ -15,7 +15,7 @@ use crate::decision::Endpoint;
 use crate::init;
 use crate::model::{Effort, Verbosity};
 use crate::provider::Protocol;
-use crate::tools::ToolMode;
+use crate::tools::{self, ToolMode};
 
 const BUILT_IN: &str = include_str!("../models.lua");
 
@@ -24,6 +24,11 @@ const BUILT_IN: &str = include_str!("../models.lua");
 /// for others, and is `flash` if not set.
 const ROLES: [&str; 4] = ["main", "worker", "flash", SCOUT];
 pub const SCOUT: &str = "scout";
+/// The type of an odle that has no other: the user's own, and the agents like it.
+pub const MAIN: &str = "main";
+/// What a type of agent cannot be called: this has a meaning in odle or in Lua.
+const TAKEN: [&str; 13] =
+    [MAIN, "agent", "command", "coroutine", "debug", "io", "json", "math", "os", "package", "string", "table", "utf8"];
 /// Also a role, but its model does not chat.
 const DECISION: &str = "decision";
 
@@ -39,6 +44,8 @@ struct File {
     compact_at_checkpoints: Option<bool>,
     /// Models by what they are for. These names go wherever a model is named.
     roles: BTreeMap<String, Role>,
+    /// See [`Config::agents`].
+    agents: BTreeMap<String, AgentType>,
     providers: BTreeMap<String, Provider>,
     /// For all models.
     defaults: Limits,
@@ -56,6 +63,25 @@ struct Role {
     model: String,
     /// Instead of the model's `default_effort`.
     effort: Option<Effort>,
+}
+
+/// A type of agent, which an odle starts for a part of its work.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AgentType {
+    /// What to use it for, for the model that can start it.
+    pub about: Option<String>,
+    /// `provider/model` or a role; that of the odle that starts it if not set.
+    pub model: Option<String>,
+    /// What it is told to be, instead of a coding agent.
+    pub prompt: Option<String>,
+    /// `false`: it is not told of skills.
+    pub skills: Option<bool>,
+    /// Those that it does not get; see [`tools::without`].
+    pub exclude_tools: Option<Vec<String>>,
+    /// Whether the user's file has it, too.
+    #[serde(skip)]
+    pub by_user: bool,
 }
 
 // By hand, as an untagged enum would not say what is wrong with a table.
@@ -257,7 +283,9 @@ impl Config {
     fn load_from(path: &Path) -> anyhow::Result<Self> {
         let mut files = Self::built_in().files;
         files.push(init::load(path)?);
-        Ok(Self { files })
+        let config = Self { files };
+        config.agents().with_context(|| format!("in {}", path.display()))?;
+        Ok(config)
     }
 
     pub fn default_model(&self) -> &str {
@@ -284,6 +312,39 @@ impl Config {
     pub fn decision_model(&self) -> anyhow::Result<Option<ModelConfig>> {
         let set = |file: &File| file.roles.get(DECISION).map(|role| &role.model).or(file.decision_model.as_ref()).cloned();
         self.files.iter().rev().find_map(set).map(|name| self.model(&name)).transpose()
+    }
+
+    /// The types of agents by name, with the user's fields over the built-in ones.
+    pub fn agents(&self) -> anyhow::Result<BTreeMap<String, AgentType>> {
+        let mut types = BTreeMap::<String, AgentType>::new();
+        for (at, file) in self.files.iter().enumerate() {
+            for (name, over) in &file.agents {
+                let set = types.entry(name.clone()).or_default();
+                let over = over.clone();
+                *set = AgentType {
+                    about: over.about.or(set.about.take()),
+                    model: over.model.or(set.model.take()),
+                    prompt: over.prompt.or(set.prompt.take()),
+                    skills: over.skills.or(set.skills),
+                    exclude_tools: over.exclude_tools.or(set.exclude_tools.take()),
+                    by_user: at > 0,
+                };
+            }
+        }
+        for (name, set) in &types {
+            let mut letters = name.chars();
+            ensure!(
+                letters.next().is_some_and(|c| c.is_ascii_lowercase()) && letters.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+                "agents: `{name}` has to be a name of a-z, 0-9 and `_`, as it is a function in scripts"
+            );
+            ensure!(!TAKEN.contains(&name.as_str()) && !tools::NAMES.contains(&name.as_str()), "agents.{name}: it needs another name");
+            ensure!(set.about.is_some(), "agents.{name}: it needs an `about`, which tells the model what to use it for");
+            // A mistake in a role is no reason not to start when only a built-in type has it.
+            if let Some(model) = set.model.as_ref().filter(|_| set.by_user) {
+                self.model(model).with_context(|| format!("agents.{name}"))?;
+            }
+        }
+        Ok(types)
     }
 
     /// Whether the decision model says where to sum up the conversation.
@@ -567,6 +628,31 @@ mod tests {
         assert_eq!(config.decision_model().unwrap().unwrap().model, "judge");
         let summary = config.compaction_model(&config.model("main").unwrap()).unwrap().unwrap();
         assert_eq!(config.default_effort(&summary), Effort::Max);
+    }
+
+    #[test]
+    fn a_type_of_agent_is_built_in_or_the_users() {
+        let built_in = &Config::built_in().agents().unwrap()["scout"];
+        assert!(!built_in.by_user && built_in.prompt.as_ref().unwrap().starts_with("You are a scout"));
+        let types = config(
+            "agents.scout = {model = 'a/b'}\n\
+             agents.reviewer = {about = 'Reviews.', exclude_tools = {'bash', 'scout'}}",
+        )
+        .unwrap().agents().unwrap();
+        let expected = AgentType { model: Some("a/b".into()), by_user: true, ..built_in.clone() };
+        assert_eq!(types["scout"], expected);
+        assert_eq!((types["reviewer"].by_user, &types["reviewer"].model), (true, &None));
+        for (text, said) in [
+            ("agents.x = {model = 'a/b'}", "`about`"),
+            ("agents.x = {about = 'a', model = 'nope'}", "agents.x"),
+            ("agents.x = {about = 'a', exclude = {}}", "exclude"),
+            ("agents.main = {about = 'a'}", "another name"),
+            ("agents.bash = {about = 'a'}", "another name"),
+            ("agents['my-x'] = {about = 'a'}", "my-x"),
+        ] {
+            let error = format!("{:#}", config(text).unwrap_err());
+            assert!(error.contains(said) && error.contains("init.lua"), "{text}: {error}");
+        }
     }
 
     #[test]

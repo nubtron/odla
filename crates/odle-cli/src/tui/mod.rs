@@ -341,9 +341,9 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
         } else {
             name.display().to_string()
         };
-        let scout = if app.setup.shared.scout { " --scout" } else { "" };
+        let more: String = app.setup.shared.arguments().map(|argument| format!(" {argument}")).collect();
         // On a line of its own, a triple click selects the command.
-        println!("\x1b[2mTo resume this session:\x1b[0m\nodle{scout} --session {name}");
+        println!("\x1b[2mTo resume this session:\x1b[0m\nodle{more} --session {name}");
     }
     Ok(())
 }
@@ -627,13 +627,13 @@ impl App {
 
     fn list_servers(&mut self) {
         let shared = &self.setup.shared;
-        if shared.mcp.is_empty() && shared.scout_mcp.is_empty() {
+        if shared.mcp.is_empty() && shared.other_mcp.is_empty() {
             return self.note(&format!("There are no MCP servers in {}", odle_core::paths::mcp().display()), dim());
         }
         let mut text = String::from("They start when they are used. /mcp login <server> signs in.");
-        let own = shared.mcp.iter().map(|server| (server, ""));
-        let scouts = shared.scout_mcp.iter().map(|server| (server, " · scouts only"));
-        for (server, only) in own.chain(scouts) {
+        let own = shared.mcp.iter().map(|server| (server, String::new()));
+        let others = shared.other_mcp.iter().map(|server| (server, format!(" · not for {}", server.config.exclude_agents.join(", "))));
+        for (server, only) in own.chain(others) {
             let running = server.running().map(|tools| format!(" · running, {tools} tools")).unwrap_or_default();
             let signed_in = if server.is_signed_in() { " · signed in" } else { "" };
             text += &format!("\n{}  {}{signed_in}{running}{only}", server.name, server.place());

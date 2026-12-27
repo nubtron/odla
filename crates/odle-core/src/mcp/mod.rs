@@ -87,22 +87,30 @@ impl Servers {
         Self { servers: servers.into_iter().map(server).collect(), problems }
     }
 
-    /// Take out those that are only for scouts. The others are only for those
-    /// who are not: a scout reads what strangers write, and should not have
-    /// more at hand than it needs.
-    pub fn split_scouts(&mut self) -> Self {
-        let (scouts, rest) = std::mem::take(&mut self.servers).into_iter().partition(|(_, server)| server.config.scout);
-        self.servers = rest;
-        Self { servers: scouts, problems: Vec::new() }
+    /// Take out those that the `agent` does not get. One that excludes a type that is
+    /// not in `types` is for nobody: it may be misspelled, and an agent that reads what
+    /// strangers write would get what it should not have.
+    pub fn split(&mut self, agent: &str, types: &[&str]) -> Self {
+        let mut excluded = Self::default();
+        for (name, server) in std::mem::take(&mut self.servers) {
+            if let Some(unknown) = server.config.exclude_agents.iter().find(|name| !types.contains(&name.as_str())) {
+                self.problems.push(format!("MCP server `{name}`: there is no type of agent `{unknown}`; there is {}", types.join(", ")));
+            } else if server.config.excludes(agent) {
+                excluded.servers.insert(name, server);
+            } else {
+                self.servers.insert(name, server);
+            }
+        }
+        excluded
     }
 
     /// A line for each, for the model: its name and what it is for.
-    pub fn describe(&self) -> String {
+    pub fn describe<'a>(servers: impl Iterator<Item = &'a Arc<Server>>) -> String {
         let line = |server: &Arc<Server>| match &server.config.description {
             Some(about) => format!("\n  {}: {about}", server.name),
             None => format!("\n  {}", server.name),
         };
-        self.iter().map(line).collect()
+        servers.map(line).collect()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Arc<Server>> {

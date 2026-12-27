@@ -71,7 +71,7 @@ compact()
   best when it is done with a part of the work. It is refused while the conversation is
   too small for that to help: under 60,000 tokens, or a quarter of the limit.
 
-A scout has only `history`.
+A [scout](mcp.md#scouts) has only `history`.
 
 ## Images
 

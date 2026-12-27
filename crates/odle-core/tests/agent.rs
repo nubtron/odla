@@ -145,6 +145,7 @@ fn config(model: Arc<Script>, cwd: &Path) -> Config {
         compaction_log: Some(cwd.join("log")),
         tools: tools::builtin(false),
         tool_mode: ToolMode::Separate,
+        exclude_tools: Vec::new(),
         extensions: Vec::new(),
         host: Host::new(|_| None),
         effort: Effort::Medium,
@@ -667,6 +668,35 @@ async fn compacting_uses_what_is_written() {
     assert!(sums_up(&t.saved()[0], "S"));
     assert_eq!(t.saved()[1..], [Message::assistant("one"), Message::user("second"), Message::assistant("two")]);
     assert_eq!(writer.requests.lock().unwrap().len(), 1);
+}
+
+/// The names of the tools that the model is offered.
+async fn offered(excluded: &[&str]) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::create_in(&dir.path().join("sessions"), Path::new("/p"));
+    let (path, model) = (session.path.clone(), Script::new(1000, vec![Step::Say("ok")]));
+    let (extensions, _) = odle_core::extension::load(&Default::default(), true);
+    let exclude_tools = excluded.iter().map(|name| name.to_string()).collect();
+    let config = Config { tool_mode: ToolMode::Lua, exclude_tools, extensions, ..config(model.clone(), dir.path()) };
+    let mut t = Fixture { agent: Agent::spawn(config, session, Vec::new()), model, path, dir };
+    t.turn("go").await;
+    let requests = t.model.requests.lock().unwrap();
+    requests[0].tools.iter().map(|tool| tool.name.to_string()).collect()
+}
+
+#[tokio::test]
+async fn excluded_tools_are_not_offered() {
+    // A script could write files, but so could a command.
+    assert_eq!(offered(&["write", "edit"]).await, ["lua"]);
+    let all = offered(&["lua"]).await;
+    for name in ["bash", "read", "write", "trigger"] {
+        assert!(all.iter().any(|other| other == name), "{name}: {all:?}");
+    }
+    assert!(all.iter().all(|name| tools::NAMES.contains(&name.as_str())), "{all:?}");
+    // Nor what else runs commands: scripts, and triggers of an extension.
+    let left: Vec<String> = all.into_iter().filter(|name| !["bash", "trigger", "write"].contains(&name.as_str())).collect();
+    assert_eq!(offered(&["bash", "write"]).await, left);
+    assert!(!offered(&["lua", "mcp"]).await.contains(&"trigger".into()));
 }
 
 /// With the tools that are about the session.

@@ -36,7 +36,7 @@ cat > "$T/home/mcp.json" <<END
   "atlassian": {"url": "$url/dcr/mcp"},
   "slack": {"url": "$url/own/mcp", "oauth": {"clientId": "app", "clientSecret": "!echo s3cret", "scope": "read"}},
   "noapp": {"url": "$url/own/mcp"},
-  "looker": {$local_server, "scout": true, "description": "Looks things up"}
+  "looker": {$local_server, "excludeAgents": ["main"], "description": "Looks things up"}
 }}
 END
 sed "s#$T/home/#$T/tools/#" "$T/home/mcp.json" | tee "$T/tools/mcp.json" > "$T/apart/mcp.json"; echo 'defaults.tools = "separate"' > "$T/apart/init.lua"
@@ -109,10 +109,10 @@ There was no sign-in."
 $X new-session -d -x 200 -y 40 "$B"; sleep 1; shot(){ $X capture-pane -p -S - ; }
 ok "servers at the start" "$(shot | grep -c 'MCP servers: atlassian, broken')" 1
 $X send-keys "/mcp" Enter; sleep .4; ok "/mcp" "$(shot | grep -cE '^ *(slack .*own/mcp · signed in|atlassian .*dcr/mcp)$')" 2
-ok "/mcp shows those only for scouts" "$(shot | grep -cE '^ *looker .*stdio · scouts only$')" 1
-ok "a scout has them as its own" "$($X new-session -d -x 200 -y 40 -s scout "$B --scout --model $ODLE_MODEL"; sleep 1; $X send-keys -t scout /mcp Enter; sleep .4; $X capture-pane -p -t scout | grep -cE '^ *looker .*stdio$'; $X kill-session -t scout)" 1
+ok "/mcp shows those for other agents" "$(shot | grep -cE '^ *looker .*stdio · not for main$')" 1
+ok "a scout has them as its own" "$($X new-session -d -x 200 -y 40 -s scout "$B --agent scout --model $ODLE_MODEL"; sleep 1; $X send-keys -t scout /mcp Enter; sleep .4; $X capture-pane -p -t scout | grep -cE '^ *looker .*stdio$'; $X kill-session -t scout)" 1
 mkdir "$T/only"; echo '{"mcpServers": {"looker": {"command": "x", "scout": true}}}' > "$T/only/mcp.json"
-ok "a server only for scouts is not none" "$($X new-session -d -x 200 -y 40 -s only "ODLE_HOME=$T/only $B"; sleep 1; $X send-keys -t only /mcp Enter; sleep .4; $X capture-pane -p -t only | grep -cE '^ *looker  x · scouts only$'; $X kill-session -t only)" 1
+ok "a server only for other agents is not none" "$($X new-session -d -x 200 -y 40 -s only "ODLE_HOME=$T/only $B"; sleep 1; $X send-keys -t only /mcp Enter; sleep .4; $X capture-pane -p -t only | grep -cE '^ *looker  x · not for main$'; $X kill-session -t only)" 1
 $X send-keys "/mcp login atlassian" Enter; sleep 1; ok "the page to sign in at" "$(shot | grep -c 'Sign in at this page')" 1
 $X send-keys Escape; sleep .4; ok "Esc cancels" "$(shot | grep -c 'Not signed in.')" 1
 $X send-keys "/mcp login atlassian" Enter; sleep 1

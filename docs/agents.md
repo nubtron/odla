@@ -1,0 +1,47 @@
+# Types of agents
+
+The model can start other agents in [tmux](tmux.md). `agent` is one like itself. Others
+have a type, with a prompt, a model and tools of their own. `scout` is built in; set up
+more in `~/.odle/init.lua`:
+
+```lua
+agents.reviewer = {
+  about = "Review a change and report what is wrong with it.",
+  model = "worker",
+  prompt = "You review changes. Report only what is wrong, with file and line.",
+  exclude_tools = {"write", "edit", "bash"},
+}
+```
+
+The model then has `reviewer(task)`. Like `agent`, it opens a pane that you can follow,
+and the last reply comes by itself. `odle --agent reviewer "..."` does the same from a
+shell. An agent that has a type starts no others.
+
+- `about` tells the model that can start it what it is for. It has to be there.
+- `model` is `provider/model` or a [role](models.md#roles). If not set, it is that of the
+  odle that starts it.
+- `prompt` replaces the start of the system prompt. Your instruction files still follow.
+- `skills = false` leaves out the skills.
+- `exclude_tools` are the tools that it does not get. A name that odle does not know is
+  an error.
+
+What you set for `scout` goes over what is built in, field by field.
+
+MCP servers go to every type, unless one says otherwise with
+[`excludeAgents`](mcp.md#which-agents-get-a-server).
+
+## Leaving out tools
+
+`odle --exclude-tools write,edit,bash` starts an odle without these tools, whatever its
+type. They are never offered, also those of extensions. It is for this odle only: an
+agent that it starts has the tools of its own type, so exclude `agent` too if that matters.
+
+Without `bash`, there is also no `tmux_run` and no `trigger`, which run commands, and the
+model gets [each tool by itself](scripts.md) instead of scripts, as a script can write files and load
+C code. Without `write` and `edit` but with `bash`, scripts stay: a command could
+change files anyway, so tell such an agent not to in its `prompt`.
+
+Without `mcp`, there is no `trigger` either, as it can look with a server.
+
+This is not a sandbox. MCP servers do what they do, and `agent_send` can ask another
+agent for something: exclude `mcp` and `agent_send` if that matters.
