@@ -6,13 +6,16 @@ use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, poll};
 use crossterm::terminal;
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use odle_core::approval::{self, Change, Pending};
+use odle_core::approval::{self, Pending};
 use odle_core::dialog::Choices;
+use odle_core::paths;
 
-use super::{Input, RawMode, Screen, cut, dialog, dim, read, text, view};
+use super::{Input, RawMode, Screen, cut, dialog, dim, home_relative, read, text, view};
 
-const ABOUT: &str = "These settings changed. They run commands as you, get your keys, or limit what agents may do:";
+const TITLE: &str = "Some settings changed since you approved them";
+const ABOUT: &str = "These can run commands as you, get your keys, or limit what agents may do. If you did not change them, look at who did.";
 
 pub struct Approval {
     pending: Pending,
@@ -24,17 +27,34 @@ impl Approval {
     pub fn new() -> Option<Self> {
         let pending = approval::pending().ok().filter(|pending| !pending.changes.is_empty())?;
         // The first is what Enter does.
-        let labels = Choices::list(vec!["Not now: go on with what was approved", "Use them"]);
+        let labels = Choices::list(vec!["Not now, keep the old ones", "Use the new ones"]);
         Some(Self { pending, labels })
     }
 
     /// All of it, as the end of a long command counts too. To be printed, as it may not fit.
-    pub fn changes(&self) -> Vec<String> {
-        [ABOUT.into()].into_iter().chain(self.pending.changes.iter().flat_map(Change::lines).map(|line| format!("  {line}"))).collect()
+    pub fn changes(&self) -> Vec<Line<'static>> {
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        let mut lines = vec![Line::styled(TITLE, bold.fg(Color::Yellow)), Line::styled(ABOUT, dim())];
+        // A break in a name would look like a line of its own.
+        let clean = |text: &str| text::clean(text).replace('\n', " ");
+        let mut file = "";
+        for change in &self.pending.changes {
+            if change.file() != file {
+                file = change.file();
+                lines.extend([Line::default(), Line::styled(home_relative(&paths::home().join(file)), bold)]);
+            }
+            for one in change.differences() {
+                lines.push(Line::raw(format!("  {}", clean(&one.name))));
+                for (mark, color, side) in [("-", Color::Red, one.was), ("+", Color::Green, one.is)] {
+                    lines.extend(side.iter().map(|value| Line::styled(format!("    {mark} {}", clean(value)), Style::new().fg(color))));
+                }
+            }
+        }
+        lines
     }
 
     pub fn lines(&self, width: usize) -> Vec<Line<'static>> {
-        let keys = Line::styled("Up and Down choose, Enter confirms. If you did not change them, look at who did.", dim());
+        let keys = Line::styled("Up and Down choose, Enter confirms, Esc decides later", dim());
         view::lines(&self.labels.view(), width).into_iter().chain([keys]).map(|line| cut(line, width)).collect()
     }
 
@@ -72,7 +92,7 @@ pub fn at_start() -> anyhow::Result<bool> {
         let size = terminal::size()?;
         let width = usize::from(size.0.max(1));
         let changes = asked.changes();
-        let new = if changes == shown { Vec::new() } else { changes.iter().flat_map(|line| wrapped(line, width)).collect() };
+        let new = if changes == shown { Vec::new() } else { wrapped(&changes, width).into_iter().chain([Line::default()]).collect() };
         shown = changes;
         screen.draw(size, &new, &asked.lines(width))?;
         if !poll(Duration::from_secs(1))? {
@@ -101,6 +121,8 @@ pub fn at_start() -> anyhow::Result<bool> {
     Ok(true)
 }
 
-fn wrapped(line: &str, width: usize) -> Vec<Line<'static>> {
-    text::wrap(&Line::raw(text::clean(line)), width, &[Span::raw("    ")])
+/// The rows of `lines`. What goes on in the next one stays below its value.
+pub fn wrapped(lines: &[Line], width: usize) -> Vec<Line<'static>> {
+    let hang = |line: &Line| if line.to_string().starts_with(' ') { "      " } else { "" };
+    lines.iter().flat_map(|line| text::wrap(line, width, &[Span::raw(hang(line))])).collect()
 }

@@ -1594,9 +1594,7 @@ impl App {
     fn command(&mut self, command: &str) -> anyhow::Result<bool> {
         // These read the settings again, which the user may just have changed.
         if matches!(command.split_whitespace().next(), Some("reload" | "reload-quick" | "model")) && let Some(approval) = Approval::new() {
-            for line in approval.changes() {
-                self.note(&line, Style::new().fg(Color::Yellow));
-            }
+            self.add(Item::Changes(approval.changes()));
             self.approval = Some((approval, command.to_owned()));
             return Ok(true);
         }

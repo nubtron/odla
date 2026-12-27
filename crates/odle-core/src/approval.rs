@@ -229,27 +229,52 @@ impl Pending {
     }
 }
 
+/// One thing that differs, to be shown. A side without lines was or is not set.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Difference {
+    pub name: String,
+    pub was: Vec<String>,
+    pub is: Vec<String>,
+}
+
 impl Change {
-    /// A line for each thing that differs.
-    pub fn lines(&self) -> Vec<String> {
+    /// The name of the file it is in.
+    pub fn file(&self) -> &str {
+        self.parts().0
+    }
+
+    fn parts(&self) -> (&str, &str) {
+        self.name.split_once(": ").unwrap_or(("", &self.name))
+    }
+
+    /// What differs: of a table that was there before, only those fields.
+    pub fn differences(&self) -> Vec<Difference> {
+        let name = self.parts().1;
         if let (Some(Value::Object(was)), Some(Value::Object(is))) = (&self.was, &self.is) {
             let mut fields: Vec<&String> = was.keys().chain(is.keys()).collect();
             fields.sort();
             fields.dedup();
             let changed = fields.into_iter().filter(|field| was.get(*field) != is.get(*field));
-            return changed.map(|field| line(&format!("{}.{field}", self.name), was.get(field), is.get(field))).collect();
+            return changed.map(|field| Difference { name: format!("{name}.{field}"), was: shown(was.get(field)), is: shown(is.get(field)) }).collect();
         }
-        vec![line(&self.name, self.was.as_ref(), self.is.as_ref())]
+        vec![Difference { name: name.into(), was: shown(self.was.as_ref()), is: shown(self.is.as_ref()) }]
     }
 }
 
-fn line(name: &str, was: Option<&Value>, is: Option<&Value>) -> String {
-    let show = |value: Option<&Value>| match value {
-        None => "none".into(),
-        Some(Value::String(text)) if !text.contains(char::is_control) => text.clone(),
-        Some(value) => value.to_string(),
-    };
-    format!("{name}: {} → {}", show(was), show(is))
+/// A table has a line for each field.
+fn shown(value: Option<&Value>) -> Vec<String> {
+    match value {
+        None => Vec::new(),
+        Some(Value::Object(fields)) if !fields.is_empty() => fields.iter().map(|(name, value)| format!("{name}: {}", plain(value))).collect(),
+        Some(value) => vec![plain(value)],
+    }
+}
+
+fn plain(value: &Value) -> String {
+    match value {
+        Value::String(text) if !text.contains(char::is_control) => text.clone(),
+        value => value.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -281,7 +306,9 @@ mod tests {
         }
 
         fn changes(&self) -> Vec<String> {
-            self.pending().changes.iter().flat_map(Change::lines).collect()
+            let side = |lines: Vec<String>| if lines.is_empty() { "none".into() } else { lines.join(", ") };
+            let line = |file: &str, one: Difference| format!("{file}: {}: {} → {}", one.name, side(one.was), side(one.is));
+            self.pending().changes.iter().flat_map(|change| change.differences().into_iter().map(|one| line(change.file(), one))).collect()
         }
 
         fn approve(&self) {
@@ -306,14 +333,14 @@ mod tests {
 
         home.set(
             "providers.box = {api_key_command = 'new', base_url = 'https://a'} reload.command = 'curl' keys.f2 = '!rm' keys.f3 = '/diff' default_model = 'a/b'",
-            r#""one": {"command": "x", "args": ["y"]}, "two": {"command": "z"}, "off": {"command": "z", "enabled": false}"#,
+            r#""one": {"command": "x", "args": ["y"]}, "two": {"command": "z", "args": ["y"]}, "off": {"command": "z", "enabled": false}"#,
         );
         assert_eq!(home.changes(), [
             "init.lua: providers.box.api_key_command: old → new",
             "init.lua: reload.command: none → curl",
             "init.lua: keys.f2: none → !rm",
             "mcp.json: one.args: none → [\"y\"]",
-            "mcp.json: two: none → {\"command\":\"z\"}",
+            "mcp.json: two: none → args: [\"y\"], command: z",
         ]);
         let set = home.settings();
         assert_eq!((&set["providers"]["box"]["api_key_command"], &set["reload"]["command"], &set["keys"]["f2"]), (&"old".into(), &Value::Null, &Value::Null));

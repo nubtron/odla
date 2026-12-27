@@ -120,7 +120,7 @@ The login and sessions are kept in `~/.odle` (`ODLE_HOME` changes that).
 ## Changed settings
 
 Some settings run commands, get your keys or limit what agents may do. When one of them
-changes in `init.lua` or `mcp.json`, odle shows what is different at the next start, `/reload`
+changes in `init.lua` or `mcp.json`, odle shows the old and new values at the next start, `/reload`
 or `/model`, and asks. Until you agree, what you approved before stays in use. These are:
 
 - in `init.lua`: `api_key_command`, `base_url` and `decisions` of providers, `reload`, `keys`

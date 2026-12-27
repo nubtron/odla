@@ -8,7 +8,7 @@ use odle_core::view::View;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::{VIEW_ROWS, BAND, about_lines, cut, dim, markdown, prompt_lines, thought_lines, text::{clean, wrap}, view};
+use super::{VIEW_ROWS, BAND, about_lines, approval, cut, dim, markdown, prompt_lines, thought_lines, text::{clean, wrap}, view};
 
 /// Bytes to keep, as many sessions are open at once.
 const KEPT: usize = 256 * 1024;
@@ -50,6 +50,8 @@ pub enum Item {
     Note(String, Style),
     /// Lines that are cut off where they do not fit.
     List(Vec<Line<'static>>),
+    /// Settings to approve, all of which has to be seen.
+    Changes(Vec<Line<'static>>),
     Tool { name: String, about: View, dot: Style, output: Output, by_user: bool },
 }
 
@@ -71,6 +73,7 @@ impl Item {
                 clean(text).lines().flat_map(|line| wrap(&Line::styled(line.to_owned(), *style), width, &[])).collect()
             }
             Self::List(lines) => lines.iter().map(|line| cut(line.clone(), width)).collect(),
+            Self::Changes(lines) => approval::wrapped(lines, width),
             Self::Tool { name, about, dot, output, by_user } => {
                 let mut lines = about_lines(name, about, width, *dot);
                 // The user ran a command to see what it says.
@@ -105,7 +108,7 @@ impl Item {
             + match self {
                 Self::Prompt(text) | Self::Thought(text) | Self::Note(text, _) => text.len(),
                 Self::Reply { text, shown } => text.len() + shown.as_ref().map_or(0, String::len),
-                Self::List(lines) => lines.iter().map(line).sum(),
+                Self::List(lines) | Self::Changes(lines) => lines.iter().map(line).sum(),
                 Self::Tool { name, about, output, .. } => {
                     name.len() + about.size() + match output {
                         Output::Rows(rows) => rows.iter().map(|row| line(&row.line)).sum(),
