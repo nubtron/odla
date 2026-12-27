@@ -38,10 +38,10 @@ cat > "$T/home/mcp.json" <<END
   "noapp": {"url": "$url/own/mcp"}
 }}
 END
-sed "s#$T/home/#$T/tools/#" "$T/home/mcp.json" | tee "$T/tools/mcp.json" > "$T/apart/mcp.json"; echo 'models: {"*": {tools: separate}}' > "$T/apart/models.yaml"
+sed "s#$T/home/#$T/tools/#" "$T/home/mcp.json" | tee "$T/tools/mcp.json" > "$T/apart/mcp.json"; echo 'defaults.tools = "separate"' > "$T/apart/init.lua"
 many="\"command\": \"python3\", \"args\": [\"-I\", \"$T/tools/mock-mcp.py\", \"stdio\", \"many\"]"
 echo "{\"mcpServers\": {\"many\": {$many}}}" > "$T/many/mcp.json"
-decisions(){ echo "{decision_model: box/typesafe/jev-1.16, providers: {box: {api_key_command: echo $1, decisions: {url: 'http://127.0.0.1:$(cat "$T/port")/decisions', format: system_one}}}}" > "$T/many/models.yaml"; }
+decisions(){ echo "decision_model = 'box/typesafe/jev-1.16' providers.box = {api_key_command = 'echo $1', decisions = {url = 'http://127.0.0.1:$(cat "$T/port")/decisions', format = 'system_one'}}" > "$T/many/init.lua"; }
 # say <prompt>: what the last tool call returned
 say(){ local d; d=$(mktemp -d "$T/run.XXXX"); cd "$d" || return; "$B" "$1" > out 2>&1 || cat out; python3 -I -c '
 import glob,json,os,sys
@@ -96,10 +96,10 @@ ok "access is renewed, by one odle at a time" "$(cat "$T"/{atlassian,slack}.[123
 sed "s#$url/own#$url/dcr#" "$T/home/mcp.json" > "$T/m"; cp "$T/home/mcp.json" "$T/keep"; cp "$T/m" "$T/home/mcp.json"
 ok "a sign-in is not sent to another address" "$(say 'lua:print(pcall(mcp.slack.fail))' | grep -c 'sign in first')" 1; cp "$T/keep" "$T/home/mcp.json"
 ok "all servers in a list" "$("$B" mcp | grep -cE '^(my-jira: 4|open: 5|fixed: 5|atlassian: 5|slack: 5) tools$')" 5
-touch "$T/locked"; ok "a keychain that is locked" "$(say 'lua:print(pcall(mcp.slack.fail))' | grep -c 'it is locked.*secrets: plain')" 1; rm "$T/locked"
+touch "$T/locked"; ok "a keychain that is locked" "$(say 'lua:print(pcall(mcp.slack.fail))' | grep -c 'it is locked.*secrets = .*plain')" 1; rm "$T/locked"
 mv "$T/key" "$T/kept"; ok "a key that is gone" "$(say 'lua:print(pcall(mcp.slack.fail))' | grep -c 'sign in first')" 1; mv "$T/kept" "$T/key"
-echo 'secrets: plain' > "$T/home/config.yaml"
-ok "plain text, if asked for" "$(browser slack)$(grep -c access_token "$T/home/mcp-auth/slack.json")" "Signed in.1"; rm "$T/home/config.yaml"
+echo 'secrets = "plain"' > "$T/home/init.lua"
+ok "plain text, if asked for" "$(browser slack)$(grep -c access_token "$T/home/mcp-auth/slack.json")" "Signed in.1"; rm "$T/home/init.lua"
 ok "which is not used otherwise" "$(say 'lua:print(pcall(mcp.slack.fail))' | grep -c 'sign in first')" 1
 ok "but replaced" "$(browser slack)$(grep -c access_token "$T/home/mcp-auth/slack.json")" "Signed in.0"
 ok "sign out" "$("$B" mcp logout atlassian; "$B" mcp logout atlassian)" "Signed out.

@@ -638,7 +638,7 @@ impl App {
         let config = Config::load()?;
         let models = config.selectable_models();
         if models.is_empty() {
-            self.note("Set selectable_models in models.yaml, or use /model <provider/model>.", dim());
+            self.note("Set selectable_models in init.lua, or use /model <provider/model>.", dim());
         } else {
             self.picker = Some(Picker::models(models, &self.setup.model.name, config.default_model()));
         }
@@ -646,7 +646,7 @@ impl App {
     }
 
     fn switch_model(&mut self, name: &str) -> anyhow::Result<()> {
-        // Read again so edits to models.yaml take effect without restarting Odle.
+        // Read again so edits to init.lua take effect without restarting Odle.
         let config = Config::load()?;
         let model = config.model(name)?;
         let effort = config.default_effort(&model);

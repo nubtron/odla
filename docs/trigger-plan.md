@@ -148,7 +148,7 @@ own, so another can be added; the journal records decisions; `within` is a predi
 ## Steps
 
 1. **Done: `at`, `wait_for` and `watch`, with the journal, `/triggers`, `prompt` and `run`.**
-   `monitor:` in `config.yaml` gets a message with the new name.
+   `extensions.monitor` in `init.lua` gets a message with the new name.
 2. **`only_if`.** Try the wording and the limit on about 12 real events, half of them to
    be left out, then on some held back. This calls a real model, so ask first.
 3. **`listen`, and missions,** each when there is a use for it.

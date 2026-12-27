@@ -78,7 +78,7 @@ impl Picker {
                 let Choice::Model { name, .. } = choice else { return None };
                 Some((fuzzy(&name.to_ascii_lowercase(), &query)?, i))
             }).collect();
-            // Ties stay in models.yaml order. Keep the ranking until the query changes.
+            // Ties stay in the order of selectable_models. Keep the ranking until the query changes.
             matches.sort_unstable();
             self.visible.extend(matches.into_iter().map(|(_, i)| i));
             return;

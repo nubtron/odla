@@ -11,6 +11,7 @@ pub mod context;
 pub mod decision;
 pub mod extension;
 mod images;
+mod init;
 pub mod mcp;
 pub mod model;
 pub mod paths;

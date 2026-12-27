@@ -46,7 +46,7 @@ pub struct CommandSpec {
 /// long goes to [`Host::spawn`], and what blocks to `tokio::task::spawn_blocking`.
 #[async_trait]
 pub trait Extension: Send + Sync {
-    /// Also the name of its settings in `config.yaml`.
+    /// Also the name of its settings in `init.lua`.
     fn name(&self) -> &'static str;
 
     /// Asked for once by each agent.

@@ -118,7 +118,7 @@ fn refused(output: &Output) -> anyhow::Error {
     anyhow!("the keychain: {}. {hint}, or {OTHERWISE}", String::from_utf8_lossy(&output.stderr).trim())
 }
 
-const OTHERWISE: &str = "set `secrets: plain` in config.yaml to keep sign-ins in plain text";
+const OTHERWISE: &str = "set `secrets = \"plain\"` in init.lua to keep sign-ins in plain text";
 
 fn run(program: &str, args: &[&str], input: &str) -> anyhow::Result<Output> {
     let child = Command::new(program).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();

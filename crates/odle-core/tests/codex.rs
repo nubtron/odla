@@ -238,7 +238,7 @@ async fn an_unlisted_claude_needs_a_limit_in_the_config() {
     config.api_key_command = Some("echo key".into());
     let info = ModelInfo::load(&config.vendor, &config.model);
     let error = RigClient::from_config(&config, info).err().unwrap().to_string();
-    assert!(error.contains("`gateway/someone/new-claude: {max_output_tokens: ...}`"), "{error}");
+    assert!(error.contains(r#"`providers["gateway"] = {models = {["someone/new-claude"] = {max_output_tokens = ...}}}`"#), "{error}");
 }
 
 /// What a client sends must not depend on where its facts come from.
@@ -349,7 +349,7 @@ async fn an_effort_is_one_that_the_model_takes() {
     };
     assert_eq!(efforts("codex/gpt-6.2-sol"), "low, medium, high, xhigh or max");
     assert_eq!(efforts("codex/gpt-6-luna"), "off, low, medium, high, xhigh or max");
-    // From models.yaml, then for a model that nothing is known about.
+    // From models.lua, then for a model that nothing is known about.
     assert_eq!(efforts("codex/gpt-6.3-astra"), "low, medium, high, xhigh or max");
     assert_eq!(efforts("openrouter/someone/new-model"), "low, medium or high");
 

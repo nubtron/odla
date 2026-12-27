@@ -43,7 +43,7 @@ setup(){
     printf -- '---\ndescription: Another.\n---\n' > $T/work/.agents/skills/try-too/SKILL.md
     echo '{"/": true}' > $T/home/trust.json
     printf 'old odle\n' > "$T/install/bin/odle"
-    [ -z "$mode" ] || printf 'models:\n  "*": {tools: separate}\n' > $T/home/models.yaml
+    [ -z "$mode" ] || echo 'defaults.tools = "separate"' > $T/home/init.lua
     # Only a quick or release build reloads through Cargo itself, with its own
     # profile. For others a stand-in installs the given binary; Cargo itself
     # still answers for a bad checkout.
@@ -66,17 +66,17 @@ EOF
 }
 
 configure(){
-    cat > "$T/home/models.yaml" <<'EOF'
-compaction_model: openrouter/odle-compaction-test
-selectable_models:
-  - openrouter/z-ai/glm-5.3-flash
-  - openrouter/picker-alpha
-  - openrouter/picker-beta
-  - odle-picker-unconfigured/unknown
-models:
-  openrouter/picker-beta: {default_effort: high}
+    cat > "$T/home/init.lua" <<'EOF'
+compaction_model = "openrouter/odle-compaction-test"
+selectable_models = {
+  "openrouter/z-ai/glm-5.3-flash",
+  "openrouter/picker-alpha",
+  "openrouter/picker-beta",
+  "odle-picker-unconfigured/unknown",
+}
+providers.openrouter = {models = {["picker-beta"] = {default_effort = "high"}}}
 EOF
-    [ -z "$mode" ] || echo '  "*": {tools: separate}' >> "$T/home/models.yaml"
+    [ -z "$mode" ] || echo 'defaults.tools = "separate"' >> "$T/home/init.lua"
 }
 
 basics(){
@@ -177,7 +177,7 @@ images(){
     keys C-v; ok "there may be none to paste" 'n "There is no image in the clipboard"' 1
     touch $T/work/copied; keys "see " C-v; ok "Ctrl+V pastes one as a file" 'all | tr -d "\n " | grep -c "›see/.*odle-paste-.*\.png"' 1
     keys C-c; await 'n "› see"' 0; leave
-    printf 'models:\n  "*": {images: false%s}\n' "${mode:+, tools: separate}" > $T/home/models.yaml; $X clear-history; start "" -c; look small.png
+    echo "defaults = {images = false${mode:+, tools = 'separate'}}" > $T/home/init.lua; $X clear-history; start "" -c; look small.png
     ok "a model without eyes gets a note" 'n "SAW NOTHING"' 1
 }
 
@@ -244,19 +244,20 @@ models(){
     start "" "-e max -c"; ok "what is asked for comes first" 'n "glm-5.3-flash · max"' 1; leave
     keys "clear; ${run% -m *} -m openrouter/picker-alpha -r" Enter; await 'n "Resume a session"' 1; keys Enter
     ok "also for a session that is picked" 'n "picker-alpha · medium"' 1; leave
-    sed -i.bak 's/not-in-picker/x/; s#"openrouter/x"#"odle-picker-unconfigured/x"#' "$T"/home/sessions/*/*.jsonl; echo 'default_model: openrouter/picker-beta' >> "$T/home/models.yaml"
+    sed -i.bak 's/not-in-picker/x/; s#"openrouter/x"#"odle-picker-unconfigured/x"#' "$T"/home/sessions/*/*.jsonl; echo 'default_model = "openrouter/picker-beta"' >> "$T/home/init.lua"
     keys "clear; ${run% -m *} -c" Enter; ok "without its key, the default is used" 'n "Could not go on with odle-picker-unconfigured/x" "picker-beta · high"' 1/1
 }
 
 compaction(){
-    leave; $X clear-history; set_up(){ cat > $T/home/models.yaml <<EOF
-compaction_model: openrouter/odle-compaction-test
-decision_model: my-box/typesafe/jev-1.16
+    leave; $X clear-history; set_up(){ cat > $T/home/init.lua <<EOF
+compaction_model = "openrouter/odle-compaction-test"
+decision_model = "my-box/typesafe/jev-1.16"
 $1
-providers:
-  my-box: {decisions: {url: "http://127.0.0.1:$(cat $T/port)/decisions", format: system_one}, api_key_command: echo the-key}
-models:
-  "*": {compact_at: 40000$2${mode:+, tools: separate}}
+providers["my-box"] = {
+  decisions = {url = "http://127.0.0.1:$(cat $T/port)/decisions", format = "system_one"},
+  api_key_command = "echo the-key",
+}
+defaults = {compact_at = 40000$2${mode:+, tools = "separate"}}
 EOF
     }
     written(){ grep -c '"characters":' $T/home/compactions.jsonl; }
@@ -264,7 +265,7 @@ EOF
     ok "a summary is written when a task is done" written 1; ok "and not yet used" 'n "Summed up"' 0
     keys "now something else" Enter; idle 4; ok "a new task starts from it" 'n "Summed up the conversation for a new task: 20k → "' 1
     ok "the session has it" 'logged MOCK-COMPACTION-SUMMARY' 1
-    leave; local asked=$(grep -c judged $T/home/compactions.jsonl); $X clear-history; set_up "compact_at_checkpoints: false" ", cache_minutes: 0.05"; start
+    leave; local asked=$(grep -c judged $T/home/compactions.jsonl); $X clear-history; set_up "compact_at_checkpoints = false" ", cache_minutes = 0.05"; start
     keys "hello" Enter; idle 5; keys "usetool" Enter; idle 6; keys "bigtool yes" Enter; idle 7
     ok "one is written before the provider forgets" written 2; sleep 1; keys "back again" Enter; idle 8
     ok "and used after that" 'n "Summed up the conversation after a long break: 20k → "' 1

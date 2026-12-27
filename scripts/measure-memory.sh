@@ -1,7 +1,7 @@
 #!/bin/bash
 # Idle memory after 1, 10 and 40 turns with 44 KB of tool output each (macOS).
 # Usage: scripts/measure-memory.sh path/to/odle [separate]
-here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(mktemp -d); mkdir $T/work; cd $T/work; mkfifo $T/in; mkdir $T/home; [ "$2" != separate ] || echo 'models: {"*": {tools: separate}}' > $T/home/models.yaml
+here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(mktemp -d); mkdir $T/work; cd $T/work; mkfifo $T/in; mkdir $T/home; [ "$2" != separate ] || echo 'defaults.tools = "separate"' > $T/home/init.lua
 python3 -I "$here/mock-server.py" $T/port & mock=$!; while [ ! -s $T/port ]; do sleep 0.1; done
 ODLE_HOME=$T/home OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat $T/port) $B -m openrouter/z-ai/glm-5.3-flash < $T/in > $T/out 2>&1 & p=$!
 exec 3>$T/in

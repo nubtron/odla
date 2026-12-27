@@ -16,8 +16,8 @@ until [ -s "$T/port" ]; do sleep .1; done
 # Reloads into the same binary, without building.
 printf '#!/bin/sh\necho "$@" >> "$ODLE_HOME/builds"\necho '"'"'{"reason":"compiler-artifact","target":{"name":"odle"},"executable":"%s"}'"'"'\n' "$B" > "$T/bin/cargo"; chmod +x "$T/bin/cargo"
 export ODLE_HOME=$T/home OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") ODLE_RELOAD_FROM=$T PATH=$T/bin:$PATH
-echo 'default_model: openrouter/z-ai/glm-5.3-flash' > "$T/home/models.yaml"
-[ "$2" != off ] || echo '{extensions: {agents: false}}' > "$T/home/config.yaml"
+echo 'default_model = "openrouter/z-ai/glm-5.3-flash"' > "$T/home/init.lua"
+[ "$2" != off ] || echo 'extensions.agents = false' >> "$T/home/init.lua"
 ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; for p in $(X list-panes -a -F '#{pane_id}'); do echo "--- $p"; X capture-pane -p -J -t "$p" -S -; done; fi; }
 # until_is <seconds> <want> <command...>: what the command prints, once it is that or time is up.
 until_is(){ local end=$((SECONDS+$1)) want=$2 got; shift 2; while got=$("$@"); [ "$got" != "$want" ] && [ $SECONDS -lt $end ]; do sleep .1; done; echo "$got"; }

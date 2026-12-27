@@ -1,24 +1,22 @@
-//! Settings for models and providers: `models.yaml`, compiled in, with the
-//! user's `~/.odle/models.yaml` over it.
+//! Settings for models and providers: `models.lua`, compiled in, with the
+//! user's `~/.odle/init.lua` over it.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, bail, ensure};
-use indexmap::IndexMap;
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::{Map, Value};
 
 use crate::decision::Endpoint;
+use crate::init;
 use crate::model::{Effort, Verbosity};
-use crate::paths;
 use crate::provider::Protocol;
 use crate::tools::ToolMode;
 
-const BUILT_IN: &str = include_str!("../models.yaml");
+const BUILT_IN: &str = include_str!("../models.lua");
 
 /// The roles that always have a model. `main` is `default_model`, `worker` does
 /// a part of the work, and `flash` small things fast. `scout` looks things up
@@ -41,8 +39,13 @@ struct File {
     /// Models by what they are for. These names go wherever a model is named.
     roles: BTreeMap<String, String>,
     providers: BTreeMap<String, Provider>,
-    /// In the order written.
-    models: IndexMap<String, Limits>,
+    /// For all models.
+    defaults: Limits,
+    /// These two are for [`crate::settings`].
+    #[serde(rename = "extensions")]
+    _extensions: IgnoredAny,
+    #[serde(rename = "secrets")]
+    _secrets: IgnoredAny,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -60,6 +63,10 @@ struct Provider {
     decisions: Option<Endpoint>,
     /// Roles, unless set at the top, when the main model is from here.
     roles: BTreeMap<String, String>,
+    /// For all its models, over the `defaults` at the top.
+    defaults: Limits,
+    /// By name, without the provider.
+    models: BTreeMap<String, Limits>,
 }
 
 impl Provider {
@@ -72,10 +79,14 @@ impl Provider {
         self.format = over.format.or(self.format);
         self.decisions = over.decisions.or(self.decisions.take());
         self.roles.extend(over.roles);
+        self.defaults.apply(&over.defaults);
+        for (name, limits) in &over.models {
+            self.models.entry(name.clone()).or_default().apply(limits);
+        }
     }
 }
 
-/// What an entry under `models` can set.
+/// What can be set for a model.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Limits {
@@ -180,21 +191,17 @@ pub struct Config {
 
 impl Config {
     pub fn load() -> anyhow::Result<Self> {
-        Self::load_from(&paths::home().join("models.yaml"))
+        Self::load_from(&init::path())
     }
 
     /// Without the user's file.
     pub fn built_in() -> Self {
-        Self { files: vec![parse(BUILT_IN).expect("the compiled-in models.yaml is valid")] }
+        Self { files: vec![init::read(BUILT_IN).expect("the compiled-in models.lua is valid")] }
     }
 
     fn load_from(path: &Path) -> anyhow::Result<Self> {
         let mut files = Self::built_in().files;
-        match fs::read_to_string(path) {
-            Ok(text) => files.push(parse(&text).with_context(|| format!("in {}", path.display()))?),
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
-        }
+        files.push(init::load(path)?);
         Ok(Self { files })
     }
 
@@ -260,10 +267,10 @@ impl Config {
         let (provider, model) = name.split_once('/').context("a model has a provider")?;
         let set = self.provider(provider);
         let mut limits = Limits::default();
-        for (pattern, entry) in self.files.iter().flat_map(|file| &file.models) {
-            if matches(pattern, name) {
-                limits.apply(entry);
-            }
+        // What is about fewer models wins, whichever file it is from.
+        let general = self.files.iter().map(|file| &file.defaults);
+        for entry in general.chain([&set.defaults]).chain(set.models.get(model)) {
+            limits.apply(entry);
         }
         let own = if provider == "codex" { "chatgpt" } else { provider };
         Ok(ModelConfig {
@@ -286,19 +293,6 @@ pub(crate) fn variable(provider: &str, suffix: &str) -> String {
     format!("{}_{suffix}", provider.to_uppercase().replace('-', "_"))
 }
 
-fn parse(text: &str) -> anyhow::Result<File> {
-    // A file with only comments has no value, which is not a mapping.
-    if is_empty(text) {
-        return Ok(File::default());
-    }
-    Ok(serde_saphyr::from_str(text)?)
-}
-
-/// Whether there is nothing but comments in `text`.
-pub(crate) fn is_empty(text: &str) -> bool {
-    text.lines().all(|line| line.trim().is_empty() || line.trim_start().starts_with('#'))
-}
-
 /// Whether `pattern`, where `*` is any text, covers all of `name`.
 pub(crate) fn matches(pattern: &str, name: &str) -> bool {
     let Some((start, rest)) = pattern.split_once('*') else { return pattern == name };
@@ -309,10 +303,11 @@ pub(crate) fn matches(pattern: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn config(text: &str) -> anyhow::Result<Config> {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("models.yaml");
+        let path = temp.path().join("init.lua");
         fs::write(&path, text).unwrap();
         Config::load_from(&path)
     }
@@ -335,10 +330,14 @@ mod tests {
     #[test]
     fn the_users_file_wins_field_by_field() {
         let config = config(
-            "default_model: my-box/new\n\
-             providers:\n  my-box: {vendor: openrouter, base_url: 'http://box/v1', format: openai}\n\
-             models:\n  \"*\": {compact_at: 100000}\n  codex/gpt-6.2-sol: {compact_at: 300000, verbosity: low}\n  \
-             my-box/*:\n    tools: lua\n    context_window: 1000000\n    reasoning: false\n    request: {provider: {only: [modal]}}\n",
+            "default_model = 'my-box/new'\n\
+             defaults.compact_at = 100000\n\
+             providers.codex = {models = {['gpt-6.2-sol'] = {compact_at = 300000, verbosity = 'low'}}}\n\
+             providers['my-box'] = {\n\
+               vendor = 'openrouter', base_url = 'http://box/v1', format = 'openai',\n\
+               defaults = {tools = 'lua', context_window = 1000000, request = {provider = {only = {'modal'}}}},\n\
+               models = {small = {context_window = 5}},\n\
+             }\n",
         )
         .unwrap();
         assert_eq!(config.default_model(), "my-box/new");
@@ -352,6 +351,7 @@ mod tests {
         assert_eq!((new.limits.context_window, new.limits.compact_at), (Some(1_000_000), Some(100_000)));
         assert_eq!((new.limits.tools, codex.limits.tools), (Some(ToolMode::Lua), None));
         assert_eq!(new.limits.request.unwrap()["provider"]["only"][0], "modal");
+        assert_eq!(config.model("my-box/small").unwrap().limits.context_window, Some(5));
         assert!(config.model("no-slash").is_err());
     }
 
@@ -363,13 +363,14 @@ mod tests {
         assert!(built_in.compaction_model(&active).unwrap().is_none());
 
         let custom = config(
-            "compaction_model: openrouter/org/summary\nmodels:\n  openrouter/org/summary: {default_effort: low}\n",
+            "compaction_model = 'openrouter/org/summary'\n\
+             providers.openrouter = {models = {['org/summary'] = {default_effort = 'low'}}}",
         ).unwrap();
         let summary = custom.compaction_model(&active).unwrap().unwrap();
         assert_eq!(summary.name, name);
         assert_eq!(custom.default_effort(&summary), Effort::Low);
         assert!(custom.compaction_model(&summary).unwrap().is_none());
-        let error = config("compaction_model: no-provider\n").unwrap().compaction_model(&active).unwrap_err();
+        let error = config("compaction_model = 'no-provider'").unwrap().compaction_model(&active).unwrap_err();
         assert!(format!("{error:#}").contains("invalid compaction_model: expected `provider/model`"));
     }
 
@@ -379,14 +380,19 @@ mod tests {
         let built_in = Config::built_in();
         assert_eq!((minutes(&built_in, "codex/gpt-6.2-sol"), minutes(&built_in, "a/b")), (Some(30.0), None));
         assert!(built_in.compact_at_checkpoints());
-        let own = config("compact_at_checkpoints: false\nmodels: {codex/*: {cache_minutes: 0}, a/b: {cache_minutes: 7.5}}\n").unwrap();
+        let own = config(
+            "compact_at_checkpoints = false\n\
+             providers.codex = {defaults = {cache_minutes = 0}}\n\
+             providers.a = {models = {b = {cache_minutes = 7.5}}}",
+        )
+        .unwrap();
         assert_eq!((minutes(&own, "codex/gpt-6.2-sol"), minutes(&own, "a/b")), (Some(0.0), Some(7.5)));
         assert!(!own.compact_at_checkpoints());
     }
 
     #[test]
     fn efforts_are_words() {
-        let config = config("models:\n  a/b: {default_effort: xhigh, efforts: [off, xhigh]}\n").unwrap();
+        let config = config("providers.a = {models = {b = {default_effort = 'xhigh', efforts = {'off', 'xhigh'}}}}").unwrap();
         let limits = config.model("a/b").unwrap().limits;
         assert_eq!((limits.default_effort, limits.efforts), (Some(Effort::XHigh), Some(vec![Effort::Off, Effort::XHigh])));
         for effort in Effort::ALL {
@@ -398,8 +404,8 @@ mod tests {
     fn a_decision_model_needs_only_its_name_and_a_key() {
         assert!(Config::built_in().decision_model().unwrap().is_none());
         let config = config(
-            "decision_model: openrouter/typesafe/jev-1.16\n\
-             providers:\n  openrouter: {api_key_env: ODLE_TEST_UNSET, api_key_command: 'echo a-key'}\n",
+            "decision_model = 'openrouter/typesafe/jev-1.16'\n\
+             providers.openrouter = {api_key_env = 'ODLE_TEST_UNSET', api_key_command = 'echo a-key'}",
         )
         .unwrap();
         let mut model = config.decision_model().unwrap().unwrap();
@@ -419,10 +425,10 @@ mod tests {
     fn the_selectable_models_list_can_be_replaced_or_emptied() {
         let built_in = Config::built_in();
         assert_eq!(built_in.selectable_models().first().unwrap(), built_in.default_model());
-        assert_eq!(config("# no list yet").unwrap().selectable_models(), built_in.selectable_models());
-        let custom = config("selectable_models: [gateway/org/model, codex/gpt-6.2-sol]\n").unwrap();
+        assert_eq!(config("-- no list yet").unwrap().selectable_models(), built_in.selectable_models());
+        let custom = config("selectable_models = {'gateway/org/model', 'codex/gpt-6.2-sol'}").unwrap();
         assert_eq!(custom.selectable_models(), ["gateway/org/model", "codex/gpt-6.2-sol"]);
-        assert!(config("selectable_models: []\n").unwrap().selectable_models().is_empty());
+        assert!(config("selectable_models = {}").unwrap().selectable_models().is_empty());
     }
 
     #[test]
@@ -434,21 +440,25 @@ mod tests {
         assert_eq!(name(&built_in, "worker").unwrap(), "codex/gpt-6.2-sol");
         assert_eq!(name(&built_in, "flash").unwrap(), "codex/gpt-6-luna");
         assert_eq!(name(&built_in, "scout").unwrap(), "codex/gpt-6-luna");
-        assert_eq!(name(&config_of("roles: {flash: a/b}"), "scout").unwrap(), "a/b");
-        assert_eq!(name(&config_of("roles: {flash: a/b, scout: a/c}"), "scout").unwrap(), "a/c");
+        assert_eq!(name(&config_of("roles.flash = 'a/b'"), "scout").unwrap(), "a/b");
+        assert_eq!(name(&config_of("roles = {flash = 'a/b', scout = 'a/c'}"), "scout").unwrap(), "a/c");
         // Those of Codex are not for who uses another provider.
-        let other = config_of("default_model: box/big\nroles: {review: box/r}\n");
+        let other = config_of("default_model = 'box/big' roles.review = 'box/r'");
         assert_eq!(name(&other, "flash").unwrap(), "box/big");
         assert_eq!(name(&other, "review").unwrap(), "box/r");
-        let own = config_of("default_model: box/big\nproviders: {box: {roles: {flash: box/small, worker: box/mid}}}\nroles: {worker: a/b}\n");
+        let own = config_of(
+            "default_model = 'box/big'\n\
+             providers.box = {roles = {flash = 'box/small', worker = 'box/mid'}}\n\
+             roles.worker = 'a/b'",
+        );
         assert_eq!((name(&own, "flash").unwrap(), name(&own, "worker").unwrap()), ("box/small".into(), "a/b".into()));
         assert!(name(&built_in, "nope").unwrap_err().contains("main, worker, flash"));
-        assert!(name(&config_of("roles: {flash: small}"), "flash").unwrap_err().contains("not `small`"));
-        assert!(name(&config_of("default_model: flash\n"), "main").is_err());
-        let compact = config_of("compaction_model: flash");
+        assert!(name(&config_of("roles.flash = 'small'"), "flash").unwrap_err().contains("not `small`"));
+        assert!(name(&config_of("default_model = 'flash'"), "main").is_err());
+        let compact = config_of("compaction_model = 'flash'");
         let summary = |active: &str| compact.compaction_model(&compact.model(active).unwrap()).unwrap().map(|model| model.name);
         assert_eq!((summary("main").as_deref(), summary("flash")), (Some("codex/gpt-6-luna"), None));
-        let decision = config_of("roles: {decision: openrouter/typesafe/jev-1.16}");
+        let decision = config_of("roles.decision = 'openrouter/typesafe/jev-1.16'");
         assert_eq!(decision.decision_model().unwrap().unwrap().model, "typesafe/jev-1.16");
         assert!(name(&decision, "decision").unwrap_err().contains("cannot chat"));
     }
@@ -459,7 +469,7 @@ mod tests {
         let built_in = Config::built_in();
         assert_eq!(short(&built_in, "codex/gpt-6.2-sol"), "Sol-6.2");
         assert_eq!(short(&built_in, "openrouter/z-ai/glm-5.3-flash"), "glm-5.3-flash");
-        let custom = config("models:\n  codex/gpt-6.2-sol: {short_name: Sol}\n").unwrap();
+        let custom = config("providers.codex = {models = {['gpt-6.2-sol'] = {short_name = 'Sol'}}}").unwrap();
         assert_eq!(short(&custom, "codex/gpt-6.2-sol"), "Sol");
     }
 
@@ -479,7 +489,7 @@ mod tests {
     #[test]
     fn effort_can_be_overridden_globally_and_per_model() {
         let config = config(
-            "default_effort: low\nmodels:\n  codex/gpt-6.2-sol: {default_effort: medium}\n",
+            "default_effort = 'low'\nproviders.codex = {models = {['gpt-6.2-sol'] = {default_effort = 'medium'}}}",
         )
         .unwrap();
         for (name, effort) in [
@@ -493,9 +503,10 @@ mod tests {
 
     #[test]
     fn a_mistake_is_reported_and_an_empty_file_is_fine() {
-        let error = format!("{:#}", config("models:\n  a/b: {context_windw: 5}\n").unwrap_err());
-        assert!(error.contains("models.yaml") && error.contains("context_windw"), "{error}");
-        for text in ["", "# nothing yet\n"] {
+        let error = format!("{:#}", config("providers.a = {models = {b = {context_windw = 5}}}").unwrap_err());
+        assert!(error.contains("init.lua") && error.contains("context_windw"), "{error}");
+        assert!(format!("{:#}", config("extension = {}").unwrap_err()).contains("extension"));
+        for text in ["", "-- nothing yet\n", "secrets = 'none' extensions.triggers = {evry = 5}"] {
             assert_eq!(config(text).unwrap().default_model(), "codex/gpt-6.2-sol");
         }
         assert!(Config::load_from(Path::new("/no/such/file")).is_ok());

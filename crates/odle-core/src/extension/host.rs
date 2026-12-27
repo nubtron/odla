@@ -95,7 +95,7 @@ pub(crate) struct State {
     pub cost: Option<f64>,
 }
 
-/// A model that has a role in `models.yaml`, ready to use.
+/// A model that has a role in `init.lua`, ready to use.
 #[derive(Clone)]
 pub struct RoleModel {
     pub client: Arc<dyn ModelClient>,
@@ -325,7 +325,7 @@ impl Host {
     }
 
     /// The model for `role`: `main`, `worker`, `flash`, or another that the user
-    /// named. It is made on each call, so it follows changes to `models.yaml`.
+    /// named. It is made on each call, so it follows changes to `init.lua`.
     pub async fn model(&self, role: &str) -> anyhow::Result<RoleModel> {
         let (role, info) = (role.to_owned(), self.shared.info);
         // The key may come from a command, and `info` from another process.

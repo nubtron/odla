@@ -2,7 +2,7 @@
 //! with probabilities, fast and for very little, and never write text.
 //!
 //! Questions and answers are the same for every model. A provider differs in
-//! its [`Endpoint`], which `models.yaml` gives, and in one of two [`Format`]s.
+//! its [`Endpoint`], which `models.lua` gives, and in one of two [`Format`]s.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -129,7 +129,7 @@ pub struct DecisionModel {
 impl DecisionModel {
     pub fn new(config: ModelConfig) -> anyhow::Result<Self> {
         let endpoint = config.decisions.clone().with_context(|| {
-            format!("no `decisions` endpoint is set for the provider {} in models.yaml", config.provider)
+            format!("no `decisions` endpoint is set for the provider {} in init.lua", config.provider)
         })?;
         Ok(Self { config, endpoint, http: rig_reqwest::shared(), key: OnceCell::new() })
     }

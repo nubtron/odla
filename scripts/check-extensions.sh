@@ -13,7 +13,8 @@ X(){ tmux -L "odleext-$$" -f /dev/null "$@"; }
 python3 -I "$here/mock-server.py" "$T/port" & mock=$!; disown; trap 'kill $mock; X kill-server 2>/dev/null; rm -rf "$T"' EXIT
 until [ -s "$T/port" ]; do sleep .1; done; unset TMUX
 export ODLE_HOME=$T/home OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") ODLE_RELOAD_FROM=$T/none
-echo '{default_model: openrouter/z-ai/glm-5.3-flash, roles: {flash: openrouter/z-ai/small}}' > "$T/home/models.yaml"
+# set_up <what to set besides the models>
+set_up(){ echo "default_model = 'openrouter/z-ai/glm-5.3-flash' roles.flash = 'openrouter/z-ai/small' $1" > "$T/home/init.lua"; }; set_up
 ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; shot; fi; }
 shot(){ X capture-pane -p -J -S -; }
 n(){ shot | grep -cF -- "$1"; }
@@ -25,7 +26,7 @@ left(){ local end=$((SECONDS+5)); while pgrep -f "sleep $1" > /dev/null && [ $SE
 gone(){ local end=$((SECONDS+$1)); while [ "$(n "$2")" != 0 ] && [ $SECONDS -lt $end ]; do sleep .1; done; n "$2"; }
 open(){ X kill-session -t s 2>/dev/null; X new-session -d -s s -x 150 -y 50 "$B" "$@"; until_ 5 'glm-5.3-flash · ' > /dev/null; }
 
-quick(){ echo '{extensions: {triggers: {every: 1}}}' > "$T/home/config.yaml"; }
+quick(){ set_up 'extensions.triggers = {every = 1}'; }
 journal(){ cat "$T"/home/sessions/*/*.triggers | grep -c "$1"; }
 
 fire(){
@@ -72,12 +73,12 @@ sleep .5; key "/triggers delete old" Enter; key C-d; ok "the exit stops the scri
 settings(){
 quick; open; key 'lua:trigger("x", {at = "+0s", prompt = "Say it"})' Enter; until_ 5 'Say it' > /dev/null; until_ 5 'fired: it is' > /dev/null; sleep .5; key C-d; sleep .5
 open --session "$(grep -l "fired: it is" "$T"/home/sessions/*/*.jsonl)"; ok "an old session shows who spoke" "$(until_ 3 'fired: it is')/$(n '<from')" 1/0
-echo '{extensions: {triggers: {evry: 1}}}' > "$T/home/config.yaml"; open
+set_up 'extensions.triggers = {evry = 1}'; open
 ok "a mistake is shown" "$(until_ 3 'The extension triggers is off')" 1; key 'lua:print("is", trigger)' Enter; until_ 5 LAST-LINE > /dev/null; ok "and turns it off" "$(shot | grep -cE '^  is +nil')" 1
 key "/trig"; sleep .3; ok "with its command" "$(n 'List the triggers')" 0
-echo '{extensions: {monitor: false}}' > "$T/home/config.yaml"; open; ok "the old name says the new one" "$(until_ 3 'monitor is now part of triggers')" 1
-echo '{extensions: {triggers: false}}' > "$T/home/config.yaml"; open; ok "off without a word" "$(n 'extension')" 0
-rm "$T/home/config.yaml"; "$B" 'lua:print("is", trigger)' > "$T/out" 2>&1; ok "not where nobody can be woken" "$(cat "$(ls -t "$T"/home/sessions/*/*.jsonl | head -1)" | grep -c 'is\\tnil')" 1
+set_up 'extensions.monitor = false'; open; ok "the old name says the new one" "$(until_ 3 'monitor is now part of triggers')" 1
+set_up 'extensions.triggers = false'; open; ok "off without a word" "$(n 'extension')" 0
+set_up; "$B" 'lua:print("is", trigger)' > "$T/out" 2>&1; ok "not where nobody can be woken" "$(cat "$(ls -t "$T"/home/sessions/*/*.jsonl | head -1)" | grep -c 'is\\tnil')" 1
 }
 
 "$1"

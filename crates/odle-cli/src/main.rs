@@ -40,7 +40,7 @@ struct Cli {
     #[arg(short, long)]
     interactive: bool,
     /// `codex/<model>`, or `<provider>/<model>` with <PROVIDER>_API_KEY set.
-    /// The default is in ~/.odle/models.yaml
+    /// The default is in ~/.odle/init.lua
     #[arg(short, long, env = "ODLE_MODEL", default_value_if("scout", "true", config::SCOUT))]
     model: Option<String>,
     /// How much to think, from `off` to `max`, instead of the model's default.

@@ -9,8 +9,8 @@ code is laid out. You may well be running in odle while you change it.
   Load things when they are needed and drop them after; keep large data out of
   long-lived structs. rig's catalog takes 8 MB, so a second process reads it.
 - **Small.** Prefer less code and few dependencies. Say why when adding one.
-- **No rebuild for settings.** What differs per model belongs in `models.yaml`, and
-  the settings of an extension in `config.yaml`.
+- **No rebuild for settings.** What differs per model belongs in `models.lua`, and
+  the settings of the user and of extensions in `~/.odle/init.lua`.
 - **Extensions for what not everyone needs.** See `crates/odle-core/src/extension`.
   They run on the thread of the interface, so they must never block it.
 - **Let the model use what it knows.** In Lua scripts, standard Lua should work as

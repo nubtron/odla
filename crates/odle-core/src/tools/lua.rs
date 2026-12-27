@@ -438,7 +438,7 @@ pub(crate) fn label((name, arguments): &Call) -> String {
 }
 
 /// The error without mlua's own words and the stack.
-fn message(error: &mlua::Error) -> String {
+pub(crate) fn message(error: &mlua::Error) -> String {
     let text = match error {
         mlua::Error::RuntimeError(text) => text.clone(),
         mlua::Error::SyntaxError { message, .. } => message.clone(),

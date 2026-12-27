@@ -6,10 +6,11 @@ python3 -I "$here/mock-server.py" "$T/port" & mock=$!; disown; trap 'kill $mock;
 until [ -s "$T/port" ]; do sleep .1; done; url=http://127.0.0.1:$(cat "$T/port")
 ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; fi; }
 # settings <home>, from stdin
-settings(){ mkdir "$T/$1"; cat > "$T/$1/models.yaml"; }
-settings on <<< "{decision_model: openrouter/typesafe/jev-1.16, providers: {openrouter: {api_key_command: echo the-key, decisions: {url: $url/decisions, format: system_one}}}}"
-settings bad <<< "{decision_model: openrouter/typesafe/jev-1.16, providers: {openrouter: {api_key_command: echo other-key, decisions: {url: $url/decisions, format: system_one}}}}"
-settings apart <<< "{decision_model: box/typesafe/jev-1.16, providers: {box: {api_key_command: echo the-key, decisions: {url: $url/decisions, format: system_one}}}, models: {\"*\": {tools: separate}}}"
+settings(){ mkdir "$T/$1"; { echo 'providers.gate = {vendor = "openrouter"}'; cat; } > "$T/$1/init.lua"; }
+decisions="decisions = {url = '$url/decisions', format = 'system_one'}"
+settings on <<< "decision_model = 'openrouter/typesafe/jev-1.16' providers.openrouter = {api_key_command = 'echo the-key', $decisions}"
+settings bad <<< "decision_model = 'openrouter/typesafe/jev-1.16' providers.openrouter = {api_key_command = 'echo other-key', $decisions}"
+settings apart <<< "decision_model = 'box/typesafe/jev-1.16' providers.box = {api_key_command = 'echo the-key', $decisions} defaults.tools = 'separate'"
 settings off < /dev/null
 # say <home> <prompt>: what the last tool call returned. The chat model has a gateway of its own.
 say(){ ODLE_HOME=$T/$1 GATE_API_KEY=x GATE_BASE_URL=$url "$B" -m gate/z-ai/glm-5.3-flash "$2" > "$T/out" 2>&1 || cat "$T/out"; python3 -c '
@@ -19,7 +20,6 @@ for line in open(last):
     for part in (json.loads(line).get("message") or {}).get("content") or []:
         if "tool_result" in json.dumps(part).lower() or part.get("type")=="toolresult": text="".join(x.get("text","") for x in part["content"])
 print(text.strip())' "$T/$1"; }
-sed -i.bak 's/providers: {/providers: {gate: {vendor: openrouter}, /' "$T"/*/models.yaml; echo '{providers: {gate: {vendor: openrouter}}}' > "$T/off/models.yaml"
 
 ok "a yes or no question" "$(say on 'lua:local r = decide("yes", {a = "Is it?"}) print(r.a > 0.5, decide("nope", {a = "Is it?"}).a)')" "true	0.1"
 ok "options and levels" "$(say on 'lua:local r = decide({text = "x"}, {t = {ask = "Whose?", options = {web = "W", none = "N"}}, u = {ask = "How?", levels = {"low", "mid", "high"}}}) print(r.t.choice, r.t.probabilities.web, r.u.score)')" "none	0.5	1"

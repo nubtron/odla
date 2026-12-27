@@ -170,9 +170,11 @@ impl ModelInfo {
             && api.dialect.default_max_tokens(&ModelFacts::new(spec.clone()), &config.model).is_none()
         {
             bail!(
-                "it is not known how long a reply of {0} may be. Say so in {1}, under `models`: `{0}: {{max_output_tokens: ...}}`",
+                "it is not known how long a reply of {0} may be. Say so in {1}: `providers[{2:?}] = {{models = {{[{3:?}] = {{max_output_tokens = ...}}}}}}`",
                 config.name,
-                paths::home().join("models.yaml").display()
+                crate::init::path().display(),
+                config.provider,
+                config.model
             );
         }
         self.related.insert(spec.clone());

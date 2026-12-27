@@ -204,46 +204,75 @@ For status bars, sidebars and tmux-resurrect, odle sets options on its pane:
 ## Models
 
 Most models need no settings: their limits come from rig's catalog, and one it
-does not list is taken to have a 1M context. `~/.odle/models.yaml` changes that
+does not list is taken to have a 1M context. `~/.odle/init.lua` changes that
 without a rebuild. It is read at each start and by `/model`:
 
-```yaml
-default_model: codex/gpt-6.2-sol
-default_effort: medium
+```lua
+default_model = "codex/gpt-6.2-sol"
+default_effort = "medium"
 
-selectable_models:           # exact provider/model IDs, in picker order
-  - codex/gpt-6.2-sol
-  - codex/gpt-6.3-astra
-  - codex/gpt-6.1-terra
-  - codex/gpt-6-luna
+selectable_models = {        -- exact provider/model IDs, in picker order
+  "codex/gpt-6.2-sol",
+  "codex/gpt-6.3-astra",
+  "codex/gpt-6.1-terra",
+  "codex/gpt-6-luna",
+}
 
-models:                      # `*` is any text; later entries win
-  codex/gpt-6.2-sol:
-    short_name: Sol-6.2      # for the status bar; else the end of the model's name
-    default_effort: high     # override the thinking default for this model
-    compact_at: 272000       # sum up older messages beyond this many tokens
-    cache_minutes: 30        # how long the provider remembers a conversation; see "Summing up"
-  openrouter/z-ai/glm-5.3-flash:
-    request:                 # fields added to each request
-      provider: {only: [baseten/fp8], allow_fallbacks: false}
-  my-gateway/some-model:
-    context_window: 200000
-    max_output_tokens: 64000 # for a reply; Claude's API needs it if the catalog does not list the model
-    reasoning: false         # do not send an effort
-    verbosity: low           # shorter answers: low, medium or high; see "Verbosity"
-  my-gateway/other-model:
-    efforts: [off, low, high, max]   # if the catalog is wrong or does not list it
-    images: false            # the same, for whether it sees images
-    tools: separate          # not one tool that runs scripts; see below
+defaults.compact_at = 272000 -- for all models: sum up older messages beyond this many tokens
 
-providers:
-  my-gateway:
-    vendor: openrouter       # the API it speaks, by rig's name
-    base_url: https://gateway.example/v1
-    api_key_env: GATEWAY_KEY # MY_GATEWAY_API_KEY if not set
+providers.codex = {
+  defaults = {cache_minutes = 30},     -- for all of its models; see "Summing up"
+  models = {
+    ["gpt-6.2-sol"] = {
+      short_name = "Sol-6.2",          -- for the status bar; else the end of the model's name
+      default_effort = "high",         -- override the thinking default for this model
+    },
+  },
+}
+
+providers.openrouter = {
+  models = {
+    ["z-ai/glm-5.3-flash"] = {
+      request = {provider = {only = {"baseten/fp8"}, allow_fallbacks = false}}, -- fields added to each request
+    },
+  },
+}
+
+local big = {
+  context_window = 200000,
+  max_output_tokens = 64000,           -- for a reply; Claude's API needs it if the catalog does not list the model
+}
+providers["my-gateway"] = {
+  vendor = "openrouter",               -- the API it speaks, by rig's name
+  base_url = "https://gateway.example/v1",
+  api_key_env = "GATEWAY_KEY",         -- MY_GATEWAY_API_KEY if not set
+  models = {
+    ["some-model"] = extend(big, {
+      reasoning = false,               -- do not send an effort
+      verbosity = "low",               -- shorter answers: low, medium or high; see "Verbosity"
+    }),
+    ["other-model"] = extend(big, {
+      efforts = {"off", "low", "high", "max"}, -- if the catalog is wrong or does not list it
+      images = false,                  -- the same, for whether it sees images
+      tools = "separate",              -- not one tool that runs scripts; see below
+    }),
+  },
+}
 ```
 
-The entries that come with odle are in `crates/odle-core/models.yaml`.
+A model has the `defaults` of all models, then those of its provider, then what is
+set under its own name; the last one wins. So to change what odle itself sets for a
+model, set it for that model. Your file adds to what comes with odle, field by field.
+
+The file is a Lua 5.4 script. What it assigns is a setting, and a name that odle does
+not know is an error, so use `local` for your own. `extend(parent, more)` gives a
+copy of a table with more fields. `defaults`, `roles`, `providers` and `extensions` are
+there to add to. The script has tables, strings, maths and `os.getenv`, for what differs
+between machines, but no files, commands, `print` or `pcall`, and has to end within 2 seconds.
+This is against accidents and is not a sandbox: `api_key_command` runs in your shell.
+Odle never reads such a file from a project.
+
+The entries that come with odle are in `crates/odle-core/models.lua`.
 Whatever the provider, the system prompt goes before the conversation, so that it is
 read from the provider's cache.
 The built-in picker offers one Codex model per OpenAI family: Sol, Astra, Terra,
@@ -255,15 +284,16 @@ change `default_model` for new launches.
 ### Roles
 
 A role names a model by what it is for, and works wherever a model is named:
-`/model flash`, `--model worker`, `compaction_model: flash`. Extensions ask for models by role.
+`/model flash`, `--model worker`, `compaction_model = "flash"`. Extensions ask for models by role.
 
-```yaml
-roles:
-  worker: codex/gpt-6.2-sol               # parts of the work
-  flash: codex/gpt-6-luna                 # small things, fast
-  scout: codex/gpt-6-luna                 # looks things up; `flash` if not set
-  decision: openrouter/typesafe/jev-1.16  # the same as decision_model, below
-  review: codex/gpt-6.3-astra             # any other name you like
+```lua
+roles = {
+  worker = "codex/gpt-6.2-sol",              -- parts of the work
+  flash = "codex/gpt-6-luna",                -- small things, fast
+  scout = "codex/gpt-6-luna",                -- looks things up; `flash` if not set
+  decision = "openrouter/typesafe/jev-1.16", -- the same as decision_model, below
+  review = "codex/gpt-6.3-astra",            -- any other name you like
+}
 ```
 
 `main` is always `default_model`. The first two lines are what you get without
@@ -273,7 +303,7 @@ own. A `worker` or `flash` that is not set is `main`.
 ### Effort
 
 The levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. Odle
-offers those that the catalog, or `efforts` in `models.yaml`, lists for the model;
+offers those that the catalog, or `efforts` in `init.lua`, lists for the model;
 for one that is in neither, `low`, `medium` and `high`. When a default or `--effort`
 is not among them, the next one up is used, or else the highest.
 
@@ -288,9 +318,8 @@ or Shift+Tab can change it for subsequent requests.
 a field of OpenAI's API, not a line in the prompt, and Odle sends none unless you
 set it, here for all Codex models:
 
-```yaml
-models:
-  codex/*: {verbosity: low}
+```lua
+providers.codex = {defaults = {verbosity = "low"}}
 ```
 
 It also applies to the summaries that the model writes. A request to a model or
@@ -300,10 +329,10 @@ provider without this setting, such as Claude, fails and says so.
 
 By default, automatic compaction, `/compact` and summaries of branches use the active
 model and effort.
-To use a different model for summaries, add this to `~/.odle/models.yaml`:
+To use a different model for summaries, add this to `~/.odle/init.lua`:
 
-```yaml
-compaction_model: codex/gpt-6.1-terra
+```lua
+compaction_model = "codex/gpt-6.1-terra"
 ```
 
 A separate model uses its own `default_effort`, not the active session's effort.
@@ -318,12 +347,11 @@ Decision models, such as TypeSafe's Jev, answer questions with probabilities and
 write no text. They are fast and cost next to nothing. With one set, the model
 gets `decide`, to sort or filter many things without reading them itself:
 
-```yaml
-decision_model: openrouter/typesafe/jev-1.16
-
-providers:
-  openrouter:
-    api_key_command: op read op://vault/openrouter/key   # if OPENROUTER_API_KEY is not set
+```lua
+decision_model = "openrouter/typesafe/jev-1.16"
+providers.openrouter = {
+  api_key_command = "op read op://vault/openrouter/key", -- if OPENROUTER_API_KEY is not set
+}
 ```
 
 ```lua
@@ -339,9 +367,10 @@ is the same for every model, so another one takes only another name, such as
 `openrouter/openai/gpt-6-luna-decisions`, or `openai/gpt-6-luna` with an OpenAI key.
 A provider that is not built in needs its endpoint, in one of two formats:
 
-```yaml
-providers:
-  my-box: {decisions: {url: "http://box/v1/systemone", format: system_one}}   # or openai
+```lua
+providers["my-box"] = {
+  decisions = {url = "http://box/v1/systemone", format = "system_one"}, -- or openai
+}
 ```
 
 None is set at first, because what it judges is sent to its provider. Odle also
@@ -350,16 +379,14 @@ asks it where to [sum up](#summing-up) the conversation.
 ### Extensions
 
 These are parts of odle that can be turned off, or set up in
-`~/.odle/config.yaml`. It is read at each start:
+`~/.odle/init.lua`:
 
-```yaml
-extensions:
-  triggers: {every: 60}      # seconds; `triggers: false` turns it off
-  agents: {limit: 50}        # messages; see below
+```lua
+extensions.triggers = {every = 60} -- seconds; `extensions.triggers = false` turns it off
+extensions.agents = {limit = 50}   -- messages; see below
 ```
 
-A mistake turns off only the extension it is about, and is shown at the start.
-Odle never reads this file from a project.
+A mistake in one of these turns off only the extension it is about, and is shown at the start.
 
 - `triggers` tell the model at a time or when something happens outside, without spending
   turns on looking. Ask for them in plain words: "every weekday at 9, sum up my open
@@ -667,7 +694,7 @@ not known, and breaks do nothing until you set it; 0 turns it off.
 The last row needs a `decision_model`. After a reply it is sent the start of your last
 five messages, the end of the reply and the start of the last 20 tool calls, and with
 a summary at hand, also your next prompt, which waits up to 1.5 seconds for it.
-`compact_at_checkpoints: false` in `models.yaml` turns this off.
+`compact_at_checkpoints = false` in `init.lua` turns this off.
 
 `~/.odle/compactions.jsonl` notes each judgment with its probabilities, what was
 done, and how much the provider still knew after a break. It names messages of the
@@ -705,11 +732,11 @@ libsecret) uses. So a program that searches your files for tokens finds none. On
 runs as you can still ask the keychain for the key. Sessions are not encrypted.
 
 Over SSH the keychain may be locked; `security unlock-keychain` opens it. Where there is
-none, set this in `~/.odle/config.yaml` and sign in again. Sign-ins are then in files
+none, set this in `~/.odle/init.lua` and sign in again. Sign-ins are then in files
 that only you can read:
 
-```yaml
-secrets: plain      # the default is `keychain`
+```lua
+secrets = "plain" -- the default is `keychain`
 ```
 
 ## Layout
@@ -722,7 +749,8 @@ secrets: plain      # the default is `keychain`
   - `decision`: decision models
   - `mcp`: MCP servers and signing in to them, on top of
     [rmcp](https://github.com/modelcontextprotocol/rust-sdk)
-  - `config`: `models.yaml`
+  - `init`: running `init.lua`
+  - `config`: what it and `models.lua` say about models
   - `context`: instruction files
   - `skills`: finding skills, and adding one to a prompt
   - `trust`: which projects may bring instructions and skills
@@ -730,7 +758,7 @@ secrets: plain      # the default is `keychain`
   - `tools`: read, write, edit, glob, bash, `tmux`, `decide`, `ask`, `mcp`,
     those about the session, and `lua` to call them from a script
   - `extension`: what extensions can do, and those there are; all are compiled in
-  - `settings`: `config.yaml`
+  - `settings`: the rest of `init.lua`
   - `secrets`: encrypting sign-ins, with a key in the system's keychain
   - `session`: conversations as JSON lines
 - `crates/odle-cli`: the `odle` command, and in `tui` its terminal interface,

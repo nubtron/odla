@@ -35,11 +35,11 @@ once(){ rm -f "$T/over"; printf %s "$1" > "$T/ask"; X send-keys -t other "$run \
 over(){ [ -e "$T/over" ] && echo yes; }
 popup(){ O capture-pane -p | grep -cF -- "$1"; }
 
-[ "$2" != separate ] || echo 'models: {"*": {tools: separate}}' > "$T/home/models.yaml"
+[ "$2" != separate ] || echo 'defaults.tools = "separate"' > "$T/home/init.lua"
 if [ "$2" = scout ]; then
     server="\"command\": \"python3\", \"args\": [\"-I\", \"$here/mock-mcp.py\", \"stdio\"]"
     echo "{\"mcpServers\": {\"web\": {$server, \"scout\": true, \"description\": \"Finds pages\", \"env\": {\"KEY\": \"!echo x >> $T/asked; echo k\"}}, \"own\": {$server}}}" > "$T/home/mcp.json"
-    echo 'roles: {scout: openrouter/z-ai/small}' > "$T/home/models.yaml"
+    echo 'roles.scout = "openrouter/z-ai/small"' > "$T/home/init.lua"
     # The model of a scout is not that of the environment.
     run="ODLE_MODEL=openrouter/z-ai/glm-5.3-flash $run"
     # Notes what each pane says of itself, in order.
