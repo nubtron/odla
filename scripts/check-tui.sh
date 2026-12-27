@@ -1,12 +1,12 @@
 #!/bin/bash
 # Drives the interface in tmux against a mock server, resizing as it works.
 # Usage: scripts/check-tui.sh path/to/odle [separate] [section...]
-# Sections: basics shell images stash reply models compaction reload reload-tool reload-late tree fork. All run unless some are named,
+# Sections: basics shell jobs images stash keymap reply models compaction reload reload-tool reload-late tree fork. All run unless some are named,
 # side by side, each with its own tmux, home and mock server.
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1") || exit 1; shift
 mode=; [ "$1" != separate ] || { mode=separate; shift; }
-sections=${*:-basics shell jobs images stash reply models compaction reload reload-tool reload-late tree fork}
-for s in $sections; do case $s in basics|shell|jobs|images|stash|reply|models|compaction|reload|reload-tool|reload-late|tree|fork) ;; *) echo "FAIL no section $s"; exit 1;; esac; done
+sections=${*:-basics shell jobs images stash keymap reply models compaction reload reload-tool reload-late tree fork}
+for s in $sections; do case $s in basics|shell|jobs|images|stash|keymap|reply|models|compaction|reload|reload-tool|reload-late|tree|fork) ;; *) echo "FAIL no section $s"; exit 1;; esac; done
 unset ODLE_RELOAD_FROM
 reload=/reload-quick; [[ $B != */release/* ]] || reload=/reload
 
@@ -256,6 +256,28 @@ models(){
     ok "also for a session that is picked" 'n "picker-alpha 1M M ·"' 1; leave
     sed -i.bak 's/not-in-picker/x/; s#"openrouter/x"#"odle-picker-unconfigured/x"#' "$T"/home/sessions/*/*.jsonl; echo 'default_model = "openrouter/picker-beta"' >> "$T/home/init.lua"
     keys "clear; ${run% -m *} -c" Enter; ok "without its key, the default is used" 'n "Could not go on with odle-picker-unconfigured/x" "picker-beta 1M H ·"' 1/1
+}
+
+keymap(){
+    leave; cat >> $T/home/init.lua <<'EOF'
+keys["f2"] = "/effort low"
+keys["alt+g"] = "!echo from-a-key"
+keys["alt+t"] = "/try-me now"
+keys["ctrl+s"] = false
+keys["enter"] = "newline"
+keys["ctrl+o"] = "submit"
+keys["ctrl+x"] = "sumbit"
+EOF
+    $X clear-history; start; ok "a mistake in a key is named" 'n "keys[\"ctrl+x\"]: there is no \`sumbit\`"' 1
+    keys "one" Enter "two"; ok "Enter can insert a newline" 'n "› one" "  two"' 1/1
+    keys F2; ok "a key runs a command and keeps the draft" 'n "flash 1M L ·" "› one"' 1/1
+    keys C-s; keys M-g; ok "and one for the shell" 'n "  from-a-key" "› one" "prompt stashed"' 1/1/0
+    keys C-o; ok "another key sends" 'logged "one\\ntwo"' 1; idle 1
+    keys M-t; ok "a key uses a skill" 'logged "SKILL-BODY"' 1; idle 2
+    keys "/help" C-o; ok "/help has the keys as they are" 'all | tr -s "\n " " " | grep -cF "Ctrl+O sends or steers; Enter or Shift+Enter or Ctrl+J inserts a newline;"' 1
+    keys "/reply" C-o; ok "/reply has them, too" 'n "Ctrl+O sends all"' 1
+    keys "an answer" C-o; ok "and sends with them" 'n "  an answer" "sends all"' 1/0; idle 3
+    keys C-l; ok "the others stay" 'n "Enter select"' 1
 }
 
 compaction(){

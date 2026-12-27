@@ -21,7 +21,7 @@ use crate::paths;
 const MAX_TIME: Duration = Duration::from_secs(2);
 const MAX_MEMORY: usize = 32 * 1024 * 1024;
 /// Tables that are there from the start, to add to.
-const TABLES: [&str; 5] = ["agents", "defaults", "roles", "providers", "extensions"];
+const TABLES: [&str; 6] = ["agents", "defaults", "roles", "providers", "extensions", "keys"];
 /// What odle read before.
 const OLD: [&str; 2] = ["models.yaml", "config.yaml"];
 

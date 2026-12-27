@@ -52,9 +52,11 @@ struct File {
     providers: BTreeMap<String, Provider>,
     /// For all models.
     defaults: Limits,
-    /// These two are for [`crate::settings`].
+    /// These are for [`crate::settings`].
     #[serde(rename = "extensions")]
     _extensions: IgnoredAny,
+    #[serde(rename = "keys")]
+    _keys: IgnoredAny,
     #[serde(rename = "secrets")]
     _secrets: IgnoredAny,
 }

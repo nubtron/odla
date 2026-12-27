@@ -30,7 +30,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("mcp", "Show the MCP servers, or sign in: login <server>"),
     ("skills", "List the skills"),
     ("trust", "Choose whether to use this project's instructions and skills"),
-    ("unstash", "Bring back the stashed prompt (Ctrl+S stashes)"),
+    ("unstash", "Bring back the stashed prompt"),
     ("quit", "Exit"),
 ];
 

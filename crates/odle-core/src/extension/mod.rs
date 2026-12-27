@@ -70,6 +70,13 @@ pub trait Extension: Any + Send + Sync {
         Ok(String::new())
     }
 
+    /// Keys to suggest, in the form of `keys` in `init.lua`, such as
+    /// `("alt+r", "/recap")` for one of [`Self::commands`]. They work in the prompt,
+    /// unless the user or odle itself uses the key for something else.
+    fn keys(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
+
     /// A session is opened, a new one or an old one. This comes once until it is left,
     /// for which there is [`Host::when_left`].
     fn session_start(&self, _session_id: &str, _cwd: &Path, _host: &Host) {}

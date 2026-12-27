@@ -5,6 +5,7 @@ mod clipboard;
 mod code;
 mod dialog;
 mod editor;
+mod keys;
 mod lua;
 mod markdown;
 mod menu;
@@ -43,6 +44,7 @@ use odle_core::context;
 use odle_core::dialog::{Input as DialogInput, Step};
 use odle_core::extension::{JOBS, restart_others, woken};
 use odle_core::session::{InUse, Session, TreeNode, branch_message, branch_summary, is_summary, ran};
+use odle_core::settings::Settings;
 use odle_core::skills;
 use odle_core::tools::ToolOutput;
 use odle_core::tools::tmux::{self, quote};
@@ -53,6 +55,7 @@ use tokio::sync::mpsc;
 use crate::{Asked, Setup, not_restored, open_page};
 use answers::Answers;
 use editor::Editor;
+use keys::{Action, Binding, Keys};
 use menu::Menu;
 use pane::Pane;
 use picker::{Choice, Picker};
@@ -82,15 +85,12 @@ const VIEW_ROWS: usize = 16;
 const REPLAYED: usize = 40;
 /// Characters kept of a line that is shown in a few rows at most.
 const LINE_CHARS: usize = 4096;
-const HELP: &str = "Enter sends or steers; Shift+Enter or Ctrl+J inserts a newline.\n\
-Alt+Enter queues a follow-up; Alt+Up recalls pending steering.\n\
-Shift+Tab cycles thinking; Ctrl+L selects a model. Esc stops the work. Ctrl+D exits.\n\
+/// This comes after what the [`Keys`] do.
+const HELP: &str = "Esc stops the work.\n\
 !<command> runs a command and shows the model its output; !!<command> does not show it.\n\
 Esc Esc or /tree browses branches when idle; Alt+Enter there also sums up the one you leave.\n\
-Ctrl+V pastes an image, as the path of a file that the model can look at.\n\
-Ctrl+S stashes what you typed until you have sent something else; Ctrl+S or /unstash brings it back.\n\
 /reply answers the last reply part by part, with each part quoted above its answer.\n\
-/new (or /clear)  /resume  /compact  /reload [all|force]  /reload-quick [all|force]  /model [provider/model or role]  /effort <level>  /skills  /mcp  /trust  /quit\n\
+/new (or /clear)  /resume  /compact  /reload [all|force]  /reload-quick [all|force]  /model [provider/model or role]  /effort <level>  /unstash  /skills  /mcp  /trust  /quit\n\
 /fork-tmux goes on in a copy of this session too, in a new tmux pane.\n\
 /sleep takes less memory until the next key or message.\n\
 /diff and /log show the uncommitted changes and the whole session, in a tmux popup.\n\
@@ -446,6 +446,7 @@ struct Reload {
 
 struct App {
     setup: Setup,
+    keys: Keys,
     pane: Pane,
     agent: Agent,
     session: PathBuf,
@@ -522,7 +523,10 @@ fn width() -> usize {
 }
 
 impl App {
-    fn new(setup: Setup, works: bool) -> anyhow::Result<Self> {
+    fn new(mut setup: Setup, works: bool) -> anyhow::Result<Self> {
+        let suggested = setup.shared.extensions.iter().flat_map(|extension| extension.keys()).copied();
+        let (keys, problems) = Keys::new(&Settings::load().keys, suggested);
+        setup.shared.problems.extend(problems);
         let session = setup.new_session();
         let path = session.path.clone();
         let pane = Pane::new(works);
@@ -531,6 +535,7 @@ impl App {
         let branch = status::branch(&setup.cwd);
         Ok(Self {
             setup,
+            keys,
             pane,
             agent,
             session: path,
@@ -939,7 +944,7 @@ impl App {
             return lines;
         }
         if let Some(answers) = &self.answers {
-            lines.extend(answers.lines(width, height));
+            lines.extend(answers.lines(width, height, self.keys.of(Action::Submit).as_deref()));
             return lines;
         }
         if let Some(question) = &self.question {
@@ -1245,23 +1250,16 @@ impl App {
                         }
                     }
                     KeyCode::Esc => self.stop(),
-                    KeyCode::Char('d') if control && self.editor.is_empty() => self.quit = true,
-                    // With Alt too, as in pi's extension.
-                    KeyCode::Char('s') if control => self.toggle_stash(),
-                    KeyCode::Char('v') if control => self.paste_image = true,
-                    KeyCode::Char('l') if key.modifiers == KeyModifiers::CONTROL => {
-                        if let Err(error) = self.command("model") {
-                            self.note(&format!("{error:#}"), Style::new().fg(Color::Red));
+                    _ => match self.keys.find(key).cloned() {
+                        // Then it is an ordinary key of the editor, which deletes.
+                        Some(Binding::Action(Action::Exit)) if !self.editor.is_empty() => self.editor.key(key),
+                        Some(Binding::Action(action)) => self.act(action),
+                        Some(Binding::Run(command)) => {
+                            self.submit_text(PromptKind::Steering, command);
+                            self.unstash();
                         }
-                    }
-                    KeyCode::Enter if key.modifiers.is_empty() => self.submit(PromptKind::Steering),
-                    KeyCode::Enter if key.modifiers == KeyModifiers::ALT => self.submit(PromptKind::FollowUp),
-                    KeyCode::Up if key.modifiers == KeyModifiers::ALT => self.agent.send(Command::CancelSteering),
-                    KeyCode::BackTab if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT => {
-                        self.next_effort();
-                    }
-                    KeyCode::Tab if key.modifiers == KeyModifiers::SHIFT => self.next_effort(),
-                    _ => self.editor.key(key),
+                        None => self.editor.key(key),
+                    },
                 }
                 self.update_menu();
             }
@@ -1281,6 +1279,19 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+
+    fn act(&mut self, action: Action) {
+        match action {
+            Action::Submit => self.submit(PromptKind::Steering),
+            Action::FollowUp => self.submit(PromptKind::FollowUp),
+            Action::Newline => self.editor.newline(),
+            Action::Recall => self.agent.send(Command::CancelSteering),
+            Action::NextEffort => self.next_effort(),
+            Action::Stash => self.toggle_stash(),
+            Action::PasteImage => self.paste_image = true,
+            Action::Exit => self.quit = true,
+        }
     }
 
     /// Match the menu to what is in the editor.
@@ -1399,7 +1410,10 @@ impl App {
             let command = command.trim().to_owned();
             if !command.is_empty() {
                 if self.shell.is_some() {
-                    self.editor.set(&text);
+                    // With a key for the command, there may be a draft.
+                    if self.editor.is_empty() {
+                        self.editor.set(&text);
+                    }
                     return self.note("Another command is running. Esc stops it.", Style::new().fg(Color::Yellow));
                 }
                 self.shell = Some((command.clone(), tell));
@@ -1481,7 +1495,7 @@ impl App {
             anyhow::bail!("Stop the work first, with Esc.");
         }
         match name {
-            "help" => self.note(HELP, dim()),
+            "help" => self.note(&format!("{}.\n{HELP}", self.keys.help()), dim()),
             "quit" | "exit" => self.quit = true,
             "new" => {
                 self.open(Self::agent_config(&self.setup)?, self.setup.new_session(), Vec::new());
@@ -1611,10 +1625,13 @@ impl App {
     }
 
     fn answers_key(&mut self, key: KeyEvent) {
-        let kind = match (key.code, key.modifiers) {
-            (KeyCode::Esc, KeyModifiers::NONE) => return self.keep_answers(),
-            (KeyCode::Enter, KeyModifiers::NONE) => PromptKind::Steering,
-            (KeyCode::Enter, KeyModifiers::ALT) => PromptKind::FollowUp,
+        if (key.code, key.modifiers) == (KeyCode::Esc, KeyModifiers::NONE) {
+            return self.keep_answers();
+        }
+        let kind = match self.keys.find(key) {
+            Some(Binding::Action(Action::Submit)) => PromptKind::Steering,
+            Some(Binding::Action(Action::FollowUp)) => PromptKind::FollowUp,
+            Some(Binding::Action(Action::Newline)) => return self.answers.iter_mut().for_each(Answers::newline),
             _ => return self.answers.iter_mut().for_each(|answers| answers.key(key)),
         };
         let prompt = self.answers.take().map(Answers::prompt).unwrap_or_default();

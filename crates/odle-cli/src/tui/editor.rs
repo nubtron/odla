@@ -77,13 +77,15 @@ impl Editor {
         Some(text)
     }
 
+    pub fn newline(&mut self) {
+        self.area.insert_newline();
+    }
+
     pub fn key(&mut self, key: KeyEvent) {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Enter if key.modifiers == KeyModifiers::SHIFT => self.area.insert_newline(),
-            // Submitting and queueing are handled by the app.
+            // What this does is for the app.
             KeyCode::Enter => {}
-            KeyCode::Char('j') if control => self.area.insert_newline(),
             // The text area uses this for undo; shells delete the line.
             KeyCode::Char('u') if control => {
                 self.area.delete_line_by_head();
@@ -142,7 +144,7 @@ mod tests {
         assert_eq!(editor.lines(10).len(), 1);
         editor.paste("one two three four");
         assert_eq!(editor.lines(10).len(), 2);
-        editor.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        editor.newline();
         assert_eq!(editor.lines(10).len(), 3);
         assert_eq!(editor.text(), "one two three four\n");
     }

@@ -99,6 +99,11 @@ does, change or block calls, work in the background, and give the agent somethin
 tells it the tokens and cost of every call of a model, with what the call was for,
 also of those that an extension makes with `host.model(role)` or `host.decision_model()`.
 
+With `keys` it can suggest a key for a command, as `("alt+r", "/recap")`, in the form that
+[`init.lua`](usage.md#keys) has. The user can set that key to something else or turn it
+off, and choose another for the command. If odle or an extension before it uses the key
+already, that stays.
+
 What it shows is data, a `View` of `crates/odle-core/src/view.rs`: styled lines, code
 and Markdown. The interface draws it, so an extension needs no change there.
 `host.panel(key, place, view)` keeps one above or below the prompt until

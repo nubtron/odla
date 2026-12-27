@@ -6,8 +6,9 @@
 -- right before a setting to use it, up to its closing brace if it has several lines.
 --
 -- This is a Lua script. What it assigns is a setting, and a name that odle does not
--- know is an error, so use `local` for your own. docs/models.md and docs/extensions.md
--- say more. MCP servers go in ~/.odle/mcp.json instead; see docs/mcp.md.
+-- know is an error, so use `local` for your own. docs/models.md, docs/extensions.md and
+-- docs/usage.md (for keys) say more. MCP servers go in ~/.odle/mcp.json instead; see
+-- docs/mcp.md.
 
 -- Models ---------------------------------------------------------------------------
 
@@ -15,7 +16,7 @@
 --default_model = "codex/gpt-6.2-sol"
 --default_effort = "medium" -- off, minimal, low, medium, high, xhigh or max
 
--- What Ctrl+L and /model offer, in this order.
+-- What /model offers, in this order.
 --selectable_models = {
 --  "codex/gpt-6.2-sol",
 --  "codex/gpt-6.1-terra",
@@ -104,6 +105,14 @@
 
 -- Off unless set: asks before a pull request to any other repository.
 --extensions["pr-guard"] = {allowed = {"me/my-project"}}
+
+-- Keys -----------------------------------------------------------------------------
+
+-- What a key does in the prompt: an action of odle, or a command as you would type it.
+-- `false` turns off what it does otherwise. docs/usage.md lists the actions.
+--keys["f2"] = "/diff"
+--keys["alt+g"] = "!git status"
+--keys["ctrl+s"] = false
 
 -- Sign-ins -------------------------------------------------------------------------
 

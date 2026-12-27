@@ -18,6 +18,7 @@ use crate::init;
 struct File {
     /// `false` turns one off.
     extensions: BTreeMap<String, Value>,
+    keys: BTreeMap<String, Value>,
     secrets: Secrets,
 }
 
@@ -35,6 +36,8 @@ pub enum Secrets {
 #[derive(Debug, Default)]
 pub struct Settings {
     extensions: BTreeMap<String, Value>,
+    /// What keys do, for a front end that has any. It says what is wrong with them.
+    pub keys: BTreeMap<String, Value>,
     pub secrets: Secrets,
     /// Why the file could not be used.
     broken: Option<String>,
@@ -48,11 +51,10 @@ impl Settings {
 
     fn load_from(path: &Path) -> Self {
         match init::load::<File>(path) {
-            Ok(file) => Self { extensions: file.extensions, secrets: file.secrets, broken: None },
+            Ok(file) => Self { extensions: file.extensions, keys: file.keys, secrets: file.secrets, broken: None },
             Err(error) => Self {
-                extensions: BTreeMap::new(),
-                secrets: Secrets::default(),
                 broken: Some(format!("Extensions are off, because of a mistake: {error:#}")),
+                ..Self::default()
             },
         }
     }

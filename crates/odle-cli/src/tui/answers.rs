@@ -60,6 +60,10 @@ impl Answers {
         }
     }
 
+    pub fn newline(&mut self) {
+        self.editor.newline();
+    }
+
     pub fn paste(&mut self, text: &str) {
         self.editor.paste(text);
     }
@@ -78,7 +82,8 @@ impl Answers {
         out.join("\n\n")
     }
 
-    pub fn lines(&self, width: usize, height: usize) -> Vec<Line<'static>> {
+    /// `submit` is the key that sends the answers.
+    pub fn lines(&self, width: usize, height: usize, submit: Option<&str>) -> Vec<Line<'static>> {
         let cyan = Style::new().fg(Color::Cyan);
         let mut lines = Vec::new();
         let mut marked = 0..0;
@@ -112,7 +117,8 @@ impl Answers {
         // The marked part in the middle, or its end when it is too long.
         let above = rows.saturating_sub(marked.len()) / 2;
         let first = marked.start.saturating_sub(above).max(marked.end.saturating_sub(rows)).min(lines.len().saturating_sub(rows));
-        let title = "Type an answer · ↑/↓ other parts · Enter sends all · Esc moves them to the prompt";
+        let submit = submit.map(|key| format!(" · {key} sends all")).unwrap_or_default();
+        let title = format!("Type an answer · ↑/↓ other parts{submit} · Esc moves them to the prompt");
         let mut shown = vec![cut(Line::styled(title, dim()), width)];
         shown.extend(lines.into_iter().skip(first).take(rows));
         shown
@@ -130,7 +136,7 @@ mod tests {
     }
 
     fn text(answers: &Answers, height: usize) -> Vec<String> {
-        answers.lines(40, height).iter().skip(1).map(|line| line.to_string().trim_end().to_owned()).collect()
+        answers.lines(40, height, None).iter().skip(1).map(|line| line.to_string().trim_end().to_owned()).collect()
     }
 
     #[test]

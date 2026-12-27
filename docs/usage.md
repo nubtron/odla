@@ -1,6 +1,6 @@
 # Using odle
 
-In the interactive prompt:
+In the interactive prompt, where you can [change the keys](#keys):
 
 - **Enter** sends a prompt. While the agent is working, it steers the next model request, which does not wait for a [long call](#long-calls).
 - **Shift+Enter** inserts a newline without sending. **Ctrl+J** also works.
@@ -94,6 +94,46 @@ or a stashed prompt, an open list, a job, a trigger, or a command or an agent in
 pane. So does one without a prompt yet. An `api_key_command` runs again when odle comes
 back, as at each start; what commands in `mcp.json` printed is kept. After the size of the
 terminal changed, the text is wrapped again only then.
+
+## Keys
+
+`keys` in `~/.odle/init.lua` says what a key does in the prompt:
+
+```lua
+keys["f2"] = "/diff"             -- a command, also of an extension, or a skill
+keys["alt+m"] = "/model sol"     -- with an argument
+keys["alt+g"] = "!git status"    -- a command for the shell
+keys["ctrl+s"] = false           -- nothing of odle's
+keys["enter"] = "newline"        -- an action
+keys["ctrl+enter"] = "submit"
+```
+
+A command runs as if you had typed and sent it, and leaves what is in the editor there.
+The actions, with the keys they have unless you set those to something else:
+
+| Action | Key | |
+|---|---|---|
+| `submit` | `enter` | send, or steer |
+| `newline` | `shift+enter`, `ctrl+j` | insert a newline |
+| `follow-up` | `alt+enter` | send once the turn is done |
+| `recall` | `alt+up` | bring back pending steering |
+| `next-effort` | `shift+tab` | think more, or least again |
+| `stash` | `ctrl+s`, `ctrl+alt+s` | put aside what is typed, or bring it back |
+| `paste-image` | `ctrl+v` | paste an image |
+| `exit` | `ctrl+d` | exit, if nothing is typed |
+
+`ctrl+l` runs `/model`. Setting another key for something keeps the one it had: turn that
+off with `false`. It then does what it does in the editor, if anything.
+
+A key is `ctrl`, `alt` and `shift` as needed, and a character, `f1` to `f12`, `enter`,
+`tab`, `space`, `backspace`, `delete`, `up`, `down`, `left`, `right`, `home`, `end`,
+`pageup` or `pagedown`. A character needs `ctrl` or `alt`, as it is typed otherwise. Not
+every terminal tells all of them apart, such as `ctrl+i` from `tab`.
+
+Esc and Ctrl+C cannot be changed. The menu after a `/`, pickers and dialogs have fixed
+keys; `/reply` uses yours for `submit`, `follow-up` and `newline`. `/help` lists what is
+set, the keys that [extensions](extensions.md) suggest included. A mistake in one is shown
+at the start and changes nothing else. After a change, use `/reload`.
 
 ## Long calls
 
