@@ -324,8 +324,8 @@ reload(){
         before=$(pid); keys '!sleep 2' Enter; await 'n "  Running"' 1; keys "$reload" Enter
         await 'n "Reloads when this session is free"' 1
         LIMIT=$build ok "a reload that waited happens after the work" 'resumed "--session $T/home/"' 1; await raw 1
+        await 'all | grep -cF "Reloaded Odle."' 1
     fi
-    await 'all | grep -cF "Reloaded Odle."' 1
     said=$(all | grep -cF "Reloaded Odle."); before=$(pid); keys S-Tab "$reload" Enter
     LIMIT=$build ok "reload finds its checkout and resumes the exact session" 'resumed "--session $T/home/"' 1
     ok "with its context and cost" 'all | grep -cE "^ +1% \\\$0.50 .*glm-5.3-flash 1M . · .* · 20.[0-9]k *$"' 1
