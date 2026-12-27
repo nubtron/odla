@@ -940,6 +940,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changes_to_one_file_at_the_same_time_are_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        std::os::unix::fs::symlink("d", dir.path().join("link")).unwrap();
+        let code = r#"
+            local names, edits = {}, {}
+            for i = 1, 40 do
+                names[i] = "<" .. i .. ">"
+                edits[i] = {edit, i % 2 == 0 and "d/a" or "link/a", {{old_text = names[i], new_text = "done"}}}
+            end
+            write("d/a", table.concat(names))
+            parallel(edits)
+            print(select(2, read("d/a"):gsub("done", "")))
+            -- In the order given, also when the first one makes the file.
+            parallel({write, "link/new/b", "one"}, {edit, "d/new/b", {{old_text = "one", new_text = "two"}}})
+            print(read("d/new/b"))
+        "#;
+        assert_eq!(ok(dir.path(), code).await, "40\ntwo\n");
+    }
+
+    #[tokio::test]
     async fn write_takes_what_gsub_returns() {
         let dir = tempfile::tempdir().unwrap();
         let code = "write('a', ('one'):gsub('o', '0')) workspace('.').write('b', ('two'):gsub('o', '0')) print(read('a'), read('b'))";

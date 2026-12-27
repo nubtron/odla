@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::fs;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::images;
 
@@ -231,6 +232,29 @@ async fn skip_line(reader: &mut (impl AsyncBufReadExt + Unpin)) -> std::io::Resu
     }
 }
 
+/// The files that calls change now, or wait to change.
+static CHANGING: Mutex<Vec<(PathBuf, Weak<tokio::sync::Mutex<()>>)>> = Mutex::new(Vec::new());
+
+/// Wait for the calls before this one that change the file at `path`, and hold up those
+/// after it until the result is dropped: of two at the same time, one would undo the other.
+async fn alone(path: &Path) -> OwnedMutexGuard<()> {
+    // By another name it is still the same file. The end of the path may not be there yet.
+    let real = path.ancestors().find_map(|there| Some(there.canonicalize().ok()?.join(path.strip_prefix(there).ok()?)));
+    // Joining nothing adds a slash, which does not matter to the comparison.
+    let real = real.unwrap_or_else(|| path.to_owned());
+    let turn = {
+        let mut changing = CHANGING.lock().unwrap();
+        changing.retain(|(_, turn)| turn.strong_count() > 0);
+        let known = changing.iter().find(|(path, _)| *path == real).and_then(|(_, turn)| turn.upgrade());
+        known.unwrap_or_else(|| {
+            let turn = Arc::default();
+            changing.push((real, Arc::downgrade(&turn)));
+            turn
+        })
+    };
+    turn.lock_owned().await
+}
+
 pub struct Write;
 
 #[derive(Deserialize)]
@@ -268,6 +292,7 @@ impl Tool for Write {
             Err(output) => return output,
         };
         let path = ctx.resolve(&args.path);
+        let _turn = alone(&path).await;
         let result = async {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).await?;
@@ -335,6 +360,7 @@ impl Tool for Edit {
             Err(output) => return output,
         };
         let path = ctx.resolve(&args.path);
+        let _turn = alone(&path).await;
         let before = match fs::read_to_string(&path).await {
             Ok(text) => text,
             Err(error) => return ToolOutput::error(format!("{}: {error}", args.path)),
