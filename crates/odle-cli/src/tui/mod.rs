@@ -68,7 +68,8 @@ const SETTLE: Duration = Duration::from_millis(100);
 const SPIN: Duration = Duration::from_millis(120);
 /// How long nothing has to happen before a restart that another odle asked for.
 const QUIET: Duration = Duration::from_secs(1);
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// The o of odle, rolling.
+const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
 const OUTPUT_ROWS: usize = 5;
 /// Of a command that the user ran, to see what it says.
 const SHELL_ROWS: usize = 50;
