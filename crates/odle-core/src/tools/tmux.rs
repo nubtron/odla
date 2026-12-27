@@ -66,9 +66,9 @@ const COMMAND: &str = "command";
 const TOLD: &str = " You get its exit code and output by themselves when it ends, however long that takes: do not wait, \
                     sleep or look for that, but do other work or end your turn.";
 
-/// How many agents stay open after their reply was collected. The model closes
-/// those it is done with; this is for when it forgets.
-const KEEP: usize = 50;
+/// How many agents stay open after their reply was collected, for the user to look
+/// at. The others can be opened again; see [`reopen`].
+const KEEP: usize = 3;
 const FIRST_LOOK: Duration = Duration::from_millis(50);
 const LAST_LOOK: Duration = Duration::from_secs(1);
 /// Between two looks at what runs for long.
@@ -221,32 +221,32 @@ async fn open(owner: &str, cwd: &Path, command: &[u8], job: &Job) -> anyhow::Res
         tmux(&["set", "-p", "-t", &pane, JOB, &format!("{} {}", job.session, job.about)]).await?;
     }
     // After opening, so that the window stays where it is.
-    tidy(owner).await;
+    tidy(owner, false).await;
     Ok(pane)
 }
 
 /// Close what the odle in the pane `owner` no longer needs of the panes with
-/// collected results.
-pub async fn tidy(owner: &str) {
+/// collected results. When it is `quitting`, those are all.
+pub async fn tidy(owner: &str, quitting: bool) {
     // With an agent go the panes that it opened.
-    while close_unneeded(owner).await.unwrap_or(false) {}
+    while close_unneeded(owner, if quitting { 0 } else { KEEP }).await.unwrap_or(false) {}
 }
 
-/// Whether any pane was closed.
-async fn close_unneeded(owner: &str) -> anyhow::Result<bool> {
+/// Leaves the last `keep` agents. Tells whether any pane was closed.
+async fn close_unneeded(owner: &str, keep: usize) -> anyhow::Result<bool> {
     let format = format!(
         "#{{pane_id}}|#{{session_id}}|#{{{OWNER}}}|#{{{SEEN}}}|#{{window_active}}#{{?session_attached,1,0}}|#{{pane_dead}}|#{{?{RESULT},1,0}}"
     );
     let panes = tmux(&["list-panes", "-a", "-F", &format]).await?;
     let mut closed = false;
-    for pane in unneeded(&panes, owner) {
+    for pane in unneeded(&panes, owner, keep) {
         closed |= tmux(&["kill-pane", "-t", pane]).await.is_ok();
     }
     Ok(closed)
 }
 
 /// Those to close, of `panes` as [`close_unneeded`] lists them.
-fn unneeded<'a>(panes: &'a str, owner: &str) -> Vec<&'a str> {
+fn unneeded<'a>(panes: &'a str, owner: &str, keep: usize) -> Vec<&'a str> {
     let panes: Vec<Vec<&str>> = panes.lines().map(|line| line.split('|').collect()).filter(|pane: &Vec<_>| pane.len() == 7).collect();
     let Some(session) = panes.iter().find(|pane| pane[0] == owner).map(|pane| pane[1]) else { return Vec::new() };
     let mut close = Vec::new();
@@ -259,9 +259,8 @@ fn unneeded<'a>(panes: &'a str, owner: &str) -> Vec<&'a str> {
         }
         if ours && !ended { agents.push(pane) } else { close.push(pane) }
     }
-    // The last ones can be asked more.
     agents.sort_by_key(|pane| std::cmp::Reverse(pane[3].parse::<u128>().unwrap_or_default()));
-    close.extend(agents.into_iter().skip(KEEP));
+    close.extend(agents.into_iter().skip(keep));
     // Someone may be reading a pane that is in view, or typing to the agent in it.
     close.into_iter().filter(|pane| pane[4] != "11").map(|pane| pane[0]).collect()
 }
@@ -785,15 +784,16 @@ mod tests {
              %5|$0|%99|5|01|0|1\n%6|$0|%2|5|01|0|1\n%7|$1|%0|5|01|1|0\n",
         );
         // A command, an agent that was quit, and one whose parent is gone.
-        assert_eq!(unneeded(&panes, "%0"), ["%1", "%4", "%5"]);
+        assert_eq!(unneeded(&panes, "%0", KEEP), ["%1", "%4", "%5"]);
         // An agent that works again.
-        assert_eq!(unneeded(&format!("{panes}%9|$0|%0|5|01|0|0\n"), "%0"), ["%1", "%4", "%5"]);
+        assert_eq!(unneeded(&format!("{panes}%9|$0|%0|5|01|0|0\n"), "%0", 0), ["%1", "%4", "%5"]);
         for n in 0..KEEP + 2 {
             // The first one was asked more, last of all.
             let seen = if n == 0 { 9999 } else { 1000 + n };
             panes += &format!("%{}|$0|%0|{seen}|01|0|1\n", 100 + n);
         }
-        assert_eq!(unneeded(&panes, "%0"), ["%1", "%4", "%5", "%102", "%101"]);
+        assert_eq!(unneeded(&panes, "%0", KEEP), ["%1", "%4", "%5", "%102", "%101"]);
+        assert_eq!(unneeded(&panes, "%0", 0).len(), 3 + KEEP + 2);
     }
 
     #[test]

@@ -126,6 +126,8 @@ struct Now {
     /// The turn there is, and whether the user started it after the first one.
     /// None while only summing up, which is nothing to report.
     turn: Option<bool>,
+    /// The user went on in the pane of this child, so it stays open.
+    by_user: bool,
 }
 
 struct State {
@@ -215,10 +217,12 @@ impl Extension for Agents {
             Event::Idle(outcome) => {
                 now.me.working = false;
                 if let (Some(parent), Some(by_user)) = (&self.0.parent, now.turn.take()) {
+                    now.by_user |= by_user;
+                    let keep = now.by_user;
                     let state = Arc::clone(&self.0);
                     let jobs = host.has_jobs().then(|| host.list_jobs());
                     let session = host.session();
-                    host.spawn(tell_parent(state, parent.clone(), outcome.clone(), session, by_user, jobs));
+                    host.spawn(tell_parent(state, parent.clone(), outcome.clone(), session, keep, jobs));
                 }
             }
             _ => {}

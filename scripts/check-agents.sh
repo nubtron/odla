@@ -87,6 +87,7 @@ until_is 8 2 shown %0 'The agent you started (pane %1' > /dev/null; sleep .5; un
 ;;
 more)
 panes(){ X list-panes -a -f '#{@odle_owner}' -F '#{pane_id}' | sort -t% -k2 -n | tr '\n' ' '; }
+count(){ panes | wc -w | tr -d ' '; }
 say %0 'lua:agent("say hello")'; until_is 10 1 shown %0 'The agent you started (pane %1' > /dev/null
 say %0 'lua:agent_send("%1", "a follow-up")'
 ok "the answer to a follow-up comes the same way" "$(until_is 10 2 shown %0 'The agent you started (pane %1')/$(shown %0 'MOCK-ANSWER')" 2/1
@@ -103,7 +104,13 @@ until_is 5 ready status %2 > /dev/null; until_is 5 ready status %0 > /dev/null
 say %0 "lua:print(pcall(agent_send, \"%1\", \"x\"))"; ok "its old pane is no address" "$(until_is 5 2 shown %0 'is opened again by its session')" 2
 until_is 5 ready status %0 > /dev/null; before=$(shown %0 'The agent you started')
 say %0 'lua:for i = 1, 5 do agent("say hello") end'; ok "several report" "$(until_is 25 $((before + 5)) shown %0 'The agent you started')" $((before + 5))
-ok "all stay open" "$(panes)" "%2 %3 %4 %5 %6 %7 "
+ok "the last ones stay open" "$(until_is 5 3 count)" 3; until_is 5 ready status %0 > /dev/null
+mine=$(panes | cut -d' ' -f3); say "$mine" "hello from the user"; until_is 5 1 shown %0 "pane $mine" > /dev/null; sleep 1
+until_is 8 ready status "$mine" > /dev/null; until_is 8 ready status %0 > /dev/null
+say %0 "lua:agent_send(\"$mine\", \"one more\")"; until_is 5 1 shown "$mine" "one more" > /dev/null; sleep 1
+until_is 8 ready status "$mine" > /dev/null; until_is 8 ready status %0 > /dev/null
+X send-keys -t %0 C-c; X send-keys -t %0 C-c
+ok "and when odle quits, only the one that the user wrote to" "$(until_is 5 "$mine " panes)" "$mine "
 ;;
 off)
 say %0 'lua:print("is", agents, agent_send)'; until_is 5 1 shown %0 LAST-LINE > /dev/null
