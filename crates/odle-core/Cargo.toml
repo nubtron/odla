@@ -12,6 +12,7 @@ base64 = "0.23.1"
 futures = "0.3.34"
 glob = "0.3.4"
 indexmap = { version = "2", features = ["serde"] }
+libc = "0.2"
 jiff = { version = "1.1", default-features = false, features = ["std", "serde", "tz-system", "tzdb-zoneinfo"] }
 mlua = { version = "0.12.3", features = ["lua54", "vendored", "serde"] }
 rig-core = { version = "=0.47.2", default-features = false, features = ["reqwest", "rustls"] }

@@ -1530,6 +1530,7 @@ dependencies = [
  "glob",
  "indexmap",
  "jiff",
+ "libc",
  "mlua",
  "reqwest",
  "rig-core",

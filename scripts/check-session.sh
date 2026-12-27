@@ -32,3 +32,11 @@ ok "ask as a separate tool" "$(say apart 'call:ask {"prompt":"Say it","text":"on
 ok "compact is refused early" "$(say on 'lua:print(select(2, pcall(compact)))' | grep -c 'Not worth it yet')" 1
 ok "compact" "$(say on "$long"$'\nlua:print(compact())')" "Older messages are summed up after this."
 ok "compact sums up" "$(cat "$T"/on/sessions/*/*.jsonl | grep -c '"type":"compaction"')" 1
+
+# The loop ends by itself after 20 s, should a check fail to stop it.
+server='(for i in {1..200}; do sleep .1; echo tick; echo tick >> ticks; done) & echo $! > server;'
+grows(){ local n; n=$(wc -l < ticks); sleep 1; [ "$(wc -l < ticks)" -gt "$n" ] && echo yes; kill "$(cat server)"; rm -f ticks; }
+say on "lua:bash([==[$server]==])" > /dev/null; ok "a server goes on after odle exits" "$(grows)" yes
+# Started with &, odle itself gets SIGINT ignored.
+say on "lua:print(bash([==[$server sleep 9]==], {timeout = 1}).output)" > "$T/said" & wait $!
+ok "a timeout says what goes on" "$(grep -c "go on in the background: .*$(cat server)" "$T/said")/$(grows)" 1/yes

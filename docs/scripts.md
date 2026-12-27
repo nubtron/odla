@@ -32,6 +32,11 @@ own output to the model is limited to 50 KiB or 2,000 lines. Of longer output, e
 kind, the start and the end are kept, half of the limit each. A line between them says
 how much was cut, from which line on, and which file has all of it.
 
+What a command starts with `&` goes on when the command ends, also when odle exits. At a
+`timeout`, only what the command waits for is stopped, and the note in `output` has the
+process ids of the rest. A program that resets its signals, as Node.js does, cannot be
+told apart and stops too. Stopping a call stops everything.
+
 Lua globals, including functions and tables, last between scripts in the live
 session. The next script can use `sources` above, but not the local `repo`.
 Use `local` for temporary data and `sources = nil` to release a saved value.

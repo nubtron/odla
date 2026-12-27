@@ -1,6 +1,7 @@
 //! The tool interface and the built-in tools.
 
 mod ask;
+mod background;
 mod bash;
 mod decide;
 mod files;

@@ -15,6 +15,7 @@ use tokio::net::unix::pipe;
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 
+use super::background::{keep_reading, stop_foreground};
 use super::{MAX_BYTES, MAX_LINES, MAX_WHOLE, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, in_cwd};
 use crate::extension::go_to_background;
 use crate::view::View;
@@ -23,6 +24,8 @@ const DEFAULT_TIMEOUT: u64 = 120;
 /// How long to wait for more output after the shell exits, in case a process
 /// it left in the background still holds the pipe.
 const DRAIN: Duration = Duration::from_millis(100);
+/// The same when it prints all the time.
+const DRAIN_ALL: Duration = Duration::from_secs(1);
 
 const BACKGROUND: &str = "Do not wait: you go on at once and get the result by itself when it ends. For a server, or when \
                           you have other work meanwhile; else just wait, which costs nothing";
@@ -55,7 +58,8 @@ impl Tool for Bash {
             name: "bash".into(),
             description: format!(
                 "Run a bash command in the working directory. Returns stdout and stderr together, up to \
-                 {MAX_LINES} lines or {} KB; of longer output, the start and the end, and a file with all of it.",
+                 {MAX_LINES} lines or {} KB; of longer output, the start and the end, and a file with all of it. \
+                 What it starts with & goes on after it, also at the timeout.",
                 MAX_BYTES / 1024
             ),
             parameters: json!({
@@ -177,14 +181,28 @@ async fn run(args: &BashArgs, ctx: &ToolCtx) -> std::io::Result<ToolOutput> {
             status = child.wait() => break End::Exited(status?),
         }
     };
-    if matches!(end, End::Exited(_)) {
+    let background = match (&end, group.0) {
+        (End::TimedOut, Some(pid)) => stop_foreground(pid),
+        _ => Vec::new(),
+    };
+    if matches!(end, End::Exited(_)) || !background.is_empty() {
         // Leave background processes alone: the command meant to start them.
         group.0 = None;
-        while open {
-            match timeout(DRAIN, pipe.read(&mut buffer)).await {
-                Ok(Ok(read)) if read > 0 => output.push(&buffer[..read])?,
-                _ => open = false,
+        let _ = child.wait().await;
+        timeout(DRAIN_ALL, async {
+            while open {
+                match timeout(DRAIN, pipe.read(&mut buffer)).await {
+                    Ok(Ok(read)) if read > 0 => output.push(&buffer[..read])?,
+                    Ok(_) => open = false,
+                    Err(_) => break,
+                }
             }
+            std::io::Result::Ok(())
+        })
+        .await
+        .unwrap_or(Ok(()))?;
+        if open {
+            keep_reading(pipe)?;
         }
     } else {
         drop(group);
@@ -217,10 +235,16 @@ async fn run(args: &BashArgs, ctx: &ToolCtx) -> std::io::Result<ToolOutput> {
         End::TimedOut => ToolOutput {
             timed_out: ctx.whole && !args.check,
             output_path,
-            ..ToolOutput::error(format!("{text}\n[Stopped after {} s]", seconds.unwrap_or_default()))
+            ..ToolOutput::error(format!("{text}\n[Stopped after {} s{}]", seconds.unwrap_or_default(), still_running(&background)))
         },
         End::Cancelled => ToolOutput::error(format!("{text}\n[Cancelled]")),
     })
+}
+
+/// For the note about a command that was stopped.
+fn still_running(background: &[Pid]) -> String {
+    let pids: Vec<String> = background.iter().map(|pid| pid.as_raw_nonzero().to_string()).collect();
+    if pids.is_empty() { String::new() } else { format!(", but these processes go on in the background: {}", pids.join(", ")) }
 }
 
 /// The start and the end of the output, with everything in a file once it is too long.
@@ -344,7 +368,7 @@ mod tests {
     async fn stops_on_timeout_and_cancel_with_its_children() {
         let marker = tempfile::tempdir().unwrap();
         let file = marker.path().join("late");
-        let command = format!("(sleep 2; touch {}) & wait", file.display());
+        let command = format!("(sleep 2; touch {}); true", file.display());
         let out = Bash::default().run(json!({"command": command, "timeout": 1}), &ctx()).await;
         assert!(out.is_error && out.text.contains("Stopped after 1 s"), "{}", out.text);
 
@@ -353,6 +377,62 @@ mod tests {
         assert!(Bash::default().run(json!({"command": "sleep 9"}), &ctx).await.text.contains("Cancelled"));
         sleep(Duration::from_millis(1500)).await;
         assert!(!file.exists(), "the child outlived the timeout");
+    }
+
+    /// Whether `file` gets longer.
+    async fn grows(file: &std::path::Path) -> bool {
+        let size = || std::fs::metadata(file).map_or(0, |file| file.len());
+        let before = size();
+        sleep(Duration::from_millis(700)).await;
+        size() > before
+    }
+
+    /// Prints, and then writes to a file, so a print that fails is noticed.
+    fn server(file: &std::path::Path) -> String {
+        format!("(while sleep 0.1; do echo tick; echo tick >> {}; done) &", file.display())
+    }
+
+    #[tokio::test]
+    async fn a_server_goes_on_after_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ticks");
+        let out = bash(&format!("{} echo $!", server(&file))).await;
+        let pid: i32 = out.text.lines().next().unwrap().parse().unwrap();
+        assert!(!out.is_error && grows(&file).await, "{}", out.text);
+        rustix::process::kill_process(Pid::from_raw(pid).unwrap(), Signal::KILL).unwrap();
+        assert!(!grows(&file).await);
+    }
+
+    #[tokio::test]
+    async fn output_without_end_from_the_background_is_not_waited_for() {
+        let start = Instant::now();
+        let out = bash("(while :; do echo tick; done) & echo $!").await;
+        assert!(start.elapsed() < Duration::from_secs(4) && !out.is_error);
+        let pid = out.text.lines().find_map(|line| line.parse().ok()).unwrap();
+        rustix::process::kill_process(Pid::from_raw(pid).unwrap(), Signal::KILL).unwrap();
+        if let Some(path) = out.text.lines().find_map(|line| line.split_once("All of it is in ")) {
+            std::fs::remove_file(path.1.trim_end_matches(']')).unwrap();
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_timeout_stops_only_what_is_waited_for() {
+        // As odle does. Without it, commands ignore SIGINT when what started the test does.
+        let _handler = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (server_file, late) = (dir.path().join("ticks"), dir.path().join("late"));
+        // The last part ignores nothing but does not end at a SIGINT either.
+        let command = format!("{} (trap : INT; sleep 2; touch {}); true", server(&server_file), late.display());
+        let out = Bash::default().run(json!({"command": command, "timeout": 1}), &ctx()).await;
+        let (_, pids) = out.text.split_once("go on in the background: ").expect(&out.text);
+        assert!(out.is_error && grows(&server_file).await, "{}", out.text);
+        for pid in pids.trim_end_matches(']').split(", ") {
+            // Its `sleep` may have ended by itself.
+            let _ = rustix::process::kill_process(Pid::from_raw(pid.parse().unwrap()).unwrap(), Signal::KILL);
+        }
+        sleep(Duration::from_millis(1000)).await;
+        assert!(!late.exists() && !grows(&server_file).await);
     }
 
     #[tokio::test]
