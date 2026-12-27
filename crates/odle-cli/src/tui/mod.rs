@@ -207,8 +207,8 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
         Before::Nothing => {}
         Before::Reload => {
             app.note("Reloaded Odle.", dim());
-            if let Some((source, quick)) = reload::without_ghost(&app.setup.cwd) {
-                app.reload = Some(Reload { source, quick, all: false, force: false, by_model: false, only_ghost: true });
+            if let Some((build, quick)) = reload::without_ghost(&app.setup.cwd) {
+                app.reload = Some(Reload { build, quick, all: false, force: false, by_model: false, only_ghost: true });
             }
         }
         Before::Asleep(Seen { width, live }) => {
@@ -265,10 +265,10 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
             _ = hangup.recv() => return Ok(()),
             _ = terminate.recv() => break,
         }
-        if let Some(Reload { source, quick, all, force, only_ghost, .. }) = app.build.take() {
+        if let Some(Reload { build, quick, all, force, only_ghost, .. }) = app.build.take() {
             app.building = Some(Instant::now());
             app.draw(&mut screen)?;
-            let install = reload::install(&source, quick);
+            let install = reload::install(&build, quick);
             tokio::pin!(install);
             let installed = loop {
                 tokio::select! {
@@ -431,8 +431,7 @@ async fn until(at: Option<Instant>) {
 
 /// A reload that was asked for.
 struct Reload {
-    /// The checkout to install.
-    source: PathBuf,
+    build: reload::Build,
     /// Whether with the quick build.
     quick: bool,
     /// Whether the other sessions are to follow.
@@ -1093,10 +1092,10 @@ impl App {
             Event::ToolEnd { call, output } => {
                 if call.function.name.as_str() == reload::TOOL_NAME && !output.is_error {
                     let quick = call.function.arguments["quick"] == true;
-                    match reload::source(&self.setup.cwd) {
+                    match reload::build(&self.setup.cwd) {
                         // What the user asked for stays.
                         Ok(_) if self.reload.as_ref().is_some_and(|reload| !reload.by_model) => {}
-                        Ok(source) => self.reload = Some(Reload { source, quick, all: false, force: false, by_model: true, only_ghost: false }),
+                        Ok(build) => self.reload = Some(Reload { build, quick, all: false, force: false, by_model: true, only_ghost: false }),
                         Err(error) => self.note(&format!("{error:#}"), Style::new().fg(Color::Red)),
                     }
                 }
@@ -1511,7 +1510,7 @@ impl App {
         let free = self.is_free();
         let stopped = self.working.is_none() && self.shell.is_none();
         if let Some(reload) = self.reload.take_if(|reload| free || (with_draft && !reload.by_model) || (reload.force && stopped)) {
-            self.note(&format!("Building and installing Odle from {}", reload.source.display()), dim());
+            self.note(&format!("Building and installing Odle from {}", reload.build.source.display()), dim());
             self.build = Some(reload);
         }
     }
@@ -1579,8 +1578,8 @@ impl App {
             "reload" | "reload-quick" => {
                 anyhow::ensure!(matches!(argument, "" | "all" | "force"), "Use /{name}, /{name} all or /{name} force.");
                 let force = argument == "force";
-                let source = reload::source(&self.setup.cwd)?;
-                self.reload = Some(Reload { source, quick: name == "reload-quick", all: argument == "all", force, by_model: false, only_ghost: false });
+                let build = reload::build(&self.setup.cwd)?;
+                self.reload = Some(Reload { build, quick: name == "reload-quick", all: argument == "all", force, by_model: false, only_ghost: false });
                 if force {
                     if self.shell.is_some() {
                         self.agent.send(Command::StopShell);

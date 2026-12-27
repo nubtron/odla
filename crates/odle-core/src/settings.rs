@@ -4,8 +4,9 @@
 //! A mistake in it turns off what it is about, and does not stop odle.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -20,6 +21,8 @@ struct File {
     extensions: BTreeMap<String, Value>,
     keys: BTreeMap<String, Value>,
     secrets: Secrets,
+    /// Read only for a reload, so that a mistake in it stops nothing else.
+    reload: Value,
 }
 
 /// How sign-ins are kept.
@@ -33,12 +36,23 @@ pub enum Secrets {
     Plain,
 }
 
+/// How a front end builds a new odle.
+#[derive(Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Reload {
+    /// The checkout, if not the one that built this odle.
+    pub from: Option<PathBuf>,
+    /// What to run in a shell there, instead of Cargo.
+    pub command: Option<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct Settings {
     extensions: BTreeMap<String, Value>,
     /// What keys do, for a front end that has any. It says what is wrong with them.
     pub keys: BTreeMap<String, Value>,
     pub secrets: Secrets,
+    reload: Value,
     /// Why the file could not be used.
     broken: Option<String>,
 }
@@ -51,7 +65,7 @@ impl Settings {
 
     fn load_from(path: &Path) -> Self {
         match init::load::<File>(path) {
-            Ok(file) => Self { extensions: file.extensions, keys: file.keys, secrets: file.secrets, broken: None },
+            Ok(file) => Self { extensions: file.extensions, keys: file.keys, secrets: file.secrets, reload: file.reload, broken: None },
             Err(error) => Self {
                 broken: Some(format!("Extensions are off, because of a mistake: {error:#}")),
                 ..Self::default()
@@ -70,6 +84,25 @@ impl Settings {
             None | Some(Value::Null | Value::Bool(true)) => Ok(T::default()),
             Some(value) => Ok(T::deserialize(value)?),
         }
+    }
+
+    pub fn reload(&self) -> anyhow::Result<Reload> {
+        if let Some(broken) = &self.broken {
+            anyhow::bail!("How to reload is not known. {broken}");
+        }
+        let mut reload = match &self.reload {
+            Value::Null => Reload::default(),
+            value => Reload::deserialize(value).context("init.lua: reload")?,
+        };
+        if let Some(from) = &mut reload.from {
+            if let (Ok(rest), Some(home)) = (from.strip_prefix("~"), std::env::home_dir()) {
+                *from = home.join(rest);
+            }
+            // Else it would depend on the project that odle runs in.
+            anyhow::ensure!(from.is_absolute(), "init.lua: reload.from has to start with / or ~/");
+        }
+        anyhow::ensure!(reload.command.as_ref().is_none_or(|command| !command.trim().is_empty()), "init.lua: reload.command is empty");
+        Ok(reload)
     }
 
     /// What is wrong with the file, given the names that it may have.
@@ -127,6 +160,33 @@ mod tests {
             std::fs::write(file.path(), text).unwrap();
             assert_eq!(Settings::load_from(file.path()).secrets, secrets, "{text}");
         }
+    }
+
+    #[test]
+    fn a_reload_is_as_set() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let reload = |text: &str| {
+            std::fs::write(file.path(), text).unwrap();
+            Settings::load_from(file.path()).reload().map_err(|error| format!("{error:#}"))
+        };
+        for unset in ["", "reload = nil", "reload = {}"] {
+            assert_eq!(reload(unset), Ok(Reload::default()), "{unset}");
+        }
+        let home = std::env::home_dir().unwrap();
+        assert_eq!(
+            reload("reload.from = '~/odle' reload.command = 'make'"),
+            Ok(Reload { from: Some(home.join("odle")), command: Some("make".into()) })
+        );
+        for (text, said) in [
+            ("reload.form = '/odle'", "form"),
+            ("reload.from = 'odle'", "start with /"),
+            ("reload.command = ' '", "is empty"),
+            ("reload = = 1", "init.lua:1:"),
+        ] {
+            assert!(reload(text).unwrap_err().contains(said), "{text}");
+        }
+        // It stops nothing else.
+        assert_eq!(loaded("reload.form = 1"), (vec!["agents", "triggers"], vec![]));
     }
 
     #[test]

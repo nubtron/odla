@@ -60,6 +60,25 @@ any queued work and background work finish. If you have an unsent or stashed dra
 Odle skips that reload rather than interrupting you. To reload with a draft, stash it with
 Ctrl+S and type `/reload`: it is there again after.
 
-Set `ODLE_RELOAD_FROM` before launching Odle to use a different checkout,
-or if the original checkout was moved or is unavailable. Only point it at
-code you trust: Cargo can run build scripts from that checkout.
+### Another checkout or build
+
+`reload` in `~/.odle/init.lua` changes where the new odle comes from. It is read at each
+reload, so a change needs no restart:
+
+```lua
+reload.from = "~/repos/my-odle"
+reload.command = "git pull --ff-only >&2 && scripts/my-build.sh"
+```
+
+- `from` is the checkout to use, as when the original one was moved. `ODLE_RELOAD_FROM`,
+  set before launching Odle, goes before it. Only point them at code you trust: Cargo can
+  run build scripts from that checkout.
+- `command` runs in a shell in that directory instead of Cargo, for all of the above. The
+  last line it prints has to be the path of the new `odle`, from that directory or
+  absolute. `ODLE_RELOAD` is `quick` for `/reload-quick`, else `release`. If it fails, Odle
+  shows what it wrote to stderr, or else to stdout, and stays open. It cannot ask you
+  anything, and Esc stops all that it started. It also has to put `odle-ghost` beside
+  `odle`, or sessions cannot sleep.
+
+When to reload, and what is kept, cannot be set: `/reload all` counts on every session
+doing the same.

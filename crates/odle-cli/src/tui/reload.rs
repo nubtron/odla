@@ -8,6 +8,7 @@ use std::process::Stdio;
 use anyhow::Context;
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use odle_core::settings::Settings;
 use odle_core::tools::{Tool, ToolCtx, ToolOutput, ToolSpec};
 
 use crate::Setup;
@@ -39,9 +40,26 @@ impl Tool for Reload {
     }
 }
 
-pub fn source(cwd: &Path) -> anyhow::Result<PathBuf> {
+/// How to get a new odle.
+pub struct Build {
+    /// The checkout to install.
+    pub source: PathBuf,
+    /// What does it instead of Cargo.
+    command: Option<String>,
+}
+
+/// Read anew each time, so that a change to the settings needs no restart.
+pub fn build(cwd: &Path) -> anyhow::Result<Build> {
+    let set = Settings::load().reload()?;
+    Ok(Build { source: source(cwd, set.from)?, command: set.command })
+}
+
+fn source(cwd: &Path, set: Option<PathBuf>) -> anyhow::Result<PathBuf> {
     if let Some(path) = std::env::var_os("ODLE_RELOAD_FROM").filter(|path| !path.is_empty()) {
         return Ok(cwd.join(path));
+    }
+    if let Some(path) = set {
+        return Ok(path);
     }
 
     // Remember the checkout that built this binary rather than trusting the
@@ -55,7 +73,7 @@ pub fn source(cwd: &Path) -> anyhow::Result<PathBuf> {
             && root.join("crates/odle-core/Cargo.toml").is_file()
     });
     checkout.map(Path::to_path_buf).context(
-        "The checkout used to build Odle is unavailable. Set ODLE_RELOAD_FROM to a trusted checkout before starting Odle.",
+        "The checkout used to build Odle is unavailable. Set reload.from in init.lua to a trusted checkout, or ODLE_RELOAD_FROM before starting Odle.",
     )
 }
 
@@ -64,17 +82,22 @@ pub fn ghost(odle: &Path) -> PathBuf {
     odle.with_file_name("odle-ghost")
 }
 
-/// The checkout to install `odle-ghost` from, and whether with the quick build, if it is
+/// What to install `odle-ghost` with, and whether with the quick build, if it is
 /// missing after a reload: an odle from before it installs only the new odle.
-pub fn without_ghost(cwd: &Path) -> Option<(PathBuf, bool)> {
+/// A command of the user has just run, and would do no more the next time.
+pub fn without_ghost(cwd: &Path) -> Option<(Build, bool)> {
     let odle = std::env::current_exe().ok()?;
-    let source = source(cwd).ok()?;
-    let missing = !ghost(&odle).exists() && source.join("crates/odle-cli/src/bin/odle-ghost.rs").exists();
-    missing.then(|| (source, odle.parent().is_some_and(|directory| directory.ends_with("quick"))))
+    let build = build(cwd).ok().filter(|build| build.command.is_none())?;
+    let missing = !ghost(&odle).exists() && build.source.join("crates/odle-cli/src/bin/odle-ghost.rs").exists();
+    missing.then(|| (build, odle.parent().is_some_and(|directory| directory.ends_with("quick"))))
 }
 
 /// `quick` builds with the `quick` profile of the checkout instead of `release`.
-pub async fn install(source: &Path, quick: bool) -> anyhow::Result<PathBuf> {
+pub async fn install(build: &Build, quick: bool) -> anyhow::Result<PathBuf> {
+    let source = &build.source;
+    if let Some(command) = &build.command {
+        return run(command, source, quick).await;
+    }
     let output = tokio::process::Command::new("cargo")
         .args([
             "install", "--path", "crates/odle-cli", "--bins", "--locked", "--force",
@@ -101,6 +124,45 @@ pub async fn install(source: &Path, quick: bool) -> anyhow::Result<PathBuf> {
                 .flatten()
         })
         .context("Cargo did not report an Odle executable")
+}
+
+/// Get the new odle from a command of the user, which prints its path last.
+async fn run(command: &str, source: &Path, quick: bool) -> anyhow::Result<PathBuf> {
+    let child = tokio::process::Command::new("sh")
+        .args(["-c", command])
+        .current_dir(source)
+        .env("ODLE_RELOAD", if quick { "quick" } else { "release" })
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("running reload.command in {}", source.display()))?;
+    let mut group = Group(child.id());
+    let output = child.wait_with_output().await?;
+    group.0 = None;
+    let printed = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() {
+        let errors = String::from_utf8_lossy(&output.stderr);
+        let said = if errors.trim().is_empty() { &printed } else { &errors };
+        anyhow::bail!("reload.command failed ({}).\n{}", output.status, said.trim_end());
+    }
+    let last = printed.lines().map(str::trim).rfind(|line| !line.is_empty());
+    let binary = source.join(last.context("reload.command did not print the path of the new odle")?);
+    anyhow::ensure!(binary.is_file(), "reload.command has to print the path of the new odle last, and {} is no file", binary.display());
+    Ok(binary)
+}
+
+/// Stops all that a command started, unless it ended by itself.
+struct Group(Option<u32>);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        if let Some(id) = self.0 {
+            // SAFETY: it only sends a signal, to the group that the command leads.
+            unsafe { libc::killpg(id as i32, libc::SIGKILL) };
+        }
+    }
 }
 
 /// What starts another odle with `session` as it is in this one.

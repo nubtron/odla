@@ -59,6 +59,8 @@ struct File {
     _keys: IgnoredAny,
     #[serde(rename = "secrets")]
     _secrets: IgnoredAny,
+    #[serde(rename = "reload")]
+    _reload: IgnoredAny,
 }
 
 /// The model for a role: `"provider/model"`, or a table to set its effort, too.

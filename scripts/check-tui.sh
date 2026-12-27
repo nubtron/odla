@@ -344,6 +344,19 @@ reload(){
     ok "/compact keeps the active model and effort" 'n "glm-5.3-flash 1M H ·"' 1
     keys 'please reload Odle' Enter; ok "the reload tool uses the same Cargo error path" 'n "Cargo install failed"' 2
     ok "a failed tool-triggered reload leaves the installed Odle unchanged" installed "$was"
+    # The settings are read at each reload.
+    leave; $X clear-history; start "unset ODLE_RELOAD_FROM; " -c
+    set_reload(){ configure; printf 'reload = {from = "%s", command = [[%s]]}\n' "$T/install" "$1" >> "$T/home/init.lua"; }
+    set_reload 'echo MY-BUILD broke >&2; exit 3'; keys "/reload" Enter
+    ok "a failed reload.command shows what it said" 'n "reload.command failed" "MY-BUILD broke"' 1/1
+    set_reload 'echo nothing-here'; keys "/reload" Enter
+    ok "and so does one without a new odle" 'n "reload.command has to print the path"' 1
+    set_reload '(sleep 4; touch late) & wait'; keys "/reload" Enter; await 'n "Reloading Odle ·"' 1; keys Escape
+    ok "Esc stops all of it" 'n "Reload cancelled."; sleep 5; ls "$T/install" | grep -c late' $'1\n0'
+    set_reload "pwd > '$T/ran'; echo \$ODLE_RELOAD >> '$T/ran'; ln -sf '$B' bin/mine; echo bin/mine"
+    before=$(pid); keys "/reload-quick" Enter
+    LIMIT=20 ok "reload.command says which odle to go on with" 'resumed "$T/install/bin/mine "' 1
+    ok "it ran in reload.from and knows which build" 'tail -1 "$T/ran"; head -1 "$T/ran" | grep -c "/install$"' $'quick\n1'
 }
 
 reload-tool(){

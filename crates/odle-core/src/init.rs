@@ -4,7 +4,7 @@
 //! What the script assigns is a setting, so `local` is for all else. It only says
 //! how things are set, and is run again whenever that is asked: it gets no files,
 //! commands, `print` or `pcall`, and has to end soon. That prevents accidents; it is no
-//! sandbox, as an `api_key_command` runs in a shell. Never run one of a project.
+//! sandbox, as an `api_key_command` or `reload.command` runs in a shell. Never run one of a project.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -21,7 +21,7 @@ use crate::paths;
 const MAX_TIME: Duration = Duration::from_secs(2);
 const MAX_MEMORY: usize = 32 * 1024 * 1024;
 /// Tables that are there from the start, to add to.
-const TABLES: [&str; 6] = ["agents", "defaults", "roles", "providers", "extensions", "keys"];
+const TABLES: [&str; 7] = ["agents", "defaults", "roles", "providers", "extensions", "keys", "reload"];
 /// What odle read before.
 const OLD: [&str; 2] = ["models.yaml", "config.yaml"];
 

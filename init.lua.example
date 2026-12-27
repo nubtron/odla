@@ -114,6 +114,12 @@
 --keys["alt+g"] = "!git status"
 --keys["ctrl+s"] = false
 
+-- Reloading ------------------------------------------------------------------------
+
+-- How /reload gets a new odle; see docs/installing.md.
+--reload.from = "~/repos/odle" -- the checkout, if not the one that built this odle
+--reload.command = "scripts/my-build.sh" -- run there instead of Cargo; prints the path of the new odle last
+
 -- Sign-ins -------------------------------------------------------------------------
 
 -- Where there is no keychain, keep them in files that only you can read.
