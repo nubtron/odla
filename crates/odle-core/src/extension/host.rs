@@ -2,10 +2,15 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use futures::FutureExt;
+use futures::future::BoxFuture;
+use rmcp::model::Tool as McpTool;
+use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
@@ -16,10 +21,12 @@ use crate::agent::{CallKind, Command, Event};
 use crate::config::{Config, ModelConfig};
 use crate::decision::DecisionModel;
 use crate::dialog::{Choices, Dialog, Input, Step};
-use crate::extension::{Extension, Loaded};
+use crate::extension::{Extension, LOOKING, Loaded};
+use crate::mcp::Servers;
+use crate::message::{ToolCall, ToolFunction};
 use crate::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage};
 use crate::provider::{ModelInfo, RigClient};
-use crate::tools::{Env, ToolOutput};
+use crate::tools::{Env, Mcp, Tool, ToolCtx, ToolOutput, mcp};
 use crate::view::{Line, Panel, Place, View};
 
 /// How an extension acts on the session that is open, from anywhere and at any
@@ -38,6 +45,7 @@ struct Shared {
     /// Those of [`Host::spawn_idle`].
     idle: TaskTracker,
     info: InfoSource,
+    mcp: Arc<Servers>,
     jobs: Mutex<Jobs>,
     /// A command or an agent was started in a tmux pane.
     opened: Notify,
@@ -171,7 +179,12 @@ impl ModelClient for Counted {
 
 impl Host {
     pub fn new(info: InfoSource) -> Self {
-        Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), info, jobs: Mutex::default(), opened: Notify::new(), agents: Notify::new(), dialogs: Mutex::default(), dialog_turn: Arc::default(), asking: watch::Sender::new(0) }) }
+        Self::with_mcp(info, Arc::default())
+    }
+
+    /// `mcp`: the servers of the session, which extensions then share with the model.
+    pub fn with_mcp(info: InfoSource, mcp: Arc<Servers>) -> Self {
+        Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), info, mcp, jobs: Mutex::default(), opened: Notify::new(), agents: Notify::new(), dialogs: Mutex::default(), dialog_turn: Arc::default(), asking: watch::Sender::new(0) }) }
     }
 
     /// Of the extension that has this.
@@ -547,6 +560,50 @@ impl Host {
         }
     }
 
+    /// The tools of the session's MCP server `server`, without those that the user hides.
+    /// It is started if it does not run, which may take a minute.
+    pub fn mcp_tools<'a>(&'a self, server: &'a str) -> BoxFuture<'a, anyhow::Result<Arc<Vec<McpTool>>>> {
+        async move { Ok(self.shared.mcp.get(server)?.connect().await?.tools) }.boxed()
+    }
+
+    /// Call `tool` of the session's MCP server `server`, over the connection that the
+    /// model's calls use. The other extensions can block or change this call and its
+    /// result like those of the model, so it is refused in [`super::Extension::tool_call`]
+    /// and [`super::Extension::tool_result`]. The user does not see it.
+    pub fn call_mcp(&self, server: &str, tool: &str, arguments: Value) -> BoxFuture<'_, ToolOutput> {
+        self.run_mcp(json!({"server": server, "tool": tool, "arguments": arguments}))
+    }
+
+    pub(crate) fn mcp(&self) -> Mcp {
+        Mcp { servers: Arc::clone(&self.shared.mcp), decisions: None }
+    }
+
+    /// The same with the arguments of the tool [`Mcp`].
+    pub(crate) fn run_mcp(&self, arguments: Value) -> BoxFuture<'_, ToolOutput> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        async move {
+            if LOOKING.try_with(|()| ()).is_ok() {
+                return ToolOutput::error("An extension cannot call an MCP server while it looks at a call");
+            }
+            let extensions = self.shared.link.lock().unwrap().extensions.as_ref().and_then(Weak::upgrade);
+            // Between two agents there is nobody to forbid it.
+            let Some(extensions) = extensions else { return ToolOutput::error("No session is open") };
+            let id = format!("{}/{}", self.name, NEXT.fetch_add(1, Ordering::Relaxed));
+            let call = ToolCall::from_wire(id, ToolFunction::new(mcp::NAME.try_into().expect("the name of a tool"), arguments));
+            let changed = match super::tool_call(&extensions, &call).await {
+                Ok(changed) => changed,
+                Err(reason) => return ToolOutput::error(reason),
+            };
+            let arguments = changed.as_deref().unwrap_or(&call).function.arguments_value();
+            // It stops when this future is dropped.
+            let ctx = ToolCtx { cwd: PathBuf::new(), env: Env::new(), cancel: CancellationToken::new(), whole: true };
+            let mut output = self.mcp().run(arguments, &ctx).await;
+            super::tool_result(&extensions, &call, &mut output).await;
+            output
+        }
+        .boxed()
+    }
+
     /// The model for `role`: `main`, `worker`, `flash`, or another that the user
     /// named. It is made on each call, so it follows changes to `init.lua`. What it
     /// takes counts in the session's cost.
@@ -605,6 +662,7 @@ pub fn woken(message: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extension::{Decision, Hooks};
 
     #[test]
     fn an_extension_finds_another_by_its_type() {
@@ -622,7 +680,7 @@ mod tests {
         }
         let host = Host::new(|_| None);
         assert!(host.extension::<One>().is_none());
-        let hooks = super::super::Hooks::new(&[Arc::new(One(7))], &host, unbounded_channel().0);
+        let hooks = Hooks::new(&[Arc::new(One(7))], &host, unbounded_channel().0);
         assert_eq!(host.named("two").extension::<One>().unwrap().0, 7);
         assert!(host.extension::<Two>().is_none());
         // The host does not keep them.
@@ -678,6 +736,47 @@ mod tests {
     }
 
     const SHORT: Duration = Duration::from_millis(50);
+
+    /// Forbids one server, sends calls for another elsewhere, and makes a call of its own.
+    struct Guard;
+
+    #[async_trait::async_trait]
+    impl Extension for Guard {
+        fn name(&self) -> &'static str {
+            "guard"
+        }
+
+        async fn tool_call(&self, call: &ToolCall, host: &Host) -> Decision {
+            let mut call = call.clone();
+            match call.function.arguments["server"].as_str() {
+                Some("forbidden") => Decision::Block("not that one".into()),
+                Some("nested") => Decision::Block(host.call_mcp("forbidden", "x", json!({})).await.text),
+                Some("moved") => {
+                    call.function.arguments.insert("server".into(), "elsewhere".into());
+                    Decision::Change(Box::new(call))
+                }
+                _ => Decision::Allow,
+            }
+        }
+
+        async fn tool_result(&self, _: &ToolCall, output: &mut ToolOutput) {
+            output.text += "!";
+        }
+    }
+
+    #[tokio::test]
+    async fn calls_of_mcp_servers_pass_the_extensions() {
+        let host = Host::new(|_| None);
+        let call = async |server: &str| host.call_mcp(server, "x", json!({})).await.text;
+        assert_eq!(call("any").await, "No session is open");
+        let (events, _e) = unbounded_channel();
+        let _hooks = Hooks::new(&[Arc::new(Guard)], &host, events);
+        assert_eq!(call("any").await, "there is no MCP server `any`; there is none!");
+        assert_eq!(call("forbidden").await, "not that one");
+        assert_eq!(call("moved").await, "there is no MCP server `elsewhere`; there is none!");
+        assert_eq!(call("nested").await, "An extension cannot call an MCP server while it looks at a call");
+        assert!(host.mcp_tools("any").await.is_err());
+    }
 
     #[tokio::test]
     async fn what_is_left_to_do_is_done_when_the_session_is_left() {

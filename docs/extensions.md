@@ -102,6 +102,15 @@ is from. The model's `limit` does not count these: an extension can send 1000 me
 hour, which only stops one that is in a loop. `peers()` asks each odle, so do not call it
 all the time.
 
+`host.call_mcp(server, tool, arguments)` calls a tool of one of the session's
+[MCP servers](mcp.md), over the connection that the model's calls use, so an extension
+needs no server process or sign-in of its own. Other extensions see such a call and can
+block it, like one of the model; the user does not see it. `host.mcp_tools(server)` lists
+the tools with what they say about themselves, such as whether they only read. Both start
+the server if it does not run, which can take a minute. In `tool_call` and `tool_result`
+only `mcp_tools` works, as a call there would be looked at in turn. Servers only for scouts
+are not among these, except in a scout.
+
 `host.set_env(env)` changes the environment of all commands of the session, also in tmux
 panes and with `!`, such as to use a project's virtual environment. `user_command` can
 refuse what the user runs with `!`.

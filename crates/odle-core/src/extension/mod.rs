@@ -143,6 +143,31 @@ pub fn load(settings: &Settings, interactive: bool) -> (Vec<Arc<dyn Extension>>,
 /// Each has a host with its name.
 type Loaded = [(Arc<dyn Extension>, Host)];
 
+tokio::task_local! {
+    /// Set while an extension looks at a call or its result. A call that it makes for
+    /// that would be looked at in turn, without an end.
+    static LOOKING: ();
+}
+
+/// The call to run, if it is another one, or why it may not run.
+async fn tool_call(all: &Loaded, call: &ToolCall) -> Result<Option<Box<ToolCall>>, String> {
+    let mut changed: Option<Box<ToolCall>> = None;
+    for (extension, host) in all {
+        match LOOKING.scope((), extension.tool_call(changed.as_deref().unwrap_or(call), host)).await {
+            Decision::Allow => {}
+            Decision::Block(reason) => return Err(reason),
+            Decision::Change(call) => changed = Some(call),
+        }
+    }
+    Ok(changed)
+}
+
+async fn tool_result(all: &Loaded, call: &ToolCall, output: &mut ToolOutput) {
+    for (extension, _) in all {
+        LOOKING.scope((), extension.tool_result(call, output)).await;
+    }
+}
+
 /// The extensions of one agent, and the way for its events to the front end.
 #[derive(Clone)]
 pub(crate) struct Hooks {
@@ -209,23 +234,13 @@ impl Hooks {
         }
     }
 
-    /// The call to run, if it is another one, or why it may not run.
+    /// See [`tool_call`].
     pub async fn tool_call(&self, call: &ToolCall) -> Result<Option<Box<ToolCall>>, String> {
-        let mut changed: Option<Box<ToolCall>> = None;
-        for (extension, host) in &*self.all {
-            match extension.tool_call(changed.as_deref().unwrap_or(call), host).await {
-                Decision::Allow => {}
-                Decision::Block(reason) => return Err(reason),
-                Decision::Change(call) => changed = Some(call),
-            }
-        }
-        Ok(changed)
+        tool_call(&self.all, call).await
     }
 
     pub async fn tool_result(&self, call: &ToolCall, output: &mut ToolOutput) {
-        for (extension, _) in &*self.all {
-            extension.tool_result(call, output).await;
-        }
+        tool_result(&self.all, call, output).await;
     }
 
     pub async fn user_command(&self, command: &str) -> Result<(), String> {

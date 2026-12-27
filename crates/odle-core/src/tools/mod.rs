@@ -6,7 +6,7 @@ mod decide;
 mod files;
 mod jobs;
 pub mod lua;
-mod mcp;
+pub(crate) mod mcp;
 mod session;
 pub mod tmux;
 pub(crate) mod tree;

@@ -134,7 +134,8 @@ impl Shared {
         let problems = mcp.problems.iter().cloned().chain(more).collect();
         let (mcp, scout_mcp) = if scout { (scouts, Servers::default()) } else { (mcp, scouts) };
         let (mcp, scout_mcp) = (Arc::new(mcp), Arc::new(scout_mcp));
-        Self { mcp, scout_mcp, interactive, scout, extensions, host: Host::new(model_info), problems }
+        let host = Host::with_mcp(model_info, Arc::clone(&mcp));
+        Self { mcp, scout_mcp, interactive, scout, extensions, host, problems }
     }
 
     /// What the scouts that it starts have, a line for each server; empty if
