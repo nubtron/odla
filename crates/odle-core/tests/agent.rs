@@ -377,6 +377,49 @@ async fn retries_only_what_can_succeed() {
 }
 
 #[tokio::test]
+async fn retry_replies_again_without_a_new_prompt() {
+    let mut t = start(vec![Step::Fail(Retry::Never), Step::Say("again")], vec![]);
+    t.agent.send(Command::Prompt("go".into()));
+    assert_eq!(t.until_idle().await.1, Outcome::Failed("boom".into()));
+    t.agent.send(Command::Retry);
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    let requests = t.model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    // The same conversation as the failed try: no prompt was added for the retry.
+    assert_eq!(format!("{:?}", requests[1].messages), format!("{:?}", requests[0].messages));
+    assert_eq!(t.saved().len(), 2);
+    assert_eq!(t.saved()[0], Message::user("go"));
+}
+
+#[tokio::test]
+async fn retry_after_a_stop_replies_to_the_tool_results() {
+    let mut t = start(
+        vec![Step::Call("bash", json!({"command": "echo hi"})), Step::Hang, Step::Say("after")],
+        vec![],
+    );
+    t.agent.send(Command::Prompt("go".into()));
+    t.requested(2).await;
+    t.agent.send(Command::Abort);
+    assert_eq!(t.until_idle().await.1, Outcome::Aborted);
+    t.agent.send(Command::Retry);
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    assert_eq!(t.model.requests.lock().unwrap().len(), 3);
+    assert_eq!(t.model.requests.lock().unwrap()[2].messages.len(), 3);
+    assert_eq!(t.saved().len(), 4);
+}
+
+#[tokio::test]
+async fn retry_with_nothing_waiting_says_so() {
+    let mut t = start(vec![Step::Say("ok")], vec![]);
+    assert_eq!(t.turn("go").await.0, Outcome::Done);
+    t.agent.send(Command::Retry);
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Done);
+    assert!(events.iter().any(|e| matches!(e, Event::Warning(text) if text.as_str() == "There is nothing to retry.")));
+    assert_eq!(t.model.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn a_model_that_fails_is_tried_five_more_times() {
     let mut steps: Vec<Step> = (0..6).map(|_| Step::Fail(Retry::Soon)).collect();
     steps.push(Step::Say("too late"));

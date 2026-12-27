@@ -93,7 +93,7 @@ const HELP: &str = "Esc stops the work.\n\
 !<command> runs a command and shows the model its output; !!<command> does not show it.\n\
 Esc Esc or /tree browses branches when idle; Alt+Enter there also sums up the one you leave.\n\
 /reply answers the last reply part by part, with each part quoted above its answer.\n\
-/new (or /clear)  /resume  /compact  /reload [all|force]  /reload-quick [all|force]  /model [provider/model or role]  /effort <level>  /unstash  /skills  /mcp  /trust  /quit\n\
+/new (or /clear)  /resume  /compact  /retry  /reload [all|force]  /reload-quick [all|force]  /model [provider/model or role]  /effort <level>  /unstash  /skills  /mcp  /trust  /quit\n\
 /fork-tmux goes on in a copy of this session too, in a new tmux pane.\n\
 /sleep takes less memory until the next key or message.\n\
 /diff and /log show the uncommitted changes and the whole session, in a tmux popup.\n\
@@ -1667,7 +1667,7 @@ impl App {
         let (name, argument) = command.trim().split_once(char::is_whitespace).unwrap_or((command.trim(), ""));
         let name = if name == "clear" { "new" } else { name };
         let argument = argument.trim();
-        if (self.working.is_some() || self.shell.is_some()) && matches!(name, "new" | "resume" | "tree" | "compact" | "model" | "mcp" | "trust") {
+        if (self.working.is_some() || self.shell.is_some()) && matches!(name, "new" | "resume" | "tree" | "compact" | "retry" | "model" | "mcp" | "trust") {
             anyhow::bail!("Stop the work first, with Esc.");
         }
         match name {
@@ -1725,6 +1725,11 @@ impl App {
             "log" => self.pane.log(&self.setup.cwd, &self.session)?,
             "compact" => {
                 self.agent.send(Command::Compact);
+                self.start_working();
+            }
+            "retry" => {
+                anyhow::ensure!(argument.is_empty(), "Use /retry alone.");
+                self.agent.send(Command::Retry);
                 self.start_working();
             }
             "reload" | "reload-quick" => {

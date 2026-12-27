@@ -1,12 +1,12 @@
 #!/bin/bash
 # Drives the interface in tmux against a mock server, resizing as it works.
 # Usage: scripts/check-tui.sh path/to/odle [separate] [section...]
-# Sections: basics shell jobs images stash keymap reply models compaction reload reload-tool reload-late tree fork. All run unless some are named,
+# Sections: basics shell jobs images stash keymap reply models compaction reload reload-tool reload-late retry tree fork. All run unless some are named,
 # side by side, each with its own tmux, home and mock server.
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1") || exit 1; shift
 mode=; [ "$1" != separate ] || { mode=separate; shift; }
-sections=${*:-basics results thinking shell jobs images stash keymap reply models compaction reload reload-tool reload-late tree fork}
-for s in $sections; do case $s in basics|results|thinking|shell|jobs|images|stash|keymap|reply|models|compaction|reload|reload-tool|reload-late|tree|fork) ;; *) echo "FAIL no section $s"; exit 1;; esac; done
+sections=${*:-basics results thinking shell jobs images stash keymap reply models compaction reload reload-tool reload-late retry tree fork}
+for s in $sections; do case $s in basics|results|thinking|shell|jobs|images|stash|keymap|reply|models|compaction|reload|reload-tool|reload-late|retry|tree|fork) ;; *) echo "FAIL no section $s"; exit 1;; esac; done
 unset ODLE_RELOAD_FROM
 reload=/reload-quick; [[ $B != */release/* ]] || reload=/reload
 
@@ -429,6 +429,18 @@ fork(){
     # The fork has the first reply too.
     idle 3; leave; keys "clear" Enter; sleep .3; $X clear-history; start "" "--session $id --fork"
     ok "--fork does so at once" 'n "› hello" "This session is a copy of $id" "in the fork"' 1/1/0
+}
+
+retry(){
+    keys "/retry" Enter; ok "nothing to retry at the start" 'n "There is nothing to retry."' 1
+    keys "failonce please" Enter; ok "a reply the provider refuses is shown" 'n "MOCK-FORBIDDEN"' 1
+    await spin 0
+    ok "the prompt is there once" 'n "› failonce please"' 1
+    keys "/retry" Enter; idle 1
+    ok "retrying asks again and adds no prompt" 'n "› failonce please" "› retry" LAST-LINE' 1/0/1
+    ok "the session has the prompt once" 'logged "failonce please"' 1
+    keys "/retry" Enter; ok "then there is nothing to retry" 'n "There is nothing to retry."' 2
+    keys "/retry now" Enter; ok "retry takes no argument" 'n "Use /retry alone."' 1
 }
 
 tree(){
