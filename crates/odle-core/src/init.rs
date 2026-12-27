@@ -93,6 +93,18 @@ fn extend(lua: &Lua, (parent, more): (Table, Table)) -> mlua::Result<Table> {
     Ok(new)
 }
 
+/// `init.lua.example` as it is, and with all of its settings in use. What explains
+/// them has one space after the `--`; a setting has none, or two and more within a table.
+#[cfg(test)]
+pub(crate) fn example() -> [String; 2] {
+    let text = include_str!("../../../init.lua.example");
+    let used = text.lines().map(|line| match line.strip_prefix("--") {
+        Some(rest) if !rest.starts_with(' ') || rest.starts_with("  ") => rest,
+        _ => line,
+    });
+    [text.into(), used.collect::<Vec<_>>().join("\n")]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

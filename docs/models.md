@@ -2,7 +2,9 @@
 
 Most models need no settings: their limits come from rig's catalog, and one it
 does not list is taken to have a 1M context. `~/.odle/init.lua` changes that
-without a rebuild. It is read at each start and by `/model`:
+without a rebuild. It is read at each start and by `/model`. To start with one, copy
+[`init.lua.example`](../init.lua.example) there, which has the common settings commented
+out. It may look like this:
 
 ```lua
 default_model = "codex/gpt-6.2-sol"

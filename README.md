@@ -28,8 +28,9 @@ In the interactive prompt, **Enter** sends, also to steer the agent while it wor
 and **Alt+Enter** queues a follow-up. **Esc** stops the work, **Ctrl+L** picks a
 model, **Shift+Tab** changes how much it thinks, and `/help` lists the commands.
 
-Settings are in `~/.odle/init.lua`, and MCP servers in `~/.odle/mcp.json`. Sessions
-and sign-ins are kept in `~/.odle`, too.
+Settings are in `~/.odle/init.lua`: copy [`init.lua.example`](init.lua.example) there to
+start with. MCP servers are in `~/.odle/mcp.json`. Sessions and sign-ins are kept in
+`~/.odle`, too.
 
 ## Documentation
 

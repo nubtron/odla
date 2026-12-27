@@ -112,6 +112,13 @@ mod tests {
     }
 
     #[test]
+    fn the_example_is_valid() {
+        let [unchanged, used] = init::example();
+        assert_eq!(loaded(&unchanged), (vec!["agents", "triggers"], vec![]));
+        assert_eq!(loaded(&used), (vec!["agents", "triggers", "pr-guard"], vec![]));
+    }
+
+    #[test]
     fn secrets_are_plain_only_if_asked() {
         let file = tempfile::NamedTempFile::new().unwrap();
         for (text, secrets) in [("", Secrets::Keychain), ("secrets = 'plain'", Secrets::Plain), ("secrets = 'plan'", Secrets::Keychain)] {

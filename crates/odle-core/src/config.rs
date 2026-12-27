@@ -509,6 +509,18 @@ mod tests {
     }
 
     #[test]
+    fn the_example_is_valid_and_says_the_defaults() {
+        let [unchanged, used] = init::example().map(|text| config(&text).unwrap());
+        assert_eq!(unchanged.files[1].default_model, None);
+        let [built_in, example] = &used.files[..] else { panic!() };
+        assert_eq!((&example.default_model, example.default_effort), (&built_in.default_model, built_in.default_effort));
+        for name in example.selectable_models.iter().flatten().chain(example.roles.values()) {
+            used.model(name).unwrap();
+        }
+        assert!(used.decision_model().unwrap().is_some() && used.model("my-gateway/some-model").unwrap().base_url.is_some());
+    }
+
+    #[test]
     fn a_mistake_is_reported_and_an_empty_file_is_fine() {
         let error = format!("{:#}", config("providers.a = {models = {b = {context_windw = 5}}}").unwrap_err());
         assert!(error.contains("init.lua") && error.contains("context_windw"), "{error}");

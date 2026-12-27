@@ -1,0 +1,91 @@
+-- Settings of odle. Copy this file to ~/.odle/init.lua and edit it there:
+--
+-- mkdir -p ~/.odle && cp -n init.lua.example ~/.odle/init.lua
+--
+-- All settings are commented out, so the copy changes nothing at first. Remove the `--`
+-- right before a setting to use it, up to its closing brace if it has several lines.
+--
+-- This is a Lua script. What it assigns is a setting, and a name that odle does not
+-- know is an error, so use `local` for your own. docs/models.md and docs/extensions.md
+-- say more. MCP servers go in ~/.odle/mcp.json instead; see docs/mcp.md.
+
+-- Models ---------------------------------------------------------------------------
+
+-- What a new session starts with, as `provider/model`. These two are the defaults.
+--default_model = "codex/gpt-6.2-sol"
+--default_effort = "medium" -- off, minimal, low, medium, high, xhigh or max
+
+-- What Ctrl+L and /model offer, in this order.
+--selectable_models = {
+--  "codex/gpt-6.2-sol",
+--  "codex/gpt-6.1-terra",
+--  "openrouter/z-ai/glm-5.3-flash",
+--}
+
+-- Models by what they are for. The names work wherever a model is named.
+--roles.worker = "codex/gpt-6.2-sol" -- parts of the work
+--roles.flash = "codex/gpt-6-luna"   -- small things, fast
+--roles.scout = "codex/gpt-6-luna"   -- looks things up; `flash` if not set
+
+-- Writes the summaries when a conversation gets long; else the active model does.
+-- It is sent the older part of the conversation.
+--compaction_model = "codex/gpt-6.1-terra"
+
+-- Answers yes or no questions for `decide`, for triggers with `only_if`, and about where
+-- to sum up. What it judges is sent to its provider, so none is set by default.
+--decision_model = "openrouter/typesafe/jev-1.16"
+--compact_at_checkpoints = false -- do not ask it where to sum up
+
+-- For all models ---------------------------------------------------------------------
+
+--defaults.compact_at = 272000 -- sum up older messages beyond this many tokens
+--defaults.tools = "separate"  -- single tools, not one that runs Lua scripts
+
+-- Providers ------------------------------------------------------------------------
+
+-- `defaults` are for all models of a provider, and `models` for one, by its name.
+--providers.codex = {
+--  defaults = {verbosity = "low"}, -- shorter answers: low, medium or high
+--  models = {
+--    ["gpt-6.2-sol"] = {default_effort = "medium", short_name = "Sol"},
+--  },
+--}
+
+-- The key is taken from OPENROUTER_API_KEY, or else from what a command prints.
+--providers.openrouter = {
+--  api_key_command = "op read op://vault/openrouter/key",
+--}
+
+-- One that odle does not know.
+--providers["my-gateway"] = {
+--  vendor = "openrouter", -- the API it speaks
+--  base_url = "https://gateway.example/v1",
+--  api_key_env = "GATEWAY_KEY", -- MY_GATEWAY_API_KEY if not set
+--  models = {
+--    ["some-model"] = {
+--      context_window = 200000,
+--      max_output_tokens = 64000,
+--      efforts = {"off", "low", "high"},
+--      images = false,
+--    },
+--  },
+--}
+
+-- Extensions -----------------------------------------------------------------------
+
+-- `false` turns one off. The numbers are the defaults.
+--extensions.triggers = {
+--  every = 30,         -- seconds between two looks
+--  check_timeout = 60, -- seconds that a look may take
+--  run_timeout = 3600, -- seconds that a command may run
+--  limit = 20,         -- pause all after telling the model this often in an hour
+--}
+--extensions.agents = {limit = 20} -- messages to other agents until you say something
+
+-- Off unless set: asks before a pull request to any other repository.
+--extensions["pr-guard"] = {allowed = {"me/my-project"}}
+
+-- Sign-ins -------------------------------------------------------------------------
+
+-- Where there is no keychain, keep them in files that only you can read.
+--secrets = "plain"
