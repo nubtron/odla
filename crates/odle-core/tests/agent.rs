@@ -675,7 +675,7 @@ async fn offered(excluded: &[&str]) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     let session = Session::create_in(&dir.path().join("sessions"), Path::new("/p"));
     let (path, model) = (session.path.clone(), Script::new(1000, vec![Step::Say("ok")]));
-    let (extensions, _) = odle_core::extension::load(&Default::default(), true);
+    let (extensions, _) = odle_core::extension::load(&Default::default(), true, None);
     let exclude_tools = excluded.iter().map(|name| name.to_string()).collect();
     let config = Config { tool_mode: ToolMode::Lua, exclude_tools, extensions, ..config(model.clone(), dir.path()) };
     let mut t = Fixture { agent: Agent::spawn(config, session, Vec::new()), model, path, dir };

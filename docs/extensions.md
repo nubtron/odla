@@ -91,7 +91,9 @@ A mistake in one of these turns off only the extension it is about, and is shown
 
 To add one, implement `Extension` in a module of `crates/odle-core/src/extension`
 and add it to the list there. In a fork, use the directory `local` there, which odle
-itself never changes, so that merges have no conflicts. It can offer tools and commands, see what the agent
+itself never changes, so that merges have no conflicts. It is made by a function that gets a
+`Loader`: its settings, whether the session goes on between prompts, and with `agent` the
+[type of agent](agents.md) that this odle is, such as `scout`. It can offer tools and commands, see what the agent
 does, change or block calls, work in the background, and give the agent something to do:
 `host.wake(text)` at its next step, `host.queue(text)` once its work is done. `Event::Used`
 tells it the tokens and cost of every call of a model, with what the call was for,
