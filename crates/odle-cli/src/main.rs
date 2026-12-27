@@ -70,6 +70,9 @@ struct Cli {
     /// Start with this in the editor; how /reload keeps a draft
     #[arg(long, hide = true)]
     draft: Option<String>,
+    /// Say so when it starts; how /reload tells the new Odle it is one
+    #[arg(long, hide = true)]
+    reloaded: bool,
 }
 
 #[derive(Subcommand)]
@@ -430,7 +433,7 @@ async fn main() -> anyhow::Result<()> {
     let shared = Shared::new(&cwd, interactive, cli.scout);
     let (mcp, host) = (Arc::clone(&shared.mcp), shared.host.clone());
     let setup = Setup::new(model, &config, effort, cwd, shared, trust)?;
-    let result = start(setup, opened, cli.prompt, cli.draft, interactive, cli.resume.then_some(asked)).await;
+    let result = start(setup, opened, cli.prompt, cli.draft, cli.reloaded, interactive, cli.resume.then_some(asked)).await;
     host.close().await;
     mcp.close().await;
     result
@@ -441,6 +444,7 @@ async fn start(
     opened: Option<(Session, Vec<Message>)>,
     prompt: Option<String>,
     draft: Option<String>,
+    reloaded: bool,
     interactive: bool,
     resume: Option<Asked>,
 ) -> anyhow::Result<()> {
@@ -450,7 +454,7 @@ async fn start(
             (None, Some(asked)) => tui::Start::Pick(asked),
             (None, None) => tui::Start::New,
         };
-        return tui::run(setup, start, prompt, draft).await;
+        return tui::run(setup, start, prompt, draft, reloaded).await;
     }
     anyhow::ensure!(resume.is_none(), "--resume needs a terminal; use --continue or --session");
     let (session, history) = opened.unwrap_or_else(|| (setup.new_session(), Vec::new()));

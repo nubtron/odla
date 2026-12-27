@@ -107,5 +107,6 @@ pub fn exec(binary: &Path, setup: &Setup, session: &Path, draft: &str) -> std::i
         // In one argument, as a draft may start with a dash.
         command.arg(format!("--draft={draft}"));
     }
+    command.arg("--reloaded");
     command.exec()
 }

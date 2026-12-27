@@ -299,10 +299,12 @@ reload(){
         await 'n "Reloads when this session is free"' 1
         LIMIT=$build ok "a reload that waited happens after the work" 'resumed "--session $T/home/"' 1; await raw 1
     fi
-    before=$(pid); keys S-Tab "$reload" Enter
+    await 'all | grep -cF "Reloaded Odle."' 1
+    said=$(all | grep -cF "Reloaded Odle."); before=$(pid); keys S-Tab "$reload" Enter
     LIMIT=$build ok "reload finds its checkout and resumes the exact session" 'resumed "--session $T/home/"' 1
     ok "reload replaces the installed Odle" '"$T/install/bin/odle" --version' "$("$B" --version)"
     local was=$(installed); await raw 1
+    ok "the new Odle says it reloaded" 'all | grep -cF "Reloaded Odle."' $((said + 1))
     keys "after reload" Enter; idle 3
     ok "reloaded Odle accepts prompts in the same session" 'grep -l "after reload" "$T"/home/sessions/*/*.jsonl | xargs grep -l usetool | wc -l | tr -d " "' 1
     ok "reload preserves thinking effort" '$X capture-pane -p | grep -cF "glm-5.3-flash · high"' 1

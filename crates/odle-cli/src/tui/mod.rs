@@ -156,7 +156,7 @@ fn read_inputs() -> Inputs {
     inputs
 }
 
-pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: Option<String>) -> anyhow::Result<()> {
+pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: Option<String>, reloaded: bool) -> anyhow::Result<()> {
     let mut raw = RawMode::enter()?;
     let mut screen = Screen::new(stdout());
     let mut hangup = signal(SignalKind::hangup())?;
@@ -189,6 +189,9 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
         Start::New => {}
         Start::Open(session, history) => app.open(App::agent_config(&app.setup)?, session, history),
         Start::Pick(asked) => app.pick(asked)?,
+    }
+    if reloaded {
+        app.note("Reloaded Odle.", dim());
     }
     if let Some(prompt) = prompt {
         app.send(PromptKind::Steering, prompt);
