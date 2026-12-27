@@ -33,6 +33,9 @@ fn a_script_chooses_which_images_are_shown() {
     assert_eq!(run(code), shown("two\n{a = {[Image 1.gif]}, b = [Image 2.gif]}\n[Image 1.gif]\n", 2));
     assert_eq!(run("print('x', kept[1]) return kept[2]"), shown("x\t[Image 1.gif]\n[Image 2.gif]\n", 2));
     assert_eq!(run("print(tostring(kept[1]))"), shown("[Image 1.gif]\n", 0));
+    // Where the middle of the output is cut, they are named after it. An image is not a file to read.
+    let (text, count) = run("print(('x\\n'):rep(9000)) inspect(kept[1], read('2.gif')) print(('x\\n'):rep(9000))");
+    assert!(count == 2 && text.len() < 13_000 && text.ends_with("x\n\n[The images, in order: [Image 1.gif], [Image 2.gif]]"), "{text}");
     // As many as there can be, also when it fails after that.
     let (text, count) = run("inspect(table.unpack(kept, 0, 20)) error('oh no')");
     assert!(count == 20 && text.contains("[Image 19.gif]\n[Image 20.gif] [Not shown: there are too many]\n[script:1: oh no]"), "{text}");

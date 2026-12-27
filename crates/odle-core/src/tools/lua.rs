@@ -241,16 +241,16 @@ struct Job {
     end: oneshot::Sender<End>,
 }
 
-/// The names of the images that a script shows, in order.
-type Images = Arc<Mutex<Vec<String>>>;
+/// The images that a script shows, in order: the name of each, and the text that stands for it.
+type Images = Arc<Mutex<Vec<(String, String)>>>;
 
 /// Show one more, once. `false` if there are too many.
-fn add_image(images: &Images, name: String) -> bool {
+fn add_image(images: &Images, name: String, text: String) -> bool {
     let mut images = images.lock().unwrap();
-    let known = images.contains(&name);
+    let known = images.iter().any(|(known, _)| *known == name);
     let fits = known || images.len() < MAX_IMAGES;
     if fits && !known {
-        images.push(name);
+        images.push((name, text));
     }
     fits
 }
@@ -403,13 +403,13 @@ where
                 let labels: Vec<String> = calls.iter().map(|call| label(&call.name, &call.arguments)).collect();
                 let reads: Vec<bool> = calls.iter().map(|call| tools.iter().any(|tool| tool.spec().name == call.name && tool.read_only())).collect();
                 let own: Vec<bool> = calls.iter().map(|call| call.name == "read").collect();
-                reads_files |= own.contains(&true);
                 let results = call(calls).await;
                 for ((label, read), result) in labels.into_iter().zip(reads).zip(&results) {
                     if !read && (!result.is_error || result.exit_code.is_some() || result.timed_out) {
                         done.push(label);
                     }
                 }
+                reads_files |= results.iter().zip(&own).any(|(result, own)| *own && result.images.is_empty());
                 for (result, own) in results.iter().zip(own).filter(|(result, _)| !result.images.is_empty()) {
                     if own {
                         got += 1;
@@ -417,7 +417,7 @@ where
                     }
                     shown.push(result.text.clone());
                     for name in &result.images {
-                        if !add_image(&images, name.clone()) {
+                        if !add_image(&images, name.clone(), result.text.clone()) {
                             shown.push(format!("[No more than {MAX_IMAGES} images are shown]"));
                             break;
                         }
@@ -449,7 +449,11 @@ where
         if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
         text += reset;
     }
-    let images = std::mem::take(&mut *images.lock().unwrap());
+    let (images, names): (Vec<String>, Vec<String>) = std::mem::take(&mut *images.lock().unwrap()).into_iter().unzip();
+    // Else it could not tell which is which.
+    if names.iter().any(|name| !text.contains(name) && !shown.contains(name)) {
+        shown.push(format!("[The images, in order: {}]", names.join(", ")));
+    }
     if got > 0 && images.is_empty() && !whole {
         shown.push(format!("[Read {got} image{}, but showed none: inspect(image) does]", if got == 1 { "" } else { "s" }));
     }
@@ -723,7 +727,7 @@ impl State {
         }
         host.set("show", lua.create_function(|lua, value: LuaValue| show(lua, &value))?)?;
         let of = Rc::clone(scripts);
-        host.set("image", lua.create_function(move |_, name: String| Ok(add_image(&of.now()?.images, name)))?)?;
+        host.set("image", lua.create_function(move |_, (name, text)| Ok(add_image(&of.now()?.images, name, text)))?)?;
         let pause = lua.create_table()?;
         host.set("pause", &pause)?;
         let of = Rc::clone(scripts);

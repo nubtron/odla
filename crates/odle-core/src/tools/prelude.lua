@@ -6,7 +6,7 @@
 --   check()     raises an error once the script has to stop
 --   exit(code)  makes `check` do that
 --   show(value) is a value as `print` shows it
---   image(name) shows the model an image; false if there are too many
+--   image(name, text) shows the model an image, for which `text` stands; false if there are too many
 --   names, cwd (nil if the process's own)
 local host = ...
 local error, ipairs, next, type, select, tostring = error, ipairs, next, type, select, tostring
@@ -72,7 +72,7 @@ local image = { __tostring = function(value) return image_of[value].text end }
 -- The text for an image, which the model is shown.
 local function look(value)
   local found = image_of[value]
-  if host.image(found.name) then return found.text end
+  if host.image(found.name, found.text) then return found.text end
   return found.text .. " [Not shown: there are too many]"
 end
 

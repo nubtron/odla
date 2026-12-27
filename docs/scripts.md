@@ -28,7 +28,8 @@ unless `check = true` asks to raise an error instead. So does a command stopped 
 
 `print` works as usual, with tables as JSON. `inspect(...)` shows the model all of each value,
 one a line: also tables that JSON cannot hold, such as with functions or with themselves in
-them, and [images](#images). Only what a script prints, inspects or returns reaches the model.
+them, and [images](#images). Only what a script prints, inspects or returns reaches the model,
+within the limits below.
 
 `parallel({read, "a"}, {bash, "make"}, ...)` runs calls at the same time. Calls of `write`
 and `edit` for the same file still run one after another, in that order, so none is lost.
@@ -37,8 +38,8 @@ A call that fails raises an error, and the results of the others are gone. With
 
 A command can return up to 16 MiB to Lua. If the output is longer, `result.truncated`
 is true and `result.path` names a temporary file with the whole output. The script's
-own output to the model is limited to 12 KiB, or 50 KiB if it calls `read`, and to 2,000
-lines. Of longer output, either kind, the start and the end are kept, a third and two
+own output to the model is limited to 12 KiB, or 50 KiB if it reads a file that is not an image,
+and to 2,000 lines. Of longer output, either kind, the start and the end are kept, a third and two
 thirds of the limit. A line between them says how much was cut, from which line on, and
 which file has all of it. Of a line that was printed over with `\r`, as progress bars do,
 the model gets only the last state, while scripts and that file have all of them.
@@ -105,7 +106,8 @@ does not see images gets a note in their place. The interface does not draw them
 
 In a script, `read` returns an image as a value with its `path`. The model sees only those
 that the script inspects, prints or returns, 20 at most, so it can go through many and look at
-one. `inspect` also finds them within tables:
+one. `[Image path]` in the output stands for each; where the output is cut, they are listed
+after it. `inspect` also finds them within tables:
 
 ```lua
 local shots = {}
