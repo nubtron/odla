@@ -74,6 +74,7 @@ scripts/check-trust.sh target/debug/odle      # when AGENTS.md files or skills a
 scripts/check-agents.sh target/debug/odle     # when messages between odles are concerned
 scripts/check-decide.sh target/debug/odle     # when `decide` is concerned
 scripts/check-session.sh target/debug/odle    # when `history`, `status`, `ask` or `compact` is concerned
+scripts/check-sleep.sh target/debug/odle      # when starting, sockets or `odle-ghost` are concerned
 scripts/check-mcp.sh target/debug/odle        # when MCP servers are concerned
 scripts/check-extensions.sh target/debug/odle # when extensions are concerned
 ```

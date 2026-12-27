@@ -14,6 +14,7 @@ mod printed;
 mod reload;
 mod screen;
 mod shell;
+mod sleep;
 mod status;
 mod text;
 mod trust;
@@ -57,6 +58,8 @@ use pane::Pane;
 use picker::{Choice, Picker};
 use printed::{Item, Output, Printed, Row};
 use screen::Screen;
+pub use sleep::Woken;
+use sleep::Seen;
 use status::Speed;
 use text::{clean, wrap};
 use trust::{Answer, Question};
@@ -89,6 +92,7 @@ Ctrl+S stashes what you typed until you have sent something else; Ctrl+S or /uns
 /reply answers the last reply part by part, with each part quoted above its answer.\n\
 /new (or /clear)  /resume  /compact  /reload [all|force]  /reload-quick [all|force]  /model [provider/model or role]  /effort <level>  /skills  /mcp  /trust  /quit\n\
 /fork-tmux goes on in a copy of this session too, in a new tmux pane.\n\
+/sleep takes less memory until the next key or message.\n\
 /diff and /log show the uncommitted changes and the whole session, in a tmux popup.\n\
 /<skill> <what to do> uses a skill. Tab completes a name after /.";
 
@@ -99,6 +103,13 @@ pub enum Start {
     Open(Box<Session>, Vec<Message>),
     /// What the user asked for goes before what the session used.
     Pick(Asked),
+}
+
+/// What this process was until now.
+pub enum Before {
+    Nothing,
+    Reload,
+    Asleep(Seen),
 }
 
 /// Puts the terminal back, also when the program panics.
@@ -158,7 +169,7 @@ fn read_inputs() -> Inputs {
     inputs
 }
 
-pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: Option<String>, reloaded: bool) -> anyhow::Result<()> {
+pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: Option<String>, before: Before) -> anyhow::Result<()> {
     let mut raw = RawMode::enter()?;
     let mut screen = Screen::new(stdout());
     let mut hangup = signal(SignalKind::hangup())?;
@@ -192,8 +203,15 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
         Start::Open(session, history) => app.open(App::agent_config(&app.setup)?, *session, history),
         Start::Pick(asked) => app.pick(asked)?,
     }
-    if reloaded {
-        app.note("Reloaded Odle.", dim());
+    match before {
+        Before::Nothing => {}
+        Before::Reload => app.note("Reloaded Odle.", dim()),
+        Before::Asleep(Seen { width, live }) => {
+            // All of it is there, unless it has to be wrapped again for another width.
+            app.take_done();
+            app.width = width;
+            screen.resume(live);
+        }
     }
     if let Some(prompt) = prompt {
         app.send(PromptKind::Steering, prompt);
@@ -208,6 +226,8 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
         // Nothing wakes an idle session.
         let wait = if dirty { Some(FRAME) } else { app.working.map(|_| SPIN).or_else(|| app.moves()) };
         let next = wait.map(|wait| drawn + wait).into_iter().chain(app.reflow_at).min();
+        // All that happens is drawn.
+        let sleep = app.setup.sleep_after.filter(|_| !dirty && app.can_sleep()).map(|after| drawn + after);
         tokio::select! {
             input = inputs.recv() => match input {
                 Some(Ok(input)) => app.input(input)?,
@@ -224,6 +244,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                 dirty = false;
                 continue;
             }
+            () = until(sleep) => app.sleepy = Some(false),
             () = tokio::time::sleep(QUIET), if app.restart.is_some() || app.reload.is_some() => {
                 if app.reload.is_some() {
                     // Nobody is typing, so a draft can go along.
@@ -282,6 +303,12 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                 Some(Err(error)) => app.note(&format!("{error:#}"), Style::new().fg(Color::Red)),
                 None => app.note("Reload cancelled.", dim()),
             }
+        }
+        if let Some(asked) = app.sleepy.take()
+            && let Err(error) = app.sleep(&raw, &mut screen, &mut inputs).await
+            && asked
+        {
+            app.note(&format!("Not now: {error:#}."), Style::new().fg(Color::Yellow));
         }
         if std::mem::take(&mut app.paste_image) {
             match clipboard::image().await {
@@ -426,6 +453,9 @@ struct App {
     /// The MCP server to sign in to.
     login: Option<Arc<Server>>,
     paste_image: bool,
+    /// To sleep now, and whether the user asked for that.
+    sleepy: Option<bool>,
+    asleep: bool,
     editor: Editor,
     /// A prompt put aside while something else is sent first.
     stash: Option<String>,
@@ -502,6 +532,8 @@ impl App {
             restart: None,
             login: None,
             paste_image: false,
+            sleepy: None,
+            asleep: false,
             editor: Editor::new(),
             stash: None,
             picker: None,
@@ -938,6 +970,9 @@ impl App {
         spans.extend(status::model(self.setup.model.short_name(), self.setup.context_window(), effort));
 
         let mut parts = Vec::new();
+        if self.asleep {
+            parts.push(vec![Span::styled("asleep", dim())]);
+        }
         if self.stash.is_some() {
             parts.push(vec![Span::styled("prompt stashed", dim())]);
         }
@@ -1502,6 +1537,7 @@ impl App {
                 }
                 self.try_reload(false);
             }
+            "sleep" => self.sleepy = Some(true),
             // Neither an ID nor a role: search for it, as pi does.
             "model" if argument.is_empty() || Config::load()?.model(argument).is_err() => self.pick_model(argument)?,
             "model" => self.switch_model(argument)?,

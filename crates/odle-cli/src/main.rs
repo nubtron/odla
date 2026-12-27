@@ -85,6 +85,12 @@ struct Cli {
     /// Say so when it starts; how /reload tells the new Odle it is one
     #[arg(long, hide = true)]
     reloaded: bool,
+    /// What the odle left that slept in this process
+    #[arg(long, hide = true, value_parser = |text: &str| serde_json::from_str::<tui::Woken>(text))]
+    woken: Option<tui::Woken>,
+    /// Who woke it: a connection to its socket
+    #[arg(long, hide = true)]
+    caller: Option<i32>,
 }
 
 #[derive(Subcommand)]
@@ -238,6 +244,8 @@ struct Setup {
     decisions: Option<Arc<DecisionModel>>,
     /// They also say where to sum up the conversation.
     checkpoints: bool,
+    /// How long it is idle before it sleeps.
+    sleep_after: Option<Duration>,
     shared: Shared,
     info: Option<ModelInfo>,
     effort: Effort,
@@ -273,7 +281,7 @@ impl Setup {
         let info = model_info(&model);
         let efforts = provider::efforts(&model, info.as_ref());
         let effort = effort.within(&efforts).unwrap_or(effort);
-        Ok(Self { info, model, shared, compaction_model, decisions, checkpoints: config.compact_at_checkpoints(), effort, efforts, cwd, trust })
+        Ok(Self { info, model, shared, compaction_model, decisions, checkpoints: config.compact_at_checkpoints(), sleep_after: config.sleep_after(), effort, efforts, cwd, trust })
     }
 
     fn trusted(&self) -> bool {
@@ -453,6 +461,11 @@ async fn odle() -> anyhow::Result<()> {
         None => {}
     }
 
+    let _lock = match &cli.woken {
+        // SAFETY: only `odle-ghost` passes this, with files that are open for us.
+        Some(woken) => unsafe { odle_core::sleep::wake(&woken.left, cli.caller)? },
+        None => None,
+    };
     let cwd = std::env::current_dir()?;
     let path = match cli.session {
         Some(name) => Some(Session::find(&cwd, &name)?),
@@ -494,7 +507,12 @@ async fn odle() -> anyhow::Result<()> {
     let shared = Shared::new(&cwd, interactive, types, agent, cli.exclude_tools)?;
     let (mcp, host) = (Arc::clone(&shared.mcp), shared.host.clone());
     let setup = Setup::new(model, &config, effort, cwd, shared, trust)?;
-    let result = start(setup, opened, cli.prompt, cli.draft, cli.reloaded, interactive, cli.resume.then_some(asked)).await;
+    let before = match cli.woken {
+        Some(woken) => tui::Before::Asleep(woken.seen),
+        None if cli.reloaded => tui::Before::Reload,
+        None => tui::Before::Nothing,
+    };
+    let result = start(setup, opened, cli.prompt, cli.draft, before, interactive, cli.resume.then_some(asked)).await;
     host.close().await;
     mcp.close().await;
     result
@@ -505,7 +523,7 @@ async fn start(
     opened: Option<(Session, Vec<Message>)>,
     prompt: Option<String>,
     draft: Option<String>,
-    reloaded: bool,
+    before: tui::Before,
     interactive: bool,
     resume: Option<Asked>,
 ) -> anyhow::Result<()> {
@@ -515,7 +533,7 @@ async fn start(
             (None, Some(asked)) => tui::Start::Pick(asked),
             (None, None) => tui::Start::New,
         };
-        return tui::run(setup, start, prompt, draft, reloaded).await;
+        return tui::run(setup, start, prompt, draft, before).await;
     }
     anyhow::ensure!(resume.is_none(), "--resume needs a terminal; use --continue or --session");
     let (session, history) = opened.unwrap_or_else(|| (setup.new_session(), Vec::new()));

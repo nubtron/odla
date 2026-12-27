@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use anyhow::{Context, ensure};
 use async_trait::async_trait;
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -29,7 +30,7 @@ use crate::message::{ToolCall, ToolFunction};
 use crate::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage};
 use crate::provider::{ModelInfo, RigClient};
 use crate::session::Session;
-use crate::tools::{Env, Mcp, Tool, ToolCtx, ToolOutput, mcp};
+use crate::tools::{Env, Mcp, Tool, ToolCtx, ToolOutput, mcp, tmux};
 use crate::view::{Line, Panel, Place, View};
 
 pub use calls::{JOBS, RunningCall, Waiting};
@@ -357,6 +358,17 @@ impl Host {
         if let Some(commands) = commands {
             let _ = commands.send(command);
         }
+    }
+
+    /// Fails with what there is to look after, also what goes on after a restart: a
+    /// trigger, or a command or an agent in another pane.
+    pub(crate) async fn rests(&self) -> anyhow::Result<()> {
+        let (session, _) = self.session().context("there is no session")?;
+        ensure!(!self.is_busy() && !self.has_jobs(), "something runs in the background");
+        ensure!(self.shared.idle.is_empty(), "an extension waits for something, such as a trigger");
+        ensure!(tmux::running(&session).await.is_empty(), "a command runs in another pane");
+        ensure!(!tmux::pane().is_some_and(|pane| tmux::agents_work(&pane)), "another agent works for this one");
+        Ok(())
     }
 
     /// Whether an extension does something in the background that a restart

@@ -6,7 +6,9 @@
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder};
 use std::io::{self, ErrorKind};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,6 +21,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 
 use super::{CommandSpec, Extension, Host, Loader};
@@ -149,7 +153,8 @@ enum Reply {
 #[derive(Default)]
 struct Now {
     me: Peer,
-    listening: bool,
+    /// To the task that listens, if there is one; see [`Agents::hold`].
+    listening: Option<mpsc::Sender<oneshot::Sender<Held>>>,
     /// Messages sent since the user last said something.
     sent: u32,
     /// By each extension, and since when.
@@ -211,6 +216,31 @@ impl Agents {
         host.look_for_agents();
         Ok(peer)
     }
+
+    /// Let those that connect wait, for as long as the result is there.
+    pub(crate) async fn hold(&self) -> anyhow::Result<Held> {
+        let listening = self.0.now.lock().unwrap().listening.clone().context("other agents cannot reach this one")?;
+        let (tx, held) = oneshot::channel();
+        listening.send(tx).await?;
+        held.await.context("another agent wants something")
+    }
+}
+
+/// The socket while nobody answers there.
+pub(crate) struct Held {
+    pub socket: OwnedFd,
+    /// Lines: what others ask to know who is there, and the answer.
+    pub question: String,
+    pub answer: String,
+    _end: oneshot::Sender<()>,
+}
+
+/// What an odle that slept has for the first to listen: its socket, and who is
+/// connected already.
+static BACK: Mutex<Option<(net::UnixListener, Option<net::UnixStream>)>> = Mutex::new(None);
+
+pub(crate) fn take_back(socket: OwnedFd, caller: Option<OwnedFd>) {
+    *BACK.lock().unwrap() = Some((socket.into(), caller.map(Into::into)));
 }
 
 pub fn load(loader: &Loader) -> anyhow::Result<Option<Arc<dyn Extension>>> {
@@ -252,18 +282,19 @@ impl Extension for Agents {
         let mut now = self.0.now.lock().unwrap();
         if now.me.session != session_id {
             let me = Peer { session: session_id.into(), cwd: cwd.into(), pane: now.me.pane.take(), ..Peer::default() };
-            *now = Now { me, listening: now.listening, started: now.started, ..Now::default() };
+            *now = Now { me, listening: now.listening.take(), started: now.started, ..Now::default() };
         }
         // Such as after `/reload`.
         now.started |= host.session().is_some_and(|(_, file)| file.exists());
-        if now.listening {
+        if now.listening.is_some() {
             return;
         }
         match listen(&self.0.dir, self.0.pid) {
             Ok(listening) => {
-                now.listening = true;
+                let (tx, holds) = mpsc::channel(1);
+                now.listening = Some(tx);
                 // Not with `Host::spawn`: it goes on when the session changes.
-                tokio::spawn(serve(listening, Arc::clone(&self.0), host.clone()));
+                tokio::spawn(serve(listening, holds, Arc::clone(&self.0), host.clone()));
             }
             Err(error) => host.note(format!("Other agents cannot reach this one: {error:#}")),
         }
@@ -307,6 +338,8 @@ fn socket(dir: &Path, pid: u32) -> PathBuf {
 struct Listening {
     socket: UnixListener,
     path: PathBuf,
+    /// Who was connected before.
+    caller: Option<UnixStream>,
 }
 
 impl Drop for Listening {
@@ -319,24 +352,44 @@ fn listen(dir: &Path, pid: u32) -> anyhow::Result<Listening> {
     // Whoever can connect can tell the model what to do.
     DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     let path = socket(dir, pid);
+    if let Some((socket, caller)) = BACK.lock().unwrap().take() {
+        socket.set_nonblocking(true)?;
+        let caller = caller.map(|caller| caller.set_nonblocking(true).and_then(|()| UnixStream::from_std(caller))).transpose()?;
+        return Ok(Listening { socket: UnixListener::from_std(socket)?, path, caller });
+    }
     // Left by this process before `/reload`, or by an earlier one.
     match fs::remove_file(&path) {
         Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
         _ => {}
     }
     let socket = UnixListener::bind(&path).with_context(|| format!("listening on {}", path.display()))?;
-    Ok(Listening { socket, path })
+    Ok(Listening { socket, path, caller: None })
 }
 
-async fn serve(listening: Listening, state: Arc<State>, host: Host) {
+async fn serve(mut listening: Listening, mut holds: mpsc::Receiver<oneshot::Sender<Held>>, state: Arc<State>, host: Host) {
+    let mut calls = JoinSet::new();
+    let mut caller = listening.caller.take();
     loop {
-        let Ok((stream, _)) = listening.socket.accept().await else {
+        let accepted = match caller.take() {
+            Some(caller) => Ok(caller),
+            None => tokio::select! {
+                Some(_) = calls.join_next() => continue,
+                Some(hold) = holds.recv() => {
+                    if calls.is_empty() {
+                        state.held(&listening.socket, hold).await;
+                    }
+                    continue;
+                }
+                accepted = listening.socket.accept() => accepted.map(|(stream, _)| stream),
+            },
+        };
+        let Ok(stream) = accepted else {
             // Such as too many open files.
             sleep(Duration::from_secs(1)).await;
             continue;
         };
         let (state, host) = (Arc::clone(&state), host.clone());
-        tokio::spawn(async move {
+        calls.spawn(async move {
             let mut stream = BufReader::new(stream);
             let mut line = String::new();
             timeout(PATIENCE, (&mut stream).take(MAX_LINE).read_line(&mut line)).await??;
@@ -348,7 +401,8 @@ async fn serve(listening: Listening, state: Arc<State>, host: Host) {
                 Ok(request) => state.receive(request, &host),
                 Err(error) => Reply::Refused(format!("not understood: {error}")),
             };
-            timeout(PATIENCE, write_line(stream.get_mut(), &reply)).await?
+            timeout(PATIENCE, write_line(stream.get_mut(), &reply)).await??;
+            anyhow::Ok(())
         });
     }
 }
@@ -433,6 +487,18 @@ async fn tell_parent(state: Arc<State>, parent: String, outcome: Outcome, sessio
 }
 
 impl State {
+    /// Give `socket` away through `hold`, and wait until that is over.
+    async fn held(&self, socket: &UnixListener, hold: oneshot::Sender<Held>) {
+        let line = |value: serde_json::Result<String>| Some(value.ok()? + "\n");
+        let question = line(serde_json::to_string(&Request::Who));
+        let answer = line(serde_json::to_string(&Reply::Peer(self.me())));
+        let (end, ended) = oneshot::channel();
+        if let (Ok(socket), Some(question), Some(answer)) = (socket.as_fd().try_clone_to_owned(), question, answer) {
+            let _ = hold.send(Held { socket, question, answer, _end: end });
+            let _ = ended.await;
+        }
+    }
+
     fn me(&self) -> Peer {
         self.now.lock().unwrap().me.clone()
     }
@@ -889,6 +955,23 @@ mod tests {
         assert_eq!(get(Some("1")).await.unwrap().unwrap(), "2");
         assert!(key_from(&run, pids().1, "a", "echo no >&2; exit 1", None).await.unwrap().is_err());
         assert!(key_from(&run, pids().1, "gone", &command, None).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn who_connects_while_this_is_held_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, mut b) = (one(dir.path(), pids().0, "a", None), one(dir.path(), pids().1, "b", None));
+        let held = b.agents.hold().await.unwrap();
+        assert_eq!(held.question, "\"who\"\n");
+        assert!(matches!(serde_json::from_str(&held.answer), Ok(Reply::Peer(peer)) if peer.session == "b" && !peer.working));
+        let (sent, ()) = tokio::join!(a.send("b", "hello"), async {
+            sleep(Duration::from_millis(100)).await;
+            assert!(b.commands.try_recv().is_err());
+            drop(held);
+        });
+        assert_eq!(sent, ToolOutput::ok("Delivered."));
+        assert!(b.woken().await.ends_with("\n\nhello"));
+        assert!(b.agents.hold().await.is_ok());
     }
 
     #[tokio::test]

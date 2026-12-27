@@ -6,7 +6,7 @@ use std::os::unix::process::CommandExt;
 /// Has malloc give back the pages of small buffers, too, instead of keeping more
 /// of them than an idle session uses. Nothing that can be called later does that:
 /// `malloc_zone_pressure_relief` gives back nothing. Apple doesn't document it.
-const SPARING: &str = "MallocSpaceEfficient";
+pub const SPARING: &str = "MallocSpaceEfficient";
 
 /// Start this process again with [`SPARING`], as malloc reads it only at the start.
 /// Call it first: there must be no other threads yet.

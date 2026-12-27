@@ -53,6 +53,20 @@ pub(super) fn doubt(command: &str) -> bool {
     held.doubted
 }
 
+/// All that is kept, for [`restore`].
+pub(crate) fn save() -> anyhow::Result<Vec<u8>> {
+    let held = HELD.lock().unwrap();
+    let kept: HashMap<&String, String> = held.iter().filter_map(|(command, held)| Some((command, held.lock().unwrap().value.clone()?))).collect();
+    Ok(serde_json::to_vec(&kept)?)
+}
+
+pub(crate) fn restore(kept: &[u8]) -> anyhow::Result<()> {
+    for (command, value) in serde_json::from_slice::<HashMap<String, String>>(kept)? {
+        *held(&command).lock().unwrap() = Held { value: Some(value), old: true, doubted: false };
+    }
+    Ok(())
+}
+
 fn run(command: &str) -> anyhow::Result<String> {
     let output = Command::new("sh").arg("-c").arg(command).stdin(Stdio::null()).output()?;
     // What it printed may be a key, so it is not shown.
@@ -63,6 +77,16 @@ fn run(command: &str) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_kept_can_go_to_another_process() {
+        restore(br#"{"exit 7": "a key"}"#).unwrap();
+        assert_eq!(get("exit 7", None).unwrap(), "a key");
+        let saved: HashMap<String, String> = serde_json::from_slice(&save().unwrap()).unwrap();
+        assert_eq!(saved["exit 7"], "a key");
+        // It may have expired meanwhile.
+        assert!(doubt("exit 7"));
+    }
 
     #[test]
     fn a_command_runs_again_only_when_its_value_is_wrong() {

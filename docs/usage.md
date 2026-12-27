@@ -14,6 +14,7 @@ In the interactive prompt:
 - **`/reply`** answers the last reply part by part, also while the agent works. It shows the paragraphs and list items of that reply: type below the marked one, and go to others with ↑/↓, Tab or Page Up/Down. **Enter** sends all answers as one prompt, each below a quote of its part, and **Alt+Enter** queues them. **Esc** moves them to the prompt, to add to them there; Ctrl+C drops them.
 - **`/new`** or **`/clear`** starts a new session when idle. Use `/resume` to return to a previous session.
 - **`/fork-tmux`** goes on in a [copy of the session](sessions.md) too, in a new tmux pane.
+- **`/sleep`** takes less memory until the next key or message; see [Sleeping](#sleeping).
 - **Ctrl+C** twice, **Ctrl+D** in the empty editor or **`/quit`** exits, and prints the command that resumes the session: `odle --session <id>`, for the same directory.
 - **Esc** stops the work, but not [jobs](#long-calls); `/help` lists the commands.
 - **Esc Esc** with an empty editor or **`/tree`** opens the current session's tree when idle.
@@ -73,6 +74,26 @@ model is told that the call may have done its work or not, and to check first.
 `--model` takes `codex/<model>`, or `<provider>/<model>` with `<PROVIDER>_API_KEY`
 set, such as `openrouter/...` with `OPENROUTER_API_KEY`. `<PROVIDER>_BASE_URL`
 sends either one elsewhere, such as to an AI gateway.
+
+## Sleeping
+
+An idle session can leave its place to `odle-ghost`, a program that takes about 1 MB. The
+status bar then says `asleep`, and all else stays as it is. The first key brings odle back
+in a moment and is not lost, and so does a message from another agent or `/reload all`.
+Meanwhile no other odle can open the session, and `/agents` still lists it.
+
+`/sleep` does that at once. To have it after some minutes without anything happening, set
+this in `~/.odle/init.lua`:
+
+```lua
+sleep_after = 30
+```
+
+A session stays awake while there is something that only it knows or looks after: a draft
+or a stashed prompt, an open list, a job, a trigger, or a command or an agent in another
+pane. So does one without a prompt yet. An `api_key_command` runs again when odle comes
+back, as at each start; what commands in `mcp.json` printed is kept. After the size of the
+terminal changed, the text is wrapped again only then.
 
 ## Long calls
 

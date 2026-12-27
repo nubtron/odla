@@ -48,6 +48,16 @@ impl<W: Write> Screen<W> {
         Self { out, live: Vec::new(), clear: false, title: None }
     }
 
+    /// The live rows, for [`Self::resume`].
+    pub fn live(&self) -> &[usize] {
+        &self.live
+    }
+
+    /// Go on where another process stopped.
+    pub fn resume(&mut self, live: Vec<usize>) {
+        self.live = live;
+    }
+
     /// Set the title of the window. `None` puts back the one from before: the terminal
     /// keeps that, as it cannot be asked for it in all of them.
     pub fn title(&mut self, title: Option<&str>) -> io::Result<()> {

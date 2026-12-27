@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
@@ -446,6 +447,24 @@ fn lock(file: File) -> anyhow::Result<Arc<File>> {
     let file = Arc::new(file);
     open.push(Arc::downgrade(&file));
     Ok(file)
+}
+
+/// The session in the file at `path` as it is open here, with its lock.
+pub(crate) fn locked(path: &Path) -> Option<OwnedFd> {
+    use std::os::unix::fs::MetadataExt;
+    let own = path.metadata().ok()?;
+    let open = OPEN.lock().unwrap();
+    let file = open.iter().filter_map(Weak::upgrade).find(|file| {
+        file.metadata().is_ok_and(|data| (data.dev(), data.ino()) == (own.dev(), own.ino()))
+    })?;
+    Some(file.try_clone().ok()?.into())
+}
+
+/// Use this one, which is locked, when its session is opened while the result is there.
+pub(crate) fn take_back(file: OwnedFd) -> Arc<File> {
+    let file = Arc::new(File::from(file));
+    OPEN.lock().unwrap().push(Arc::downgrade(&file));
+    file
 }
 
 impl Session {

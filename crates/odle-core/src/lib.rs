@@ -21,6 +21,7 @@ mod secrets;
 pub mod session;
 pub mod settings;
 pub mod skills;
+pub mod sleep;
 pub mod tools;
 pub mod trust;
 pub mod view;

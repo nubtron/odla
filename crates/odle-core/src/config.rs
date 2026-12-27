@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use rig_core::catalog::Pricing;
@@ -42,6 +43,8 @@ struct File {
     compaction_model: Option<String>,
     decision_model: Option<String>,
     compact_at_checkpoints: Option<bool>,
+    /// In minutes.
+    sleep_after: Option<f64>,
     /// Models by what they are for. These names go wherever a model is named.
     roles: BTreeMap<String, Role>,
     /// See [`Config::agents`].
@@ -352,6 +355,12 @@ impl Config {
         self.files.iter().rev().find_map(|file| file.compact_at_checkpoints).unwrap_or(true)
     }
 
+    /// How long an odle is idle before a smaller program waits in its place, if ever.
+    pub fn sleep_after(&self) -> Option<Duration> {
+        let minutes = self.files.iter().rev().find_map(|file| file.sleep_after)?;
+        Duration::try_from_secs_f64(minutes * 60.0).ok().filter(|time| !time.is_zero())
+    }
+
     /// The model that has `role`: the user's choice, else the one that goes with
     /// the main model, else the main model.
     fn role(&self, role: &str) -> anyhow::Result<Role> {
@@ -513,6 +522,13 @@ mod tests {
         .unwrap();
         assert_eq!((minutes(&own, "codex/gpt-6.2-sol"), minutes(&own, "a/b")), (Some(0.0), Some(7.5)));
         assert!(!own.compact_at_checkpoints());
+    }
+
+    #[test]
+    fn odle_sleeps_only_when_told_to() {
+        let after = |text: &str| config(text).unwrap().sleep_after();
+        assert_eq!((after(""), after("sleep_after = 0"), after("sleep_after = -1")), (None, None, None));
+        assert_eq!(after("sleep_after = 1.5"), Some(Duration::from_secs(90)));
     }
 
     #[test]

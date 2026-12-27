@@ -63,7 +63,7 @@ pub fn source(cwd: &Path) -> anyhow::Result<PathBuf> {
 pub async fn install(source: &Path, quick: bool) -> anyhow::Result<PathBuf> {
     let output = tokio::process::Command::new("cargo")
         .args([
-            "install", "--path", "crates/odle-cli", "--bin", "odle", "--locked", "--force",
+            "install", "--path", "crates/odle-cli", "--bins", "--locked", "--force",
             "--message-format=json-render-diagnostics", "--profile", if quick { "quick" } else { "release" },
         ])
         .current_dir(source)

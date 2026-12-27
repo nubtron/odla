@@ -20,6 +20,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("fork-tmux", "Go on in a copy of this session too, in a new tmux pane"),
     ("reload", "Rebuild and install Odle, then reopen this session once free (all, force)"),
     ("reload-quick", "The same with a less optimised build, in seconds"),
+    ("sleep", "Take less memory until the next key or message"),
     ("jobs", "List what runs in the background, or stop one: stop <number>"),
     ("diff", "Show the uncommitted changes in a tmux popup"),
     ("log", "Show the whole session in a tmux popup"),
