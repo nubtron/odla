@@ -148,3 +148,10 @@ When a call waits for something outside the terminal, such as an approval in a c
 channel, hold `host.waiting("approval in #ops")` meanwhile, in `tool_call` or a tool.
 The call still becomes a [job](usage.md#long-calls), so that you and the model can go on,
 but the model and `/jobs` are told what it waits for.
+
+`host.calls()` lists the calls that run now, those in a script and jobs included: what each
+is, since when, the number of its job for `host.stop_job(number)`, and for `bash` the last
+8 KiB that it printed, how much that was in all and when the last of it came. So an
+extension can look from time to time, in `host.spawn_idle`, whether a command waits for
+input or is stuck, and tell the model with `host.wake(text)`. Go by this and not by
+`Event::ToolEnd` for whether a call still runs: that also comes when a call becomes a job.

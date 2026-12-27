@@ -13,7 +13,8 @@ pub(crate) mod tree;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -110,6 +111,53 @@ pub struct ToolCtx {
     pub cancel: CancellationToken,
     /// The result is for a script, not the model: give all of it, and only it.
     pub whole: bool,
+    /// For tools whose output comes bit by bit.
+    pub printed: Live,
+}
+
+/// What a call printed so far.
+#[derive(Clone, Debug)]
+pub struct Printed {
+    /// The end of it, up to 8 KiB.
+    pub tail: String,
+    /// How much it was in all.
+    pub bytes: usize,
+    /// When the last of it came, or when the call began to run.
+    pub last: Instant,
+}
+
+/// The end of what a call prints, for others to read while it runs.
+#[derive(Clone, Debug, Default)]
+pub struct Live(Arc<Mutex<Option<Tail>>>);
+
+#[derive(Debug)]
+struct Tail {
+    kept: Vec<u8>,
+    bytes: usize,
+    last: Instant,
+}
+
+impl Live {
+    const TAIL: usize = 8 * 1024;
+
+    /// More came. With nothing yet, this says that something may.
+    pub fn push(&self, bytes: &[u8]) {
+        let mut live = self.0.lock().unwrap();
+        let tail = live.get_or_insert_with(|| Tail { kept: Vec::new(), bytes: 0, last: Instant::now() });
+        tail.bytes += bytes.len();
+        tail.last = Instant::now();
+        tail.kept.extend_from_slice(&bytes[bytes.len().saturating_sub(Self::TAIL)..]);
+        tail.kept.drain(..tail.kept.len().saturating_sub(Self::TAIL));
+    }
+
+    /// `None` for a tool that does not say, or before it runs.
+    pub(crate) fn read(&self) -> Option<Printed> {
+        let live = self.0.lock().unwrap();
+        let Tail { kept, bytes, last } = live.as_ref()?;
+        // The cut may be within a character.
+        let within = if *bytes > kept.len() { kept.iter().take(3).take_while(|byte| **byte & 0xC0 == 0x80).count() } else { 0 };
+        Some(Printed { tail: String::from_utf8_lossy(&kept[within..]).into_owned(), bytes: *bytes, last: *last })
+    }
 }
 
 /// The most a script gets from one call.
@@ -210,4 +258,28 @@ pub(crate) fn fit(text: String, whole: bool) -> std::io::Result<String> {
 
 pub(crate) fn parse<T: DeserializeOwned>(arguments: Value) -> Result<T, ToolOutput> {
     serde_json::from_value(arguments).map_err(|error| ToolOutput::error(format!("Invalid arguments: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_end_of_what_is_printed_can_be_read() {
+        let live = Live::default();
+        assert!(live.read().is_none());
+        live.push(&[]);
+        let printed = live.read().unwrap();
+        assert_eq!((printed.tail.as_str(), printed.bytes), ("", 0));
+        // Cut within a character, by small parts and by one that is too large.
+        for part in ["é".repeat(5), "é".repeat(Live::TAIL)] {
+            for _ in 0..2000 {
+                live.push(part.as_bytes());
+            }
+            live.push(b"!");
+            let tail = live.read().unwrap().tail;
+            assert!(tail.len() == Live::TAIL - 1 && tail.ends_with("é!") && tail.starts_with('é'), "{}", tail.len());
+        }
+        assert_eq!(live.read().unwrap().bytes, 2000 * 10 + 2000 * 2 * Live::TAIL + 2);
+    }
 }

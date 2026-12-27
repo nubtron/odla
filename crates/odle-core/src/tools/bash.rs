@@ -149,6 +149,7 @@ async fn run(args: &BashArgs, ctx: &ToolCtx) -> std::io::Result<ToolOutput> {
     let mut output = Output::new(if ctx.whole { MAX_WHOLE } else { MAX_BYTES });
     let mut buffer = vec![0; 16 * 1024];
     let mut open = true;
+    ctx.printed.push(&[]);
     let end = loop {
         tokio::select! {
             biased;
@@ -156,7 +157,10 @@ async fn run(args: &BashArgs, ctx: &ToolCtx) -> std::io::Result<ToolOutput> {
             () = &mut deadline => break End::TimedOut,
             read = pipe.read(&mut buffer), if open => match read? {
                 0 => open = false,
-                read => output.push(&buffer[..read])?,
+                read => {
+                    output.push(&buffer[..read])?;
+                    ctx.printed.push(&buffer[..read]);
+                }
             },
             status = child.wait() => break End::Exited(status?),
         }
@@ -303,7 +307,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     fn ctx() -> ToolCtx {
-        ToolCtx { cwd: std::env::temp_dir(), env: Default::default(), cancel: CancellationToken::new(), whole: false }
+        ToolCtx { cwd: std::env::temp_dir(), env: Default::default(), cancel: CancellationToken::new(), whole: false, printed: Default::default() }
     }
 
     async fn bash(command: &str) -> ToolOutput {

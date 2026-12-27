@@ -405,7 +405,7 @@ mod tests {
     }
 
     fn ctx(dir: &Path) -> ToolCtx {
-        ToolCtx { cwd: dir.into(), env: Default::default(), cancel: CancellationToken::new(), whole: false }
+        ToolCtx { cwd: dir.into(), env: Default::default(), cancel: CancellationToken::new(), whole: false, printed: Default::default() }
     }
 
     #[test]

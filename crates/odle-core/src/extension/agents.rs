@@ -753,12 +753,12 @@ mod tests {
 
     impl One {
         async fn send(&self, to: &str, message: &str) -> ToolOutput {
-            let ctx = ToolCtx { cwd: "/".into(), env: Default::default(), cancel: CancellationToken::new(), whole: false };
+            let ctx = ToolCtx { cwd: "/".into(), env: Default::default(), cancel: CancellationToken::new(), whole: false, printed: Default::default() };
             Send(Arc::clone(&self.agents.0), self.host.clone()).run(json!({"to": to, "message": message}), &ctx).await
         }
 
         async fn follow_up(&self, to: &str, message: &str) -> ToolOutput {
-            let ctx = ToolCtx { cwd: "/".into(), env: Default::default(), cancel: CancellationToken::new(), whole: false };
+            let ctx = ToolCtx { cwd: "/".into(), env: Default::default(), cancel: CancellationToken::new(), whole: false, printed: Default::default() };
             let arguments = json!({"to": to, "message": message, "delivery": "followUp"});
             Send(Arc::clone(&self.agents.0), self.host.clone()).run(arguments, &ctx).await
         }

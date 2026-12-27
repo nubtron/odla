@@ -25,7 +25,7 @@ use crate::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage,
 use crate::session::{Session, TreeNode, Used, ran_message};
 use crate::skills;
 use crate::view::{Line, Panel, View};
-use crate::tools::{self, Bash, Tool, ToolCtx, ToolMode, ToolOutput, ToolSpec, lua, tmux, tree};
+use crate::tools::{self, Bash, Live, Tool, ToolCtx, ToolMode, ToolOutput, ToolSpec, lua, tmux, tree};
 
 /// How much longer a call gets once something came in. Most end within that, and
 /// need not become jobs.
@@ -100,6 +100,8 @@ pub enum Event {
     /// is told here, once; what the provider does not report is missing in `usage`.
     Used { kind: CallKind, model: String, usage: Usage },
     ToolStart(ToolCall),
+    /// For a call that becomes a job, this comes then, and again once it really ends;
+    /// [`Host::calls`] has it until that.
     ToolEnd { call: ToolCall, output: ToolOutput },
     /// The command of [`Command::Shell`] ended.
     ShellEnd { command: String, tell: bool, output: ToolOutput },
@@ -432,7 +434,7 @@ impl Shell {
             Command::Shell { command, tell } => {
                 self.stop = CancellationToken::new();
                 self.awaited = *tell;
-                let ctx = ToolCtx { cwd: self.cwd.clone(), env: hooks.host.env(), cancel: self.stop.clone(), whole: false };
+                let ctx = ToolCtx { cwd: self.cwd.clone(), env: hooks.host.env(), cancel: self.stop.clone(), whole: false, printed: Default::default() };
                 let (command, tell, hooks) = (command.clone(), *tell, hooks.clone());
                 self.running.spawn(async move {
                     let allowed = tokio::select! {
@@ -1229,18 +1231,20 @@ impl Caller {
 
     /// `in_script`: a script made this call, not the model.
     async fn run_tool(&self, call: &ToolCall, truncated: bool, in_script: bool, stop: &CancellationToken) -> ToolOutput {
+        let running = self.hooks.host.runs(call);
         self.hooks.emit(Event::ToolStart(call.clone()));
-        let mut output = self.tool_output(call, truncated, in_script, stop).await;
+        let mut output = self.tool_output(call, truncated, in_script, stop, &running.printed).await;
         tokio::select! {
             biased;
             () = self.hooks.tool_result(call, &mut output) => {}
             () = stop.cancelled() => {}
         }
+        drop(running);
         self.hooks.emit(Event::ToolEnd { call: call.clone(), output: output.clone() });
         output
     }
 
-    async fn tool_output(&self, call: &ToolCall, truncated: bool, in_script: bool, stop: &CancellationToken) -> ToolOutput {
+    async fn tool_output(&self, call: &ToolCall, truncated: bool, in_script: bool, stop: &CancellationToken, printed: &Live) -> ToolOutput {
         if stop.is_cancelled() {
             return ToolOutput::error("[Cancelled before it ran]");
         }
@@ -1268,7 +1272,7 @@ impl Caller {
         };
         let call = changed.as_deref().unwrap_or(call);
         let Some(tool) = tool else { return self.run_script(call, stop).await };
-        let ctx = ToolCtx { cwd: self.cwd.clone(), env: self.hooks.host.env(), cancel: stop.clone(), whole: in_script };
+        let ctx = ToolCtx { cwd: self.cwd.clone(), env: self.hooks.host.env(), cancel: stop.clone(), whole: in_script, printed: printed.clone() };
         tool.run(call.function.arguments_value(), &ctx).await
     }
 

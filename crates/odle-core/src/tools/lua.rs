@@ -758,7 +758,7 @@ mod tests {
 
     async fn in_session(runtime: &Runtime, dir: &Path, code: &str, cancel: &CancellationToken) -> ToolOutput {
         let tools = builtin(false);
-        let ctx = ToolCtx { cwd: dir.into(), env: Default::default(), cancel: cancel.clone(), whole: true };
+        let ctx = ToolCtx { cwd: dir.into(), env: Default::default(), cancel: cancel.clone(), whole: true, printed: Default::default() };
         run(json!({"code": code}), &tools, dir, runtime, cancel, false, |calls| {
             futures::future::join_all(calls.into_iter().map(|(name, arguments)| {
                 let tool = tools.iter().find(|tool| tool.spec().name == name).unwrap();

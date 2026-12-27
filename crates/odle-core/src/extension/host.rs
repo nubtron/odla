@@ -26,7 +26,8 @@ use crate::mcp::Servers;
 use crate::message::{ToolCall, ToolFunction};
 use crate::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage};
 use crate::provider::{ModelInfo, RigClient};
-use crate::tools::{Env, Mcp, Tool, ToolCtx, ToolOutput, mcp};
+use crate::tools::lua::label;
+use crate::tools::{Env, Live, Mcp, Printed, Tool, ToolCtx, ToolOutput, mcp};
 use crate::view::{Line, Panel, Place, View};
 
 /// How an extension acts on the session that is open, from anywhere and at any
@@ -47,6 +48,8 @@ struct Shared {
     info: InfoSource,
     mcp: Arc<Servers>,
     jobs: Mutex<Jobs>,
+    /// Not to be locked before `jobs`.
+    calls: Mutex<Vec<Arc<Running>>>,
     /// A command or an agent was started in a tmux pane.
     opened: Notify,
     /// Agents that this one started may have something to do.
@@ -99,6 +102,10 @@ impl Waits {
         WAITS.scope(self, call).await
     }
 
+    fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// `None` when it waits for nothing. A script can wait for several things.
     pub(crate) fn about(&self) -> Option<String> {
         let waits = self.0.lock().unwrap();
@@ -115,6 +122,51 @@ impl Drop for Waiting {
         if let Some((waits, about)) = &self.0 {
             waits.0.lock().unwrap().retain(|other| !Arc::ptr_eq(other, about));
         }
+    }
+}
+
+/// A call that runs, from [`Host::calls`].
+#[derive(Clone, Debug)]
+pub struct RunningCall {
+    /// As in [`Event::ToolStart`]. For a call in a script, `<id of the script>/<number>`.
+    pub id: String,
+    pub tool: String,
+    /// The tool and its first argument, as in the list of jobs.
+    pub about: String,
+    /// Before any extension looked at it.
+    pub since: Instant,
+    /// Its number for [`Host::stop_job`] once it is a job, or the script that it is in.
+    pub job: Option<u32>,
+    /// `None` for a tool that does not say, such as a script itself, and before it runs.
+    pub output: Option<Printed>,
+}
+
+struct Running {
+    id: String,
+    tool: String,
+    about: String,
+    since: Instant,
+    /// Those of the model's call that this is, or is in.
+    of: Option<Waits>,
+    printed: Live,
+}
+
+impl Running {
+    fn is_of(&self, job: &Job) -> bool {
+        self.of.as_ref().is_some_and(|of| of.is(&job.waits))
+    }
+}
+
+/// A call runs until this is dropped.
+pub(crate) struct Runs {
+    host: Host,
+    call: Arc<Running>,
+    pub printed: Live,
+}
+
+impl Drop for Runs {
+    fn drop(&mut self) {
+        self.host.shared.calls.lock().unwrap().retain(|call| !Arc::ptr_eq(call, &self.call));
     }
 }
 
@@ -219,7 +271,7 @@ impl Host {
 
     /// `mcp`: the servers of the session, which extensions then share with the model.
     pub fn with_mcp(info: InfoSource, mcp: Arc<Servers>) -> Self {
-        Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), info, mcp, jobs: Mutex::default(), opened: Notify::new(), agents: Notify::new(), dialogs: Mutex::default(), dialog_turn: Arc::default(), asking: watch::Sender::new(0) }) }
+        Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), info, mcp, jobs: Mutex::default(), calls: Mutex::default(), opened: Notify::new(), agents: Notify::new(), dialogs: Mutex::default(), dialog_turn: Arc::default(), asking: watch::Sender::new(0) }) }
     }
 
     /// Of the extension that has this.
@@ -405,7 +457,38 @@ impl Host {
         self.command(Command::JobEnded { text: from(JOBS, &text), images: output.images });
     }
 
-    /// What still runs in the background, a line for each.
+    /// `call` runs from now on.
+    pub(crate) fn runs(&self, call: &ToolCall) -> Runs {
+        let tool = call.function.name.to_string();
+        let printed = Live::default();
+        let call = Arc::new(Running {
+            id: call.id.to_string(),
+            about: label(&(tool.clone(), call.function.arguments_value())),
+            tool,
+            since: Instant::now(),
+            of: WAITS.try_with(Clone::clone).ok(),
+            printed: printed.clone(),
+        });
+        self.shared.calls.lock().unwrap().push(Arc::clone(&call));
+        Runs { host: self.clone(), call, printed }
+    }
+
+    /// The calls that run now, with jobs and the calls in scripts, and what they
+    /// printed so far. To watch one, look again from time to time.
+    pub fn calls(&self) -> Vec<RunningCall> {
+        let jobs = self.shared.jobs.lock().unwrap();
+        let calls = self.shared.calls.lock().unwrap();
+        calls.iter().map(|call| RunningCall {
+            id: call.id.clone(),
+            tool: call.tool.clone(),
+            about: call.about.clone(),
+            since: call.since,
+            job: jobs.running.iter().find(|job| call.is_of(job)).map(|job| job.number),
+            output: call.printed.read(),
+        }).collect()
+    }
+
+    /// What still runs in the background, and the last line that each printed.
     pub fn list_jobs(&self) -> String {
         let jobs = self.shared.jobs.lock().unwrap();
         if jobs.running.is_empty() {
@@ -413,7 +496,11 @@ impl Host {
         }
         let line = |job: &Job| {
             let waits = job.waits.about().map(|about| format!(", waits for {about}")).unwrap_or_default();
-            format!("Job {} ({}) for {}{waits}", job.number, job.about, lasted(job.since.elapsed()))
+            let calls = self.shared.calls.lock().unwrap();
+            // A script can run several commands at once.
+            let printed = calls.iter().filter(|call| call.is_of(job)).filter_map(|call| call.printed.read()).max_by_key(|printed| printed.last);
+            let printed = printed.map(|printed| format!("\n  {}", last_line(&printed))).unwrap_or_default();
+            format!("Job {} ({}) for {}{waits}{printed}", job.number, job.about, lasted(job.since.elapsed()))
         };
         jobs.running.iter().map(line).collect::<Vec<_>>().join("\n")
     }
@@ -651,7 +738,7 @@ impl Host {
             };
             let arguments = changed.as_deref().unwrap_or(&call).function.arguments_value();
             // It stops when this future is dropped.
-            let ctx = ToolCtx { cwd: PathBuf::new(), env: Env::new(), cancel: CancellationToken::new(), whole: true };
+            let ctx = ToolCtx { cwd: PathBuf::new(), env: Env::new(), cancel: CancellationToken::new(), whole: true, printed: Default::default() };
             let mut output = self.mcp().run(arguments, &ctx).await;
             super::tool_result(&extensions, &call, &mut output).await;
             output
@@ -697,6 +784,16 @@ fn role_model(config: &Config, role: &str, info: InfoSource) -> anyhow::Result<R
 
 pub(crate) fn from(name: &str, text: &str) -> String {
     format!("<from extension=\"{name}\">\n{}\n</from>", text.trim())
+}
+
+/// What a call printed last, and when.
+fn last_line(printed: &Printed) -> String {
+    // A progress bar goes back to the start of its line.
+    let line = printed.tail.split(['\n', '\r']).map(str::trim).rfind(|line| !line.is_empty());
+    match line {
+        Some(line) => format!("printed {} ago: {}", lasted(printed.last.elapsed()), line.chars().take(200).collect::<String>()),
+        None => "printed nothing so far".into(),
+    }
 }
 
 fn lasted(time: Duration) -> String {

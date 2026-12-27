@@ -1399,6 +1399,39 @@ async fn jobs_can_be_stopped_and_end_with_the_session() {
     assert!(!host.has_jobs());
 }
 
+#[tokio::test]
+async fn what_runs_can_be_read_until_it_ends() {
+    let command = format!("echo Open the link; {UNTIL_GO}");
+    for tool_mode in [ToolMode::Separate, ToolMode::Lua] {
+        let call = match tool_mode {
+            ToolMode::Separate => Step::Call("bash", json!({"command": command})),
+            ToolMode::Lua => Step::Call("lua", json!({"code": format!("print(bash('{command}').output)")})),
+        };
+        let (mut t, host) = impatient(tool_mode, SHORT, vec![call, Step::Say("meanwhile"), Step::Say("got it")]);
+        t.agent.send(Command::Prompt("go".into()));
+        let (events, outcome) = t.until_idle().await;
+        assert_eq!(outcome, Outcome::Done);
+        // The event says that the call ended, but it is a job.
+        assert!(events.iter().any(|event| matches!(event, Event::ToolEnd { .. })));
+        let calls = host.calls();
+        let started = events.iter().filter_map(|event| match event {
+            Event::ToolStart(call) => Some(call.id.to_string()),
+            _ => None,
+        });
+        assert_eq!(calls.iter().map(|call| call.id.clone()).collect::<Vec<_>>(), started.collect::<Vec<_>>());
+        assert_eq!(calls.len(), if tool_mode == ToolMode::Lua { 2 } else { 1 });
+        assert!(calls.iter().all(|call| call.job == Some(1)));
+        let bash = calls.last().unwrap();
+        let output = bash.output.as_ref().unwrap();
+        assert!(bash.tool == "bash" && bash.about.starts_with("bash echo Open the link") && output.last > bash.since);
+        assert_eq!((output.tail.as_str(), output.bytes), ("Open the link\n", 14));
+        assert!(host.list_jobs().ends_with("\n  printed 0 s ago: Open the link"), "{}", host.list_jobs());
+        std::fs::write(t.dir.path().join("go"), "").unwrap();
+        assert_eq!(t.until_idle().await.1, Outcome::Done);
+        assert!(host.calls().is_empty());
+    }
+}
+
 /// Has each call with a path wait until there is a file `go`, as for an approval elsewhere.
 struct Elsewhere(std::path::PathBuf);
 

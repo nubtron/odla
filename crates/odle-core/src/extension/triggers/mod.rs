@@ -595,7 +595,7 @@ fn new_lines(new: &[String]) -> Due {
 /// Run the script of `when` once. `known` are the lines seen so far.
 async fn look(when: &When, known: Option<&[u64]>, cwd: &Path, host: &Host, seconds: u64) -> Look {
     let (When::WaitFor { script, .. } | When::Watch { script, .. }) = when else { return Look::No(String::new()) };
-    let ctx = ToolCtx { cwd: cwd.into(), env: host.env(), cancel: CancellationToken::new(), whole: true };
+    let ctx = ToolCtx { cwd: cwd.into(), env: host.env(), cancel: CancellationToken::new(), whole: true, printed: Default::default() };
     let output = if matches!(when, When::Watch { lua: true, .. }) {
         in_lua(script, &ctx, host, seconds).await
     } else {
@@ -911,7 +911,7 @@ impl Tend {
         let mut input = tempfile::NamedTempFile::new()?;
         input.write_all(due.text.as_bytes())?;
         self.record(What::Started { seen: due.seen })?;
-        let ctx = ToolCtx { cwd, env: self.host.env(), cancel: CancellationToken::new(), whole: true };
+        let ctx = ToolCtx { cwd, env: self.host.env(), cancel: CancellationToken::new(), whole: true, printed: Default::default() };
         let arguments = json!({"command": command, "timeout": self.state.settings.run_timeout, "stdin_from": input.path()});
         let output = Bash::default().run(arguments, &ctx).await;
         let mut now = self.state.now.lock().unwrap();

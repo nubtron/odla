@@ -39,7 +39,7 @@ fn one_without_session(dir: &Path) -> One {
 
 impl One {
     async fn set(&self, arguments: Value) -> ToolOutput {
-        let ctx = ToolCtx { cwd: self.dir.clone(), env: Default::default(), cancel: CancellationToken::new(), whole: false };
+        let ctx = ToolCtx { cwd: self.dir.clone(), env: Default::default(), cancel: CancellationToken::new(), whole: false, printed: Default::default() };
         Create(Arc::clone(&self.triggers.0), self.host.clone()).run(arguments, &ctx).await
     }
 

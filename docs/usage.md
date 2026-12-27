@@ -78,7 +78,8 @@ job, and does something else or ends its turn. The result reaches it by itself, 
 its next request or as a new turn, however long that takes. Until then the job may
 still change files.
 
-The status shows how many jobs there are, `/jobs` lists them and `/jobs stop 3` stops
-one; the model can do the same. Jobs are a part of odle: they end when it exits or
-the session is left, and `/reload` waits for them. For what should outlive it, there
-is [tmux](tmux.md). `odle "..."`, which does one thing and exits, waits for each call.
+The status shows how many jobs there are, `/jobs` lists them with the last line that
+each printed, and `/jobs stop 3` stops one; the model can do the same. Jobs are a part of
+odle: they end when it exits or the session is left, and `/reload` waits for them. For
+what should outlive it, there is [tmux](tmux.md). `odle "..."`, which does one thing and
+exits, waits for each call.
