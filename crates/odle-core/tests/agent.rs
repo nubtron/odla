@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::json;
-use odle_core::agent::{Agent, Command, CompactionModel, Config, Event, Outcome, PromptKind, Why};
+use odle_core::agent::{Agent, CallKind, Command, CompactionModel, Config, Event, Outcome, PromptKind, Why};
 use odle_core::decision::DecisionModel;
 use odle_core::dialog::{Area, Choices, Input, Key, Step as DialogStep};
 use odle_core::extension::{CommandSpec, Decision, Extension, Host, woken};
@@ -656,7 +656,8 @@ async fn compacting_uses_what_is_written() {
     t.agent.send(Command::Compact);
     let (events, outcome) = t.until_idle().await;
     assert_eq!(outcome, Outcome::Done);
-    assert!(matches!(events[..], [Event::Compacted { why: Why::Asked, .. }]), "{events:?}");
+    // It was paid for when it was written.
+    assert!(matches!(events[..], [Event::Used { kind: CallKind::Compaction, .. }, Event::Compacted { why: Why::Asked, .. }]), "{events:?}");
     assert!(sums_up(&t.saved()[0], "S"));
     assert_eq!(t.saved()[1..], [Message::assistant("one"), Message::user("second"), Message::assistant("two")]);
     assert_eq!(writer.requests.lock().unwrap().len(), 1);
@@ -724,6 +725,10 @@ async fn a_long_break_is_used_to_sum_up() {
 
 /// A decision model that says yes to these questions, and what it was sent.
 fn judge(yes: &'static [&'static str]) -> (Arc<DecisionModel>, Arc<Mutex<Vec<serde_json::Value>>>) {
+    judge_of(Host::new(|_| None), yes)
+}
+
+fn judge_of(host: Host, yes: &'static [&'static str]) -> (Arc<DecisionModel>, Arc<Mutex<Vec<serde_json::Value>>>) {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -744,7 +749,7 @@ fn judge(yes: &'static [&'static str]) -> (Arc<DecisionModel>, Arc<Mutex<Vec<ser
                 .map(|name| (name.clone(), json!({"type": "noul", "noul": if yes.contains(&name.as_str()) { 0.9 } else { 0.1 }})))
                 .collect();
             all.lock().unwrap().push(body);
-            let reply = json!({"answers": answers}).to_string();
+            let reply = json!({"answers": answers, "usage": {"input_tokens": 40, "output_tokens": 2, "cost": 0.25}}).to_string();
             let _ = write!(socket, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
         }
     });
@@ -752,7 +757,7 @@ fn judge(yes: &'static [&'static str]) -> (Arc<DecisionModel>, Arc<Mutex<Vec<ser
     model.decisions.as_mut().unwrap().url = url;
     model.api_key_env = "ODLE_TEST_UNSET".into();
     model.api_key_command = Some("echo key".into());
-    (Arc::new(DecisionModel::new(model).unwrap()), asked)
+    (Arc::new(DecisionModel::new(model, host).unwrap()), asked)
 }
 
 #[tokio::test]
@@ -785,6 +790,65 @@ async fn a_new_task_starts_from_a_summary_of_the_one_that_is_done() {
         let log = t.logged("judged", 1 + summaries).await;
         assert!(log.contains(r#""finished":0."#) && !log.contains("something else") && !log.contains("all done"), "{log}");
     }
+}
+
+/// Keeps what calls of models took: the kind, the model, its input and the cost.
+#[derive(Default)]
+struct Accounts(Mutex<Vec<Call>>);
+
+type Call = (CallKind, String, Option<u64>, Option<f64>);
+
+#[async_trait]
+impl Extension for Accounts {
+    fn name(&self) -> &'static str {
+        "accounts"
+    }
+
+    fn on_event(&self, event: &Event, _: &Host) {
+        if let Event::Used { kind, model, usage } = event {
+            self.0.lock().unwrap().push((*kind, model.clone(), usage.input_tokens, usage.cost.map(|cost| cost.total)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_extension_sees_what_every_call_of_a_model_took() {
+    let (host, accounts) = (Host::new(|_| None), Arc::new(Accounts::default()));
+    let model = Script::new(1000, vec![Step::Fill("all done", 300), Step::Fill("two", 310)]);
+    let writer = Script::new(1000, vec![Step::Fill("S", 30), Step::Fill("B", 20)]);
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::create_in(&dir.path().join("sessions"), Path::new("/p"));
+    let path = session.path.clone();
+    let config = Config {
+        compaction_model: Some(CompactionModel { client: writer, effort: Effort::Low }),
+        judge: Some(judge_of(host.clone(), &["finished"]).0),
+        extensions: vec![accounts.clone()],
+        host,
+        ..config(model.clone(), dir.path())
+    };
+    let mut t = Fixture { agent: Agent::spawn(config, session, Vec::new()), model, path, dir };
+    t.turn(&"a".repeat(1000)).await;
+    t.logged(WRITTEN, 1).await;
+    // The summary is not used, and counts all the same.
+    assert_eq!(t.turn("go on").await, (Outcome::Done, vec![]));
+    let start = Session::tree(&t.path).unwrap().swap_remove(1);
+    t.agent.send(Command::Leave(start));
+    let (events, _) = t.until_idle().await;
+    let told = |kind| events.iter().any(|e| matches!(e, Event::Used { kind: other, .. } if *other == kind));
+    assert!(told(CallKind::Branch), "{events:?}");
+
+    let (chat, writer, judge) = ("a/model", "test/script", "openrouter/typesafe/jev-1.16");
+    let all = accounts.0.lock().unwrap().clone();
+    // The end of the second turn may be judged too.
+    let first: Vec<_> = all.iter().filter(|call| call.0 != CallKind::Branch).take(5).map(|(kind, model, input, cost)| (*kind, model.as_str(), *input, *cost)).collect();
+    assert_eq!(first[..4], [
+        (CallKind::Reply, chat, Some(300), None),
+        (CallKind::Decision, judge, Some(40), Some(0.25)),
+        (CallKind::Compaction, writer, Some(30), None),
+        (CallKind::Decision, judge, Some(40), Some(0.25)),
+    ]);
+    assert_eq!(first[4], (CallKind::Reply, chat, Some(310), None));
+    assert!(all.contains(&(CallKind::Branch, writer.into(), Some(20), None)), "{all:?}");
 }
 
 /// Open the session again, as `/reload` does.

@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::{Tool, ToolCtx, ToolOutput, ToolSpec, fit, parse, argument, items};
+use crate::agent::CallKind;
 use crate::view::View;
 use crate::compaction::{self, BRIEF};
 use crate::extension::{Host, RoleModel};
@@ -110,7 +111,7 @@ impl Ask {
             Role::Worker => "worker",
         };
         let model = self.0.model(role).await?;
-        let replies = replies(&model, &args.prompt, items, &|usage| self.0.spent(usage)).await;
+        let replies = replies(&model, &args.prompt, items, &|usage| self.0.used(CallKind::Ask, model.client.name(), usage)).await;
         if args.each {
             let list: Vec<Value> = replies.into_iter().map(|reply| match reply {
                 Ok(text) => text.into(),

@@ -18,9 +18,11 @@ In the interactive prompt:
 - **Esc** stops the work, but not [jobs](#long-calls); `/help` lists the commands.
 - **Esc Esc** with an empty editor or **`/tree`** opens the current session's tree when idle.
 
-The bar at the bottom shows how full the context is and, inside it, what the replies
+The bar at the bottom shows how full the context is and, inside it, what the models
 cost since the session was opened, at list prices, also with a ChatGPT plan. That has
-the replies the model [asked for](scripts.md#the-session-itself), too. Next to
+the replies the model [asked for](scripts.md#the-session-itself), the
+[summaries](sessions.md#summing-up) and the
+[decision model](models.md#a-decision-model), too, where the price is known. Next to
 it are the model with the size of its context window, the effort (`min`, `L`, `M`, `H`,
 `XH` or `Max`, in a hotter color the higher it is), and the directory with its Git
 branch, shortened when there is little room. Then come the output speed (an estimate in

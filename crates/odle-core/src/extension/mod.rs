@@ -137,17 +137,22 @@ pub fn load(settings: &Settings, interactive: bool) -> (Vec<Arc<dyn Extension>>,
     (found, problems)
 }
 
+/// Each has a host with its name.
+type Loaded = [(Arc<dyn Extension>, Host)];
+
 /// The extensions of one agent, and the way for its events to the front end.
 #[derive(Clone)]
 pub(crate) struct Hooks {
-    all: Arc<[(Arc<dyn Extension>, Host)]>,
+    all: Arc<Loaded>,
     pub host: Host,
     events: mpsc::UnboundedSender<Event>,
 }
 
 impl Hooks {
     pub fn new(extensions: &[Arc<dyn Extension>], host: &Host, events: mpsc::UnboundedSender<Event>) -> Self {
-        Self { all: extensions.iter().map(|one| (Arc::clone(one), host.named(one.name()))).collect(), host: host.clone(), events }
+        let all: Arc<Loaded> = extensions.iter().map(|one| (Arc::clone(one), host.named(one.name()))).collect();
+        host.watched_by(Arc::downgrade(&all));
+        Self { all, host: host.clone(), events }
     }
 
     pub fn emit(&self, event: Event) {

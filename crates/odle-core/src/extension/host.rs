@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel};
@@ -10,10 +10,11 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
-use crate::agent::{Command, Event};
+use crate::agent::{CallKind, Command, Event};
 use crate::config::{Config, ModelConfig};
 use crate::decision::DecisionModel;
 use crate::dialog::{Choices, Dialog, Input, Step};
+use crate::extension::Loaded;
 use crate::model::{Effort, ModelClient, Usage};
 use crate::provider::{ModelInfo, RigClient};
 use crate::tools::{Env, ToolOutput};
@@ -83,6 +84,8 @@ struct Link {
     /// To the agent there is now. Weak, as an agent ends when its front end
     /// drops the last sender.
     agent: Option<(WeakUnboundedSender<Command>, WeakUnboundedSender<Event>)>,
+    /// Those of that agent. They have a host themselves, so this must not keep them.
+    extensions: Option<Weak<Loaded>>,
     /// The id and the file of the session it works on.
     session: Option<(String, PathBuf)>,
     state: State,
@@ -132,8 +135,10 @@ impl Host {
     pub(crate) fn attach(&self, commands: &UnboundedSender<Command>, events: &UnboundedSender<Event>, session_id: &str, file: &Path) {
         let mut link = self.shared.link.lock().unwrap();
         link.agent = Some((commands.downgrade(), events.downgrade()));
+        // Another agent goes on with the same session after a change of the model or branch.
+        let cost = link.state.cost.filter(|_| link.session.as_ref().is_some_and(|(id, _)| id == session_id));
         link.session = Some((session_id.into(), file.into()));
-        (link.state, link.compact) = (State::default(), false);
+        (link.state, link.compact) = (State { cost, ..State::default() }, false);
     }
 
     pub(crate) fn state(&self) -> State {
@@ -146,18 +151,25 @@ impl Host {
         link.state = State { cost: link.state.cost, ..state };
     }
 
-    pub(crate) fn add_cost(&self, usage: &Usage) {
-        if let Some(cost) = &usage.cost {
-            *self.shared.link.lock().unwrap().state.cost.get_or_insert_default() += cost.total;
-        }
+    /// These see what [`Host::used`] tells.
+    pub(super) fn watched_by(&self, extensions: Weak<Loaded>) {
+        self.shared.link.lock().unwrap().extensions = Some(extensions);
     }
 
-    /// The same for what the front end does not know of yet.
-    pub(crate) fn spent(&self, usage: &Usage) {
-        self.add_cost(usage);
-        if let Some(cost) = &usage.cost {
-            self.emit(Event::Spent(cost.total));
+    /// Count a call of `model`, and tell the extensions and the front end.
+    pub(crate) fn used(&self, kind: CallKind, model: &str, usage: &Usage) {
+        let extensions = {
+            let mut link = self.shared.link.lock().unwrap();
+            if let Some(cost) = &usage.cost {
+                *link.state.cost.get_or_insert_default() += cost.total;
+            }
+            link.extensions.as_ref().and_then(Weak::upgrade)
+        };
+        let event = Event::Used { kind, model: model.into(), usage: *usage };
+        for (extension, host) in extensions.iter().flat_map(|all| all.iter()) {
+            extension.on_event(&event, host);
         }
+        self.emit(event);
     }
 
     pub(crate) fn ask_to_compact(&self, compact: bool) {
@@ -458,7 +470,7 @@ impl Host {
 
     /// The model for quick judgments, if the user set one.
     pub fn decision_model(&self) -> anyhow::Result<Option<DecisionModel>> {
-        Config::load()?.decision_model()?.map(DecisionModel::new).transpose()
+        Config::load()?.decision_model()?.map(|model| DecisionModel::new(model, self.clone())).transpose()
     }
 }
 
@@ -499,6 +511,19 @@ pub fn woken(message: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cost_is_that_of_the_session() {
+        let (host, (commands, _c), (events, _e)) = (Host::new(|_| None), unbounded_channel(), unbounded_channel());
+        let file = Path::new("s.jsonl");
+        host.attach(&commands, &events, "s", file);
+        host.used(CallKind::Branch, "a/b", &Usage::new().cost(crate::model::Cost::from_total(0.25)));
+        // Another agent goes on, as after a change of the model.
+        host.attach(&commands, &events, "s", file);
+        assert_eq!(host.state().cost, Some(0.25));
+        host.attach(&commands, &events, "t", file);
+        assert_eq!(host.state().cost, None);
+    }
 
     #[test]
     fn a_role_gives_a_model_with_its_own_effort() {

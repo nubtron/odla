@@ -19,9 +19,9 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::agent::Why;
+use crate::agent::{CallKind, Why};
 use crate::decision::{Answer, Answers, DecisionModel, Full, Question, Questions};
-use crate::extension::woken;
+use crate::extension::{Host, woken};
 use crate::message::{AssistantContent, Message, ToolResultContent, UserContent};
 use crate::model::{Delta, ModelClient, ModelError, Request, Turn, Usage, compaction_limit};
 use crate::session::{self, is_summary, summary_message};
@@ -331,11 +331,14 @@ pub(crate) struct Job {
     pub ask: Option<&'static str>,
     /// The model is not the active one.
     pub separate: bool,
+    pub kind: CallKind,
+    /// Told what it took.
+    pub host: Host,
 }
 
 impl Job {
     pub async fn run(self, patience: Duration, on_retry: OnRetry<'_>) -> anyhow::Result<(String, Usage)> {
-        let Self { model, request, mut messages, ask, separate } = self;
+        let Self { model, request, mut messages, ask, separate, kind, host } = self;
         let mut attempt = 0;
         let turn = loop {
             let messages_now = match ask {
@@ -358,6 +361,8 @@ impl Job {
         } else {
             turn?
         };
+        // Also paid for when it is of no use.
+        host.used(kind, model.name(), &turn.usage);
         let text = match &turn.message {
             Message::Assistant(message) => message.text(),
             _ => String::new(),

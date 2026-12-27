@@ -13,7 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::time::{sleep, timeout};
 
+use crate::agent::CallKind;
 use crate::config::ModelConfig;
+use crate::extension::Host;
+use crate::model::{Cost, Usage};
 use crate::provider::{self, Key};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -124,15 +127,17 @@ pub struct DecisionModel {
     endpoint: Endpoint,
     http: DynHttpClient,
     key: Key,
+    /// Told what each call took.
+    host: Host,
 }
 
 impl DecisionModel {
-    pub fn new(config: ModelConfig) -> anyhow::Result<Self> {
+    pub fn new(config: ModelConfig, host: Host) -> anyhow::Result<Self> {
         let endpoint = config.decisions.clone().with_context(|| {
             format!("no `decisions` endpoint is set for the provider {} in init.lua", config.provider)
         })?;
         let http = provider::http(&config)?;
-        Ok(Self { key: Key::new(config.clone()), config, endpoint, http })
+        Ok(Self { key: Key::new(config.clone()), config, endpoint, http, host })
     }
 
     pub fn name(&self) -> &str {
@@ -149,6 +154,7 @@ impl DecisionModel {
         body.insert("model".into(), self.config.model.clone().into());
         body.extend(self.config.limits.request.clone().unwrap_or_default());
         let reply = self.send(&serde_json::to_vec(&body)?).await.with_context(|| format!("asking {}", self.name()))?;
+        self.host.used(CallKind::Decision, self.name(), &usage(&reply["usage"]));
         let answers = match self.endpoint.format {
             Format::SystemOne => system_one::answers(&reply, questions),
             Format::Openai => openai::answers(&reply, questions),
@@ -187,6 +193,16 @@ impl DecisionModel {
             sleep(Duration::from_millis(500 << tried)).await;
         }
     }
+}
+
+/// Both formats name the counts alike. Only some providers tell the cost.
+fn usage(reported: &Value) -> Usage {
+    let (input, output) = (reported["input_tokens"].as_u64(), reported["output_tokens"].as_u64());
+    Usage::new()
+        .input_tokens(input)
+        .output_tokens(output)
+        .total_tokens(input.zip(output).map(|(input, output)| input + output))
+        .cost(reported["cost"].as_f64().map(Cost::from_total))
 }
 
 fn may_retry(error: &http_client::Error) -> bool {

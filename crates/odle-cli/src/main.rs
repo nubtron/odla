@@ -232,13 +232,13 @@ fn model_info(model: &ModelConfig) -> Option<ModelInfo> {
     ModelInfo::from_json(&String::from_utf8(output.stdout).ok()?)
 }
 
-fn decision_model(config: &config::Config) -> anyhow::Result<Option<Arc<DecisionModel>>> {
-    config.decision_model()?.map(|model| Ok(Arc::new(DecisionModel::new(model)?))).transpose()
+fn decision_model(config: &config::Config, host: &Host) -> anyhow::Result<Option<Arc<DecisionModel>>> {
+    config.decision_model()?.map(|model| Ok(Arc::new(DecisionModel::new(model, host.clone())?))).transpose()
 }
 
 impl Setup {
     fn new(model: ModelConfig, config: &config::Config, effort: Effort, cwd: PathBuf, shared: Shared, trust: Option<bool>) -> anyhow::Result<Self> {
-        let decisions = decision_model(config)?;
+        let decisions = decision_model(config, &shared.host)?;
         let compaction_model = if let Some(summary) = config.compaction_model(&model)? {
             let client = RigClient::from_config(&summary, model_info(&summary))
                 .with_context(|| format!("setting up compaction_model {}", summary.name))?;
@@ -615,7 +615,7 @@ async fn run(agent: &mut Agent, prompt: String) -> anyhow::Result<Outcome> {
                 write!(stdout, "{text}")?;
                 stdout.flush()?;
             }
-            Event::Prompt { .. } | Event::PromptsCancelled(_) | Event::ShellEnd { .. } | Event::Status { .. } | Event::Title { .. } | Event::Panel { .. } | Event::Restart(_) | Event::Delta(_) | Event::Spent(_) => {}
+            Event::Prompt { .. } | Event::PromptsCancelled(_) | Event::ShellEnd { .. } | Event::Status { .. } | Event::Title { .. } | Event::Panel { .. } | Event::Restart(_) | Event::Delta(_) | Event::Used { .. } => {}
             // Nobody is there to ask.
             Event::Dialog { id, step } => if step == Step::Open {
                 agent.send(Command::Dialog { id, input: Input::Closed });

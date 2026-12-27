@@ -94,8 +94,9 @@ pub enum Event {
     Delta(Delta),
     /// A model reply is complete; `time` is what the model took to write it.
     Reply { usage: Usage, time: Duration, miss: Option<CacheMiss> },
-    /// A tool had another model do something for so many dollars.
-    Spent(f64),
+    /// A model was called, for the conversation or anything else. All that is spent
+    /// is told here, once; what the provider does not report is missing in `usage`.
+    Used { kind: CallKind, model: String, usage: Usage },
     ToolStart(ToolCall),
     ToolEnd { call: ToolCall, output: ToolOutput },
     /// The command of [`Command::Shell`] ended.
@@ -127,6 +128,21 @@ pub enum Event {
     Left { summary: Option<String>, waiting: Vec<String> },
     /// Nothing left to do until the next prompt.
     Idle(Outcome),
+}
+
+/// What a model was called for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallKind {
+    /// The next message of the conversation.
+    Reply,
+    /// A summary of older messages, also one that is not used in the end.
+    Compaction,
+    /// A summary of a branch that is left.
+    Branch,
+    /// The tool `ask`.
+    Ask,
+    /// A question to a decision model.
+    Decision,
 }
 
 /// Why older messages were replaced with a summary.
@@ -609,7 +625,7 @@ impl Worker {
             let written = tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => return Ok(Outcome::Aborted),
-                written = self.transcript_job(compaction::SUMMARIZE_BRANCH, &left).run(OUTAGE, &mut on_retry) => written,
+                written = self.transcript_job(CallKind::Branch, compaction::SUMMARIZE_BRANCH, &left).run(OUTAGE, &mut on_retry) => written,
             };
             summary = Some(written?.0);
         }
@@ -650,7 +666,7 @@ impl Worker {
     fn job(&self, cut: usize) -> Job {
         let old = &self.messages[..cut];
         if self.config.compaction_model.is_some() {
-            return self.transcript_job(compaction::SUMMARIZE, old);
+            return self.transcript_job(CallKind::Compaction, compaction::SUMMARIZE, old);
         }
         // The same start as other requests, so the provider's cache applies.
         Job {
@@ -659,12 +675,14 @@ impl Worker {
             messages: old.to_vec(),
             ask: Some(compaction::SUMMARIZE),
             separate: false,
+            kind: CallKind::Compaction,
+            host: self.config.host.clone(),
         }
     }
 
     /// Have `messages` summed up as the text of a single one, by the compaction
     /// model if there is one.
-    fn transcript_job(&self, instructions: &str, messages: &[Arc<Message>]) -> Job {
+    fn transcript_job(&self, kind: CallKind, instructions: &str, messages: &[Arc<Message>]) -> Job {
         let (model, effort, separate) = match &self.config.compaction_model {
             Some(model) => (&model.client, model.effort, true),
             None => (&self.config.model, self.inbox.lock().unwrap().effort, false),
@@ -676,7 +694,7 @@ impl Worker {
             effort,
             session_id: self.session.id.clone(),
         };
-        Job { model: Arc::clone(model), request, messages: messages.to_vec(), ask: None, separate }
+        Job { model: Arc::clone(model), request, messages: messages.to_vec(), ask: None, separate, kind, host: self.config.host.clone() }
     }
 
     /// Start on a summary for later, unless there is one that still helps. One that
@@ -986,7 +1004,7 @@ impl Worker {
                     "input": turn.usage.input_tokens, "cached": turn.usage.cached_input_tokens, "after": self.session.last()}));
             }
             self.reported = turn.usage.context_tokens().map(|tokens| (tokens, self.messages.len()));
-            self.config.host.add_cost(&turn.usage);
+            self.config.host.used(CallKind::Reply, &self.config.model_name, &turn.usage);
             self.emit(Event::Reply { usage: turn.usage, time: turn.time, miss });
             if turn.truncated {
                 self.emit(Event::Warning("The reply hit the model's output limit.".into()));

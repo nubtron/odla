@@ -421,7 +421,7 @@ async fn judged_by_a_mock(one: &One) -> Arc<AtomicU64> {
     let mut config = Config::built_in().model("openrouter/typesafe/jev-1.16").unwrap();
     config.api_key_env = "PATH".into();
     config.decisions = Some(Endpoint { url: format!("http://{}", listener.local_addr().unwrap()), format: Format::SystemOne });
-    assert!(one.triggers.0.judge.set(DecisionModel::new(config).unwrap()).is_ok());
+    assert!(one.triggers.0.judge.set(DecisionModel::new(config, one.host.clone()).unwrap()).is_ok());
     let asked = Arc::new(AtomicU64::new(0));
     let count = Arc::clone(&asked);
     tokio::spawn(async move {

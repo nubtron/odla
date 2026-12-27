@@ -552,11 +552,14 @@ impl App {
         self.panels.clear();
         self.dialog = None;
         self.replay(&history);
+        // It goes on with another model or branch of the same session.
+        if self.session != session.path {
+            self.cost = None;
+        }
         self.session = session.path.clone();
         self.pane.session(&session);
         self.agent = Agent::spawn(config, session, history);
         self.context = None;
-        self.cost = None;
         self.cached = None;
         self.speed = Speed::default();
     }
@@ -996,9 +999,6 @@ impl App {
             Event::Delta(Delta::Arguments(json)) => self.speed.delta(&json),
             Event::Reply { usage, time, miss } => {
                 self.speed.reply(&usage, time);
-                if let Some(cost) = usage.cost {
-                    *self.cost.get_or_insert_default() += cost.total;
-                }
                 self.thought.clear();
                 self.print_reply(true);
                 if let Some(used) = usage.context_tokens() {
@@ -1009,7 +1009,11 @@ impl App {
                     self.note(&status::missed(&miss), Style::new().fg(Color::Yellow));
                 }
             }
-            Event::Spent(cost) => *self.cost.get_or_insert_default() += cost,
+            Event::Used { usage, .. } => {
+                if let Some(cost) = usage.cost {
+                    *self.cost.get_or_insert_default() += cost.total;
+                }
+            }
             Event::ToolStart(call) => {
                 let about = self.agent.show(&call).shortened(LINE_CHARS);
                 self.running.push((call, about));

@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 use odle_core::config::{Config, ModelConfig};
 use odle_core::decision::DecisionModel;
+use odle_core::extension::Host;
 use odle_core::message::Message;
 use odle_core::model::{Delta, Effort, ModelClient, Request, Verbosity};
 use odle_core::provider::{self, Auth, Endpoint, ModelInfo, RigClient};
@@ -452,7 +453,7 @@ async fn a_decision_model_asks_again_for_a_key_that_expired() {
     model.decisions.as_mut().unwrap().url = url;
     model.api_key_env = "ODLE_TEST_UNSET".into();
     model.api_key_command = Some(counting(&temp));
-    let model = DecisionModel::new(model).unwrap();
+    let model = DecisionModel::new(model, Host::new(|_| None)).unwrap();
     let questions = serde_json::from_value(json!({"fine": "Is it fine?"})).unwrap();
     for _ in 0..2 {
         model.ask(&json!("text"), &questions).await.unwrap();
@@ -468,7 +469,7 @@ async fn a_decision_model_gets_the_headers_of_its_provider() {
     model.api_key_command = Some("echo key".into());
     model.headers = [("X-Team".into(), "platform".into())].into();
     let questions = serde_json::from_value(json!({"fine": "Is it fine?"})).unwrap();
-    DecisionModel::new(model).unwrap().ask(&json!("text"), &questions).await.unwrap_err();
+    DecisionModel::new(model, Host::new(|_| None)).unwrap().ask(&json!("text"), &questions).await.unwrap_err();
     let head = served.await.unwrap().0;
     assert!(head.contains("x-team: platform"), "{head}");
 }

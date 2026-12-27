@@ -75,7 +75,8 @@ A mistake in one of these turns off only the extension it is about, and is shown
 To add one, implement `Extension` in a module of `crates/odle-core/src/extension`
 and add it to the list there. In a fork, use the directory `local` there, which odle
 itself never changes, so that merges have no conflicts. It can offer tools and commands, see what the agent
-does, change or block calls, work in the background, and wake the agent.
+does, change or block calls, work in the background, and wake the agent. `Event::Used`
+tells it the tokens and cost of every call of a model, with what the call was for.
 
 What it shows is data, a `View` of `crates/odle-core/src/view.rs`: styled lines, code
 and Markdown. The interface draws it, so an extension needs no change there.

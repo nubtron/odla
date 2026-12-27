@@ -70,7 +70,7 @@ class H(http.server.BaseHTTPRequestHandler):
             if x['type']=='choice': return {"type":"choice","choice":sorted(c)[0],"probabilities":{k:1/len(c) for k in c}}
             return {"type":"score","score":(len(c)-1)/2}
         busy='busy' in json.dumps(q['state']) and not s.seen.get('busy'); s.seen['busy']=s.seen.get('busy') or busy
-        body=json.dumps({"answers":{k:one(x) for k,x in q['questions'].items()}} if ok and not busy else {"error":{"message":"slow down" if ok else "wrong key"}}).encode()
+        body=json.dumps({"answers":{k:one(x) for k,x in q['questions'].items()},"usage":{"input_tokens":10,"output_tokens":1,"cost":.25}} if ok and not busy else {"error":{"message":"slow down" if ok else "wrong key"}}).encode()
         s.send_response(429 if busy else 200 if ok else 401); s.send_header('content-type','application/json'); s.end_headers(); s.wfile.write(body)
     seen={}
     def log_message(*a):pass

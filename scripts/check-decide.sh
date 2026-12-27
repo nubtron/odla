@@ -22,6 +22,7 @@ for line in open(last):
 print(text.strip())' "$T/$1"; }
 
 ok "a yes or no question" "$(say on 'lua:local r = decide("yes", {a = "Is it?"}) print(r.a > 0.5, decide("nope", {a = "Is it?"}).a)')" "true	0.1"
+ok "its cost counts" "$(say on 'lua:decide("yes", {a = "Is it?"}) decide("yes", {a = "Is it?"}) print(status().cost)')" 0.5
 ok "options and levels" "$(say on 'lua:local r = decide({text = "x"}, {t = {ask = "Whose?", options = {web = "W", none = "N"}}, u = {ask = "How?", levels = {"low", "mid", "high"}}}) print(r.t.choice, r.t.probabilities.web, r.u.score)')" "none	0.5	1"
 ok "each item, in order" "$(say on 'lua:local l = {} for i = 1, 60 do l[i] = i % 3 == 0 and "yes" or "nope" end local n = {} for i, r in ipairs(decide(l, {a = "Is it?"}, {each = true})) do if r.a > 0.5 then n[#n + 1] = i end end print(#n, n[1], n[20])')" "20	3	60"
 ok "at the same time as others" "$(say on 'lua:local r = parallel({decide, "yes", {a = "b"}}, {bash, "echo hi"}) print(r[1].a, r[2].output)')" "0.9	hi"

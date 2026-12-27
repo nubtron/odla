@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::message::Message;
 use crate::tools::ToolSpec;
 
-pub use rig_core::completion::Usage;
+pub use rig_core::completion::{Cost, Usage};
 
 /// How much a model writes, apart from what it thinks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
