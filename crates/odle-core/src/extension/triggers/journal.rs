@@ -118,6 +118,9 @@ pub struct Trigger {
     /// How much was left out since it last fired.
     #[serde(default)]
     pub left_out: usize,
+    /// What was due when it was paused, for when it goes on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<Due>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -125,7 +128,7 @@ pub struct Trigger {
 pub enum What {
     Created { spec: Spec },
     /// Where it was when the file was cut.
-    Kept { state: Trigger },
+    Kept { state: Box<Trigger> },
     /// These lines are known from now on.
     Seen { lines: Vec<u64> },
     /// What was waited for is not there any more, so it can come again.
@@ -171,11 +174,11 @@ pub fn apply(all: &mut All, record: &Record) {
     let Record { at, name, what } = record;
     match what {
         What::Created { spec } => {
-            all.insert(name.clone(), Trigger { spec: spec.clone(), phase: Phase::Waiting, since: *at, armed: true, known: None, left_out: 0 });
+            all.insert(name.clone(), Trigger { spec: spec.clone(), phase: Phase::Waiting, since: *at, armed: true, known: None, left_out: 0, held: None });
             return;
         }
         What::Kept { state } => {
-            all.insert(name.clone(), state.clone());
+            all.insert(name.clone(), (**state).clone());
             return;
         }
         What::Ended => {
@@ -195,7 +198,10 @@ pub fn apply(all: &mut All, record: &Record) {
             learn(trigger, &[*hash]);
             trigger.left_out += 1;
         },
-        What::Due(due) => trigger.phase = Phase::Due(due.clone()),
+        What::Due(due) => {
+            trigger.phase = Phase::Due(due.clone());
+            trigger.held = None;
+        }
         What::Started { seen } => {
             if !seen.is_empty() {
                 learn(trigger, seen);
@@ -214,9 +220,11 @@ pub fn apply(all: &mut All, record: &Record) {
             let why = "odle ended while this was being worked on. See what was done before going on";
             trigger.phase = Phase::Due(Due { last, ..Due::new(Kind::Report, why) });
         }
-        What::Paused => trigger.phase = Phase::Paused,
+        What::Paused => if let Phase::Due(due) = std::mem::replace(&mut trigger.phase, Phase::Paused) {
+            trigger.held = Some(due);
+        },
         What::Resumed => {
-            trigger.phase = Phase::Waiting;
+            trigger.phase = trigger.held.take().map_or(Phase::Waiting, Phase::Due);
             trigger.since = *at;
         }
         What::Created { .. } | What::Kept { .. } | What::Ended => {}
@@ -300,7 +308,7 @@ impl Journal {
                 journal.write(record)?;
             }
             for (name, state) in &all {
-                journal.write(&Record { at: Timestamp::now(), name: name.clone(), what: What::Kept { state: state.clone() } })?;
+                journal.write(&Record { at: Timestamp::now(), name: name.clone(), what: What::Kept { state: Box::new(state.clone()) } })?;
             }
             fs::rename(&new, path)?;
             return Ok(Opened::Here(journal, all));

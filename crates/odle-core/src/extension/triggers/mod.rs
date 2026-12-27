@@ -373,7 +373,7 @@ impl State {
                     parts.extend(due.after.map(|time| format!("next {}", local(time))));
                 }
                 Phase::Running { .. } => parts.push("is worked on".into()),
-                Phase::Paused => parts.push("paused".into()),
+                Phase::Paused => parts.push(trigger.held.as_ref().map_or("paused".into(), |due| format!("paused, with this due: {}", due.why))),
             }
             parts.extend(now.looked.get(name).map(|(time, got)| {
                 format!("looked {}{}{got}", local(*time), if got.is_empty() { "" } else { ": " })
@@ -861,7 +861,8 @@ impl Tend {
         let limit = self.state.settings.limit;
         if now.turns.len() >= limit {
             for name in now.all.keys().cloned().collect::<Vec<_>>() {
-                if now.all[&name].phase != Phase::Paused {
+                // What is worked on would lose its end, and is paused if it fires again.
+                if !matches!(now.all[&name].phase, Phase::Paused | Phase::Running { .. }) {
                     self.state.set_paused(&mut now, true, &name, &self.host)?;
                 }
             }

@@ -44,7 +44,7 @@ A mistake in one of these turns off only the extension it is about, and is shown
   Those of the session are shown above the prompt: what each waits for or its next time,
   what the last look got, and what it is for. `/triggers` lists them in full, and
   `/triggers pause`, `resume`, `run` or `delete` with a name change one; `pause` and
-  `resume` without a name are for all. `/triggers log` shows what happened. It is kept
+  `resume` without a name are for all. What was due by then comes when it goes on. `/triggers log` shows what happened. It is kept
   in a journal next to the session's file, ending in `.triggers`.
 
   Scripts look every 30 seconds (`every`) for at most a minute (`check_timeout`), and a

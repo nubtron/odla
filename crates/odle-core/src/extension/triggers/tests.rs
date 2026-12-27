@@ -528,3 +528,53 @@ async fn an_output_is_judged_again_once_it_changed_or_was_gone() {
     assert!(text.contains("instructions:\nyes\n\n[2 events were left out"), "{text}");
     assert_eq!(one.command("").await, "There are no triggers in this session.");
 }
+
+#[tokio::test]
+async fn what_is_due_is_not_lost_by_a_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("list");
+    fs::write(&list, "a\n").unwrap();
+    let mut first = one(dir.path());
+    first.set(json!({"name": "list", "watch": "cat list", "prompt": "Read it"})).await;
+    first.set(json!({"name": "ci", "wait_for": "test -e there", "prompt": "Merge it"})).await;
+    fs::write(&list, "a\nb\n").unwrap();
+    let new = first.told().await;
+    fs::write(dir.path().join("there"), "").unwrap();
+    let ci = first.told().await;
+    first.begin(&new);
+    first.event(Event::Idle(Outcome::Failed("no network".into())));
+    first.begin(&ci);
+    first.event(Event::Idle(Outcome::Failed("no network".into())));
+    first.command("pause").await;
+    assert!(first.command("").await.lines().all(|line| line.contains("paused, with this due: your turn for it failed")));
+    first.quiet().await;
+    // Nor by closing the session meanwhile.
+    first.close().await;
+    let mut second = one(dir.path());
+    second.quiet().await;
+    second.command("resume").await;
+    let text = second.turn().await + &second.turn().await;
+    assert!(text.matches("your turn for it failed (no network)").count() == 2 && text.contains("Read it") && text.contains("Merge it"), "{text}");
+    second.quiet().await;
+    assert!(second.command("").await.starts_with("list · ") && second.command("").await.lines().count() == 1);
+}
+
+#[tokio::test]
+async fn the_limit_leaves_alone_what_is_worked_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut one = one(dir.path());
+    one.set(json!({"name": "once", "at": "+0s", "prompt": "Stretch"})).await;
+    let text = one.told().await;
+    one.begin(&text);
+    let now = Timestamp::now();
+    one.triggers.0.now.lock().unwrap().turns.extend([now; 3]);
+    one.set(json!({"name": "other", "at": "+0s", "prompt": "Drink"})).await;
+    one.quiet().await;
+    let list = one.command("").await;
+    assert!(list.contains("is worked on") && list.contains("paused, with this due: it is "), "{list}");
+    one.event(Event::Idle(Outcome::Done));
+    assert!(one.command("").await.starts_with("other"));
+    one.command("resume").await;
+    assert!(one.turn().await.contains("Drink"));
+    one.quiet().await;
+}

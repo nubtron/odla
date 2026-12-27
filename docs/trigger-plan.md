@@ -102,6 +102,8 @@ file, as going back in `/tree` must not bring deleted triggers back.
 - A turn that failed: the agent is told again after 1, 5 and 15 minutes, also when odle
   was closed meanwhile. What was found counts as known once the turn starts, so it would
   not come again. The agent is pointed to the conversation, to not do things twice.
+- Paused while `due`: it stays due, and is delivered after `resume`. The limit on loops does
+  not pause what is being worked on.
 - Dropped with Esc: `cancelled`, and not lost without a word.
 - A judgment is written with the question, the text shown, the probability and the
   outcome. A new wording can then be tried on old events, with `decide` in a Lua script.
