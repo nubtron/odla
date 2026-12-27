@@ -847,7 +847,7 @@ impl App {
         }
         if let Some((command, tell)) = &self.shell {
             lines.extend(about_lines(mark(*tell), &View::code("sh", command.as_str()).shortened(LINE_CHARS), width, Style::new().fg(Color::Yellow)));
-            lines.push(Line::styled("  Running · Esc to stop it", dim()));
+            lines.push(Line::styled("  Running", dim()));
         }
         for (kind, prompt) in &self.pending {
             let label = match kind {
@@ -864,7 +864,7 @@ impl App {
                 lines.push(cut(Line::styled(text, Style::new().fg(Color::Yellow)), width));
                 return lines;
             }
-            let mut text = format!("{frame} {}s · Esc to stop", elapsed.as_secs());
+            let mut text = format!("{frame} {}s", elapsed.as_secs());
             if let Some(thought) = self.thought.lines().rev().find(|line| !line.trim().is_empty()) {
                 text += &format!(" · {}", thought.trim().trim_matches('*'));
             }

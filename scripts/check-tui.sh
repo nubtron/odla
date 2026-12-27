@@ -13,6 +13,8 @@ reload=/reload-quick; [[ $B != */release/* ]] || reload=/reload
 all(){ $X capture-pane -p -S - -J; }
 # How many lines have each text, as 1/0/2, all from one look at the screen.
 n(){ local screen out= text; screen=$(all); for text; do out=$out/$(grep -cF -- "$text" <<<"$screen"); done; echo "${out#/}"; }
+# How many lines show work going on: the spinner and the seconds it has run.
+spin(){ all | grep -cE '^[◐◓◑◒] [0-9]+s'; }
 keys(){ $X send-keys "$@"; }
 # Run an expression until it gives what is wanted, for LIMIT seconds (10). What
 # is already so before a key takes effect proves nothing: wait for a change first.
@@ -27,7 +29,7 @@ logged(){ log | grep -cF -- "$1"; }
 # Wait until this many replies are complete and nothing runs.
 # How many replies there are, not counting those quoted in a summary
 replies(){ log | grep -vF '"type":"compaction"' | grep -cF LAST-LINE; }
-idle(){ await replies $1; await 'n "Esc to stop"' 0; }
+idle(){ await replies $1; await spin 0; }
 pid(){ ps -ww -t "$tty" -o pid=,command= | awk -v bin="$B" '$2 == bin {print $1; exit}'; }
 resumed(){ ps -ww -p "${before:-0}" -o command= | grep -cF -- "$1"; }
 raw(){ stty -a < /dev/$tty | grep -c -- -icanon; }
@@ -108,7 +110,7 @@ basics(){
     keys S-Tab S-Tab; ok "and reaches the highest level" 'n "glm-5.3-flash · max"' 1
     keys S-Tab S-Tab; ok "thinking wraps around" 'n "glm-5.3-flash · low"' 1
     resize 50 20; resize 90 20
-    ok "streamed text once" 'n "word0 "' 1; ok "one spinner" 'n "Esc to stop"' 1
+    ok "streamed text once" 'n "word0 "' 1; ok "one spinner" spin 1
     keys Escape; ok "stopped" 'n Stopped.' 1; ok "queued prompt is back in the editor" 'n "› queued next"' 1
     keys C-c; keys "line one" S-Enter "line two" C-j "line three"
     ok "Shift+Enter and Ctrl+J insert newlines" 'n "  line two" "  line three"' 1/1
@@ -135,22 +137,22 @@ jobs(){
     touch $T/work/go; idle 2; ok "its result starts a turn" 'logged "Job 1 ("' 1
     # In Lua, once for the command and once for the script.
     ok "and is shown" 'all | grep -c "^  job-is-over *$"' $([ -n "$mode" ] && echo 1 || echo 2); ok "and the status has no job" 'n " · 1 job · "' 0
-    rm $T/work/go; call "until [ -e go ]; do sleep .1; done"; await 'n "Esc to stop"' 1; keys "and this" Enter; idle 3
+    rm $T/work/go; call "until [ -e go ]; do sleep .1; done"; await spin 1; keys "and this" Enter; idle 3
     keys "/reload" Enter; ok "a reload waits for jobs" 'n "Reloads when this session is free"' 1; keys Escape; await 'n "Reloads when"' 0
     keys "/jobs stop 2" Enter; idle 4; ok "a job can be stopped" 'logged "failed after"' 1
 }
 
 shell(){
-    keys '!echo to-the-model; exit 3' Enter; ok "! runs a command" 'n "● ! echo to-the-model" "  to-the-model" "exit status: 3" "Esc to stop"' 1/1/1/0
+    keys '!echo to-the-model; exit 3' Enter; ok "! runs a command" 'n "● ! echo to-the-model" "  to-the-model" "exit status: 3" "  Running"' 1/1/1/0
     ok "and tells the model" 'logged "<command-run-by-user>"' 1
     keys '!!echo not-to-the-model' Enter; ok "!! runs one too" 'n "● !! echo not-to-the-model" "  not-to-the-model"' 1/1
     ok "without telling the model" 'logged not-to-the-model' 0
-    keys '!sleep 61' Enter; await 'n "Esc to stop it"' 1; keys '!other' Enter
+    keys '!sleep 61' Enter; await 'n "  Running"' 1; keys '!other' Enter
     ok "one runs at a time" 'n "Another command is running" "› !other"' 1/1; keys C-c '/new' Enter; ok "it is not left behind" 'n "Stop the work first"' 1
     keys 'hello' Enter; ok "a prompt waits for it" 'n "[steering] hello"' 1
     keys Escape; ok "Esc stops the command only" 'n "[Cancelled]"' 1; idle 1; ok "and the prompt goes on" 'n "› hello" "[steering] hello"' 1/0
     keys 'slow one' Enter; await 'n "word0 "' 1; keys '!echo meanwhile' Enter; ok "it runs while the agent works" 'n "  meanwhile"' 1
-    ok "which goes on" 'n "s · Esc to stop"' 1; keys Escape; ok "until stopped" 'n Stopped.' 1
+    ok "which goes on" spin 1; keys Escape; ok "until stopped" 'n Stopped.' 1
     leave; $X clear-history; start "" -c; ok "it is shown again" 'n "● ! echo to-the-model" "  to-the-model" "command-run"' 1/1/0
     keys '/tree' Enter; ok "and in the tree" 'n "● !echo meanwhile"' 1
 }
@@ -287,13 +289,13 @@ reload(){
         rm "$T/hold-build"
     fi
     if [ -x "$T/bin/cargo" ]; then
-        keys '!sleep 30' Enter; await 'n "Running · Esc to stop it"' 1; keys "$reload" Enter
+        keys '!sleep 30' Enter; await 'n "  Running"' 1; keys "$reload" Enter
         ok "reload waits for the work" 'n "Reloads when this session is free" "Reloading Odle ·"' 1/0
-        keys Escape; ok "Esc cancels the wait and not the work" 'n "Reload cancelled." "Reloads when" "Running · Esc to stop it"' 2/0/1
+        keys Escape; ok "Esc cancels the wait and not the work" 'n "Reload cancelled." "Reloads when" "  Running"' 2/0/1
         touch "$T/hold-build"; keys "$reload force" Enter
-        ok "a forced reload stops the work" 'n "Reloading Odle ·" "Running · Esc to stop it"' 1/0
+        ok "a forced reload stops the work" 'n "Reloading Odle ·" "  Running"' 1/0
         keys Escape; await 'n "Reload cancelled."' 3; rm "$T/hold-build"
-        before=$(pid); keys '!sleep 2' Enter; await 'n "Running · Esc to stop it"' 1; keys "$reload" Enter
+        before=$(pid); keys '!sleep 2' Enter; await 'n "  Running"' 1; keys "$reload" Enter
         await 'n "Reloads when this session is free"' 1
         LIMIT=$build ok "a reload that waited happens after the work" 'resumed "--session $T/home/"' 1; await raw 1
     fi
@@ -316,10 +318,10 @@ reload(){
 }
 
 reload-tool(){
-    before=$(pid); keys 'please reload Odle' Enter; await 'n "Esc to stop"' 1; keys 'unsent reload draft'
+    before=$(pid); keys 'please reload Odle' Enter; await spin 1; keys 'unsent reload draft'
     ok "the reload tool does not discard an unsent draft" 'n "› unsent reload draft" "Reload skipped to keep your draft"' 1/1
     ok "the tool did not restart with a draft" 'resumed --session' 0
-    keys C-c S-Tab 'please reload Odle' Enter; await 'n "Esc to stop"' 1; keys 'queued before tool reload' M-Enter
+    keys C-c S-Tab 'please reload Odle' Enter; await spin 1; keys 'queued before tool reload' M-Enter
     session=$(find "$T/home/sessions" -name '*.jsonl')
     LIMIT=$build ok "the tool-triggered reload execs in place with the exact session and effort" 'resumed "--effort high --session $session"' 1
     ok "the model finishes its reply before tool-triggered reload" 'logged MOCK-RELOAD-FINAL' 2
@@ -332,7 +334,7 @@ reload-late(){
     # In two parts, as the mock server is slow for who says the whole word.
     keys 'lua:trigger("mid", {at = "+3s", prompt = "sl" .. "ow one"})' Enter; idle 1
     touch "$T/slow-build"; before=$(pid); keys "$reload" Enter; await 'n "Reloading Odle ·"' 1
-    ok "a turn that starts during the build is not cut off" 'n "New Odle installed · reloads when" "Esc to stop"; resumed --session' $'1/1\n0'
+    ok "a turn that starts during the build is not cut off" 'n "New Odle installed · reloads when"; spin; resumed --session' $'1\n1\n0'
     LIMIT=20 ok "and the reload follows it" 'resumed "--session $T/home/"; logged word199' $'1\n1'
 }
 
