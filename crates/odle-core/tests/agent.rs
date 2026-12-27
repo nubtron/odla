@@ -1419,8 +1419,8 @@ async fn what_runs_can_be_read_until_it_ends() {
         t.agent.send(Command::Prompt("go".into()));
         let (events, outcome) = t.until_idle().await;
         assert_eq!(outcome, Outcome::Done);
-        // The event says that the call ended, but it is a job.
-        assert!(events.iter().any(|event| matches!(event, Event::ToolEnd { .. })));
+        assert!(events.iter().any(|event| matches!(event, Event::BecameJob { job: 1, .. })));
+        assert!(!events.iter().any(|event| matches!(event, Event::ToolEnd { .. })));
         let calls = host.calls();
         let started = events.iter().filter_map(|event| match event {
             Event::ToolStart(call) => Some(call.id.to_string()),
@@ -1435,7 +1435,9 @@ async fn what_runs_can_be_read_until_it_ends() {
         assert_eq!((output.tail.as_str(), output.bytes), ("Open the link\n", 14));
         assert!(host.list_jobs().ends_with("\n  printed 0 s ago: Open the link"), "{}", host.list_jobs());
         std::fs::write(t.dir.path().join("go"), "").unwrap();
-        assert_eq!(t.until_idle().await.1, Outcome::Done);
+        let (events, outcome) = t.until_idle().await;
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(events.iter().filter(|event| matches!(event, Event::ToolEnd { .. })).count(), calls.len());
         assert!(host.calls().is_empty());
     }
 }

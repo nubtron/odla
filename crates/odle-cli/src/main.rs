@@ -672,7 +672,7 @@ async fn run(agent: &mut Agent, prompt: String) -> anyhow::Result<Outcome> {
             Event::ToolEnd { output, .. } if output.is_error => {
                 eprintln!("  failed: {}", output.text.trim_end().lines().last().unwrap_or_default());
             }
-            Event::ToolEnd { .. } => {}
+            Event::ToolEnd { .. } | Event::BecameJob { .. } => {}
             Event::Retry { attempt, wait, error } => eprintln!("\nretry {attempt} in {} s: {error}", wait.as_secs()),
             Event::Compacting => eprintln!("summing up the conversation"),
             Event::Compacted { .. } | Event::Left { .. } => {}

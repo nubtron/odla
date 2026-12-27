@@ -1014,6 +1014,10 @@ impl App {
                 let about = self.agent.show(&call).shortened(LINE_CHARS);
                 self.running.push((call, about));
             }
+            Event::BecameJob { call, output, .. } => {
+                self.running.retain(|(running, _)| running.id != call.id);
+                self.add_tool(&call, Style::new().fg(Color::Green), shown(output));
+            }
             Event::ToolEnd { call, output } => {
                 if call.function.name.as_str() == reload::TOOL_NAME && !output.is_error {
                     let quick = call.function.arguments["quick"] == true;

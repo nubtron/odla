@@ -101,8 +101,9 @@ pub enum Event {
     /// is told here, once; what the provider does not report is missing in `usage`.
     Used { kind: CallKind, model: String, usage: Usage },
     ToolStart(ToolCall),
-    /// For a call that becomes a job, this comes then, and again once it really ends;
-    /// [`Host::calls`] has it until that.
+    /// The model goes on without waiting for this call, and got `output` for now.
+    /// `ToolEnd` comes once the call ends.
+    BecameJob { call: ToolCall, job: u32, output: ToolOutput },
     ToolEnd { call: ToolCall, output: ToolOutput },
     /// The command of [`Command::Shell`] ended.
     ShellEnd { command: String, tell: bool, output: ToolOutput },
@@ -1179,7 +1180,7 @@ impl Worker {
              however long that takes, so do not wait, sleep or look for it, or do the same again. It may still change files. \
              Do what does not depend on it, or end your turn. jobs with stop={job} stops it.]"
         ));
-        self.emit(Event::ToolEnd { call: call.clone(), output: output.clone() });
+        self.emit(Event::BecameJob { call: call.clone(), job, output: output.clone() });
         (output, true)
     }
 

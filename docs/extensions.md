@@ -151,7 +151,9 @@ but the model and `/jobs` are told what it waits for.
 
 `host.calls()` lists the calls that run now, those in a script and jobs included: what each
 is, since when, the number of its job, and for `bash` the last 8 KiB that it printed, how
-much that was in all and when the last of it came. `call.stop(why)` stops one, and tells the
-model which extension did and why; a script goes on without the call. So an extension can look from time to time, in `host.spawn_idle`, whether a command waits for
-input or is stuck, and tell the model with `host.wake(text)`. Go by this and not by
-`Event::ToolEnd` for whether a call still runs: that also comes when a call becomes a job.
+much that was in all and when the last of it came. So an extension can look from time to
+time, in `host.spawn_idle`, whether a command waits for input or is stuck, and tell the
+model with `host.wake(text)`. `call.stop(why)` stops one, and tells the model which
+extension did and why; a script gets an error from its call, and can go on.
+`Event::BecameJob` says that the model no longer waits for a call, and `Event::ToolEnd`
+that it ended.
