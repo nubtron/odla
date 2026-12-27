@@ -27,7 +27,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("compact", "Sum up the conversation to free context"),
     ("model", "Choose a model or type its provider/model ID"),
     ("effort", "Change how much the model thinks, such as high"),
-    ("mcp", "Show the MCP servers, or sign in: login <server>"),
+    ("mcp", "Choose an MCP server, or sign in: login <server>"),
     ("skills", "List the skills"),
     ("trust", "Choose whether to use this project's instructions and skills"),
     ("unstash", "Bring back the stashed prompt"),

@@ -108,11 +108,15 @@ There was no sign-in."
 
 $X new-session -d -x 200 -y 40 "$B"; sleep 1; shot(){ $X capture-pane -p -S - ; }
 ok "servers at the start" "$(shot | grep -c 'MCP servers: atlassian, broken')" 1
-$X send-keys "/mcp" Enter; sleep .4; ok "/mcp" "$(shot | grep -cE '^ *(slack .*own/mcp · signed in|atlassian .*dcr/mcp)$')" 2
-ok "/mcp shows those for other agents" "$(shot | grep -cE '^ *looker .*stdio · not for main$')" 1
-ok "a scout has them as its own" "$($X new-session -d -x 200 -y 40 -s scout "$B --agent scout --model $ODLE_MODEL"; sleep 1; $X send-keys -t scout /mcp Enter; sleep .4; $X capture-pane -p -t scout | grep -cE '^ *looker .*stdio$'; $X kill-session -t scout)" 1
+$X send-keys "/mcp" Enter; sleep .4; ok "/mcp" "$(shot | grep -cE '^(→ |  )(slack .*own/mcp · signed in|atlassian .*dcr/mcp( · needs sign-in)?)$')" 2
+ok "/mcp shows those for other agents" "$(shot | grep -cE '^(→ |  )looker .*stdio · not for main$')" 1
+ok "a scout has them as its own" "$($X new-session -d -x 200 -y 40 -s scout "$B --agent scout --model $ODLE_MODEL"; sleep 1; $X send-keys -t scout /mcp Enter; sleep .4; $X capture-pane -p -t scout | grep -cE '^(→ |  )looker .*stdio$'; $X kill-session -t scout)" 1
 mkdir "$T/only"; echo '{"mcpServers": {"looker": {"command": "x", "scout": true}}}' > "$T/only/mcp.json"
-ok "a server only for other agents is not none" "$($X new-session -d -x 200 -y 40 -s only "ODLE_HOME=$T/only $B"; sleep 1; $X send-keys -t only /mcp Enter; sleep .4; $X capture-pane -p -t only | grep -cE '^ *looker  x · not for main$'; $X kill-session -t only)" 1
+ok "a server only for other agents is not none" "$($X new-session -d -x 200 -y 40 -s only "ODLE_HOME=$T/only $B"; sleep 1; $X send-keys -t only /mcp Enter; sleep .4; $X capture-pane -p -t only | grep -cE '^(→ |  )looker  x · not for main$'; $X kill-session -t only)" 1
+$X send-keys Escape; sleep .4; $X send-keys "/mcp" Enter; sleep .4; $X send-keys "jira"; sleep .4; ok "/mcp searches what servers are for" "$(shot | grep -cE 'MCP servers  › jira|Issues of the team')" 2
+$X send-keys Escape; sleep .4; $X send-keys "/mcp" Enter Enter; sleep .4; ok "Enter on a server opens what can be done with it" "$(shot | grep -c '^→ Sign in$')" 1
+$X send-keys Escape; sleep .4; $X send-keys "/mcp slack" Enter; sleep .4; ok "/mcp <server> opens it" "$(shot | grep -c '^→ Sign out$')" 1
+$X send-keys Escape; sleep .4
 $X send-keys "/mcp login atlassian" Enter; sleep 1; ok "the page to sign in at" "$(shot | grep -c 'Sign in at this page')" 1
 $X send-keys Escape; sleep .4; ok "Esc cancels" "$(shot | grep -c 'Not signed in.')" 1
 $X send-keys "/mcp login atlassian" Enter; sleep 1
@@ -121,6 +125,6 @@ $X set-buffer "$to"; $X paste-buffer -p; sleep 1; ok "the address can be pasted"
 $X send-keys "lua:print(mcp.atlassian.slow().text, mcp.my_jira.slow().text)" Enter; sleep 4; $X send-keys "/mcp" Enter; sleep .4
 ok "they stay running" "$(shot | grep -c 'running, [45] tools')" 2
 ok "calls are shown" "$(shot | grep -c 'mcp atlassian.slow')" 1
-$X send-keys C-d; sleep 1; ok "and end with the interface" "$(pgrep -f "$T/home/mock-mcp.py stdio" | wc -l | tr -d ' ')" 0
+$X send-keys Escape; sleep .4; $X send-keys C-d; sleep 1; ok "and end with the interface" "$(pgrep -f "$T/home/mock-mcp.py stdio" | wc -l | tr -d ' ')" 0
 }
 calling > "$T/calling" & part=$!; signing_in; wait $part; cat "$T/calling"

@@ -32,8 +32,12 @@ any program.
 
 When a server is new or changed, odle [asks](sessions.md#changed-settings) before it uses that.
 
-`odle mcp` tries them all. `odle mcp login <server>` signs in, in the browser;
-`/mcp` (or `/mc` then Tab or Enter) and `/mcp login <server>` do so within a session. If the browser is on
+`odle mcp` tries them all. `odle mcp login <server>` signs in, in the browser.
+`/mcp` (or `/mc` then Tab or Enter) lists them, to search as you type, like /model:
+what each is for, where it is, and whether it needs a sign-in or is running, those
+that need a sign-in first. Enter on one signs in or out, lists its tools while it
+runs, or shows its details; `/mcp <server>` opens the same for one server, and
+`/mcp login <server>` signs in without the list, also within a session. If the browser is on
 another computer, paste the address that it ends at. Sign-ins are kept
 [encrypted](sessions.md#secrets) in `~/.odle/mcp-auth`, are shared by all odles, and renew
 themselves.
@@ -102,7 +106,7 @@ for nobody, and odle says so at the start. `"scout": true`, from before there we
 types, is the same as excluding `main`.
 
 An odle sees only the names and descriptions of the servers that others have, and never
-starts them. `/mcp` marks them, such as `not for main`; `odle mcp` tries them and
+starts them. `/mcp` marks them, such as `not for main`, and puts them last; `odle mcp` tries them and
 `odle mcp login` signs in.
 
 ## Scouts

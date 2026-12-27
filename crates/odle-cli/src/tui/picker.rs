@@ -1,4 +1,4 @@
-//! The lists opened by /resume, /model and /tree.
+//! The lists opened by /resume, /model, /mcp and /tree.
 
 use std::time::SystemTime;
 
@@ -17,6 +17,53 @@ pub enum Choice {
     /// Of a session that another odle has open: leave it alone, or go on in a copy.
     Leave,
     Fork(Summary),
+    /// A row of /mcp, as it was when the list was opened.
+    Server(ServerRow),
+    /// One thing to do with that server, chosen in the list /mcp opens for it.
+    ServerAction(ServerRow, ServerAction, String),
+}
+
+/// What /mcp shows of a server. Plain values, so the list is a snapshot: what
+/// the server does while it is open does not change its rows.
+#[derive(Clone)]
+pub struct ServerRow {
+    pub name: String,
+    /// What it is for, one line, or empty.
+    pub about: String,
+    /// Where it is: an address, or a program to start.
+    pub place: String,
+    pub signed_in: bool,
+    /// How many tools it offers, if it is running.
+    pub running: Option<usize>,
+    /// The types of agents that do not get it; empty for those that this one gets.
+    pub not_for: Vec<String>,
+    /// Whether the user would have to sign in first.
+    pub needs_sign_in: bool,
+}
+
+impl ServerRow {
+    /// Those that need the user first, as pi orders them: one waiting for a
+    /// sign-in, then running ones, then the others this agent gets, and last
+    /// those for other agents.
+    fn rank(&self) -> u8 {
+        if self.needs_sign_in {
+            0
+        } else if self.running.is_some() {
+            1
+        } else if self.not_for.is_empty() {
+            2
+        } else {
+            3
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ServerAction {
+    SignIn,
+    SignOut,
+    Tools,
+    Details,
 }
 
 pub struct Picker {
@@ -78,12 +125,16 @@ impl Picker {
         let query = self.query.as_deref().unwrap_or_default().to_ascii_lowercase();
         self.visible.clear();
         self.at = 0;
-        if self.is_model_picker() && !query.trim().is_empty() {
+        if self.is_search_picker() && !query.trim().is_empty() {
             let mut matches: Vec<_> = self.choices.iter().enumerate().filter_map(|(i, choice)| {
-                let Choice::Model { name, .. } = choice else { return None };
-                Some((fuzzy(&name.to_ascii_lowercase(), &query)?, i))
+                let text = match choice {
+                    Choice::Model { name, .. } => name.to_ascii_lowercase(),
+                    Choice::Server(row) => format!("{} {} {}", row.name, row.about, row.place).to_ascii_lowercase(),
+                    _ => return None,
+                };
+                Some((fuzzy(&text, &query)?, i))
             }).collect();
-            // Ties stay in the order of selectable_models. Keep the ranking until the query changes.
+            // Ties stay in the order shown. Keep the ranking until the query changes.
             matches.sort_unstable();
             self.visible.extend(matches.into_iter().map(|(_, i)| i));
             return;
@@ -96,6 +147,36 @@ impl Picker {
             }
             self.visible.push(i);
         }
+    }
+
+    /// The MCP servers, those that need the user first.
+    pub fn servers(mut rows: Vec<ServerRow>) -> Self {
+        rows.sort_by(|a, b| a.rank().cmp(&b.rank()).then_with(|| a.name.cmp(&b.name)));
+        Self::new(rows.into_iter().map(Choice::Server).collect(), 0, Some(String::new()))
+    }
+
+    /// What can be done with one: sign in or out, see its tools when it runs,
+    /// and its details always.
+    pub fn server_actions(row: &ServerRow) -> Self {
+        let mut actions = Vec::new();
+        if row.needs_sign_in {
+            actions.push(ServerAction::SignIn);
+        }
+        if row.signed_in {
+            actions.push(ServerAction::SignOut);
+        }
+        if row.running.is_some() {
+            actions.push(ServerAction::Tools);
+        }
+        actions.push(ServerAction::Details);
+        let label = |action: &ServerAction| match action {
+            ServerAction::SignIn => "Sign in".to_owned(),
+            ServerAction::SignOut => "Sign out".to_owned(),
+            ServerAction::Tools => format!("Tools ({}): names and descriptions", row.running.unwrap_or_default()),
+            ServerAction::Details => "Details".to_owned(),
+        };
+        let choices = actions.into_iter().map(|action| Choice::ServerAction(row.clone(), action, label(&action))).collect();
+        Self::new(choices, 0, None)
     }
 
     /// What to do about a session that another odle has open.
@@ -111,6 +192,11 @@ impl Picker {
         matches!(self.choices.first(), Some(Choice::Model { .. }))
     }
 
+    /// One whose rows are searched and ranked as they are typed, wrapping at the ends.
+    fn is_search_picker(&self) -> bool {
+        matches!(self.choices.first(), Some(Choice::Model { .. } | Choice::Server(_)))
+    }
+
     pub fn key(&mut self, key: KeyEvent) {
         let last = self.visible.len().saturating_sub(1);
         match key.code {
@@ -119,10 +205,10 @@ impl Picker {
             KeyCode::PageUp => self.at = self.at.saturating_sub(10),
             KeyCode::PageDown => self.at = (self.at + 10).min(last),
             KeyCode::Up if key.modifiers.is_empty() => {
-                self.at = if self.at == 0 && self.is_model_picker() { last } else { self.at.saturating_sub(1) };
+                self.at = if self.at == 0 && self.is_search_picker() { last } else { self.at.saturating_sub(1) };
             }
             KeyCode::Down if key.modifiers.is_empty() => {
-                self.at = if self.at == last && self.is_model_picker() { 0 } else { (self.at + 1).min(last) };
+                self.at = if self.at == last && self.is_search_picker() { 0 } else { (self.at + 1).min(last) };
             }
             KeyCode::Backspace if key.modifiers.is_empty() => {
                 if let Some(query) = &mut self.query {
@@ -152,9 +238,18 @@ impl Picker {
         let accent = Style::new().fg(Color::Cyan);
         let bold = accent.add_modifier(Modifier::BOLD);
         let models = self.is_model_picker();
+        let servers = matches!(self.choices.first(), Some(Choice::Server(_)));
+        let action_server = match self.choices.first() {
+            Some(Choice::ServerAction(row, _, _)) => Some(row.name.clone()),
+            _ => None,
+        };
         let title = match &self.query {
             Some(query) if models => Line::from(vec![
                 Span::styled("Model  › ", bold), Span::raw(clean(query)), Span::styled("▏", accent),
+                Span::styled(if query.is_empty() { "type to search" } else { "" }, dim()),
+            ]),
+            Some(query) if servers => Line::from(vec![
+                Span::styled("MCP servers  › ", bold), Span::raw(clean(query)), Span::styled("▏", accent),
                 Span::styled(if query.is_empty() { "type to search" } else { "" }, dim()),
             ]),
             Some(query) if query.is_empty() => Line::styled("Session tree · ● current · type to filter · Enter selects · Esc cancels", dim()),
@@ -162,14 +257,21 @@ impl Picker {
             None if matches!(self.choices.first(), Some(Choice::Leave)) => {
                 Line::styled("Another odle has this session open (Enter chooses, Esc cancels)", dim())
             }
+            None if action_server.is_some() => {
+                Line::styled(format!("MCP server {} (Enter chooses, Esc cancels)", clean(action_server.as_deref().unwrap_or_default())), dim())
+            }
             None => Line::styled("Resume a session (Enter opens, Esc cancels)", dim()),
         };
         let mut lines = vec![cut(title, width)];
         if tree {
             lines.push(cut(Line::styled("Alt+Enter also sums up the branch you leave, for the model", dim()), width));
         }
+        if servers {
+            lines.push(cut(Line::styled("They start when they are used", dim()), width));
+        }
         let head = lines.len();
-        let rows = height.saturating_sub(head + 1).clamp(1, if tree { 24 } else { 10 });
+        let limit = if tree { 24 } else if servers { 12 } else { 10 };
+        let rows = height.saturating_sub(head + 1).clamp(1, limit);
         let first = self.at.saturating_sub(rows / 2).min(self.visible.len().saturating_sub(rows));
         for (at, &index) in self.visible.iter().enumerate().skip(first).take(rows) {
             let label = match &self.choices[index] {
@@ -188,6 +290,31 @@ impl Picker {
                     lines.push(cut(row, width));
                     continue;
                 }
+                Choice::Server(row) => {
+                    let selected = at == self.at;
+                    let mut line = Line::from(vec![
+                        Span::styled(if selected { "→ " } else { "  " }, bold),
+                        Span::styled(row.name.clone(), if selected { bold } else { Style::new() }),
+                    ]);
+                    if !row.about.is_empty() {
+                        line.spans.push(Span::styled(format!("  {}", row.about), dim()));
+                    }
+                    line.spans.push(Span::styled(format!("  {}", row.place), dim()));
+                    if row.signed_in {
+                        line.spans.push(Span::styled(" · signed in", dim()));
+                    } else if row.needs_sign_in {
+                        line.spans.push(Span::styled(" · needs sign-in", Style::new().fg(Color::Yellow)));
+                    }
+                    if let Some(tools) = row.running {
+                        line.spans.push(Span::styled(format!(" · running, {tools} tools"), dim()));
+                    }
+                    if !row.not_for.is_empty() {
+                        line.spans.push(Span::styled(format!(" · not for {}", row.not_for.join(", ")), dim()));
+                    }
+                    lines.push(cut(line, width));
+                    continue;
+                }
+                Choice::ServerAction(_, _, label) => label.clone(),
                 Choice::Node(_, label) => label.clone(),
                 Choice::Leave => "Leave it alone".into(),
                 Choice::Fork(_) => "Fork it: go on in a copy with an id of its own".into(),
@@ -200,12 +327,14 @@ impl Picker {
             lines.push(cut(Line::styled(format!("{mark}{label}"), style), width));
         }
         if lines.len() == head {
-            lines.push(cut(Line::styled(if tree { "No matching messages" } else { "No matching models" }, dim()), width));
+            let empty = if tree { "No matching messages" } else if servers { "No matching servers" } else { "No matching models" };
+            lines.push(cut(Line::styled(empty, dim()), width));
         }
-        if models && lines.len() < height {
+        if (models || servers) && lines.len() < height {
             let count = self.visible.len();
             let pos = (self.at + 1).min(count);
-            lines.push(cut(Line::styled(format!("{pos}/{count}  ↑↓ move · Enter select · Esc cancel"), dim()), width));
+            let enter = if servers { "Enter manages" } else { "Enter select" };
+            lines.push(cut(Line::styled(format!("{pos}/{count}  ↑↓ move · {enter} · Esc cancel"), dim()), width));
         }
         lines
     }
@@ -257,5 +386,35 @@ mod tests {
         for _ in 0..8 { picker.key(KeyCode::Backspace.into()); }
         assert_eq!(picker.visible, [0, 1, 2]);
         assert_eq!(picker.at, 1);
+    }
+
+    fn row(name: &str, about: &str) -> ServerRow {
+        ServerRow { name: name.into(), about: about.into(), place: "x".into(), signed_in: false, running: None, not_for: Vec::new(), needs_sign_in: false }
+    }
+
+    #[test]
+    fn servers_come_those_needing_the_user_first_and_search_finds_what_they_are_for() {
+        let mut other = row("looker", "Looks things up");
+        other.not_for = vec!["main".into()];
+        let mut waiting = row("slack", "");
+        waiting.needs_sign_in = true;
+        let mut running = row("jira", "Issues");
+        running.running = Some(4);
+        let mut picker = Picker::servers(vec![other, row("open", ""), waiting, running]);
+        let names: Vec<_> = picker.visible.iter().map(|&i| match &picker.choices[i] { Choice::Server(row) => row.name.clone(), _ => unreachable!() }).collect();
+        assert_eq!(names, ["slack", "jira", "open", "looker"]);
+        picker.paste("things");
+        assert_eq!(picker.visible.len(), 1);
+        assert!(matches!(picker.selected(), Some(Choice::Server(row)) if row.name == "looker"));
+        picker.key(KeyCode::Up.into());
+        assert_eq!(picker.at, 0);
+        for _ in 0..6 { picker.key(KeyCode::Backspace.into()); }
+        assert_eq!(picker.visible.len(), 4);
+        // What one server can do: no sign-in for a local one that is not running.
+        let local = row("local", "");
+        let Picker { choices, .. } = Picker::server_actions(&local);
+        assert!(matches!(choices.as_slice(), [Choice::ServerAction(_, ServerAction::Details, _)]));
+        let waiting = Picker::server_actions(&ServerRow { needs_sign_in: true, running: Some(2), ..row("remote", "") });
+        assert_eq!(waiting.choices.len(), 3);
     }
 }

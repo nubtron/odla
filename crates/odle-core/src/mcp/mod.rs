@@ -162,6 +162,23 @@ impl Server {
         self.config.url.as_ref().is_some_and(|url| auth::Store::new(&self.name, url).is_signed_in())
     }
 
+    /// Whether the user would have to sign in first: a remote server, no key in
+    /// its header, and no sign-in yet. It may not ask for one in the end.
+    pub fn needs_sign_in(&self) -> bool {
+        self.config.url.is_some() && !self.config.has_key() && !self.is_signed_in()
+    }
+
+    /// The names and first lines of their descriptions of the tools it offers,
+    /// if it is running.
+    pub fn tool_list(&self) -> Option<Vec<(String, String)>> {
+        let held = self.connection.try_lock().ok()?;
+        let connection = held.as_ref()?;
+        Some(connection.tools.iter().map(|tool| {
+            let about = tool.description.as_deref().or(tool.title.as_deref()).unwrap_or_default();
+            (tool.name.to_string(), about.split_whitespace().collect::<Vec<_>>().join(" "))
+        }).collect())
+    }
+
     /// How many tools it has, if it runs.
     pub fn running(&self) -> Option<usize> {
         Some(self.connection.try_lock().ok()?.as_ref()?.tools.len())

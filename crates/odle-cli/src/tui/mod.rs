@@ -59,7 +59,7 @@ use editor::Editor;
 use keys::{Action, Binding, Keys};
 use menu::Menu;
 use pane::Pane;
-use picker::{Choice, Picker};
+use picker::{Choice, Picker, ServerAction, ServerRow};
 use printed::{Item, Output, Printed, Row};
 pub use printed::Shows;
 use screen::Screen;
@@ -692,20 +692,74 @@ impl App {
         }
     }
 
-    fn list_servers(&mut self) {
+    /// The MCP servers as a list to search, like /model.
+    fn pick_servers(&mut self) {
         let shared = &self.setup.shared;
         if shared.mcp.is_empty() && shared.other_mcp.is_empty() {
             return self.note(&format!("There are no MCP servers in {}", odle_core::paths::mcp().display()), dim());
         }
-        let mut text = String::from("They start when they are used. /mcp login <server> signs in.");
-        let own = shared.mcp.iter().map(|server| (server, String::new()));
-        let others = shared.other_mcp.iter().map(|server| (server, format!(" · not for {}", server.config.exclude_agents.join(", "))));
-        for (server, only) in own.chain(others) {
-            let running = server.running().map(|tools| format!(" · running, {tools} tools")).unwrap_or_default();
-            let signed_in = if server.is_signed_in() { " · signed in" } else { "" };
-            text += &format!("\n{}  {}{signed_in}{running}{only}", server.name, server.place());
+        let rows: Vec<ServerRow> = shared.mcp.iter().chain(shared.other_mcp.iter()).map(|server| self.server_row(server)).collect();
+        self.picker = Some(Picker::servers(rows));
+    }
+
+    fn server_row(&self, server: &Arc<Server>) -> ServerRow {
+        // The same Arc is in one of the two maps, which says whether this agent gets it.
+        let not_for = self.setup.shared.other_mcp.iter().any(|other| Arc::ptr_eq(other, server));
+        ServerRow {
+            name: server.name.clone(),
+            about: server.config.description.as_deref().map(|about| clean(about).split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default(),
+            place: clean(&server.place()),
+            signed_in: server.is_signed_in(),
+            running: server.running(),
+            not_for: if not_for { server.config.exclude_agents.clone() } else { Vec::new() },
+            needs_sign_in: server.needs_sign_in(),
         }
-        self.note(&text, dim());
+    }
+
+    /// What the Details of one server in /mcp shows.
+    fn server_details(&self, server: &Arc<Server>, row: &ServerRow) -> String {
+        let mut text = format!("{}  {}", server.name, server.place());
+        if let Some(about) = &server.config.description {
+            text += &format!("\n{}", clean(about));
+        }
+        if !row.not_for.is_empty() {
+            text += &format!("\nNot for {}. /mcp login {} signs in for the agents that get it.", row.not_for.join(", "), server.name);
+        }
+        if row.needs_sign_in {
+            text += &format!("\nSign in with /mcp login {}.", server.name);
+        } else if row.signed_in {
+            text += "\nSigned in.";
+        }
+        match &row.running {
+            Some(tools) => text += &format!("\nRunning, {tools} tools."),
+            None => text += "\nIt starts when one of its tools is used, and stops after ten minutes without use.",
+        }
+        text += &format!("\nA call may take {} s.", server.config.timeout().as_secs());
+        text
+    }
+
+    /// What was chosen for a server in /mcp.
+    fn server_action(&mut self, row: &ServerRow, action: ServerAction) -> anyhow::Result<()> {
+        let server = Arc::clone(self.setup.shared.server(&row.name)?);
+        match action {
+            ServerAction::SignIn => self.login = Some(server),
+            ServerAction::SignOut => {
+                let was = server.logout()?;
+                self.note(if was { "Signed out." } else { "There was no sign-in." }, dim());
+            }
+            ServerAction::Tools => match server.tool_list() {
+                Some(tools) => {
+                    let mut text = format!("{}: {} tools", server.name, tools.len());
+                    for (name, about) in &tools {
+                        text += &format!("\n  {name}{}", if about.is_empty() { String::new() } else { format!(": {about}") });
+                    }
+                    self.note(&text, dim());
+                }
+                None => self.note(&format!("{} is not running now. It starts when one of its tools is used.", server.name), dim()),
+            },
+            ServerAction::Details => self.note(&self.server_details(&server, row), dim()),
+        }
+        Ok(())
     }
 
     fn list_skills(&mut self) {
@@ -1631,8 +1685,13 @@ impl App {
                     let was = self.setup.shared.server(server.trim())?.logout()?;
                     self.note(if was { "Signed out." } else { "There was no sign-in." }, dim());
                 }
-                _ if argument.is_empty() => self.list_servers(),
-                _ => anyhow::bail!("Use /mcp, /mcp login <server> or /mcp logout <server>."),
+                _ if argument.is_empty() => self.pick_servers(),
+                // One server name on its own opens what can be done with it.
+                _ => {
+                    let server = Arc::clone(self.setup.shared.server(argument)?);
+                    let row = self.server_row(&server);
+                    self.picker = Some(Picker::server_actions(&row));
+                }
             },
             "trust" => self.question = Some(Question::new(&self.setup)),
             "resume" => self.pick(Asked::default())?,
@@ -1794,6 +1853,11 @@ impl App {
                         .and_then(|(session, history)| self.resume(session, history)),
                     Choice::Model { name, .. } => self.switch_model(&name),
                     Choice::Node(node, _) => self.go_to(node, None),
+                    Choice::Server(row) => {
+                        self.picker = Some(Picker::server_actions(&row));
+                        Ok(())
+                    }
+                    Choice::ServerAction(row, action, _) => self.server_action(&row, action),
                 };
                 if let Err(error) = result {
                     self.note(&format!("{error:#}"), Style::new().fg(Color::Red));
