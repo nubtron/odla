@@ -236,41 +236,10 @@ pub struct ModelConfig {
     pub limits: Limits,
 }
 
-/// Such as `Sol-6.2` for `gpt-6.2-sol` and `DS-4.1-flash` for
-/// `deepseek/deepseek-v4.1-flash-1214`. A rule, because dated names come out often.
-fn shorten(model: &str) -> String {
-    let numeric = |part: &str| part.starts_with(|c: char| c.is_ascii_digit());
-    let mut parts: Vec<&str> = model.rsplit('/').next().unwrap_or(model).split('-').collect();
-    // The date of a release, unless it is all that tells the version.
-    if let [rest @ .., date] = &parts[..]
-        && date.len() >= 4
-        && date.chars().all(|c| c.is_ascii_digit())
-        && rest.iter().any(|part| part.contains(|c: char| c.is_ascii_digit()))
-    {
-        parts.pop();
-    }
-    let capital = |name: &str| name[..1].to_uppercase() + &name[1..];
-    let ascii = |name: &str| name.starts_with(|c: char| c.is_ascii_alphabetic());
-    match parts[..] {
-        ["gpt", version, name, ref rest @ ..] if numeric(version) && ascii(name) => {
-            [&[&*capital(name), version], rest].concat().join("-")
-        }
-        ["claude", name, major, minor, ref rest @ ..] if ascii(name) && numeric(major) && numeric(minor) => {
-            [&[&*capital(name), &*format!("{major}.{minor}")], rest].concat().join("-")
-        }
-        ["claude", name, ref rest @ ..] if ascii(name) => [&[&*capital(name)], rest].concat().join("-"),
-        ["deepseek", version, ref rest @ ..] => {
-            let version = version.strip_prefix('v').filter(|version| numeric(version)).unwrap_or(version);
-            [&["DS", version], rest].concat().join("-")
-        }
-        _ => parts.join("-"),
-    }
-}
-
 impl ModelConfig {
     /// The name to show where there is little room.
-    pub fn short_name(&self) -> String {
-        self.limits.short_name.clone().unwrap_or_else(|| shorten(&self.model))
+    pub fn short_name(&self) -> &str {
+        self.limits.short_name.as_deref().unwrap_or_else(|| self.model.rsplit('/').next().unwrap_or(&self.model))
     }
 
     /// The provider's key. Waits for the command that prints it, if there is one.
@@ -700,24 +669,12 @@ mod tests {
     }
 
     #[test]
-    fn a_short_name_is_set_or_made_from_the_full_one() {
-        let short = |config: &Config, name: &str| config.model(name).unwrap().short_name();
+    fn a_short_name_is_set_or_the_end_of_the_full_one() {
+        let short = |config: &Config, name: &str| config.model(name).unwrap().short_name().to_owned();
         let built_in = Config::built_in();
-        for (name, expected) in [
-            ("codex/gpt-6.2-sol", "Sol-6.2"),
-            ("codex/gpt-6-sol-mini", "Sol-6-mini"),
-            ("openai/gpt-6", "gpt-6"),
-            ("openrouter/deepseek/deepseek-v4.1-flash-1214", "DS-4.1-flash"),
-            ("openrouter/deepseek/deepseek-chat", "DS-chat"),
-            ("anthropic/claude-opus-5-6", "Opus-5.6"),
-            ("anthropic/claude-opus-4-20250514", "Opus-4"),
-            ("openrouter/~anthropic/claude-sonnet-latest", "Sonnet-latest"),
-            ("openrouter/z-ai/glm-5.3-flash", "glm-5.3-flash"),
-            // Without the date, nothing would tell it from the next one.
-            ("openrouter/mistralai/mistral-large-2512", "mistral-large-2512"),
-        ] {
-            assert_eq!(short(&built_in, name), expected, "{name}");
-        }
+        assert_eq!(short(&built_in, "codex/gpt-6.2-sol"), "Sol-6.2");
+        assert_eq!(short(&built_in, "openrouter/deepseek/deepseek-v4.1-flash-1214"), "DS-4.1-flash");
+        assert_eq!(short(&built_in, "openrouter/z-ai/glm-5.3-flash"), "glm-5.3-flash");
         let custom = config("providers.codex = {models = {['gpt-6.2-sol'] = {short_name = 'Sol'}}}").unwrap();
         assert_eq!(short(&custom, "codex/gpt-6.2-sol"), "Sol");
     }

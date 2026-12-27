@@ -935,7 +935,7 @@ impl App {
         let effort = (!self.setup.efforts.is_empty()).then_some(self.setup.effort);
         let mut spans = status::bar(self.context, self.setup.shared.host.state().cost);
         spans.push(Span::raw(" "));
-        spans.extend(status::model(&self.setup.model.short_name(), self.setup.context_window(), effort));
+        spans.extend(status::model(self.setup.model.short_name(), self.setup.context_window(), effort));
 
         let mut parts = Vec::new();
         if self.stash.is_some() {
