@@ -162,8 +162,8 @@ tmux pane, the model gets two more tools, and `scout` once [set up](#scouts):
   They go on when odle stops or exits, and what ended meanwhile is told when the
   session is open again. You can type into them. Other panes in that window keep
   their place. If a pane is closed before its command ends, nothing is told.
-- A pane that ended stays open, and is closed after its result was told, when the
-  next one opens. Agents stay for more questions until the model closes them; beyond
+- A pane that ended is closed after its result was told, at the end of the turn. If it
+  ended after you quit odle, it stays until the session is open again. Agents stay for more questions until the model closes them; beyond
   50 with a collected reply, the oldest are closed. Nothing that you are looking at
   is closed.
 - `agent` gives a task to another odle in a pane, where you can follow and steer it. Its

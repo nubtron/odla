@@ -65,16 +65,18 @@ ok "the pane is cleared at the end" "$(X show-options -p -t %0 | grep -cE 'odle|
 ;;
 jobs)
 say 'lua:print("opened " .. tmux_run([[echo "$ONLY_HERE"; pwd; sleep 1; exit 3]]), tmux_wait)'
+windows(){ X list-windows -F '#{window_name}' | tr '\n' ' '; }
+ok "it is in a window of its own" "$(until_is 8 "main main/jobs other " windows)" "main main/jobs other "
 told='ended with exit code 3. Its output:\n\n'"it's here\n$T/work"
 ok "a command's end, output, environment and directory are told" "$(until_is 8 1 logged "$told")" 1
 ok "in one line for the user" "$(until_is 5 1 shown ') ended with exit code 3.')/$(shown "  $T/work")" 1/0
 ok "there is nothing to wait with" "$(logged 'opened %')/$(logged '\tnil')" 1/1
-ok "it is in a window of its own" "$(X list-windows -F '#{window_name}' | tr '\n' ' ')" "main main/jobs other "
 until_is 5 ready status >/dev/null; sleep 1; ok "and it is told once" "$(logged "$told")" 1
+ok "then its pane is closed, with the window" "$(until_is 5 "main other " windows)" "main other "
 
 say 'lua:tmux_run("sleep 20") bash("sleep 20")'; until_is 5 1 shown '● bash sleep 20' >/dev/null; sleep .5; X send-keys -t %0 Escape
 ok "a stop ends the call" "$(until_is 5 ready status)" ready
-ok "but not the command, and what was told is closed" "$(X list-panes -a -f '#{==:#{@odle_owner},%0}' -F '#{pane_dead}' | tr '\n' ' ')" "0 "
+ok "but not the command" "$(X list-panes -a -f '#{==:#{@odle_owner},%0}' -F '#{pane_dead}' | tr '\n' ' ')" "0 "
 
 once 'lua:local a, b = table.unpack(parallel({tmux_run, "sleep 30"}, {tmux_run, "echo second"})) print("two", tmux_wait(b).output) print(pcall(tmux_wait, a, {timeout = 1})) bash("tmux kill-pane -t " .. a) print(pcall(tmux_wait, a))'
 ok "without a session that goes on, one waits" "$(logged 'two\tsecond')" 1

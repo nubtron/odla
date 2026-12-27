@@ -42,8 +42,8 @@ follows. Your last reply goes to it by itself, once your scouts are done. You ca
 pub const RESULT: &str = "@odle_result";
 /// On a pane opened here: the pane of the odle that did.
 const OWNER: &str = "@odle_owner";
-/// On a pane whose result was collected: when, in milliseconds. Such panes are
-/// closed when another opens, except for the last agents.
+/// On a pane whose result was collected: when, in milliseconds. [`tidy`] closes
+/// such panes, except for the last agents.
 pub const SEEN: &str = "@odle_seen";
 
 /// On a pane with an odle: `ready`, `working`, or `done-unseen` when the work
@@ -221,13 +221,19 @@ async fn open(owner: &str, cwd: &Path, command: &[u8], job: &Job) -> anyhow::Res
         tmux(&["set", "-p", "-t", &pane, JOB, &format!("{} {}", job.session, job.about)]).await?;
     }
     // After opening, so that the window stays where it is.
-    while tidy(owner).await.unwrap_or(false) {}
+    tidy(owner).await;
     Ok(pane)
 }
 
-/// Close what is no longer needed of the panes with collected results, and say
-/// whether any was: with an agent go the panes that it opened.
-async fn tidy(owner: &str) -> anyhow::Result<bool> {
+/// Close what the odle in the pane `owner` no longer needs of the panes with
+/// collected results.
+pub async fn tidy(owner: &str) {
+    // With an agent go the panes that it opened.
+    while close_unneeded(owner).await.unwrap_or(false) {}
+}
+
+/// Whether any pane was closed.
+async fn close_unneeded(owner: &str) -> anyhow::Result<bool> {
     let format = format!(
         "#{{pane_id}}|#{{session_id}}|#{{{OWNER}}}|#{{{SEEN}}}|#{{window_active}}#{{?session_attached,1,0}}|#{{pane_dead}}|#{{?{RESULT},1,0}}"
     );
@@ -239,18 +245,19 @@ async fn tidy(owner: &str) -> anyhow::Result<bool> {
     Ok(closed)
 }
 
-/// Those to close, of `panes` as [`tidy`] lists them.
+/// Those to close, of `panes` as [`close_unneeded`] lists them.
 fn unneeded<'a>(panes: &'a str, owner: &str) -> Vec<&'a str> {
     let panes: Vec<Vec<&str>> = panes.lines().map(|line| line.split('|').collect()).filter(|pane: &Vec<_>| pane.len() == 7).collect();
     let Some(session) = panes.iter().find(|pane| pane[0] == owner).map(|pane| pane[1]) else { return Vec::new() };
     let mut close = Vec::new();
     let mut agents = Vec::new();
     for pane in panes.iter().filter(|pane| pane[1] == session && !pane[2].is_empty() && !pane[3].is_empty()) {
-        if pane[2] == owner && pane[5..] == ["0", "1"] {
-            agents.push(pane);
-        } else if pane[2] == owner || !panes.iter().any(|other| other[0] == pane[2]) {
-            close.push(pane);
+        let (ours, ended, result) = (pane[2] == owner, pane[5] == "1", pane[6] == "1");
+        if !ours && panes.iter().any(|other| other[0] == pane[2]) || !ended && !result {
+            // Another odle's, or an agent that was given more to do since.
+            continue;
         }
+        if ours && !ended { agents.push(pane) } else { close.push(pane) }
     }
     // The last ones can be asked more.
     agents.sort_by_key(|pane| std::cmp::Reverse(pane[3].parse::<u128>().unwrap_or_default()));
@@ -741,6 +748,8 @@ mod tests {
         );
         // A command, an agent that was quit, and one whose parent is gone.
         assert_eq!(unneeded(&panes, "%0"), ["%1", "%4", "%5"]);
+        // An agent that works again.
+        assert_eq!(unneeded(&format!("{panes}%9|$0|%0|5|01|0|0\n"), "%0"), ["%1", "%4", "%5"]);
         for n in 0..KEEP + 2 {
             // The first one was asked more, last of all.
             let seen = if n == 0 { 9999 } else { 1000 + n };

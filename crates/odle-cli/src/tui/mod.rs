@@ -322,6 +322,9 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     let done = app.take_done();
     screen.draw(terminal::size()?, &done, &[])?;
     drop(raw);
+    if let Some(pane) = tmux::pane() {
+        tmux::tidy(&pane).await;
+    }
     // A session without a prompt has no file.
     if app.session.exists() {
         let name = Session::name(&app.setup.cwd, &app.session);
@@ -1053,6 +1056,9 @@ impl App {
                     // SAFETY: malloc_trim is thread-safe and zero requests no padding.
                     unsafe { libc::malloc_trim(0); }
                     self.pane.idle(result.as_deref());
+                    if let Some(pane) = tmux::pane() {
+                        tokio::spawn(async move { tmux::tidy(&pane).await });
+                    }
                     if (!self.editor.is_empty() || self.stash.is_some()) && self.reload.take_if(|reload| reload.by_model).is_some() {
                         self.note("Reload skipped to keep your draft. Use /reload or /reload-quick when ready.", dim());
                     }
