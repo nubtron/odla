@@ -964,10 +964,10 @@ impl App {
         }
         for (kind, prompt) in &self.pending {
             let label = match kind {
-                PromptKind::Steering => "steering",
-                PromptKind::FollowUp | PromptKind::Wake => "queued",
+                PromptKind::Steering => "⎈",
+                PromptKind::FollowUp | PromptKind::Wake => "[queued]",
             };
-            lines.extend(prompt_lines(&format!("[{label}] {prompt}"), width, dim()));
+            lines.extend(prompt_lines(&format!("{label} {prompt}"), width, dim()));
         }
         if let Some(since) = self.building.or(self.working) {
             let elapsed = since.elapsed();

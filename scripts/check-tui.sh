@@ -106,8 +106,8 @@ basics(){
     keys "/ry-m" Tab "now" Enter; idle 3; ok "a skill is sent as typed" 'n "› /try-me now" SKILL-BODY' 1/0
     ok "the skill's text is in the session" 'logged SKILL-BODY' 1
     keys "slow one" Enter; await 'n "word0 "' 1; keys "queued next" M-Enter "steer now" Enter
-    ok "follow-up and steering are pending" 'n "[queued] queued next" "[steering] steer now"' 1/1
-    keys M-Up; ok "Alt+Up recalls only steering" 'n "› steer now" "[steering] steer now" "[queued] queued next"' 1/0/1
+    ok "follow-up and steering are pending" 'n "[queued] queued next" "⎈ steer now"' 1/1
+    keys M-Up; ok "Alt+Up recalls only steering" 'n "› steer now" "⎈ steer now" "[queued] queued next"' 1/0/1
     keys C-c S-Tab; ok "Shift+Tab changes thinking while working" 'n "glm-5.3-flash 1M H ·"' 1
     keys S-Tab S-Tab; ok "and reaches the highest level" 'n "glm-5.3-flash 1M Max ·"' 1
     keys S-Tab S-Tab; ok "thinking wraps around" 'n "glm-5.3-flash 1M L ·"' 1
@@ -182,8 +182,8 @@ shell(){
     keys '!!echo sparing-$(env | grep -c MallocSpace)' Enter; ok "the setting for malloc is only ours" 'n "  sparing-0"' 1
     keys '!sleep 61' Enter; await 'n "  Running"' 1; keys '!other' Enter
     ok "one runs at a time" 'n "Another command is running" "› !other"' 1/1; keys C-c '/new' Enter; ok "it is not left behind" 'n "Stop the work first"' 1
-    keys 'hello' Enter; ok "a prompt waits for it" 'n "[steering] hello"' 1
-    keys Escape; ok "Esc stops the command only" 'n "[Cancelled]"' 1; idle 1; ok "and the prompt goes on" 'n "› hello" "[steering] hello"' 1/0
+    keys 'hello' Enter; ok "a prompt waits for it" 'n "⎈ hello"' 1
+    keys Escape; ok "Esc stops the command only" 'n "[Cancelled]"' 1; idle 1; ok "and the prompt goes on" 'n "› hello" "⎈ hello"' 1/0
     keys 'slow one' Enter; await 'n "word0 "' 1; keys '!echo meanwhile' Enter; ok "it runs while the agent works" 'n "  meanwhile"' 1
     ok "which goes on" spin 1; keys Escape; ok "until stopped" 'n Stopped.' 1
     leave; $X clear-history; start "" -c; ok "it is shown again" 'n "● ! echo to-the-model" "  to-the-model" "command-run"' 1/1/0
