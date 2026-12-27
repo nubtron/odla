@@ -59,6 +59,15 @@ cargo build && scripts/check-tui.sh target/debug/odle
 scripts/check-tui.sh target/debug/odle tree         # or: separate tree
 ```
 
+If linking takes seconds on Linux, install mold and set it in `~/.cargo/config.toml` of
+that machine, not here, as builds fail where it is missing. All Rust projects there then
+use it, and `RUSTFLAGS` in the environment turns it off:
+
+```toml
+[target.x86_64-unknown-linux-gnu]   # or aarch64-
+rustflags = ["-Clink-arg=-fuse-ld=mold"]
+```
+
 When asked to reload, only reload: call `reload` at once, without running tests,
 clippy or the check scripts first. The build of the reload shows whether it compiles.
 
