@@ -23,7 +23,8 @@ cost since the session was opened, at list prices, also with a ChatGPT plan. Tha
 the replies the model [asked for](scripts.md#the-session-itself), too. Next to
 it are the model, the effort, the output speed (an estimate in green during a reply),
 the tokens in use, how much of the last request came from the provider's cache, what
-extensions show, and the directory with its Git branch. When 20k tokens or more that
+extensions show, and the directory with its Git branch. While the agent works, the
+speed is also next to the spinner. When 20k tokens or more that
 should have come from the cache did not, a line says so, and why if that is known.
 The session file keeps the token counts of each reply, as `usage`.
 

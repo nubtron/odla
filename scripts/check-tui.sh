@@ -111,6 +111,7 @@ basics(){
     keys S-Tab S-Tab; ok "thinking wraps around" 'n "glm-5.3-flash · low"' 1
     resize 50 20; resize 90 20
     ok "streamed text once" 'n "word0 "' 1; ok "one spinner" spin 1
+    ok "with the speed next to it" 'all | grep -cE "^[◐◓◑◒] [0-9]+s · [0-9]+ tok/s"' 1
     keys Escape; ok "stopped" 'n Stopped.' 1; ok "queued prompt is back in the editor" 'n "› queued next"' 1
     keys C-c; keys "line one" S-Enter "line two" C-j "line three"
     ok "Shift+Enter and Ctrl+J insert newlines" 'n "  line two" "  line three"' 1/1

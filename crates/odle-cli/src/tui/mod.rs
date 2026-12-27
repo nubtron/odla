@@ -869,11 +869,15 @@ impl App {
                 lines.push(cut(Line::styled(text, Style::new().fg(Color::Yellow)), width));
                 return lines;
             }
-            let mut text = format!("{frame} {}s", elapsed.as_secs());
-            if let Some(thought) = self.thought.lines().rev().find(|line| !line.trim().is_empty()) {
-                text += &format!(" · {}", thought.trim().trim_matches('*'));
+            let yellow = Style::new().fg(Color::Yellow);
+            let mut spans = vec![Span::styled(format!("{frame} {}s", elapsed.as_secs()), yellow)];
+            if let Some(speed) = self.speed.span() {
+                spans.extend([Span::styled(" · ", yellow), speed]);
             }
-            lines.push(cut(Line::styled(text, Style::new().fg(Color::Yellow)), width));
+            if let Some(thought) = self.thought.lines().rev().find(|line| !line.trim().is_empty()) {
+                spans.push(Span::styled(format!(" · {}", thought.trim().trim_matches('*')), yellow));
+            }
+            lines.push(cut(Line::from(spans), width));
             lines.push(Line::default());
         }
         if self.reload.as_ref().is_some_and(|reload| !reload.by_model || self.working.is_none()) {
