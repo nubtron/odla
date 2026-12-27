@@ -1,7 +1,7 @@
 # odle
 
-A small coding agent in Rust, made to use little memory when many sessions are
-open at once.
+A small coding agent for the terminal, made to use little memory when many sessions
+are open at once.
 
 It is named after the Odle, the peaks above Ortisei in the Dolomites. The name means
 "needles" in Ladin: many thin ones, side by side.
