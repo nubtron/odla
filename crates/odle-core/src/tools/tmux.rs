@@ -4,7 +4,8 @@
 //! holds the output and the exit code; other facts are options of the pane.
 //! So they cost this process nothing, outlive it, and the user can see them.
 
-use std::ffi::OsStr;
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -20,7 +21,7 @@ use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep, timeout};
 
 use super::bash::Output;
-use super::{MAX_BYTES, MAX_WHOLE, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, in_cwd};
+use super::{Env, MAX_BYTES, MAX_WHOLE, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, in_cwd};
 use crate::view::View;
 use crate::extension::{Host, from};
 use crate::message::Message;
@@ -141,12 +142,14 @@ async fn tmux(args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim_end_matches('\n').to_owned())
 }
 
-/// Write a script that runs `command` as `bash` here would. A new pane has the
+/// Write a script that runs `command` as `bash` here would, with the changes of `env`. A new pane has the
 /// environment tmux was started with, not this process's, and passing ours as
 /// arguments would show any keys in it to other users.
 fn script(owner: &str, command: &[u8], job: &Job) -> std::io::Result<PathBuf> {
     let mut text = b"rm -f \"$0\"\n".to_vec();
-    for (name, value) in std::env::vars_os() {
+    let mut all: BTreeMap<OsString, Option<OsString>> = std::env::vars_os().map(|(name, value)| (name, Some(value))).collect();
+    all.extend(job.env.iter().map(|(name, value)| (name.into(), value.as_ref().map(OsString::from))));
+    for (name, value) in all {
         let bytes = name.as_bytes();
         let valid = bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
             && bytes.first().is_some_and(|byte| !byte.is_ascii_digit());
@@ -154,10 +157,12 @@ fn script(owner: &str, command: &[u8], job: &Job) -> std::io::Result<PathBuf> {
         let own = [&b"TMUX"[..], b"TERM", b"BASH"].iter().any(|start| bytes.starts_with(start))
             || matches!(bytes, b"PWD" | b"OLDPWD" | b"SHLVL" | b"SHELLOPTS" | b"UID" | b"EUID" | b"PPID" | b"_");
         if valid && !own {
-            text.extend_from_slice(b"export ");
+            text.extend_from_slice(if value.is_some() { b"export " } else { b"unset " });
             text.extend_from_slice(bytes);
-            text.push(b'=');
-            text.extend(quote(&value));
+            if let Some(value) = value {
+                text.push(b'=');
+                text.extend(quote(&value));
+            }
             text.push(b'\n');
         }
     }
@@ -200,6 +205,8 @@ struct Job {
     is_fork: bool,
     /// Whether [`report`] tells how it ended.
     report: bool,
+    /// For a command. An agent has extensions of its own, for its own directory.
+    env: Env,
 }
 
 /// `kind` and the start of `task`, in one line. A last `;` would end the tmux
@@ -382,9 +389,9 @@ struct Opener {
 }
 
 impl Opener {
-    async fn open(&self, cwd: &Path, command: &[u8], about: String, is_agent: bool, is_fork: bool) -> ToolOutput {
+    async fn open(&self, cwd: &Path, command: &[u8], about: String, is_agent: bool, is_fork: bool, env: Env) -> ToolOutput {
         let session = self.host.session().map(|(id, _)| id).unwrap_or_default();
-        let job = Job { session, about, is_agent, is_fork, report: self.interactive };
+        let job = Job { session, about, is_agent, is_fork, report: self.interactive, env };
         let _one = self.opening.lock().await;
         let opened = open(&self.pane, cwd, command, &job).await;
         self.host.opened().notify_one();
@@ -419,7 +426,7 @@ pub(crate) async fn reopen(host: &Host, agent: &AgentSession, cwd: &Path, messag
     }
     let session = host.session().map(|(id, _)| id).unwrap_or_default();
     let about = about(if agent.scout { "scout" } else { "agent" }, message);
-    let job = Job { session, about, is_agent: true, is_fork: agent.fork, report: true };
+    let job = Job { session, about, is_agent: true, is_fork: agent.fork, report: true, env: Env::new() };
     let pane = open(&owner, &agent.cwd, &command, &job).await?;
     host.opened().notify_one();
     Ok(pane)
@@ -529,7 +536,7 @@ impl Tool for Run {
             Ok(args) => args,
             Err(output) => return output,
         };
-        self.0.open(&ctx.cwd, args.command.as_bytes(), about(COMMAND, &args.command), false, false).await
+        self.0.open(&ctx.cwd, args.command.as_bytes(), about(COMMAND, &args.command), false, false, ctx.env.clone()).await
     }
 }
 
@@ -623,7 +630,7 @@ impl Tool for Agent {
             command.push(b' ');
             command.extend(quote(word));
         }
-        let output = self.opener.open(&cwd, &command, about(self.kind.name, &args.task), true, fork).await;
+        let output = self.opener.open(&cwd, &command, about(self.kind.name, &args.task), true, fork, Env::new()).await;
         if output.is_error && let Some(Ok(copy)) = copy {
             let _ = std::fs::remove_file(copy);
         }
@@ -840,6 +847,17 @@ mod tests {
         command.extend(quote(OsStr::new(text)));
         let output = std::process::Command::new("bash").arg("-c").arg(OsStr::from_bytes(&command)).output().unwrap();
         assert_eq!(String::from_utf8(output.stdout).unwrap(), text);
+    }
+
+    #[test]
+    fn a_pane_gets_the_changed_environment() {
+        let env = Env::from([("ODLE_T".into(), Some("it's".into())), ("HOME".into(), None), ("a;b".into(), Some("x".into()))]);
+        let job = Job { session: String::new(), about: String::new(), is_agent: false, is_fork: false, report: false, env };
+        let path = script("%1", b"true", &job).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(text.contains("\nexport ODLE_T='it'\\''s'\n") && text.contains("\nunset HOME\n"), "{text}");
+        assert!(!text.contains("export HOME=") && !text.contains("a;b"));
     }
 
     #[test]

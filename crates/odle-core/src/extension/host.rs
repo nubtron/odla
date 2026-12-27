@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -15,7 +16,7 @@ use crate::decision::DecisionModel;
 use crate::dialog::{Choices, Dialog, Input, Step};
 use crate::model::{Effort, ModelClient, Usage};
 use crate::provider::{ModelInfo, RigClient};
-use crate::tools::ToolOutput;
+use crate::tools::{Env, ToolOutput};
 use crate::view::{Line, Panel, Place, View};
 
 /// How an extension acts on the session that is open, from anywhere and at any
@@ -89,6 +90,8 @@ struct Link {
     compact: bool,
     /// How many replies it asked other models for since the user's last prompt.
     asked: usize,
+    /// Of each extension that set some.
+    env: BTreeMap<&'static str, Env>,
     /// Cancelled when the session is left; then there is another for the next.
     cancel: CancellationToken,
 }
@@ -188,7 +191,9 @@ impl Host {
 
     /// Stop what extensions do in the background, as the session is left.
     pub fn stop(&self) {
-        std::mem::take(&mut self.shared.link.lock().unwrap().cancel).cancel();
+        let mut link = self.shared.link.lock().unwrap();
+        link.env.clear();
+        std::mem::take(&mut link.cancel).cancel();
     }
 
     /// The same, and wait until it has ended.
@@ -342,6 +347,20 @@ impl Host {
     /// extension to set it wins.
     pub fn title(&self, title: Option<String>) {
         self.emit(Event::Title { extension: self.name, title });
+    }
+
+    /// Change the environment of each command from now on, until the session is left:
+    /// those of the model, of triggers and of the user. `None` takes a variable away.
+    /// This replaces all that the extension set before. For the same variable, the
+    /// extension whose name comes last wins. Agents that are started do not get it, as
+    /// they have extensions of their own.
+    pub fn set_env(&self, env: Env) {
+        self.shared.link.lock().unwrap().env.insert(self.name, env);
+    }
+
+    /// What all extensions set.
+    pub(crate) fn env(&self) -> Env {
+        self.shared.link.lock().unwrap().env.values().flatten().map(|(name, value)| (name.clone(), value.clone())).collect()
     }
 
     /// Show `view` near the prompt until [`Self::close_panel`], or until the session is

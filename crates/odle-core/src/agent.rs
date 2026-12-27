@@ -400,10 +400,18 @@ impl Shell {
             Command::Shell { command, tell } => {
                 self.stop = CancellationToken::new();
                 self.awaited = *tell;
-                let ctx = ToolCtx { cwd: self.cwd.clone(), cancel: self.stop.clone(), whole: false };
-                let (command, tell) = (command.clone(), *tell);
+                let ctx = ToolCtx { cwd: self.cwd.clone(), env: hooks.host.env(), cancel: self.stop.clone(), whole: false };
+                let (command, tell, hooks) = (command.clone(), *tell, hooks.clone());
                 self.running.spawn(async move {
-                    let output = Bash { patient: true }.run(json!({"command": command}), &ctx).await;
+                    let allowed = tokio::select! {
+                        biased;
+                        () = ctx.cancel.cancelled() => Err("[Cancelled before it ran]".into()),
+                        allowed = hooks.user_command(&command) => allowed,
+                    };
+                    let output = match allowed {
+                        Ok(()) => Bash { patient: true }.run(json!({"command": command}), &ctx).await,
+                        Err(why) => ToolOutput::error(why),
+                    };
                     (command, tell, output)
                 });
             }
@@ -1216,7 +1224,7 @@ impl Caller {
         };
         let call = changed.as_deref().unwrap_or(call);
         let Some(tool) = tool else { return self.run_script(call, stop).await };
-        let ctx = ToolCtx { cwd: self.cwd.clone(), cancel: stop.clone(), whole: in_script };
+        let ctx = ToolCtx { cwd: self.cwd.clone(), env: self.hooks.host.env(), cancel: stop.clone(), whole: in_script };
         tool.run(call.function.arguments_value(), &ctx).await
     }
 

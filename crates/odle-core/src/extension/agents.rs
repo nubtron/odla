@@ -659,7 +659,7 @@ mod tests {
 
     impl One {
         async fn send(&self, to: &str, message: &str) -> ToolOutput {
-            let ctx = ToolCtx { cwd: "/".into(), cancel: CancellationToken::new(), whole: false };
+            let ctx = ToolCtx { cwd: "/".into(), env: Default::default(), cancel: CancellationToken::new(), whole: false };
             Send(Arc::clone(&self.agents.0), self.host.clone()).run(json!({"to": to, "message": message}), &ctx).await
         }
 

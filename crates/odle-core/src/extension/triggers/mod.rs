@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use super::host::until;
 use super::{CommandSpec, Extension, Host, Loader, woken};
 use crate::agent::{Event, Outcome, PromptKind};
-use crate::tools::{Bash, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument};
+use crate::tools::{Bash, Env, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument};
 use crate::view::View;
 use journal::{All, Due, Journal, Kind, Opened, Phase, Record, Spec, Trigger, What, When, apply, hash};
 use when::Schedule;
@@ -538,9 +538,9 @@ fn tail(text: &str) -> &str {
 }
 
 /// Run the script of `when` once. `known` are the lines seen so far.
-async fn look(when: &When, known: Option<&[u64]>, cwd: &Path, seconds: u64) -> Look {
+async fn look(when: &When, known: Option<&[u64]>, cwd: &Path, env: Env, seconds: u64) -> Look {
     let (When::WaitFor { script, .. } | When::Watch { script, .. }) = when else { return Look::No(String::new()) };
-    let ctx = ToolCtx { cwd: cwd.into(), cancel: CancellationToken::new(), whole: true };
+    let ctx = ToolCtx { cwd: cwd.into(), env, cancel: CancellationToken::new(), whole: true };
     let output = Bash::default().run(json!({"command": script, "timeout": seconds}), &ctx).await;
     let text = tail(&output.text).to_owned();
     match (when, output.exit_code) {
@@ -636,7 +636,7 @@ impl Tend {
 
     async fn look(&self, trigger: &Trigger) -> Look {
         let cwd = self.state.now.lock().unwrap().cwd.clone();
-        let look = look(&trigger.spec.when, trigger.known.as_deref(), &cwd, self.state.settings.check_timeout).await;
+        let look = look(&trigger.spec.when, trigger.known.as_deref(), &cwd, self.host.env(), self.state.settings.check_timeout).await;
         self.state.now.lock().unwrap().looked.insert(self.name.clone(), (Timestamp::now(), look.got()));
         look
     }
@@ -756,7 +756,7 @@ impl Tend {
         let mut input = tempfile::NamedTempFile::new()?;
         input.write_all(due.text.as_bytes())?;
         self.record(What::Started { seen: due.seen })?;
-        let ctx = ToolCtx { cwd, cancel: CancellationToken::new(), whole: true };
+        let ctx = ToolCtx { cwd, env: self.host.env(), cancel: CancellationToken::new(), whole: true };
         let arguments = json!({"command": command, "timeout": self.state.settings.run_timeout, "stdin_from": input.path()});
         let output = Bash::default().run(arguments, &ctx).await;
         let mut now = self.state.now.lock().unwrap();
@@ -823,7 +823,7 @@ impl Create {
         let (mut seen, mut found) = (None, String::new());
         // A mistake in the script shows at once, and what is there now is known.
         if !matches!(spec.when, When::At(_)) {
-            let first = look(&spec.when, None, &ctx.cwd, state.settings.check_timeout);
+            let first = look(&spec.when, None, &ctx.cwd, ctx.env.clone(), state.settings.check_timeout);
             // A `WaitFor` can do without, and its script may itself wait.
             let limit = if matches!(spec.when, When::WaitFor { .. }) { FIRST } else { Duration::MAX };
             let look = tokio::select! {

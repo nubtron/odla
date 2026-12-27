@@ -456,6 +456,10 @@ time since something started move by themselves.
 terminal's window or tab. A `Span` can be a `link` to a web page, in terminals that
 support that; tmux passes it on with `set -as terminal-features ",*:hyperlinks"`.
 
+`host.set_env(env)` changes the environment of all commands of the session, also in tmux
+panes and with `!`, such as to use a project's virtual environment. `user_command` can
+refuse what the user runs with `!`.
+
 A tool says with `show` how its calls look, and can give its result a `view`, as `edit`
 does with what it changed. `tool_result` can set that for the tools of others, too.
 

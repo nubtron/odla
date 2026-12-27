@@ -1362,3 +1362,70 @@ async fn each_tool_says_how_its_calls_look() {
     assert_eq!(show("gone", json!({"a": 1})), r#"{"a":1}"#.into());
     assert_eq!(show("edit", json!({"path": 5})), "".into());
 }
+
+/// Sets a variable and takes one away, and refuses some commands of the user.
+struct Venv;
+
+#[async_trait]
+impl Extension for Venv {
+    fn name(&self) -> &'static str {
+        "venv"
+    }
+
+    fn session_start(&self, _: &str, _: &Path, host: &Host) {
+        host.set_env([("ODLE_VENV".into(), Some("here".into())), ("HOME".into(), None)].into());
+    }
+
+    async fn user_command(&self, command: &str, _: &Host) -> Result<(), String> {
+        match command {
+            "wait" => std::future::pending().await,
+            "rm" => Err("not that".into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+const SHOW_ENV: &str = "echo ${ODLE_VENV-none} ${HOME-none}";
+
+#[tokio::test]
+async fn an_extension_sets_the_environment_of_all_commands() {
+    let code = format!("print(bash('{SHOW_ENV}').output) print(io.popen('{SHOW_ENV}'):read('a')) os.execute('{SHOW_ENV}')");
+    let mut t = start_with(ToolMode::Lua, vec![Step::Call("lua", json!({"code": code})), Step::Say("ok")], vec![Arc::new(Venv)]);
+    t.agent.send(Command::Prompt("go".into()));
+    t.until_idle().await;
+    assert_eq!(result(&t.saved()[2]).0.matches("here none").count(), 3, "{}", result(&t.saved()[2]).0);
+    t.agent.send(shell(SHOW_ENV, true));
+    assert_eq!(t.shell_output().await.trim(), "here none");
+}
+
+#[tokio::test]
+async fn an_extension_can_refuse_a_command_of_the_user() {
+    let mut t = start(vec![], vec![Arc::new(Venv)]);
+    t.agent.send(shell("rm", true));
+    assert_eq!(t.shell_output().await, "not that");
+    t.agent.send(shell("wait", false));
+    t.agent.send(Command::StopShell);
+    assert!(t.shell_output().await.contains("Cancelled"));
+}
+
+#[tokio::test]
+async fn an_extension_sees_the_commands_of_a_script() {
+    let code = "print(pcall(os.execute, 'touch a')) print(pcall(io.popen, 'touch b'))";
+    let mut t = start_with(ToolMode::Lua, vec![Step::Call("lua", json!({"code": code})), Step::Say("ok")], vec![Arc::new(NoCommands)]);
+    t.agent.send(Command::Prompt("go".into()));
+    t.until_idle().await;
+    assert!(!t.dir.path().join("a").exists() && !t.dir.path().join("b").exists());
+}
+
+struct NoCommands;
+
+#[async_trait]
+impl Extension for NoCommands {
+    fn name(&self) -> &'static str {
+        "no-commands"
+    }
+
+    async fn tool_call(&self, call: &ToolCall, _: &Host) -> Decision {
+        if call.function.name.as_str() == "bash" { Decision::Block("no commands".into()) } else { Decision::Allow }
+    }
+}

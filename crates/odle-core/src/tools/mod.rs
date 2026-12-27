@@ -11,6 +11,7 @@ mod session;
 pub mod tmux;
 pub(crate) mod tree;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -96,9 +97,15 @@ impl ToolOutput {
     }
 }
 
+/// What the environment of a command has other than this process: a value, or `None`
+/// for a variable that it does not get.
+pub type Env = BTreeMap<String, Option<String>>;
+
 #[derive(Clone, Debug)]
 pub struct ToolCtx {
     pub cwd: PathBuf,
+    /// For the commands that a tool runs; see [`Host::set_env`](crate::extension::Host::set_env).
+    pub env: Env,
     /// Tools that can take long must stop when this is cancelled.
     pub cancel: CancellationToken,
     /// The result is for a script, not the model: give all of it, and only it.

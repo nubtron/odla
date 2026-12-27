@@ -88,6 +88,12 @@ pub trait Extension: Send + Sync {
     }
 
     async fn tool_result(&self, _call: &ToolCall, _output: &mut ToolOutput) {}
+
+    /// The user runs `command` with `!`. An error is shown instead of running it. The
+    /// agent does not wait for this, but the command does, until the user stops it.
+    async fn user_command(&self, _command: &str, _host: &Host) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Makes an extension from its settings. `None` when it has no use here.
@@ -203,5 +209,12 @@ impl Hooks {
         for (extension, _) in &*self.all {
             extension.tool_result(call, output).await;
         }
+    }
+
+    pub async fn user_command(&self, command: &str) -> Result<(), String> {
+        for (extension, host) in &*self.all {
+            extension.user_command(command, host).await?;
+        }
+        Ok(())
     }
 }

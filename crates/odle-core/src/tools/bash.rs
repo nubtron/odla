@@ -126,6 +126,12 @@ async fn run(args: &BashArgs, ctx: &ToolCtx) -> std::io::Result<ToolOutput> {
         .stdout(writer)
         .stderr(stderr)
         .process_group(0);
+    for (name, value) in &ctx.env {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
     let mut child = command.spawn()?;
     // The command holds the write end too; without this the pipe never closes.
     drop(command);
@@ -297,7 +303,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     fn ctx() -> ToolCtx {
-        ToolCtx { cwd: std::env::temp_dir(), cancel: CancellationToken::new(), whole: false }
+        ToolCtx { cwd: std::env::temp_dir(), env: Default::default(), cancel: CancellationToken::new(), whole: false }
     }
 
     async fn bash(command: &str) -> ToolOutput {
