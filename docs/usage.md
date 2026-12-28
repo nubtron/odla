@@ -102,6 +102,10 @@ gets them all the same. While Ctrl+T shows the thinking, it says `thinking shown
 only its last line is next to the spinner. Both stay that way after `/new`, `/reload` and
 sleeping, and each new odle starts with results and without thinking.
 
+There is one spinner for each call that runs at that moment, so `◐◐◐ 12s` means three at
+the same time. Of more than eight, the rest is a number, as in `◐◐◐◐◐◐◐◐ +4 12s`. A script
+that waits for its calls does not count, and there is one while the model writes.
+
 What there is of the thinking depends on the provider: some send all of it, some a summary,
 as Codex does, and some nothing. Ctrl+T also shows that of earlier replies, though in a long
 session the oldest may be gone.

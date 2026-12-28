@@ -80,6 +80,8 @@ const SPIN: Duration = Duration::from_millis(120);
 const QUIET: Duration = Duration::from_secs(1);
 /// The o of odle, rolling.
 const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
+/// How many of them show calls that run at the same time; more are a number.
+const SPINNERS: usize = 8;
 const OUTPUT_ROWS: usize = 5;
 /// Of a command that the user ran, to see what it says.
 const SHELL_ROWS: usize = 50;
@@ -522,6 +524,20 @@ struct App {
     panels: Panels,
     quit_asked: bool,
     quit: bool,
+}
+
+/// How many of the running calls do something themselves: a script that waits for its
+/// calls, which are named after it, does not count.
+fn at_once(ids: &[String]) -> usize {
+    let waits = |id: &str| ids.iter().any(|other| other.strip_prefix(id).is_some_and(|rest| rest.starts_with('/')));
+    ids.iter().filter(|id| !waits(id)).count()
+}
+
+/// One for each call, and one while the model writes.
+fn spinners(frame: &str, calls: usize) -> String {
+    let more = calls.saturating_sub(SPINNERS);
+    let shown = frame.repeat(calls.clamp(1, SPINNERS));
+    if more > 0 { format!("{shown} +{more}") } else { shown }
 }
 
 fn dim() -> Style {
@@ -1038,7 +1054,8 @@ impl App {
                 return lines;
             }
             let yellow = Style::new().fg(Color::Yellow);
-            let mut spans = vec![Span::styled(format!("{frame} {}s", elapsed.as_secs()), yellow)];
+            let ids: Vec<String> = self.running.iter().map(|(call, _)| call.id.to_string()).collect();
+            let mut spans = vec![Span::styled(format!("{} {}s", spinners(frame, at_once(&ids)), elapsed.as_secs()), yellow)];
             if let Some(speed) = self.speed.span() {
                 spans.extend([Span::styled(" · ", yellow), speed]);
             }
@@ -2054,5 +2071,20 @@ fn home_relative(path: &Path) -> String {
         Some(rest) if rest.as_os_str().is_empty() => "~".into(),
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn there_is_a_spinner_for_each_call_that_does_something() {
+        let count = |ids: &[&str]| at_once(&ids.iter().map(|id| id.to_string()).collect::<Vec<_>>());
+        // The script `a` waits for two calls, `ab` has none yet.
+        assert_eq!(count(&["a", "a/1", "a/2", "ab"]), 3);
+        assert_eq!(spinners("◐", count(&[])), "◐");
+        assert_eq!(spinners("◐", 3), "◐◐◐");
+        assert_eq!(spinners("◐", 12), "◐◐◐◐◐◐◐◐ +4");
     }
 }
