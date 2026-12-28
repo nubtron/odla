@@ -36,7 +36,7 @@ pub use rig_core::providers::registry::Format as Protocol;
 
 use crate::config::{Limits, ModelConfig, variable};
 use crate::images;
-use crate::model::{Delta, Effort, ModelClient, ModelError, Pricing, Request, Retry, ServiceTier, Turn, Usage, Verbosity, compaction_limit};
+use crate::model::{Delta, Effort, ModelClient, ModelError, Pricing, ReplyTime, Request, Retry, ServiceTier, Turn, Usage, Verbosity, compaction_limit};
 use crate::paths;
 use crate::secrets::SealedStore;
 
@@ -627,41 +627,53 @@ impl ModelClient for RigClient {
             stream = model.stream(request).map_err(failed)?;
             next = stream.next().await;
         }
-        let mut start = None;
+        let mut started = false;
+        let (mut first, mut last) = (None, asked);
         let mut reasoned = 0;
         while let Some(item) = next {
             let item = item.map_err(|error| {
                 let error = failed(error);
-                ModelError { quick: error.quick && start.is_none(), ..error }
+                ModelError { quick: error.quick && !started, ..error }
             })?;
-            start.get_or_insert_with(Instant::now);
-            match item {
-                Item::Event(StreamEvent::Text { text, .. }) => on_delta(Delta::Text(text)),
+            started = true;
+            let delta = match item {
+                Item::Event(StreamEvent::Text { text, .. }) => Some(Delta::Text(text)),
                 Item::Event(StreamEvent::Reasoning { text, .. }) => {
                     reasoned += text.chars().count() as u64;
-                    on_delta(Delta::Reasoning(text));
+                    Some(Delta::Reasoning(text))
                 }
-                Item::Event(StreamEvent::Arguments { json, .. }) => on_delta(Delta::Arguments(json)),
-                _ => {}
+                Item::Event(StreamEvent::Arguments { json, .. }) => Some(Delta::Arguments(json)),
+                _ => None,
+            };
+            if let Some(delta) = delta {
+                let text = match &delta {
+                    Delta::Text(text) | Delta::Reasoning(text) | Delta::Arguments(text) => text,
+                };
+                if !text.is_empty() {
+                    last = Instant::now();
+                    first.get_or_insert(last);
+                }
+                on_delta(delta);
             }
             next = stream.next().await;
         }
         let response = stream.finish().await.map_err(failed)?;
+        let whole = asked.elapsed();
         if let Some(error) = &response.error {
             return Err(ModelError::fatal(error.clone()));
         }
         let usage = self.priced(response.usage);
-        let mut time = start.map(|start| start.elapsed()).unwrap_or_default();
-        // Nothing comes while the model reasons in secret, but those tokens count, so
-        // their time does too. About four characters are a token.
+        let streamed = first.map_or(Duration::ZERO, |first| last - first);
+        // Hidden tokens count in usage, but we can't time them from the stream.
         let hidden = usage.reasoning_tokens.unwrap_or_default().saturating_sub(reasoned / 4);
-        let secret = hidden * 4 > usage.output_tokens.unwrap_or_default();
-        // Some hosts hold a reply back and send it at once. Then the time it took to
-        // arrive says nothing about the model.
-        let whole = asked.elapsed();
-        if secret || time * 10 < whole {
-            time = whole;
-        }
+        let secret = hidden > usage.output_tokens.unwrap_or_default() / 4;
+        // A short burst after a long wait may have been buffered. Don't let a
+        // late usage or completion packet make that burst look like streaming.
+        let time = if secret || streamed < ReplyTime::MIN_SAMPLE || streamed * 10 < last - asked {
+            ReplyTime::EndToEnd(whole)
+        } else {
+            ReplyTime::Streamed(streamed)
+        };
         let message = response.message().ok_or_else(|| ModelError {
             retry: Retry::Soon,
             usage: Some(Box::new(usage)),

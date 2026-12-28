@@ -43,12 +43,15 @@ without one, [set it](models.md#prices). A reply that you stop, as with Esc, is 
 counted, though its provider may charge for it: what it took is only known at its end. Next to
 it are the model with the size of its context window, the effort (`min`, `L`, `M`, `H`,
 `XH` or `Max`, in a hotter color the higher it is), and the directory with its Git
-branch, shortened when there is little room. Then come the output speed (an estimate in
-green during a reply), the tokens in use, how much of the last request came from the
-provider's cache, and what extensions show. While the agent works, the speed is also
-next to the spinner. For a reply with hidden reasoning, or one that arrives all
-at once, it is counted from the request on, as nothing shows when the model began. When 20k tokens or more that
-should have come from the cache did not, a line says so, and why if that is known.
+branch, shortened when there is little room. Then come the output speed, the tokens
+in use, how much of the last request came from the provider's cache, and what
+extensions show. While the agent works, the speed is also next to the spinner.
+Green estimates the rate of incoming output while it is streaming; during a pause
+it goes back to the last completed rate in grey. A completed rate normally times
+the stream, not the wait for the first output or the final usage report. When hidden
+reasoning or buffering makes that unreliable, `tok/s avg` includes the whole request.
+When 20k tokens or more that should have come from the cache did not, a line says
+so, and why if that is known.
 The session file keeps the token counts and cost of each reply, as `usage`, and other
 calls that cost something as entries of the type `spent`. Older versions of Odle cannot
 open a session that has those.

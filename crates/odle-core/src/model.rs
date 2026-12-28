@@ -112,13 +112,25 @@ pub enum Delta {
     Arguments(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyTime {
+    /// From the first to the last piece of output.
+    Streamed(Duration),
+    /// From request to completion when hidden reasoning or buffering made it
+    /// impossible to time generation separately.
+    EndToEnd(Duration),
+}
+
+impl ReplyTime {
+    /// Shorter samples say more about the network than the model.
+    pub const MIN_SAMPLE: Duration = Duration::from_millis(100);
+}
+
 #[derive(Clone, Debug)]
 pub struct Turn {
     pub message: Message,
     pub usage: Usage,
-    /// From the first sign of the reply to its end, or from the request when the
-    /// model reasoned without showing it, or the reply came all at once.
-    pub time: Duration,
+    pub time: ReplyTime,
     /// The reply hit the output limit, so its last part may be cut short.
     pub truncated: bool,
 }
