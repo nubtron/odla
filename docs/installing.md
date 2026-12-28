@@ -50,9 +50,9 @@ root of the repository, and commit that. Each copy of odle can have its own:
   `tools/odle/AGENTS.md`": agents started at the root do not load that one.
 
 `/reload` finds the directory by itself. A slot of `scripts/slot.sh` is a worktree of the
-whole repository, and `take` prints the path of odle in it. If the main branch is not `main`,
-run `git config odle.main <branch>`. If five worktrees are too many, run
-`git config odle.slotCount <number>`.
+whole repository, and `take` prints the path of odle in it. The main branch is that of
+`origin`, or the one set with `git config odle.main <branch>`. If five worktrees are too many, run
+`git config odle.slotCount <number>`. Such settings are only for your clone.
 
 If a `Cargo.toml` above it has a `[workspace]` whose `members` match directories of odle,
 add odle's to its `exclude`: odle is a workspace of its own.

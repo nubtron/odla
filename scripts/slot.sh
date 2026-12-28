@@ -8,7 +8,8 @@
 # There are up to 5, made when needed. To have another number:
 #        git config odle.slotCount 3
 # odle may be in a directory of a larger repository: a slot is then a worktree of all of
-# it, and `take` prints where odle is in there. If the main branch is not `main`:
+# it, and `take` prints where odle is in there. The main branch is that of `origin`, or else
+# `main`. To name another:
 #        git config odle.main master
 # A slot with a branch is taken; a free one is clean and detached at a commit of main.
 # A free one has no `target`: that of the last one freed is kept, and a slot that is
@@ -17,7 +18,8 @@ die(){ echo "$*" >&2; exit 1; }
 common=$(git -C "$(dirname "$0")" rev-parse --path-format=absolute --git-common-dir) || exit 1
 # Where odle is in the repository, such as `tools/odle/`: empty at the root.
 prefix=$(git -C "$(dirname "$0")/.." rev-parse --show-prefix) || exit 1
-main=$(git -C "$common" config odle.main || echo main)
+main=$(git -C "$common" config odle.main || git -C "$common" symbolic-ref -q --short refs/remotes/origin/HEAD || echo main)
+main=${main#origin/}
 git -C "$common" show-ref -q --verify "refs/heads/$main" || die "There is no branch $main. Name the main one with: git config odle.main <branch>"
 count=$(git -C "$common" config odle.slotCount || echo 5)
 [[ $count =~ ^[1-9][0-9]?$ ]] || die "odle.slotCount must be a number from 1 to 99, not '$count'."
