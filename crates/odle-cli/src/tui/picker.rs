@@ -39,21 +39,40 @@ pub struct ServerRow {
     pub not_for: Vec<String>,
     /// Whether the user would have to sign in first.
     pub needs_sign_in: bool,
+    /// Why its last start failed, if it has not run since.
+    pub failed: Option<String>,
 }
 
 impl ServerRow {
     /// Those that need the user first, as pi orders them: one waiting for a
-    /// sign-in, then running ones, then the others this agent gets, and last
-    /// those for other agents.
+    /// sign-in, then one whose last start failed, then running ones, then the
+    /// others this agent gets, and last those for other agents.
     fn rank(&self) -> u8 {
         if self.needs_sign_in {
             0
-        } else if self.running.is_some() {
+        } else if self.failed.is_some() && self.running.is_none() {
             1
-        } else if self.not_for.is_empty() {
+        } else if self.running.is_some() {
             2
-        } else {
+        } else if self.not_for.is_empty() {
             3
+        } else {
+            4
+        }
+    }
+
+    /// The mark at the left of its row: a filled dot, green when it runs,
+    /// yellow when it waits for a sign-in and red when its last start failed;
+    /// an empty one when it has not started, as it starts when it is used.
+    fn mark(&self) -> (&'static str, Style) {
+        if self.running.is_some() {
+            ("●", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD))
+        } else if self.needs_sign_in {
+            ("●", Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+        } else if self.failed.is_some() {
+            ("●", Style::new().fg(Color::Red).add_modifier(Modifier::BOLD))
+        } else {
+            ("○", dim())
         }
     }
 }
@@ -302,8 +321,10 @@ impl Picker {
                 }
                 Choice::Server(row) => {
                     let selected = at == self.at;
+                    let (mark, mark_style) = row.mark();
                     let mut line = Line::from(vec![
                         Span::styled(if selected { "→ " } else { "  " }, bold),
+                        Span::styled(format!("{mark} "), mark_style),
                         Span::styled(row.name.clone(), if selected { bold } else { Style::new() }),
                     ]);
                     if !row.about.is_empty() {
@@ -317,6 +338,9 @@ impl Picker {
                     }
                     if let Some(tools) = row.running {
                         line.spans.push(Span::styled(format!(" · running, {tools} tools"), dim()));
+                    }
+                    if row.failed.is_some() && !row.needs_sign_in && row.running.is_none() {
+                        line.spans.push(Span::styled(" · last try failed", Style::new().fg(Color::Red)));
                     }
                     if !row.not_for.is_empty() {
                         line.spans.push(Span::styled(format!(" · not for {}", row.not_for.join(", ")), dim()));
@@ -483,7 +507,7 @@ mod tests {
     }
 
     fn row(name: &str, about: &str) -> ServerRow {
-        ServerRow { name: name.into(), about: about.into(), place: "x".into(), signed_in: false, running: None, not_for: Vec::new(), needs_sign_in: false }
+        ServerRow { name: name.into(), about: about.into(), place: "x".into(), signed_in: false, running: None, not_for: Vec::new(), needs_sign_in: false, failed: None }
     }
 
     #[test]
@@ -494,16 +518,34 @@ mod tests {
         waiting.needs_sign_in = true;
         let mut running = row("jira", "Issues");
         running.running = Some(4);
-        let mut picker = Picker::servers(vec![other, row("open", ""), waiting, running]);
+        let mut broken = row("broken", "");
+        broken.failed = Some("it crashed".into());
+        let mut picker = Picker::servers(vec![other, row("open", ""), waiting, running, broken]);
         let names: Vec<_> = picker.visible.iter().map(|&i| match &picker.choices[i] { Choice::Server(row) => row.name.clone(), _ => unreachable!() }).collect();
-        assert_eq!(names, ["slack", "jira", "open", "looker"]);
+        assert_eq!(names, ["slack", "broken", "jira", "open", "looker"]);
         picker.paste("things");
         assert_eq!(picker.visible.len(), 1);
         assert!(matches!(picker.selected(), Some(Choice::Server(row)) if row.name == "looker"));
         picker.key(KeyCode::Up.into());
         assert_eq!(picker.at, 0);
         for _ in 0..6 { picker.key(KeyCode::Backspace.into()); }
-        assert_eq!(picker.visible.len(), 4);
+        assert_eq!(picker.visible.len(), 5);
+        // The mark at the left of a row says how it stands, before its name.
+        let marks: Vec<_> = ["slack", "broken", "jira", "open", "looker"].iter().map(|name| {
+            let row = picker.choices.iter().find_map(|choice| match choice { Choice::Server(row) if &row.name == name => Some(row), _ => None }).unwrap();
+            (*name, row.mark())
+        }).collect();
+        assert_eq!(marks, [
+            ("slack", ("●", Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD))),
+            ("broken", ("●", Style::new().fg(Color::Red).add_modifier(Modifier::BOLD))),
+            ("jira", ("●", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD))),
+            ("open", ("○", dim())),
+            ("looker", ("○", dim())),
+        ]);
+        let lines = picker.lines(80, 20);
+        let text = |line: &Line<'static>| line.spans.iter().map(|span| span.content.to_string()).collect::<String>();
+        assert!(lines.iter().any(|line| text(line).contains("● broken") && text(line).contains("last try failed")));
+        assert!(lines.iter().any(|line| text(line).contains("○ open")));
         // What one server can do: no sign-in for a local one that is not running.
         let local = row("local", "");
         let Picker { choices, .. } = Picker::server_actions(&local);

@@ -713,6 +713,7 @@ impl App {
             running: server.running(),
             not_for: if not_for { server.config.exclude_agents.clone() } else { Vec::new() },
             needs_sign_in: server.needs_sign_in(),
+            failed: server.last_error(),
         }
     }
 
@@ -733,6 +734,11 @@ impl App {
         match &row.running {
             Some(tools) => text += &format!("\nRunning, {tools} tools."),
             None => text += "\nIt starts when one of its tools is used, and stops after ten minutes without use.",
+        }
+        if row.running.is_none()
+            && let Some(failed) = &row.failed
+        {
+            text += &format!("\nIts last start failed: {}", clean(failed));
         }
         text += &format!("\nA call may take {} s.", server.config.timeout().as_secs());
         text
