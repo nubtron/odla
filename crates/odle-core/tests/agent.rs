@@ -483,7 +483,7 @@ async fn the_same_call_again_and_again_is_stopped() {
 async fn a_call_that_was_cut_off_is_told_with_the_next_prompt() {
     let mut t = start(vec![Step::Call("bash", json!({"command": "echo hi"})), Step::Say("done"), Step::Say("checked")], vec![]);
     t.turn("go").await;
-    // As if odle was killed during the call.
+    // As if odla was killed during the call.
     let text = std::fs::read_to_string(&t.path).unwrap();
     std::fs::write(&t.path, text.lines().take(3).map(|line| format!("{line}\n")).collect::<String>()).unwrap();
     let (session, history) = Session::open(&t.path).unwrap();

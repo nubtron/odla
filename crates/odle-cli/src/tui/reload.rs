@@ -22,8 +22,8 @@ impl Tool for Reload {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: TOOL_NAME.into(),
-            description: "Request /reload: rebuild and install Odle from its trusted checkout and resume this \
-                          session once idle. Use only if the user asks to reload Odle, and then at once: \
+            description: "Request /reload: rebuild and install Odla from its trusted checkout and resume this \
+                          session once idle. Use only if the user asks to reload Odla, and then at once: \
                           no tests, linters or other checks first.".into(),
             parameters: json!({"type": "object", "additionalProperties": false, "properties": {
                 "quick": {"type": "boolean", "description": "/reload-quick instead: a less optimised build, in seconds"},
@@ -36,11 +36,11 @@ impl Tool for Reload {
             return ToolOutput::error("reload takes only `quick`, true or false.");
         }
         // The TUI handles the successful tool event after the agent settles.
-        ToolOutput::ok("Reload requested. Odle will reload once the session is idle.")
+        ToolOutput::ok("Reload requested. Odla will reload once the session is idle.")
     }
 }
 
-/// How to get a new odle.
+/// How to get a new odla.
 pub struct Build {
     /// The checkout to install.
     pub source: PathBuf,
@@ -73,23 +73,23 @@ fn source(cwd: &Path, set: Option<PathBuf>) -> anyhow::Result<PathBuf> {
             && root.join("crates/odle-core/Cargo.toml").is_file()
     });
     checkout.map(Path::to_path_buf).context(
-        "The checkout used to build Odle is unavailable. Set reload.from in init.lua to a trusted checkout, or ODLE_RELOAD_FROM before starting Odle.",
+        "The checkout used to build Odla is unavailable. Set reload.from in init.lua to a trusted checkout, or ODLE_RELOAD_FROM before starting Odla.",
     )
 }
 
-/// What waits in the place of `odle` when it sleeps.
-pub fn ghost(odle: &Path) -> PathBuf {
-    odle.with_file_name("odle-ghost")
+/// What waits in the place of `odla` when it sleeps.
+pub fn ghost(binary: &Path) -> PathBuf {
+    binary.with_file_name("odla-ghost")
 }
 
-/// What to install `odle-ghost` with, and whether with the quick build, if it is
-/// missing after a reload: an odle from before it installs only the new odle.
+/// What to install `odla-ghost` with, and whether with the quick build, if it is
+/// missing after a reload: an odla from before it installs only the new odla.
 /// A command of the user has just run, and would do no more the next time.
 pub fn without_ghost(cwd: &Path) -> Option<(Build, bool)> {
-    let odle = std::env::current_exe().ok()?;
+    let odla = std::env::current_exe().ok()?;
     let build = build(cwd).ok().filter(|build| build.command.is_none())?;
-    let missing = !ghost(&odle).exists() && build.source.join("crates/odle-cli/src/bin/odle-ghost.rs").exists();
-    missing.then(|| (build, odle.parent().is_some_and(|directory| directory.ends_with("quick"))))
+    let missing = !ghost(&odla).exists() && build.source.join("crates/odle-cli/src/bin/odla-ghost.rs").exists();
+    missing.then(|| (build, odla.parent().is_some_and(|directory| directory.ends_with("quick"))))
 }
 
 /// `quick` builds with the `quick` profile of the checkout instead of `release`.
@@ -119,14 +119,14 @@ pub async fn install(build: &Build, quick: bool) -> anyhow::Result<PathBuf> {
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .find_map(|event| {
-            (event["reason"] == "compiler-artifact" && event["target"]["name"] == "odle")
+            (event["reason"] == "compiler-artifact" && event["target"]["name"] == env!("CARGO_PKG_NAME"))
                 .then(|| event["executable"].as_str().map(|path| source.join(path)))
                 .flatten()
         })
-        .context("Cargo did not report an Odle executable")
+        .context("Cargo did not report an Odla executable")
 }
 
-/// Get the new odle from a command of the user, which prints its path last.
+/// Get the new odla from a command of the user, which prints its path last.
 async fn run(command: &str, source: &Path, quick: bool) -> anyhow::Result<PathBuf> {
     let child = tokio::process::Command::new("sh")
         .args(["-c", command])
@@ -148,8 +148,8 @@ async fn run(command: &str, source: &Path, quick: bool) -> anyhow::Result<PathBu
         anyhow::bail!("reload.command failed ({}).\n{}", output.status, said.trim_end());
     }
     let last = printed.lines().map(str::trim).rfind(|line| !line.is_empty());
-    let binary = source.join(last.context("reload.command did not print the path of the new odle")?);
-    anyhow::ensure!(binary.is_file(), "reload.command has to print the path of the new odle last, and {} is no file", binary.display());
+    let binary = source.join(last.context("reload.command did not print the path of the new odla")?);
+    anyhow::ensure!(binary.is_file(), "reload.command has to print the path of the new odla last, and {} is no file", binary.display());
     Ok(binary)
 }
 
@@ -165,10 +165,10 @@ impl Drop for Group {
     }
 }
 
-/// What starts another odle with `session` as it is in this one.
+/// What starts another odla with `session` as it is in this one.
 pub fn arguments(setup: &Setup, session: &Path) -> Vec<OsString> {
     let mut arguments: Vec<OsString> = ["--model", &setup.model.name, "--effort", setup.effort.name()].map(Into::into).into();
-    // Even without a file: the next odle starts the session at this path.
+    // Even without a file: the next odla starts the session at this path.
     arguments.extend(["--session".into(), session.into()]);
     arguments.extend(setup.shared.arguments().map(Into::into));
     if setup.trust.is_some() {

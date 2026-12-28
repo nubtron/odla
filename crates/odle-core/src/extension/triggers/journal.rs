@@ -199,7 +199,7 @@ pub enum What {
     Cancelled,
     /// It was due, and on another look there was nothing any more.
     Gone,
-    /// Odle ended before the work did.
+    /// Odla ended before the work did.
     Interrupted,
     Paused,
     Resumed,
@@ -264,7 +264,7 @@ pub fn apply(all: &mut All, record: &Record) {
         }
         What::Interrupted => {
             let last = matches!(trigger.phase, Phase::Running { last: true });
-            let why = "odle ended while this was being worked on. See what was done before going on";
+            let why = "odla ended while this was being worked on. See what was done before going on";
             trigger.phase = Phase::Due(Due { last, ..Due::new(Kind::Report, why) });
         }
         What::Paused => if let Phase::Due(due) = std::mem::replace(&mut trigger.phase, Phase::Paused) {
@@ -291,12 +291,12 @@ pub fn hash(line: &str) -> u64 {
     line.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
 }
 
-/// The file, which only one odle has open.
+/// The file, which only one odla has open.
 pub struct Journal(File);
 
 pub enum Opened {
     Here(Journal, All),
-    /// Another odle has it open. These are its triggers.
+    /// Another odla has it open. These are its triggers.
     Elsewhere(All),
 }
 

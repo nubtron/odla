@@ -2,7 +2,7 @@
 //!
 //! Nothing runs or connects until a tool of a server is wanted, and a server
 //! that is not used for a while is stopped: each one can take more memory than
-//! all of odle, and many odles are open at once.
+//! all of odla, and many odlas are open at once.
 //!
 //! What other crates call returns boxed futures: otherwise all of rmcp would be
 //! compiled a second time for them, which is 2 MB.

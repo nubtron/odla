@@ -32,17 +32,17 @@ class H(http.server.BaseHTTPRequestHandler):
         size=lambda url: "%dx%d"%struct.unpack('>II',base64.b64decode(url.split(',')[1])[16:24])
         if last['role']!='tool' and does.startswith('lua:'): asked=script(does[4:])
         if last['role']!='tool' and does.startswith('call:'): asked=dict(zip(("name","arguments"),does[5:].split(' ',1)))
-        if last['role']=='user' and said.endswith('please reload Odle'):
+        if last['role']=='user' and said.endswith('please reload Odla'):
             if lua and 'reload({quick=})' in q['tools'][0]['function']['description']:
                 asked=script("print(reload({quick=true}))")
             elif any(x['function']['name']=='reload' for x in q.get('tools',[])):
                 asked={"name":"reload","arguments":"{\"quick\":true}"}
         try:
-            if q['model']=='odle-compaction-test':
+            if q['model']=='odla-compaction-test':
                 if not q.get('tools') and '[User]\nhello' in said and '[Tool result]' in said:
                     c({"content":"MOCK-COMPACTION-SUMMARY"})
                 c({},"stop")
-            elif q['model']=='odle-ask-test':
+            elif q['model']=='odla-ask-test':
                 if said=='bad': s.wfile.write(b'data: {"error":{"code":400,"message":"no"}}\n\n')
                 else: c({"content":"ASKED "+said if 'Say it' in str(q['messages'][0]['content']) and not q.get('tools') else "WRONG"});c({},"stop")
             elif seen or 'does not see images' in said:

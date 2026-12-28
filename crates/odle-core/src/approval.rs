@@ -60,12 +60,12 @@ pub(crate) fn read(path: &Path) -> io::Result<String> {
 fn ours(about: &Metadata, path: &Path) -> io::Result<()> {
     let refuse = |why: String| Err(io::Error::new(ErrorKind::PermissionDenied, why));
     if about.uid() != 0 && about.uid() != rustix::process::getuid().as_raw() {
-        return refuse(format!("{} belongs to another user, who could change what odle runs", path.display()));
+        return refuse(format!("{} belongs to another user, who could change what odla runs", path.display()));
     }
     // In a directory such as /tmp, only the owner can replace a file.
     let sticky = about.is_dir() && about.mode() & 0o1000 != 0;
     if about.mode() & 0o022 != 0 && !sticky {
-        return refuse(format!("other users can write to {}, and so change what odle runs: `chmod go-w` it", path.display()));
+        return refuse(format!("other users can write to {}, and so change what odla runs: `chmod go-w` it", path.display()));
     }
     Ok(())
 }
@@ -206,7 +206,7 @@ fn pending_in(init: &Path, mcp: &Path) -> anyhow::Result<Pending> {
 /// Says what is not in use yet, if anything.
 pub fn problem() -> Option<String> {
     let names: Vec<String> = pending().ok()?.changes.into_iter().map(|change| change.name).collect();
-    (!names.is_empty()).then(|| format!("Changed, and not used until you approve it in a new odle or with /reload: {}", names.join(", ")))
+    (!names.is_empty()).then(|| format!("Changed, and not used until you approve it in a new odla or with /reload: {}", names.join(", ")))
 }
 
 impl Pending {

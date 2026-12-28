@@ -1,4 +1,4 @@
-//! `/sleep` and `sleep_after`: leave this process to `odle-ghost`, which becomes this
+//! `/sleep` and `sleep_after`: leave this process to `odla-ghost`, which becomes this
 //! session again when there is something to do.
 
 use std::io::{Stdout, Write, stdout};
@@ -17,7 +17,7 @@ use super::{App, Inputs, RawMode, Screen, reload, until};
 /// How long what came before others were held off may take to show.
 const LAST: Duration = Duration::from_millis(50);
 
-/// What the odle that wakes up has to know, as `--woken`.
+/// What the odla that wakes up has to know, as `--woken`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Woken {
     pub left: Left,
@@ -41,8 +41,8 @@ impl App {
     /// Returns only if there is something to do instead, or with why it cannot be.
     pub async fn sleep(&mut self, raw: &RawMode, screen: &mut Screen<Stdout>, inputs: &mut Inputs) -> anyhow::Result<()> {
         ensure!(self.can_sleep(), "there is something open, or nothing in this session yet");
-        let odle = std::env::current_exe()?;
-        let ghost = reload::ghost(&odle);
+        let odla = std::env::current_exe()?;
+        let ghost = reload::ghost(&odla);
         ensure!(ghost.exists(), "{} is not there; /reload installs it", ghost.display());
         let host = self.setup.shared.host.clone();
         // They start again when they are needed.
@@ -70,14 +70,14 @@ impl App {
         let mut command = Command::new(ghost);
         command.current_dir(&self.setup.cwd);
         command.arg(leaving.left.socket.map_or("none".into(), |socket| socket.to_string()));
-        command.args([&leaving.question, &leaving.answer]).arg(odle);
+        command.args([&leaving.question, &leaving.answer]).arg(odla);
         command.args(reload::arguments(&self.setup, &self.session));
         if !self.editor.is_empty() {
             // In one argument, as a draft may start with a dash.
             command.arg(format!("--draft={}", self.editor.text()));
         }
         command.arg(format!("--woken={}", serde_json::to_string(&woken)?));
-        // It serves both, and saves the odle after it from starting twice.
+        // It serves both, and saves the odla after it from starting twice.
         #[cfg(target_os = "macos")]
         command.env(crate::memory::SPARING, "1");
         raw.pause()?;
@@ -89,8 +89,8 @@ impl App {
 }
 
 impl RawMode {
-    /// For `odle-ghost`. Pasted text stays marked as such, or its first line would be sent
-    /// when odle wakes up. The cursor stays hidden.
+    /// For `odla-ghost`. Pasted text stays marked as such, or its first line would be sent
+    /// when odla wakes up. The cursor stays hidden.
     fn pause(&self) -> std::io::Result<()> {
         if !self.tmux {
             execute!(stdout(), PopKeyboardEnhancementFlags)?;

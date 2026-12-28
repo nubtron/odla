@@ -208,7 +208,7 @@ mod tests {
         for text in ["Nubtron/Odle", "https://github.com/nubtron/odle.git", "git@github.com:nubtron/odle.git"] {
             assert_eq!(repository(text).as_deref(), Some("nubtron/odle"), "{text}");
         }
-        for text in ["odle", "a/b/c", "https://gitlab.com/a/b", "a/$b", "/b", ""] {
+        for text in ["odla", "a/b/c", "https://gitlab.com/a/b", "a/$b", "/b", ""] {
             assert_eq!(repository(text), None, "{text}");
         }
     }

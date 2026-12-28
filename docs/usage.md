@@ -1,4 +1,4 @@
-# Using odle
+# Using odla
 
 In the interactive prompt, where you can [change the keys](#keys):
 
@@ -21,19 +21,19 @@ in `~/.odle/init.lua`. See [What is shown](#what-is-shown).
 - **`/retry`** asks for the reply that failed or was stopped, without adding a message. When none is missing it says so.
 - **`/fork-tmux`** goes on in a [copy of the session](sessions.md) too, in a new tmux pane.
 - **`/sleep`** takes less memory until the next key or message; see [Sleeping](#sleeping).
-- **Ctrl+C** twice, **Ctrl+D** in the empty editor or **`/quit`** exits, and prints the command that resumes the session: `odle --session <id>`, for the same directory.
+- **Ctrl+C** twice, **Ctrl+D** in the empty editor or **`/quit`** exits, and prints the command that resumes the session: `odla --session <id>`, for the same directory.
 - **Esc** stops the work, but not [jobs](#long-calls); `/help` lists the commands.
 - **Esc Esc** with an empty editor or **`/tree`** opens the current session's tree when idle.
 
-After five minutes idle with an empty prompt, odle shows a random grey 💡 tip in the
+After five minutes idle with an empty prompt, odla shows a random grey 💡 tip in the
 input bar. It disappears when you press a key or paste; shortcut tips use your key bindings.
 
 When the model needs an answer to go on, it can open an `ask_user` dialog. Type a
-reply and press Enter, or dismiss it with Esc. `/agents` shows when another odle is
+reply and press Enter, or dismiss it with Esc. `/agents` shows when another odla is
 waiting for an answer, an approval or a trust decision, even during startup. It does
 not show what the dialog says. Ordinary questions in the chat do not change this status.
 
-At the start, after `/new` and after `/trust`, odle lists under bold headings the
+At the start, after `/new` and after `/trust`, odla lists under bold headings the
 instruction files it uses (one indented line for each), how many skills it found, and
 its MCP servers.
 
@@ -58,12 +58,12 @@ reasoning or buffering makes that unreliable, `tok/s avg` includes the whole req
 When 20k tokens or more that should have come from the cache did not, a line says
 so, and why if that is known.
 The session file keeps the token counts and cost of each reply, as `usage`, and other
-calls that cost something as entries of the type `spent`. Older versions of Odle cannot
+calls that cost something as entries of the type `spent`. Older versions of Odla cannot
 open a session that has those.
 
 In the tree, `●` marks the current entry, in green; the lines of a fork are dim
 with their arms in cyan, and each row is coloured by what it is: cyan for `You:`,
-blue for `Odle:`, yellow for `Tools:` (its counts dim) and `!` commands, green
+blue for `Odla:`, yellow for `Tools:` (its counts dim) and `!` commands, green
 for summaries. Type to filter, move with ↑/↓ or
 Page Up/Down, then press Enter to select or Esc to cancel. Choose a prompt to
 edit and resend it, or a reply to continue after it. Consecutive tool calls share
@@ -72,7 +72,7 @@ one row up to the next fork. Select it to continue after the last result.
 part, so that the model knows what was tried there. Esc stops that, and you stay
 where you are. Branches stay in the same session file. Switching branches changes the
 conversation, not files on disk.
-Use the updated Odle to reopen branched sessions; older versions don't know
+Use the updated Odla to reopen branched sessions; older versions don't know
 how to read branch markers.
 
 Shift+Enter needs a terminal that reports modified Enter keys. In tmux, use
@@ -86,10 +86,10 @@ JavaScript, Go, C and Java.
 Tables that are too wide wrap inside their cells. Where the columns would get too
 narrow to read, each row is shown as lines of `header: value` instead.
 When the terminal or tmux pane gets wider or narrower, the conversation is wrapped
-again. This clears the scrollback, also of what was there before odle started.
+again. This clears the scrollback, also of what was there before odla started.
 When stdin is not a terminal, each line of it is a prompt.
 
-When a request fails, odle tries again as [codex](https://github.com/openai/codex) does:
+When a request fails, odla tries again as [codex](https://github.com/openai/codex) does:
 
 - After most errors five times, waiting 0.2 seconds and then twice as long each time, or
   as long as the provider asks, however long that is — and a little longer, so that
@@ -106,7 +106,7 @@ A model that makes the same call again and again is told so from the third on, a
 the 20th ends the turn. Calls that take ten seconds or more do not count, as they
 probably wait for something.
 
-If odle is killed or crashes during a call, opening the session says so, and the
+If odla is killed or crashes during a call, opening the session says so, and the
 model is told that the call may have done its work or not, and to check first.
 
 `--model` takes `codex/<model>`, or `<provider>/<model>` with `<PROVIDER>_API_KEY`
@@ -127,7 +127,7 @@ a `!` command of yours — next to the spinner, anything waiting for an answer a
 the prompt. When no call is running, the one that finished last stays, grey, for
 ten seconds after it ended, so it does not vanish the moment it ends. Turning
 Ctrl+E off shows all that happened meanwhile, kept as usual. All three stay that way
-after `/new`, `/reload` and sleeping. Each new odle starts without results and
+after `/new`, `/reload` and sleeping. Each new odla starts without results and
 without thinking, unless `show_results = true` is set, but with compact on.
 
 There is one spinner for each call that runs at that moment, so `◐◐◐ 12s` means three at
@@ -140,16 +140,16 @@ What there is of the thinking depends on the provider: some send all of it, some
 as Codex does, and some nothing. Ctrl+T also shows that of earlier replies, though in a long
 session the oldest may be gone.
 
-To change what is already printed, odle clears the terminal and prints the session again,
-as it does for another width. That takes what was in the scrollback before odle started,
+To change what is already printed, odla clears the terminal and prints the session again,
+as it does for another width. That takes what was in the scrollback before odla started,
 too. Results from before `/reload`, `/resume` or sleeping do not come back; `/log` has them.
 
 ## Sleeping
 
-An idle session can leave its place to `odle-ghost`, a program that takes about 1 MB. The
-status bar then says `asleep`, and all else stays as it is. The first key brings odle back
+An idle session can leave its place to `odla-ghost`, a program that takes about 1 MB. The
+status bar then says `asleep`, and all else stays as it is. The first key brings odla back
 in a moment and is not lost, and so does a message from another agent or `/reload all`.
-Meanwhile no other odle can open the session, and `/agents` still lists it.
+Meanwhile no other odla can open the session, and `/agents` still lists it.
 
 That happens after 30 minutes without anything happening, and `/sleep` does it at once.
 For another time, set this in `~/.odle/init.lua`:
@@ -162,9 +162,9 @@ A session stays awake while there is something that only it knows or looks after
 stashed prompt, an open list, a job, a trigger, or a command or an agent in another pane.
 So does one without a prompt yet. A draft in the editor does not keep it awake: the draft
 is kept, and the key that wakes it lands after it. An `api_key_command` runs again when
-odle comes back, as at each start; what commands in `mcp.json` printed is kept. When the
-size of the terminal changes, the ghost wakes odle only to wrap the text again for the
-new size, and odle sleeps again unless a key or a message came meanwhile.
+odla comes back, as at each start; what commands in `mcp.json` printed is kept. When the
+size of the terminal changes, the ghost wakes odla only to wrap the text again for the
+new size, and odla sleeps again unless a key or a message came meanwhile.
 
 ## Keys
 
@@ -174,7 +174,7 @@ new size, and odle sleeps again unless a key or a message came meanwhile.
 keys["f2"] = "/diff"             -- a command, also of an extension, or a skill
 keys["alt+m"] = "/model sol"     -- with an argument
 keys["alt+g"] = "!git status"    -- a command for the shell
-keys["ctrl+s"] = false           -- nothing of odle's
+keys["ctrl+s"] = false           -- nothing of odla's
 keys["enter"] = "newline"        -- an action
 keys["ctrl+enter"] = "submit"
 ```
@@ -220,6 +220,6 @@ Until then the job may still change files.
 
 The status shows how many jobs there are, `/jobs` lists them with the last line that
 each printed, and `/jobs stop 3` stops one; the model can do the same. Jobs are a part of
-odle: they end when it exits or the session is left, and `/reload` waits for them. For
-what should outlive it, there is [tmux](tmux.md). `odle "..."`, which does one thing and
+odla: they end when it exits or the session is left, and `/reload` waits for them. For
+what should outlive it, there is [tmux](tmux.md). `odla "..."`, which does one thing and
 exits, waits for each call.

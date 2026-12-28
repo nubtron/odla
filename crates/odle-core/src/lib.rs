@@ -1,4 +1,4 @@
-//! The odle agent: everything except the user interface.
+//! The odla agent: everything except the user interface.
 //!
 //! A front end talks to an [`agent::Agent`] only through [`agent::Command`]
 //! and [`agent::Event`], so it can live in this process or, later, in another.

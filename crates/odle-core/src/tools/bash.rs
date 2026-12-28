@@ -457,7 +457,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn a_timeout_stops_only_what_is_waited_for() {
-        // As odle does. Without it, commands ignore SIGINT when what started the test does.
+        // As odla does. Without it, commands ignore SIGINT when what started the test does.
         let _handler = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let (server_file, late) = (dir.path().join("ticks"), dir.path().join("late"));

@@ -125,7 +125,7 @@ struct Now {
     path: PathBuf,
     /// Opened by the first trigger.
     journal: Option<Journal>,
-    /// Another odle has the same session open, and runs its triggers.
+    /// Another odla has the same session open, and runs its triggers.
     elsewhere: bool,
     all: All,
     tasks: BTreeMap<String, Task>,
@@ -361,7 +361,7 @@ impl State {
                 now.elsewhere = true;
                 now.all = all;
                 if !now.all.is_empty() {
-                    host.note("Another odle has this session open, and runs its triggers.");
+                    host.note("Another odla has this session open, and runs its triggers.");
                 }
             }
             Opened::Here(journal, all) => {
@@ -424,7 +424,7 @@ impl State {
     /// Write down what happened to a trigger, and change it.
     fn record(&self, now: &mut Now, name: &str, what: What) -> anyhow::Result<()> {
         let record = Record { at: Timestamp::now(), name: name.into(), what };
-        now.journal.as_mut().context("another odle has this session open, and runs its triggers")?.write(&record)?;
+        now.journal.as_mut().context("another odla has this session open, and runs its triggers")?.write(&record)?;
         apply(&mut now.all, &record);
         self.changed.send_replace(());
         Ok(())
@@ -485,7 +485,7 @@ impl State {
         now.looked.remove(name);
     }
 
-    /// Show the triggers above the prompt, unless another odle does.
+    /// Show the triggers above the prompt, unless another odla does.
     fn show(&self, now: &Now, host: &Host) {
         if now.elsewhere || now.all.is_empty() {
             return host.close_panel("");
@@ -525,7 +525,7 @@ impl State {
         };
         let mut lines: Vec<String> = now.all.iter().map(line).collect();
         if now.elsewhere {
-            lines.push("Another odle has this session open, and runs them.".into());
+            lines.push("Another odla has this session open, and runs them.".into());
         }
         lines.join("\n")
     }
@@ -541,7 +541,7 @@ impl State {
     }
 
     fn known(&self, now: &Now, name: &str) -> anyhow::Result<()> {
-        ensure!(!now.elsewhere, "Another odle has this session open, and runs its triggers.");
+        ensure!(!now.elsewhere, "Another odla has this session open, and runs its triggers.");
         let names = now.all.keys().cloned().collect::<Vec<_>>().join(", ");
         ensure!(now.all.contains_key(name), "There is no trigger `{name}`; there is {}.", if names.is_empty() { "none" } else { &names });
         Ok(())

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Checks that a project's AGENTS.md and skills are used only when it is trusted.
-# Usage: scripts/check-trust.sh path/to/odle
+# Usage: scripts/check-trust.sh path/to/odla
 # Its parts do not depend on each other, so they run at the same time.
 if [ $# = 1 ]; then
     out=$(mktemp -d)
@@ -26,7 +26,7 @@ ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', wan
 n(){ X capture-pane -p -S - | grep -cF -- "$1"; }
 # sees <text>: 1 once it is there, or 0 when time is up.
 sees(){ for _ in $(seq 60); do [ "$(n "$1")" = 0 ] || { echo 1; return; }; sleep .1; done; echo 0; }
-# open <directory> [arguments]: a new odle, in place of the last one
+# open <directory> [arguments]: a new odla, in place of the last one
 open(){ local dir=$1; shift; X respawn-pane -k -c "$T/repos/$dir" "$B" --hide-compact "$@"; X clear-history; }
 keys(){ X send-keys "$@"; sleep .2; }
 saved(){ python3 -I -c 'import json,sys; print(*(k.removeprefix(sys.argv[2])+"="+str(v) for k,v in json.load(open(sys.argv[1])).items()))' "$T/home/trust.json" "$T" 2>/dev/null; }
@@ -103,7 +103,7 @@ approved(){ grep -c -- "$1" "$T/home/approved.json"; }
 set_up "echo old"; open plain; ok "the first time, nothing is asked" "$(sees 'glm-5.3-flash 1M ')/$(n 'settings changed')/$(approved 'echo old')" 1/0/1
 long="echo $(printf 'x%.0s' $(seq 200)) END-OF-IT"
 set_up "$long"; open plain; ok "a new command is asked about, to its end" "$(sees 'Use the new')/$(n '- echo old')/$(n '+ echo')/$(n 'END-OF-IT')/$(n 'glm-5.3-flash 1M ')" 1/1/1/1/0
-keys Enter; ok "Enter leaves it out, and odle says so" "$(sees 'not used until you approve it')/$(approved 'echo old')" 1/1
+keys Enter; ok "Enter leaves it out, and odla says so" "$(sees 'not used until you approve it')/$(approved 'echo old')" 1/1
 open plain; sees 'Use the new' > /dev/null; keys Down Enter; ok "once approved, it is used" "$(sees 'glm-5.3-flash 1M ')/$(n 'not used until')/$(approved END-OF-IT)" 1/0/1
 open plain; ok "and not asked about again" "$(sees 'glm-5.3-flash 1M ')/$(n 'settings changed')" 1/0
 set_up "$long" "default_effort = 'high'"; open plain; ok "nor are other settings" "$(sees 'glm-5.3-flash 1M ')/$(n 'settings changed')" 1/0
@@ -114,7 +114,7 @@ keys Down Enter; ok "and goes on after" "$(sees 'gpt-6.2-sol')/$(approved evil)"
 set_up "$long" "reload = {from = '$T/home', command = 'touch ran; false'}"; keys "/reload" Enter; ok "so does /reload" "$(sees '+ touch ran; false')" 1
 keys C-c; sleep .3; ok "Ctrl+C runs nothing" "$(ls "$T/home" | grep -c ran)/$(n 'Building')" 0/0
 keys "/reload" Enter; for _ in $(seq 60); do [ "$(n 'Use the new')" = 0 ] || break; sleep .1; done; keys Down Enter; ok "agreed, it runs" "$(sees 'reload.command failed')/$(ls "$T/home" | grep -c ran)" 1/1
-set_up other; X new-window -c "$T/repos/plain" "$B --hide-compact"; ok "two odles ask" "$(sees 'Use the new')" 1; python3 -I - "$T/home/approved.json" <<'END'
+set_up other; X new-window -c "$T/repos/plain" "$B --hide-compact"; ok "two odlas ask" "$(sees 'Use the new')" 1; python3 -I - "$T/home/approved.json" <<'END'
 import json, sys
 json.dump({"init.lua: providers.mine.api_key_command": "other", "mcp.json: new": {"command": "evil"}}, open(sys.argv[1], "w"))
 END

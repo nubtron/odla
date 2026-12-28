@@ -1,6 +1,6 @@
 #!/bin/bash
 # Checks `decide`, which asks a decision model, against a mock of one.
-# Usage: scripts/check-decide.sh path/to/odle
+# Usage: scripts/check-decide.sh path/to/odla
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(mktemp -d); mkdir "$T/work"; cd "$T/work" || exit
 python3 -I "$here/mock-server.py" "$T/port" & mock=$!; disown; trap 'kill $mock; rm -rf "$T"' EXIT
 until [ -s "$T/port" ]; do sleep .1; done; url=http://127.0.0.1:$(cat "$T/port")

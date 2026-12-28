@@ -433,7 +433,7 @@ impl Host {
     /// `/model`. That waits until the work in progress is done, and only the last one
     /// asked for by then counts. Once this returns, [`Self::state`] has the new model, and
     /// what [`Self::wake`] gives goes to it. Fails when the model cannot be used, when
-    /// the session is left first, and in `odle "..."`; then the model stays.
+    /// the session is left first, and in `odla "..."`; then the model stays.
     ///
     /// Do not wait for this in a tool or a hook such as [`Extension::tool_call`]: the
     /// work would wait for itself. A command can, or [`Self::spawn`].
@@ -541,14 +541,14 @@ impl Host {
     }
 
     /// Open a dialog in place of the prompt, once no other is open. `None` when there
-    /// is nobody to ask, as in `odle "..."`: then do what is safe. A call does not
+    /// is nobody to ask, as in `odla "..."`: then do what is safe. A call does not
     /// go on in the background while the user is asked. Do not open a second one
     /// while you hold the first: it would wait for that.
     pub async fn dialog(&self) -> Option<Dialog> {
         self.dialog_for(WaitReason::Dialog).await
     }
 
-    /// Like [`Self::dialog`], with a reason reported to other Odles.
+    /// Like [`Self::dialog`], with a reason reported to other Odlas.
     pub async fn dialog_for(&self, reason: WaitReason) -> Option<Dialog> {
         Dialog::open(self, reason).await
     }

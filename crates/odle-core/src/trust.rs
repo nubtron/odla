@@ -56,7 +56,7 @@ pub fn save(cwd: &Path, at: &Path, trusted: bool) -> anyhow::Result<()> {
 fn save_in(file: &Path, cwd: &Path, at: &Path, trusted: bool) -> anyhow::Result<()> {
     let home = file.parent().context("the file has no directory")?;
     fs::create_dir_all(home).with_context(|| format!("creating {}", home.display()))?;
-    // Another odle may be saving an answer too.
+    // Another odla may be saving an answer too.
     let lock: File = OpenOptions::new().create(true).append(true).open(file.with_extension("lock"))?;
     lock.lock()?;
     let mut answers = read(file)?;
@@ -119,7 +119,7 @@ mod tests {
         assert_eq!(files_from(&user, &at("repo")), [] as [PathBuf; 0]);
         fs::write(at("repo/CLAUDE.md"), "x").unwrap();
         assert_eq!(files_from(&user, &at("repo/sub")), [at("repo/CLAUDE.md"), at("repo/sub/.claude/skills")]);
-        // The user's own do not, also when odle runs where they are.
+        // The user's own do not, also when odla runs where they are.
         fs::write(at(".agents/AGENTS.md"), "x").unwrap();
         assert!(files_from(&user, temp.path()).is_empty() && files_from(&user, &at(".agents")).is_empty());
     }

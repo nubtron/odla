@@ -19,7 +19,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("retry", "Reply again without adding a prompt"),
     ("resume", "Choose a session to continue"),
     ("fork-tmux", "Go on in a copy of this session too, in a new tmux pane"),
-    ("reload", "Rebuild and install Odle, then reopen this session once free (all, force)"),
+    ("reload", "Rebuild and install Odla, then reopen this session once free (all, force)"),
     ("reload-quick", "The same with a less optimised build, in seconds"),
     ("sleep", "Take less memory until the next key or message"),
     ("jobs", "List what runs in the background, or stop one: stop <number>"),

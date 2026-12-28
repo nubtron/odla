@@ -55,7 +55,7 @@ thirds of the limit. A line between them says how much was cut, from which line 
 which file has all of it. Of a line that was printed over with `\r`, as progress bars do,
 the model gets only the last state, while scripts and that file have all of them.
 
-What a command starts with `&` goes on when the command ends, also when odle exits. At a
+What a command starts with `&` goes on when the command ends, also when odla exits. At a
 `timeout`, only what the command waits for is stopped, and the note in `output` has the
 process ids of the rest. A program that resets its signals, as Node.js does, cannot be
 told apart and stops too. Stopping a call stops everything.
@@ -65,7 +65,7 @@ session. The next script can use `sources` above, but not the local `repo`.
 Use `local` for temporary data and `sources = nil` to release a saved value.
 Nothing is saved to disk. Reopening a session, reloading or changing the model starts fresh,
 and the result of the next script says so if there were scripts before.
-Odle resets Lua if more than 8 MiB of Lua memory remains after garbage collection, or
+Odla resets Lua if more than 8 MiB of Lua memory remains after garbage collection, or
 if a script hangs where it cannot be stopped. Stopping a script otherwise keeps them.
 
 All scripts share these globals. A call pauses only the script that made it, so another

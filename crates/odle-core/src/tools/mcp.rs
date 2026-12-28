@@ -290,11 +290,11 @@ fn content(result: CallToolResult) -> anyhow::Result<(String, Option<Value>)> {
                 ResourceContents::BlobResourceContents { blob, mime_type, .. } => {
                     file(&blob, mime_type.as_deref().unwrap_or("a file"))?
                 }
-                _ => "[Something that odle does not know]".into(),
+                _ => "[Something that odla does not know]".into(),
             },
             ContentBlock::ResourceLink(link) => format!("[{}: {}]", link.name, link.uri),
             #[allow(unreachable_patterns)]
-            _ => "[Something that odle does not know]".into(),
+            _ => "[Something that odla does not know]".into(),
         });
     }
     let text = parts.join("\n");

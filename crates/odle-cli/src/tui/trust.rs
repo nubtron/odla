@@ -12,7 +12,7 @@ use crate::Setup;
 
 struct Choice {
     trusted: bool,
-    /// The directory to remember it for; `None` is until odle ends.
+    /// The directory to remember it for; `None` is until odla ends.
     at: Option<PathBuf>,
 }
 

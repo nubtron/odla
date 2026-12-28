@@ -74,7 +74,7 @@ pub trait Extension: Any + Send + Sync {
 
     /// Keys to suggest, in the form of `keys` in `init.lua`, such as
     /// `("alt+r", "/recap")` for one of [`Self::commands`]. They work in the prompt,
-    /// unless the user or odle itself uses the key for something else.
+    /// unless the user or odla itself uses the key for something else.
     fn keys(&self) -> &'static [(&'static str, &'static str)] {
         &[]
     }
@@ -147,7 +147,7 @@ pub struct Loader<'a> {
     /// Whether the session goes on between prompts, so that something can still
     /// happen after a reply.
     pub interactive: bool,
-    /// The type of agent that this odle is, such as `scout`, or one of `agents` in
+    /// The type of agent that this odla is, such as `scout`, or one of `agents` in
     /// `init.lua`. `None` for an ordinary one.
     pub agent: Option<&'a str>,
 }

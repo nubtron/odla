@@ -1,6 +1,6 @@
 #!/bin/bash
 # Drives the interface in tmux against a mock server, resizing as it works.
-# Usage: scripts/check-tui.sh path/to/odle [separate] [section...]
+# Usage: scripts/check-tui.sh path/to/odla [separate] [section...]
 # Sections: basics shell jobs images stash keymap reply models compaction reload reload-tool reload-late retry tree fork. All run unless some are named,
 # side by side, each with its own tmux, home and mock server.
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1") || exit 1; shift
@@ -37,7 +37,7 @@ start(){ keys "clear; $1$run $2" Enter; await 'n "glm-5.3-flash 1M "' 1; await r
 # As if the settings there are now were approved before.
 agree(){ rm -f "$T/home/approved.json"; }
 leave(){ before=$(pid); keys C-c C-c; ok "exits" 'ps -p ${before:-0} -o pid= | wc -l | tr -d " "' 0; }
-installed(){ cksum < "$T/install/bin/odle"; }
+installed(){ cksum < "$T/install/bin/odla"; }
 
 setup(){
     T=$(mktemp -d); X="tmux -L odletest-$$-$1 -f /dev/null"
@@ -46,6 +46,7 @@ setup(){
     printf -- '---\ndescription: Tries it.\n---\nSKILL-BODY\n' > $T/work/.agents/skills/try-me/SKILL.md
     printf -- '---\ndescription: Another.\n---\n' > $T/work/.agents/skills/try-too/SKILL.md
     echo '{"/": true}' > $T/home/trust.json
+    printf 'not yet installed\n' > "$T/install/bin/odla"
     printf 'old odle\n' > "$T/install/bin/odle"
     echo 'show_results = true' > $T/home/init.lua
     [ -z "$mode" ] || echo 'defaults.tools = "separate"' >> $T/home/init.lua
@@ -58,8 +59,8 @@ setup(){
 [ -f crates/odle-cli/Cargo.toml ] || exec "$(command -v cargo)" "\$@"
 [ ! -f "$T/hold-build" ] || exec sleep 15
 [ ! -f "$T/slow-build" ] || sleep 4
-install -m 755 "$B" "$T/install/bin/odle"
-echo '{"reason":"compiler-artifact","target":{"name":"odle"},"executable":"$B"}'
+install -m 755 "$B" "$T/install/bin/odla"
+echo '{"reason":"compiler-artifact","target":{"name":"odla"},"executable":"$B"}'
 EOF
         chmod +x $T/bin/cargo
     fi
@@ -73,7 +74,7 @@ EOF
 configure(){
     cat > "$T/home/init.lua" <<'EOF'
 show_results = true
-compaction_model = "openrouter/odle-compaction-test"
+compaction_model = "openrouter/odla-compaction-test"
 selectable_models = {
   "openrouter/z-ai/glm-5.3-flash",
   "openrouter/picker-alpha",
@@ -90,7 +91,7 @@ basics(){
     keys "hello" Enter; idle 1; keys "usetool" Enter; idle 2
     ok "the status has the context, the cost, the speed and the cache" 'all | grep -cE "^ +1% \\\$0.50 .*glm-5.3-flash 1M M · …/work · [0-9]+ tok/s · 20.1k · cache 75%"' 1
     resize 38 24; resize 30 24; resize 100 24
-    # Without joining rows: these are wrapped by odle, not by tmux.
+    # Without joining rows: these are wrapped by odla, not by tmux.
     ok "text is wrapped again for the new width" '$X capture-pane -p -S - | grep -cF "wrap when the pane is narrow, with code in it."' 2
     resize 38 24
     ok "at words in a narrow pane" '$X capture-pane -p -S - | grep -c "^  .*narrow pane *$"' 2
@@ -127,7 +128,7 @@ basics(){
     keys "clear" Enter; sleep .3; $X clear-history; start "" -c
     ok "continue shows history once" 'n "› usetool"' 1; ok "and the skill as typed" 'n "› /try-me now" SKILL-BODY' 1/0
     leave; ok "exiting says how to resume" 'n "To resume this session:"' 1
-    local id=$(all | sed -n 's/^odle --session //p'); keys "clear" Enter; sleep .3; $X clear-history; start "" "--session $id"
+    local id=$(all | sed -n 's/^odla --session //p'); keys "clear" Enter; sleep .3; $X clear-history; start "" "--session $id"
     ok "and that does" 'n "› usetool"' 1
 }
 
@@ -163,7 +164,7 @@ results(){
     keys C-o; ok "Ctrl+O shows all of them" 'all | grep -cE "^  [89]$"' $((2 * each)); ok "once" 'n "● bash printf" "› usetool" "results hidden"' 2/2/0
     keys "slow one" Enter; await 'n "word0 "' 1; keys C-o; ok "also while the agent works" 'n "  9" "results hidden" "word0 "' 0/1/1
     keys Escape; await 'n Stopped.' 1; keys "$reload" Enter
-    LIMIT=$build ok "it stays after a reload" 'n "Reloaded Odle." "results hidden"' 1/1
+    LIMIT=$build ok "it stays after a reload" 'n "Reloaded Odla." "results hidden"' 1/1
     keys "usetool" Enter; idle 3; ok "for new results, too" 'n "  9"' 0
 }
 
@@ -176,13 +177,13 @@ thinking(){
     keys C-t; ok "Ctrl+T hides it" 'n "First thought" "› ponder" "thinking shown"' 0/3/0
     ok "but for the last line, next to the spinner" 'all | grep -cE "^[◐◓◑◒] .* · Second thought"' 1
     keys Escape; await 'n Stopped.' 1; keys C-t; ok "what was stopped is shown, too" 'n "First thought" "Second thought more0"' 3/1
-    keys "$reload" Enter; LIMIT=$build ok "it stays after a reload" 'n "Reloaded Odle." "thinking shown"' 1/1
+    keys "$reload" Enter; LIMIT=$build ok "it stays after a reload" 'n "Reloaded Odla." "thinking shown"' 1/1
     keys C-l; await 'n "Enter select"' 1; keys Escape; await 'n "Enter select"' 0
     keys C-t; ok "off again" 'n "thinking shown" "First thought"' 0/0; keys C-t; ok "that of before the reload comes back" 'n "thinking shown" "First thought"' 1/2
 }
 
 compact(){
-    # Compact is the default view; the harness starts odle with --hide-compact.
+    # Compact is the default view; the harness starts odla with --hide-compact.
     local run0=$run; run=${run0/--hide-compact/}; leave; $X clear-history; start ""
     keys "usetool" Enter; idle 1
     LIMIT=15 ok "compact is the default" 'n " · compact" LAST-LINE "● bash printf"' 1/1/0
@@ -349,7 +350,7 @@ EOF
 
 compaction(){
     leave; $X clear-history; set_up(){ agree; cat > $T/home/init.lua <<EOF
-compaction_model = "openrouter/odle-compaction-test"
+compaction_model = "openrouter/odla-compaction-test"
 decision_model = "my-box/typesafe/jev-1.16"
 $1
 providers["my-box"] = {
@@ -379,60 +380,61 @@ reload(){
     configure; keys "hello" Enter; idle 1; keys "usetool" Enter; idle 2
     if [ -x "$T/bin/cargo" ]; then
         touch "$T/hold-build"; keys "$reload" Enter
-        ok "reload shows elapsed time" 'n "Reloading Odle · 1s"' 1
-        keys Escape; ok "cancel clears the indicator" 'n "Reload cancelled." "Reloading Odle ·"' 1/0
+        ok "reload shows elapsed time" 'n "Reloading Odla · 1s"' 1
+        keys Escape; ok "cancel clears the indicator" 'n "Reload cancelled." "Reloading Odla ·"' 1/0
         rm "$T/hold-build"
     fi
     if [ -x "$T/bin/cargo" ]; then
         keys '!sleep 30' Enter; await 'n "  Running"' 1; keys "$reload" Enter
-        ok "reload waits for the work" 'n "Reloads when this session is free" "Reloading Odle ·"' 1/0
+        ok "reload waits for the work" 'n "Reloads when this session is free" "Reloading Odla ·"' 1/0
         keys Escape; ok "Esc cancels the wait and not the work" 'n "Reload cancelled." "Reloads when" "  Running"' 2/0/1
         touch "$T/hold-build"; keys "$reload force" Enter
-        ok "a forced reload stops the work" 'n "Reloading Odle ·" "  Running"' 1/0
+        ok "a forced reload stops the work" 'n "Reloading Odla ·" "  Running"' 1/0
         keys Escape; await 'n "Reload cancelled."' 3; rm "$T/hold-build"
         before=$(pid); keys '!sleep 2' Enter; await 'n "  Running"' 1; keys "$reload" Enter
         await 'n "Reloads when this session is free"' 1
         LIMIT=$build ok "a reload that waited happens after the work" 'resumed "--session $T/home/"' 1; await raw 1
-        await 'all | grep -cF "Reloaded Odle."' 1
+        await 'all | grep -cF "Reloaded Odla."' 1
     fi
-    said=$(all | grep -cF "Reloaded Odle."); before=$(pid); keys S-Tab "$reload" Enter
+    said=$(all | grep -cF "Reloaded Odla."); before=$(pid); keys S-Tab "$reload" Enter
     LIMIT=$build ok "reload finds its checkout and resumes the exact session" 'resumed "--session $T/home/"' 1
     ok "with its context and cost" 'all | grep -cE "^ +1% \\\$0.50 .*glm-5.3-flash 1M . · .* · 20.[0-9]k *$"' 1
-    ok "reload replaces the installed Odle" '"$T/install/bin/odle" --version' "$("$B" --version)"
+    ok "reload replaces the installed Odla" '"$T/install/bin/odla" --version' "$("$B" --version)"
+    ok "install leaves the old binary alone" 'cat "$T/install/bin/odle"' 'old odle'
     local was=$(installed); await raw 1
-    ok "the new Odle says it reloaded" 'all | grep -cF "Reloaded Odle."' $((said + 1))
+    ok "the new Odla says it reloaded" 'all | grep -cF "Reloaded Odla."' $((said + 1))
     keys "after reload" Enter; idle 3
-    ok "reloaded Odle accepts prompts in the same session" 'grep -l "after reload" "$T"/home/sessions/*/*.jsonl | xargs grep -l usetool | wc -l | tr -d " "' 1
+    ok "reloaded Odla accepts prompts in the same session" 'grep -l "after reload" "$T"/home/sessions/*/*.jsonl | xargs grep -l usetool | wc -l | tr -d " "' 1
     ok "reload preserves thinking effort" '$X capture-pane -p | grep -cF "glm-5.3-flash 1M H ·"' 1
     leave; $X clear-history; start "export ODLE_RELOAD_FROM='$T/work'; " -c
     keys "/reload" Enter; ok "failed reload shows diagnostics" 'n "Cargo install failed"' 1
-    ok "failed reload leaves installed Odle unchanged" installed "$was"
-    keys "/help" Enter; ok "failed reload leaves Odle usable" 'n "Enter sends or steers"' 1
+    ok "failed reload leaves installed Odla unchanged" installed "$was"
+    keys "/help" Enter; ok "failed reload leaves Odla usable" 'n "Enter sends or steers"' 1
     keys "/compact" Enter
     ok "/compact uses the configured model and sends it the older history" 'logged MOCK-COMPACTION-SUMMARY' 1
     ok "/compact keeps the active model and effort" 'n "glm-5.3-flash 1M H ·"' 1
-    keys 'please reload Odle' Enter; ok "the reload tool uses the same Cargo error path" 'n "Cargo install failed"' 2
-    ok "a failed tool-triggered reload leaves the installed Odle unchanged" installed "$was"
+    keys 'please reload Odla' Enter; ok "the reload tool uses the same Cargo error path" 'n "Cargo install failed"' 2
+    ok "a failed tool-triggered reload leaves the installed Odla unchanged" installed "$was"
     # The settings are read at each reload.
     leave; $X clear-history; start "unset ODLE_RELOAD_FROM; " -c
     set_reload(){ configure; printf 'reload = {from = "%s", command = [[%s]]}\n' "$T/install" "$1" >> "$T/home/init.lua"; }
     set_reload 'echo MY-BUILD broke >&2; exit 3'; agree; keys "/reload" Enter
     ok "a failed reload.command shows what it said" 'n "reload.command failed" "MY-BUILD broke"' 1/1
     set_reload 'echo nothing-here'; agree; keys "/reload" Enter
-    ok "and so does one without a new odle" 'n "reload.command has to print the path"' 1
-    set_reload '(sleep 4; touch late) & wait'; agree; keys "/reload" Enter; await 'n "Reloading Odle ·"' 1; keys Escape
+    ok "and so does one without a new odla" 'n "reload.command has to print the path"' 1
+    set_reload '(sleep 4; touch late) & wait'; agree; keys "/reload" Enter; await 'n "Reloading Odla ·"' 1; keys Escape
     ok "Esc stops all of it" 'n "Reload cancelled."; sleep 5; ls "$T/install" | grep -c late' $'1\n0'
     set_reload "pwd > '$T/ran'; echo \$ODLE_RELOAD >> '$T/ran'; ln -sf '$B' bin/mine; echo bin/mine"; agree
     before=$(pid); keys "/reload-quick" Enter
-    LIMIT=20 ok "reload.command says which odle to go on with" 'resumed "$T/install/bin/mine "' 1
+    LIMIT=20 ok "reload.command says which odla to go on with" 'resumed "$T/install/bin/mine "' 1
     ok "it ran in reload.from and knows which build" 'tail -1 "$T/ran"; head -1 "$T/ran" | grep -c "/install$"' $'quick\n1'
 }
 
 reload-tool(){
-    before=$(pid); keys 'please reload Odle' Enter; await spin 1; keys 'unsent reload draft'
+    before=$(pid); keys 'please reload Odla' Enter; await spin 1; keys 'unsent reload draft'
     ok "the reload tool does not discard an unsent draft" 'n "› unsent reload draft" "Reload skipped to keep your draft"' 1/1
     ok "the tool did not restart with a draft" 'resumed --session' 0
-    keys C-c S-Tab 'please reload Odle' Enter; await spin 1; keys 'queued before tool reload' M-Enter
+    keys C-c S-Tab 'please reload Odla' Enter; await spin 1; keys 'queued before tool reload' M-Enter
     session=$(find "$T/home/sessions" -name '*.jsonl')
     LIMIT=$build ok "the tool-triggered reload execs in place with the exact session and effort" 'resumed "--effort high --session $session"' 1
     ok "the model finishes its reply before tool-triggered reload" 'logged MOCK-RELOAD-FINAL' 2
@@ -444,19 +446,19 @@ reload-late(){
     [ -z "$mode" ] && [ -x "$T/bin/cargo" ] || return 0
     # In two parts, as the mock server is slow for who says the whole word.
     keys 'lua:trigger("mid", {at = "+3s", prompt = "sl" .. "ow one"})' Enter; idle 1
-    touch "$T/slow-build"; before=$(pid); keys "$reload" Enter; await 'n "Reloading Odle ·"' 1
-    ok "a turn that starts during the build is not cut off" 'n "New Odle installed · reloads when"; spin; resumed --session' $'1\n1\n0'
+    touch "$T/slow-build"; before=$(pid); keys "$reload" Enter; await 'n "Reloading Odla ·"' 1
+    ok "a turn that starts during the build is not cut off" 'n "New Odla installed · reloads when"; spin; resumed --session' $'1\n1\n0'
     LIMIT=20 ok "and the reload follows it" 'resumed "--session $T/home/"; logged word199' $'1\n1'
 }
 
 fork(){
     keys "hello" Enter; idle 1; leave
-    local id=$(all | sed -n 's/^odle --session //p') held='$X capture-pane -p -t other | grep -c "glm-5.3-flash 1M "'
-    # Another odle, which has the session open.
+    local id=$(all | sed -n 's/^odla --session //p') held='$X capture-pane -p -t other | grep -c "glm-5.3-flash 1M "'
+    # Another odla, which has the session open.
     $X new-window -d -n other "$run --session $id"; await "$held" 1
-    keys "clear; $run --session $id" Enter; ok "a session is open in one odle at a time" 'n "With --fork, you go on in a copy."' 1
+    keys "clear; $run --session $id" Enter; ok "a session is open in one odla at a time" 'n "With --fork, you go on in a copy."' 1
     keys "clear" Enter; sleep .3; $X clear-history; keys "$run --resume" Enter; await 'n "Resume a session"' 1; keys Enter
-    ok "/resume offers a fork of it" 'n "Another odle has this session open" "Fork it"' 1/1
+    ok "/resume offers a fork of it" 'n "Another odla has this session open" "Fork it"' 1/1
     keys Enter; ok "Enter leaves it alone" 'n "Fork it" "› hello"' 0/0
     keys "/resume" Enter; await 'n "Resume a session"' 1; keys Enter; await 'n "Fork it"' 1; keys Down Enter
     ok "the fork has the conversation" 'n "› hello" "This session is a copy of $id"' 1/1
@@ -483,7 +485,7 @@ tree(){
     keys '/clear' Enter; ok "/clear starts a new session" 'n "New session."' 1
     keys '/new' Enter 'first path' Enter; idle 2
     keys Escape; sleep .12; keys Escape
-    ok "double Esc opens the session tree" 'n "Session tree" "● Odle:"' 1/1
+    ok "double Esc opens the session tree" 'n "Session tree" "● Odla:"' 1/1
     keys Up Enter; ok "tree restores the prompt to edit" 'n "› first path"' 2
     keys C-c 'other path' Enter; idle 3
     keys '/tree' Enter; ok "tree keeps both branches" 'n "├─ You: first path" "└─ You: other path"' 1/1

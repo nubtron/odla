@@ -21,7 +21,7 @@ const MAX_TIME: Duration = Duration::from_secs(2);
 const MAX_MEMORY: usize = 32 * 1024 * 1024;
 /// Tables that are there from the start, to add to.
 const TABLES: [&str; 7] = ["agents", "defaults", "roles", "providers", "extensions", "keys", "reload"];
-/// What odle read before.
+/// What odla read before.
 const OLD: [&str; 2] = ["models.yaml", "config.yaml"];
 
 pub fn path() -> PathBuf {

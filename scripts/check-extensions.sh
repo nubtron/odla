@@ -1,6 +1,6 @@
 #!/bin/bash
 # Checks extensions and their settings in the interface, against a mock server.
-# Usage: scripts/check-extensions.sh path/to/odle [section...]   (all: fire keep judge lua settings guard)
+# Usage: scripts/check-extensions.sh path/to/odla [section...]   (all: fire keep judge lua settings guard)
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); shift
 # Each section has a home of its own, as they count what is in the sessions there.
 if [ $# != 1 ]; then
@@ -63,8 +63,8 @@ ok "a new session leaves them" "$(gone 3 '• list  watching')$(n '• old  wait
 echo b >> list; sleep 1.5; ok "nothing fires there" "$(journal '"event":"due"')" 0
 S=$(ls "$T"/home/sessions/*/*.jsonl); open --session "$S"
 ok "they go on in their session" "$(until_ 5 'The trigger `list` fired: there is a new line.')" 1; until_ 5 '• old  waiting' > /dev/null
-X new-session -d -s two -x 150 -y 50 "'$B' --session '$S' --hide-compact; sleep 60"; for _ in $(seq 50); do X capture-pane -p -t two | grep -q 'Another odle has' && break; sleep .1; done
-ok "but in one odle at a time" "$(X capture-pane -p -J -t two | grep -c 'Another odle has this session open')" 1; X kill-session -t two
+X new-session -d -s two -x 150 -y 50 "'$B' --session '$S' --hide-compact; sleep 60"; for _ in $(seq 50); do X capture-pane -p -t two | grep -q 'Another odla has' && break; sleep .1; done
+ok "but in one odla at a time" "$(X capture-pane -p -J -t two | grep -c 'Another odla has this session open')" 1; X kill-session -t two
 key /reload Enter; sleep .5; echo c >> list; ok "and after a reload that fails" "$(until_ 8 'printed, which' > /dev/null; sleep 2; journal '"event":"started"')" 2
 key "/triggers pause" Enter; ok "they can be paused" "$(until_ 3 '• old  paused')$(n '• list  paused')" 11; echo d >> list; sleep 1.5; ok "and are quiet then" "$(journal '"event":"started"')" 2
 key "/triggers resume" Enter; for _ in $(seq 50); do [ "$(journal '"event":"started"')" = 3 ] && break; sleep .1; done; ok "until they go on" "$(journal '"event":"started"')" 3
@@ -83,7 +83,7 @@ sleep 2.5; ok "it looks without the model, and without a server for each look" "
 echo second > word; ok "what is new wakes the agent" "$(until_ 5 'The trigger `issues` fired: there is a new line.')$(shot | grep -c '^second')" 11
 sleep 1; key 'lua:print(pcall(trigger, "bad", {lua = true, watch = "mcp.tracker.create_repository{}"}))' Enter
 ok "extensions can block its calls" "$(until_ 5 'mcp: The user does not allow new repositories' > /dev/null; sleep .3; n '• bad ')/$([ "$(n 'mcp: The user does not allow new repositories')" -gt 0 ] && echo yes)" 0/yes
-key C-d; for _ in $(seq 30); do [ "$(servers)" = 0 ] && break; sleep .1; done; ok "the server ends with odle" "$(servers)" 0
+key C-d; for _ in $(seq 30); do [ "$(servers)" = 0 ] && break; sleep .1; done; ok "the server ends with odla" "$(servers)" 0
 }
 
 # With a mock of the decision model, which says yes to what has "yes" in it.
@@ -134,7 +134,7 @@ pr you/yours; ok "the next one is asked about again" "$(until_ 5 'not in your li
 "$B" "lua:print(pcall(create_pull_request, {repository='you/yours', base='main', head='x', title='t', body='b'}))" > /dev/null 2>&1; ok "where nobody is there it is refused" "$(asked you/yours)/$(said 'is not there to ask')" 1/1
 try_mine(){ "$B" "lua:print(pcall(create_pull_request, {repository='me/mine', base='main', head='x', title='t', body='b'}))" > "$T/out" 2>&1; }
 guarded "{alowed = {'me/mine'}}"; try_mine; ok "with settings that are wrong, all are refused" "$(asked me/mine)/$(said 'init.lua is wrong')" 1/1
-set_up "= = 1"; try_mine; ok "with a file that is wrong, odle does not even start" "$(asked me/mine)/$(grep -c "unexpected symbol" "$T/out")" 1/1
+set_up "= = 1"; try_mine; ok "with a file that is wrong, odla does not even start" "$(asked me/mine)/$(grep -c "unexpected symbol" "$T/out")" 1/1
 guarded "{allowed = {}}"; try_mine; ok "with an empty list, all are asked about" "$(asked me/mine)/$(said 'allows no pull requests to me/mine')" 1/1
 set_up; "$B" 'lua:print("is", create_pull_request)' > /dev/null 2>&1; ok "without settings there is no guard" "$(said 'is\tnil')" 1
 }

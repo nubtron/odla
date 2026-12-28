@@ -2,19 +2,19 @@
 
 A session goes on with the model and effort of its last message, also when it is
 opened with `/resume`. `--model`, `ODLE_MODEL` and `--effort` come first. When that
-model cannot be used, such as without its key, odle says so and uses the default,
+model cannot be used, such as without its key, odla says so and uses the default,
 or for `/resume` the current one.
 
-A session can be open in one odle at a time, as two would each go on without what the
+A session can be open in one odla at a time, as two would each go on without what the
 other adds. The lock goes with the process, so a crash leaves none behind. For a session
 that is open elsewhere, `/resume` and `--resume` offer to fork it, and `--continue` and
 `--session` do so with `--fork`: you go on in a copy with an id of its own. `--fork` also
 works when the session is not open, and [`/fork-tmux`](tmux.md) forks the current one.
 
-A plain `odle` in a tmux pane also goes on in the session the pane's last odle
-was in, when that odle ended without exiting — it was killed, crashed, or tmux
+A plain `odla` in a tmux pane also goes on in the session the pane's last odla
+was in, when that odla ended without exiting — it was killed, crashed, or tmux
 closed and restored the pane — and that session is in this directory and not
-open elsewhere. An odle exited in the usual way clears the way for that, and
+open elsewhere. An odla exited in the usual way clears the way for that, and
 the next one starts new.
 
 A fork has the conversation up to then, without a reply whose calls still run. The other
@@ -25,16 +25,16 @@ prompt you gave it, so not before there is one.
 An [extension](extensions.md) can name a session. `/resume` then shows the name in place of
 the first prompt, also for forks made after that.
 
-Odle reads both `AGENTS.md` and `CLAUDE.md` in `~/.odle`, `~/.agents` and
+Odla reads both `AGENTS.md` and `CLAUDE.md` in `~/.odle`, `~/.agents` and
 `~/.claude`. In a trusted project it then reads both in each directory from the
 repository's root down to the current one, followed in each by `.claude/CLAUDE.md`
 and `CLAUDE.local.md`. An `AGENTS.override.md` replaces that directory's `AGENTS.md`.
 
 Links and identical instructions count once. A line like `@AGENTS.md` or
 `@~/.agents/AGENTS.md` is dropped if that file is already loaded. The rest of
-`CLAUDE.md` stays. Odle doesn't open additional files through imports.
+`CLAUDE.md` stays. Odla doesn't open additional files through imports.
 
-Skills are directories with a `SKILL.md`. Odle looks in `.agents/skills` then
+Skills are directories with a `SKILL.md`. Odla looks in `.agents/skills` then
 `.claude/skills` from the current directory up to the trusted repository's root,
 then in `~/.odle/skills`, `~/.agents/skills` and `~/.claude/skills`. The first
 skill with a given name wins, and links to the same file count once. The model sees their names and descriptions
@@ -104,16 +104,16 @@ There is no approval prompt for what the model does, and no sandbox: it runs com
 ## Trusting a project
 
 A project's `AGENTS.md`, `CLAUDE.md` and skills tell the model what to do. The first
-time you open odle in a project that has any, it asks whether you trust the
+time you open odla in a project that has any, it asks whether you trust the
 project, before it uses them. Without trust, it works with only your own
 instructions and skills. The answer is for the whole repository, or for the
 current directory outside one, and you can give it for all of the directory
 above. `/trust` changes it.
 
 Answers are kept in `~/.odle/trust.json`; the closest directory's counts. With a
-prompt as argument or on stdin, odle cannot ask, and leaves those files out
+prompt as argument or on stdin, odla cannot ask, and leaves those files out
 unless there is an answer. `--approve` and `--no-approve` decide for one run. An
-agent that odle starts in the same project gets the same answer. In another one,
+agent that odla starts in the same project gets the same answer. In another one,
 the answer kept for that counts. Without any, the agent does not ask, as you may not
 be looking: it leaves the files out and is told to say so in its reply. To have all
 your repositories covered, answer once for the directory above them.
@@ -126,7 +126,7 @@ The login and sessions are kept in `~/.odle` (`ODLE_HOME` changes that).
 ## Changed settings
 
 Some settings run commands, get your keys or limit what agents may do. When one of them
-changes in `init.lua` or `mcp.json`, odle shows the old and new values at the next start, `/reload`
+changes in `init.lua` or `mcp.json`, odla shows the old and new values at the next start, `/reload`
 or `/model`, and asks. Until you agree, what you approved before stays in use. These are:
 
 - in `init.lua`: `api_key_command`, `base_url` and `decisions` of providers, `reload`, `keys`
@@ -134,19 +134,19 @@ or `/model`, and asks. Until you agree, what you approved before stays in use. T
 - in `mcp.json`: all of each server
 
 To remove a command, or to set a limit where there was none, needs no question. The first
-time, what is there counts as approved. Where odle cannot ask, as with `odle "..."` or in an
+time, what is there counts as approved. Where odla cannot ask, as with `odla "..."` or in an
 agent that another one started, it says what is not used.
 
 **This is a warning, not a boundary.** The answers are in `~/.odle/approved.json`, with a copy
 of these settings. A program that runs as you, and so the model, can write that file too, or
 your `~/.zshrc`. It catches changes made by accident or without thinking of this.
 
-odle does not read `init.lua` or `mcp.json` at all if another user owns them or can write to
+odla does not read `init.lua` or `mcp.json` at all if another user owns them or can write to
 them or to their directory, as ssh does for its own files: `chmod go-w` sets that right.
 
 ## Secrets
 
-`odle login` and sign-ins to MCP servers are saved encrypted. The key is in the
+`odla login` and sign-ins to MCP servers are saved encrypted. The key is in the
 system's keychain: the login keychain of macOS, or on Linux what `secret-tool` (of
 libsecret) uses. So a program that searches your files for tokens finds none. One that
 runs as you can still ask the keychain for the key. Sessions are not encrypted.

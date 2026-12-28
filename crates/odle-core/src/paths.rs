@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-/// `$ODLE_HOME`, else `~/.odle`.
+/// `$ODLE_HOME`, else `~/.odle`. Both Odle and Odla use the same state.
 pub fn home() -> PathBuf {
     if let Some(dir) = std::env::var_os("ODLE_HOME").filter(|dir| !dir.is_empty()) {
         return dir.into();
@@ -37,7 +37,7 @@ pub fn compactions() -> PathBuf {
     home().join("compactions.jsonl")
 }
 
-/// The sockets of the odles that are open.
+/// The sockets of the odlas that are open.
 pub fn run() -> PathBuf {
     home().join("run")
 }

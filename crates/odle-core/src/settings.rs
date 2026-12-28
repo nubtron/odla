@@ -1,7 +1,7 @@
 //! The settings in `~/.odle/init.lua` that are not about models, which
 //! [`crate::config`] reads. Each extension has a part of its own, and reads only that.
 //!
-//! A mistake in it turns off what it is about, and does not stop odle.
+//! A mistake in it turns off what it is about, and does not stop odla.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -36,11 +36,11 @@ pub enum Secrets {
     Plain,
 }
 
-/// How a front end builds a new odle.
+/// How a front end builds a new odla.
 #[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Reload {
-    /// The checkout, if not the one that built this odle.
+    /// The checkout, if not the one that built this odla.
     pub from: Option<PathBuf>,
     /// What to run in a shell there, instead of Cargo.
     pub command: Option<String>,
@@ -98,7 +98,7 @@ impl Settings {
             if let (Ok(rest), Some(home)) = (from.strip_prefix("~"), std::env::home_dir()) {
                 *from = home.join(rest);
             }
-            // Else it would depend on the project that odle runs in.
+            // Else it would depend on the project that odla runs in.
             anyhow::ensure!(from.is_absolute(), "init.lua: reload.from has to start with / or ~/");
         }
         anyhow::ensure!(reload.command.as_ref().is_none_or(|command| !command.trim().is_empty()), "init.lua: reload.command is empty");
@@ -174,12 +174,12 @@ mod tests {
         }
         let home = std::env::home_dir().unwrap();
         assert_eq!(
-            reload("reload.from = '~/odle' reload.command = 'make'"),
-            Ok(Reload { from: Some(home.join("odle")), command: Some("make".into()) })
+            reload("reload.from = '~/odla' reload.command = 'make'"),
+            Ok(Reload { from: Some(home.join("odla")), command: Some("make".into()) })
         );
         for (text, said) in [
-            ("reload.form = '/odle'", "form"),
-            ("reload.from = 'odle'", "start with /"),
+            ("reload.form = '/odla'", "form"),
+            ("reload.from = 'odla'", "start with /"),
             ("reload.command = ' '", "is empty"),
             ("reload = = 1", "init.lua:1:"),
         ] {

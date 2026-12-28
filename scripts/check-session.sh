@@ -1,12 +1,12 @@
 #!/bin/bash
 # Checks the tools about the session itself, `history`, `status`, `ask` and `compact`, against a mock server.
-# Usage: scripts/check-session.sh path/to/odle
+# Usage: scripts/check-session.sh path/to/odla
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(mktemp -d); mkdir "$T/work"; cd "$T/work" || exit
 python3 -I "$here/mock-server.py" "$T/port" & mock=$!; disown; trap 'kill $mock; rm -rf "$T"' EXIT
 until [ -s "$T/port" ]; do sleep .1; done; url=http://127.0.0.1:$(cat "$T/port")
 ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; fi; }
 for home in on apart; do mkdir "$T/$home"; done
-rest="default_model = 'gate/z-ai/glm-5.3-flash' roles.flash = 'gate/odle-ask-test'"
+rest="default_model = 'gate/z-ai/glm-5.3-flash' roles.flash = 'gate/odla-ask-test'"
 echo "$rest show_results = true providers.gate = {vendor = 'openrouter', models = {['z-ai/glm-5.3-flash'] = {context_window = 60000}}}" > "$T/on/init.lua"
 echo "$rest show_results = true providers.gate = {vendor = 'openrouter'} defaults.tools = 'separate'" > "$T/apart/init.lua"
 # say <home> <prompts, a line for each>: what the last tool call returned
@@ -36,7 +36,7 @@ ok "compact sums up" "$(cat "$T"/on/sessions/*/*.jsonl | grep -c '"type":"compac
 # The loop ends by itself after 20 s, should a check fail to stop it.
 server='(for i in {1..200}; do sleep .1; echo tick; echo tick >> ticks; done) & echo $! > server;'
 grows(){ local n; n=$(wc -l < ticks); sleep 1; [ "$(wc -l < ticks)" -gt "$n" ] && echo yes; kill "$(cat server)"; rm -f ticks; }
-say on "lua:bash([==[$server]==])" > /dev/null; ok "a server goes on after odle exits" "$(grows)" yes
-# Started with &, odle itself gets SIGINT ignored.
+say on "lua:bash([==[$server]==])" > /dev/null; ok "a server goes on after odla exits" "$(grows)" yes
+# Started with &, odla itself gets SIGINT ignored.
 say on "lua:print(bash([==[$server sleep 9]==], {timeout = 1}).output)" > "$T/said" & wait $!
 ok "a timeout says what goes on" "$(grep -c "go on in the background: .*$(cat server)" "$T/said")/$(grows)" 1/yes

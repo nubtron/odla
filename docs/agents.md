@@ -14,7 +14,7 @@ agents.reviewer = {
 ```
 
 The model then has `reviewer(task)`. Like `agent`, it opens a pane that you can follow,
-and the last reply comes by itself. `odle --agent reviewer "..."` does the same from a
+and the last reply comes by itself. `odla --agent reviewer "..."` does the same from a
 shell. An agent that has a type starts no others.
 
 With `cwd`, it works in another directory, such as a worktree, with the instructions and
@@ -25,10 +25,10 @@ while it reads the pages of strangers.
 
 - `about` tells the model that can start it what it is for. It has to be there.
 - `model` is `provider/model` or a [role](models.md#roles). If not set, it is that of the
-  odle that starts it.
+  odla that starts it.
 - `prompt` replaces the start of the system prompt. Your instruction files still follow.
 - `skills = false` leaves out the skills.
-- `exclude_tools` are the tools that it does not get. A name that odle does not know is
+- `exclude_tools` are the tools that it does not get. A name that odla does not know is
   an error.
 
 What you set for `scout` goes over what is built in, field by field.
@@ -38,8 +38,8 @@ MCP servers go to every type, unless one says otherwise with
 
 ## Leaving out tools
 
-`odle --exclude-tools write,edit,bash` starts an odle without these tools, whatever its
-type. They are never offered, also those of extensions. It is for this odle only: an
+`odla --exclude-tools write,edit,bash` starts an odla without these tools, whatever its
+type. They are never offered, also those of extensions. It is for this odla only: an
 agent that it starts has the tools of its own type, so exclude `agent` too if that matters.
 
 Without `bash`, there is also no `tmux_run` and no `trigger`, which run commands, and the

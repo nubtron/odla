@@ -1,10 +1,10 @@
-//! Waits in the place of an idle odle, with 1 MB instead of 4: it has the process, the
-//! terminal and the open files of that odle, and becomes one again at the first key, or
-//! when another odle wants more than to know who is there.
+//! Waits in the place of an idle odla, with 1 MB instead of 4: it has the process, the
+//! terminal and the open files of that odla, and becomes one again at the first key, or
+//! when another odla wants more than to know who is there.
 //!
-//! `odle-ghost <socket> <question> <answer> <program> <argument>...`
+//! `odla-ghost <socket> <question> <answer> <program> <argument>...`
 //!
-//! It knows nothing of odle: `question` is the line that it can answer itself, and
+//! It knows nothing of the agent: `question` is the line that it can answer itself, and
 //! `program` is what to become. It takes nothing that is for that one: a key stays in
 //! the terminal, and a request in its connection, passed on as `--caller`.
 
@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 /// How long a connection may take to say something.
 const PATIENCE: Duration = Duration::from_secs(1);
 
-/// How long the size must stay the same before odle is woken to wrap again for it,
-/// as in odle itself. A drag of the pane sends a signal for every step.
+/// How long the size must stay the same before odla is woken to wrap again for it,
+/// as in odla itself. A drag of the pane sends a signal for every step.
 const SETTLE: Duration = Duration::from_millis(100);
 
 /// The write end of the pipe that a change of size is reported on. A signal
@@ -41,12 +41,12 @@ fn main() {
     let mut text = || arguments.next().and_then(|text| text.into_string().ok()).unwrap_or_default();
     let (socket, question, answer) = (text(), text(), text());
     let Some(program) = arguments.next() else {
-        eprintln!("odle starts this in its place when it sleeps.");
+        eprintln!("odla starts this in its place when it sleeps.");
         exit(2);
     };
-    // SAFETY: odle opened it for this, and nothing else here has it.
+    // SAFETY: odla opened it for this, and nothing else here has it.
     let socket = socket.parse().ok().map(|socket| UnixListener::from(unsafe { OwnedFd::from_raw_fd(socket) }));
-    // Keys must neither show nor wait for Enter. Then odle starts in the terminal as it was.
+    // Keys must neither show nor wait for Enter. Then odla starts in the terminal as it was.
     let before = raw();
     let (caller, resized) = match wait(socket.as_ref(), &question, &answer) {
         Wake::Caller(caller) => (Some(caller), false),
@@ -68,7 +68,7 @@ fn main() {
         command.arg(format!("--caller={}", caller.as_raw_fd()));
     }
     let error = command.exec();
-    eprintln!("\r\nodle could not wake up: {error}");
+    eprintln!("\r\nodla could not wake up: {error}");
     exit(1);
 }
 
@@ -86,13 +86,13 @@ fn raw() -> Option<libc::termios> {
     }
 }
 
-/// Why odle is woken.
+/// Why odla is woken.
 enum Wake {
     /// A key.
     Key,
     /// Who wants something, in its connection.
     Caller(UnixStream),
-    /// The size of the terminal changed and then stayed, so odle wraps again for it
+    /// The size of the terminal changed and then stayed, so odla wraps again for it
     /// and sleeps again.
     Resize,
 }
@@ -105,7 +105,7 @@ fn wait(socket: Option<&UnixListener>, question: &str, answer: &str) -> Wake {
     unsafe { libc::pipe(pipe.as_mut_ptr()) };
     for fd in pipe {
         // SAFETY: the ends are open, or -1, which fcntl refuses. Neither is to wait
-        // or to be odle's, and the read end is drained without waiting.
+        // or to be odla's, and the read end is drained without waiting.
         unsafe {
             libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
             libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK);
@@ -147,7 +147,7 @@ fn wait(socket: Option<&UnixListener>, question: &str, answer: &str) -> Wake {
             continue;
         }
         let Some(Ok((mut caller, _))) = socket.map(UnixListener::accept) else { continue };
-        // On macOS it is as the socket, which odle does not wait on.
+        // On macOS it is as the socket, which odla does not wait on.
         let _ = caller.set_nonblocking(false);
         let _ = caller.set_read_timeout(Some(PATIENCE));
         let _ = caller.set_write_timeout(Some(PATIENCE));

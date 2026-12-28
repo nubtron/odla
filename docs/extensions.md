@@ -1,6 +1,6 @@
 # Extensions
 
-These are parts of odle that can be turned off, or set up in
+These are parts of odla that can be turned off, or set up in
 `~/.odle/init.lua`:
 
 ```lua
@@ -103,18 +103,18 @@ A mistake in one of these turns off only the extension it is about, and is shown
   sandbox: what a script prints, such as a stranger's comment, goes to a model that can
   run commands.
 
-- `agents` lets open odles send each other messages, in tmux or not. `agents` and
+- `agents` lets open odlas send each other messages, in tmux or not. `agents` and
   `/agents` list them, and `agent_send` writes to one by its tmux pane, its session, or
-  as `parent`. An agent that odle started can be closed: a message to its session opens
+  as `parent`. An agent that odla started can be closed: a message to its session opens
   it again in a new pane, with all it knew, its model and its directory. A message reaches the other with its next request, or starts a new turn,
   and is marked as not from you. With `delivery = "followUp"` it waits until the other is
-  done with its work. An agent that odle started reports to its parent after
+  done with its work. An agent that odla started reports to its parent after
   each turn. The model can send 20 messages (`limit`) until you say something, so that
   two agents do not go on for ever. Messages are not kept: one that waits is lost when
   its receiver ends, changes the session or is stopped with Esc. They go through a
-  socket for each odle in `~/.odle/run`, which only you can use. It works on macOS and
-  Linux, WSL included, between odles with the same `ODLE_HOME`. The list shows when
-  an odle is waiting for its user. It shows the kind of prompt, not its contents.
+  socket for each odla in `~/.odle/run`, which only you can use. It works on macOS and
+  Linux, WSL included, between odlas with the same `ODLE_HOME`. The list shows when
+  an odla is waiting for its user. It shows the kind of prompt, not its contents.
   During startup trust or settings approval it can be listed, but cannot take messages yet.
 
 - `pr-guard` keeps pull requests to the repositories in `allowed`. The model opens them
@@ -126,10 +126,10 @@ A mistake in one of these turns off only the extension it is about, and is shown
   command put together from pieces, or in a file that is run, gets past it. What you run with `!` is up to you.
 
 To add one, implement `Extension` in a module of `crates/odle-core/src/extension`
-and add it to the list there. In a fork, use the directory `local` there, which odle
+and add it to the list there. In a fork, use the directory `local` there, which odla
 itself never changes, so that merges have no conflicts. It is made by a function that gets a
 `Loader`: its settings, whether the session goes on between prompts, and with `agent` the
-[type of agent](agents.md) that this odle is, such as `scout`. It can offer tools and commands, see what the agent
+[type of agent](agents.md) that this odla is, such as `scout`. It can offer tools and commands, see what the agent
 does, change or block calls, work in the background, and give the agent something to do:
 `host.wake(text)` at its next step, `host.queue(text)` once its work is done. `Event::Used`
 tells it the tokens and cost of every call of a model, with what the call was for,
@@ -146,7 +146,7 @@ system prompt.
 
 With `keys` it can suggest a key for a command, as `("alt+r", "/recap")`, in the form that
 [`init.lua`](usage.md#keys) has. The user can set that key to something else or turn it
-off, and choose another for the command. If odle or an extension before it uses the key
+off, and choose another for the command. If odla or an extension before it uses the key
 already, that stays.
 
 What it shows is data, a `View` of `crates/odle-core/src/view.rs`: styled lines, code
@@ -165,7 +165,7 @@ trusted. It is a copy to read: changing it changes nothing. `host.cwd()` is its 
 directory. `host.set_model(name)` changes the model like `/model`, to a `provider/model` or a
 [role](models.md#roles), once the work in progress is done. Wait for it with `.await` in a
 command or in `host.spawn`, not in a tool, which is part of that work. Then `host.wake`
-reaches the new model, and an error says why there is none, as always in `odle "..."`.
+reaches the new model, and an error says why there is none, as always in `odla "..."`.
 In `tool_call`, `host.in_script()` says whether a Lua script made the call, not
 the model itself.
 
@@ -179,11 +179,11 @@ a fork has it from another session. Read it in `tokio::task::spawn_blocking`, as
 session takes a while.
 
 `host.extension::<T>()` gives another extension by its type, to use what it offers, or
-`None` when it is off. `Agents` lists the other odles that are open with `peers()`, and
+`None` when it is off. `Agents` lists the other odlas that are open with `peers()`, and
 `send(host, to, text, delivery)` writes to one like `agent_send`, and also opens again an
 agent that the session started and that was closed. The other is told which extension it
 is from. The model's `limit` does not count these: an extension can send 1000 messages an
-hour, which only stops one that is in a loop. `peers()` asks each odle, so do not call it
+hour, which only stops one that is in a loop. `peers()` asks each odla, so do not call it
 all the time. `Peer::waiting` is the kind of open user prompt, if any, independent of
 `Peer::working`: a tool can be waiting mid-turn. `send` reports the status seen just
 before sending, not whether the user has since answered.
@@ -234,21 +234,21 @@ does with what it changed. `tool_result` can set that for the tools of others, t
 `show_reply` changes how a reply looks, such as to make `owner/repo#123` a Markdown link,
 which a click opens. It gets the Markdown of each part that is complete and returns another,
 or `None` to leave it. Until then, the part is shown as it arrives. The session, the model and
-`/reply` keep the original, and `odle "..."` prints that. The interface waits for it, so it
+`/reply` keep the original, and `odla "..."` prints that. The interface waits for it, so it
 must be quick.
 
 `host.ask(view, choices)` asks the user for one of some choices. For anything else,
 `host.dialog()` gives an extension the place of the prompt and all keys, until it
 drops it: it shows a `View`, waits for the next input, and shows another. In
 `crates/odle-core/src/dialog.rs` are buttons, lists, a text field and a canvas for
-diagrams to use there. Ctrl+C always closes a dialog, and `odle "..."` has nobody to
+diagrams to use there. Ctrl+C always closes a dialog, and `odla "..."` has nobody to
 ask, so an extension must know what to do without an answer. Use `host.dialog_for(reason)`
-to report a more specific reason to other odles, such as `WaitReason::Approval`. Keys count only after a
+to report a more specific reason to other odlas, such as `WaitReason::Approval`. Keys count only after a
 short pause in typing, so that what is meant for the prompt does not answer.
 
 Every extension sees in `on_event` when a dialog opens and closes, whichever asked:
 `Event::Dialog` with `Step::Open` and `Step::Close`. With `Event::Prompt` and `Event::Idle`,
-one can tell another program whether odle works, is done or needs you. What you open
+one can tell another program whether odla works, is done or needs you. What you open
 yourself, such as `/model`, is not a dialog.
 
 When a call waits for something outside the terminal, such as an approval in a chat

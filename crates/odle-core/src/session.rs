@@ -374,7 +374,7 @@ pub fn entries(path: &Path) -> anyhow::Result<impl Iterator<Item = anyhow::Resul
         match serde_json::from_slice(&line).with_context(|| place(at))? {
             Link::Session { version, forked, .. } => {
                 if version != VERSION {
-                    bail!("{} is session version {version}; this odle reads {VERSION}", path.display());
+                    bail!("{} is session version {version}; this odla reads {VERSION}", path.display());
                 }
                 before = forked;
             }
@@ -492,7 +492,7 @@ impl<'a> Index<'a> {
             match link {
                 Link::Session { version, id, cwd, forked } => {
                     if version != VERSION {
-                        bail!("{} is session version {version}; this odle reads {VERSION}", path.display());
+                        bail!("{} is session version {version}; this odla reads {VERSION}", path.display());
                     }
                     header = Some((id, cwd));
                     before = forked;
@@ -540,7 +540,7 @@ pub struct InUse;
 
 impl std::fmt::Display for InUse {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("Another odle has this session open. Go on there, or close it first.")
+        f.write_str("Another odla has this session open. Go on there, or close it first.")
     }
 }
 
@@ -561,7 +561,7 @@ fn try_lock(file: &File) -> Result<(), TryLockError> {
     file.try_lock()
 }
 
-/// Keep other odles from writing to the session in `file`, as two would each go on
+/// Keep other odlas from writing to the session in `file`, as two would each go on
 /// without what the other adds. The system ends the lock with the process, however
 /// that ends. Here, a session is opened again before the agent that had it is gone,
 /// as for another model, so all in this process share one lock.
@@ -621,7 +621,7 @@ impl Session {
         Self { id, path: path.into(), cwd: cwd.into(), starter: None, file: None, last: None, ids: Vec::new(), used: None, saved: None, previous: None, reported: None, cost: None }
     }
 
-    /// Whether another odle has `path` locked, without opening the session.
+    /// Whether another odla has `path` locked, without opening the session.
     pub fn in_use(path: &Path) -> bool {
         let Ok(file) = File::open(path) else { return false };
         matches!(try_lock(&file), Err(TryLockError::WouldBlock))
@@ -766,7 +766,7 @@ impl Session {
                         tools.insert(id, (parent, calls));
                         continue;
                     }
-                    (id, parent, format!("Odle: {}", reply.text()), None)
+                    (id, parent, format!("Odla: {}", reply.text()), None)
                 }
                 Entry::Message { id, parent, message: Message::System { .. }, .. } => (id, parent, "System".into(), None),
             };
@@ -822,7 +822,7 @@ impl Session {
     fn load(path: &Path, target: Option<&TreeNode>) -> anyhow::Result<(Self, Vec<Message>)> {
         let file = OpenOptions::new().read(true).append(true).open(path)
             .with_context(|| format!("opening {}", path.display()))?;
-        // Before the last line is looked at: another odle may be writing it.
+        // Before the last line is looked at: another odla may be writing it.
         let locked = lock(file)?;
         let mut file = &*locked;
         file.seek(SeekFrom::Start(0))?;
@@ -1078,7 +1078,7 @@ mod tests {
         let other = || File::open(&path).unwrap();
         session.append(&Message::user("one")).unwrap();
         assert!(matches!(other().try_lock(), Err(TryLockError::WouldBlock)));
-        // The same odle can open it again, and has it until both are gone.
+        // The same odla can open it again, and has it until both are gone.
         let (again, _) = Session::open(&path).unwrap();
         drop(session);
         assert!(other().try_lock().is_err());
@@ -1088,7 +1088,7 @@ mod tests {
         // Not even the end is cut, which the other may be writing.
         OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"type\"").unwrap();
         let before = fs::read(&path).unwrap();
-        assert!(Session::open(&path).unwrap_err().to_string().starts_with("Another odle has this session open"));
+        assert!(Session::open(&path).unwrap_err().to_string().starts_with("Another odla has this session open"));
         assert_eq!(fs::read(&path).unwrap(), before);
         drop(lock);
         assert_eq!(Session::open(&path).unwrap().1, [Message::user("one")]);
@@ -1306,7 +1306,7 @@ mod tests {
         Session::set_name(&path, Some("name")).unwrap();
         session.compact(&summary_message("S"), 3).unwrap();
         session.append_reply(&Message::assistant("last"), &usage(4.0)).unwrap();
-        // Another odle is writing this.
+        // Another odla is writing this.
         OpenOptions::new().append(true).open(&path).unwrap().write_all("{\"type\":\"é".as_bytes().split_last().unwrap().1).unwrap();
 
         let read = |path: &Path| entries(path).unwrap().collect::<anyhow::Result<Vec<_>>>().unwrap();

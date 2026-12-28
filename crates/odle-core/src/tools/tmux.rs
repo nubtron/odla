@@ -40,10 +40,10 @@ const FORK: &str = "ODLE_FORK";
 const FORKED: &str = "You are another agent now, started by the one in the conversation above with a copy of it.\n\
 It goes on itself with what the user asked for there, and with what runs in the background. Do only the task that \
 follows. Your last reply goes to it by itself, once the agents you started are done. You cannot use `agent`.";
-/// What an odle last came to, on its own pane: `done` and its session's file,
+/// What an odla last came to, on its own pane: `done` and its session's file,
 /// or `failed` and the error. Not set while it works.
 pub const RESULT: &str = "@odle_result";
-/// On a pane opened here: the pane of the odle that did.
+/// On a pane opened here: the pane of the odla that did.
 const OWNER: &str = "@odle_owner";
 /// On a pane whose result was collected: when, in milliseconds. [`tidy`] closes
 /// such panes, except for the last agents.
@@ -187,7 +187,7 @@ pub fn split(beside: &str, cwd: &Path, command: &[u8]) -> anyhow::Result<()> {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     };
     let direction = tmux(&["display-message", "-p", "-t", beside, DIRECTION].map(OsStr::new))?;
-    // The user's, also when this odle is the agent of another.
+    // The user's, also when this odla is the agent of another.
     let mut text = exports(&Env::new());
     text.extend_from_slice(format!("unset {FORK} {CHILD}\nexec ").as_bytes());
     text.extend_from_slice(command);
@@ -298,7 +298,7 @@ async fn open(owner: &str, cwd: &Path, command: &[u8], job: &Job) -> anyhow::Res
     Ok(pane)
 }
 
-/// Close the agents with collected results that the odle in the pane `owner` no longer
+/// Close the agents with collected results that the odla in the pane `owner` no longer
 /// needs. When it is `quitting`, those are all. The pane of a command closes by itself.
 pub async fn tidy(owner: &str, quitting: bool) {
     // With an agent go the panes that it opened.
@@ -326,7 +326,7 @@ fn unneeded<'a>(panes: &'a str, owner: &str, keep: usize) -> Vec<&'a str> {
     for pane in panes.iter().filter(|pane| pane[1] == session && !pane[2].is_empty() && !pane[3].is_empty()) {
         let ours = pane[2] == owner;
         if !ours && panes.iter().any(|other| other[0] == pane[2]) || pane[5] != "1" {
-            // Another odle's, or an agent that was given more to do since.
+            // Another odla's, or an agent that was given more to do since.
             continue;
         }
         if ours { agents.push(pane) } else { close.push(pane) }
@@ -439,7 +439,7 @@ fn tree(panes: &str, owner: &str) -> (Vec<AgentPane>, bool) {
     (found, any)
 }
 
-/// Opens panes for the odle in `pane`.
+/// Opens panes for the odla in `pane`.
 #[derive(Clone)]
 struct Opener {
     pane: String,
@@ -467,7 +467,7 @@ impl Opener {
 /// Open the session of an agent that this one started again, in a new pane. It has
 /// nothing to do yet; `message` is what it will get. Returns the pane.
 pub(crate) async fn reopen(host: &Host, agent: &AgentSession, cwd: &Path, message: &str) -> anyhow::Result<String> {
-    let owner = pane().context("this odle is not in tmux")?;
+    let owner = pane().context("this odla is not in tmux")?;
     // tmux would take the home directory instead of one that is not there.
     ensure!(agent.cwd.is_dir(), "its directory {} is gone", agent.cwd.display());
     let program = std::env::current_exe()?;
@@ -766,7 +766,7 @@ enum State {
     Working,
     /// The command ended, with this exit code.
     Ended(i32),
-    /// An odle came to this [`RESULT`].
+    /// An odla came to this [`RESULT`].
     Result(String),
 }
 

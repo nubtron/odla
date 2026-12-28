@@ -1,6 +1,6 @@
 #!/bin/bash
-# Checks messages between odles, in its own tmux server and with a mock model.
-# Usage: scripts/check-agents.sh path/to/odle
+# Checks messages between odlas, in its own tmux server and with a mock model.
+# Usage: scripts/check-agents.sh path/to/odla
 # Its parts do not depend on each other, so they run at the same time.
 if [ $# = 1 ]; then
     out=$(mktemp -d)
@@ -14,7 +14,7 @@ python3 -I "$here/mock-server.py" "$T/port" & mock=$!; disown
 trap 'X kill-server 2>/dev/null; kill $mock; rm -rf "$T"' EXIT
 until [ -s "$T/port" ]; do sleep .1; done
 # Reloads into the same binary, without building.
-printf '#!/bin/sh\necho "$@" >> "$ODLE_HOME/builds"\necho '"'"'{"reason":"compiler-artifact","target":{"name":"odle"},"executable":"%s"}'"'"'\n' "$B" > "$T/bin/cargo"; chmod +x "$T/bin/cargo"
+printf '#!/bin/sh\necho "$@" >> "$ODLE_HOME/builds"\necho '"'"'{"reason":"compiler-artifact","target":{"name":"odla"},"executable":"%s"}'"'"'\n' "$B" > "$T/bin/cargo"; chmod +x "$T/bin/cargo"
 export ODLE_HOME=$T/home OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") ODLE_RELOAD_FROM=$T PATH=$T/bin:$PATH
 echo 'default_model = "openrouter/z-ai/glm-5.3-flash" show_results = true' > "$T/home/init.lua"
 [ "$2" != off ] || echo 'extensions.agents = false' >> "$T/home/init.lua"
@@ -155,7 +155,7 @@ until_is 8 ready status "$mine" > /dev/null; until_is 8 ready status %0 > /dev/n
 say %0 "lua:agent_send(\"$mine\", \"one more\")"; until_is 5 1 shown "$mine" "one more" > /dev/null; sleep 1
 until_is 8 ready status "$mine" > /dev/null; until_is 8 ready status %0 > /dev/null
 X send-keys -t %0 C-c; X send-keys -t %0 C-c
-ok "and when odle quits, only the one that the user wrote to" "$(until_is 5 "$mine " panes)" "$mine "
+ok "and when odla quits, only the one that the user wrote to" "$(until_is 5 "$mine " panes)" "$mine "
 ;;
 off)
 say %0 'lua:print("is", agents, agent_send)'; until_is 5 1 shown %0 LAST-LINE > /dev/null

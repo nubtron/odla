@@ -1,13 +1,13 @@
-# odle in tmux
+# odla in tmux
 
-odle leaves to tmux what would otherwise need code and memory of its own. In a
+odla leaves to tmux what would otherwise need code and memory of its own. In a
 tmux pane, the model gets two more tools, `scout` once [set up](mcp.md#scouts), and your own
 [types of agents](agents.md):
 
 - `tmux_run` starts a command in a pane, for servers and long builds. The model does
   not wait: when the command ends, it is told the exit code and the output, during
   other work or as a new turn. The panes are in a window named `<this window>/jobs`.
-  They go on when odle stops or exits, and what ended meanwhile is told when the
+  They go on when odla stops or exits, and what ended meanwhile is told when the
   session is open again. You can type into them. Other panes in that window keep
   their place. A pane closes when its command ends, and what was printed is no longer in
   it. If you close it before, nothing is told.
@@ -16,10 +16,10 @@ tmux pane, the model gets two more tools, `scout` once [set up](mcp.md#scouts), 
   after 30 days, once that tmux is gone. A program that draws on the whole screen
   leaves little of use there.
 - Agents that reported are closed at the end of the turn, but for the last 3, and those as
-  well when you quit odle. One is opened again when the model [asks it more](extensions.md).
+  well when you quit odla. One is opened again when the model [asks it more](extensions.md).
   Nothing is closed that you are looking at, nor an agent that you wrote to yourself or
   that still runs something.
-- `agent` gives a task to another odle in a pane, where you can follow and steer it. Its
+- `agent` gives a task to another odla in a pane, where you can follow and steer it. Its
   last reply reaches its parent [by itself](extensions.md), once the agents that it started are done.
   If something else that it started still runs, the reply says so, and another follows.
   An agent that is quit before that is told too. It has the model and effort its
@@ -31,7 +31,7 @@ tmux pane, the model gets two more tools, `scout` once [set up](mcp.md#scouts), 
   much of it, such as a second look. The copy is a session of its own. In the same
   directory and with the same model, most of it comes from the provider's cache.
 
-`odle "..."` has no later turn to be told anything in. There, `tmux_wait` waits for a
+`odla "..."` has no later turn to be told anything in. There, `tmux_wait` waits for a
 pane and returns its output and exit code, or the reply of the agent in it.
 
 While agents work, a tree above the prompt shows them, each below the one
@@ -50,7 +50,7 @@ yours, not an agent of this one: nothing is reported, and the pane closes when y
 `/diff` shows the uncommitted changes in a popup, and `/log` the whole session with
 all that the tools returned; `q` closes it. The agent goes on meanwhile.
 
-For status bars, sidebars and tmux-resurrect, odle sets options on its pane:
+For status bars, sidebars and tmux-resurrect, odla sets options on its pane:
 
 - `@pi_agent_status`: `ready`, `working`, or `done-unseen` when it finished out of
   view. The name is that of pi's extension, so that the same tools show both.

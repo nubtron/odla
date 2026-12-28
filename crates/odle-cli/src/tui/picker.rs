@@ -14,7 +14,7 @@ pub enum Choice {
     Session(Summary),
     Model { name: String, window: Option<u64>, current: bool, default: bool },
     Node(TreeNode, String),
-    /// Of a session that another odle has open: leave it alone, or go on in a copy.
+    /// Of a session that another odla has open: leave it alone, or go on in a copy.
     Leave,
     Fork(Summary),
     /// A row of /mcp, as it was when the list was opened.
@@ -198,7 +198,7 @@ impl Picker {
         Self::new(choices, 0, None)
     }
 
-    /// What to do about a session that another odle has open.
+    /// What to do about a session that another odla has open.
     pub fn in_use(session: Summary) -> Self {
         Self::new(vec![Choice::Leave, Choice::Fork(session)], 0, None)
     }
@@ -281,7 +281,7 @@ impl Picker {
                 Span::raw(clean(query)), Span::styled("▏", accent),
             ]),
             None if matches!(self.choices.first(), Some(Choice::Leave)) => {
-                Line::styled("Another odle has this session open (Enter chooses, Esc cancels)", dim())
+                Line::styled("Another odla has this session open (Enter chooses, Esc cancels)", dim())
             }
             None if action_server.is_some() => {
                 Line::styled(format!("MCP server {} (Enter chooses, Esc cancels)", clean(action_server.as_deref().unwrap_or_default())), dim())
@@ -402,7 +402,7 @@ fn node_line(node: &TreeNode, shown: &str, selected: bool) -> Line<'static> {
     Line::from(spans)
 }
 
-/// A tree label in colours by kind: `You:` cyan, `Odle:` the blue of the model
+/// A tree label in colours by kind: `You:` cyan, `Odla:` the blue of the model
 /// in the status bar, `Tools:` and `!` commands yellow (the counts after a tool
 /// name dim), summaries green, `System` red, and whatever an extension woke
 /// this with in magenta. Emphasised — the row chosen, or the current one — in bold.
@@ -427,7 +427,7 @@ fn label_spans(label: &str, emph: bool) -> Vec<Span<'static>> {
     if matches!(label, "Summary" | "Tool result") {
         return vec![tag(label, if label == "Summary" { Color::Green } else { Color::Yellow })];
     }
-    for (name, color) in [("You", Color::Cyan), ("Odle", Color::Rgb(97, 145, 214)), ("Summary of a branch", Color::Green), ("System", Color::Red)] {
+    for (name, color) in [("You", Color::Cyan), ("Odla", Color::Rgb(97, 145, 214)), ("Summary of a branch", Color::Green), ("System", Color::Red)] {
         if let Some(rest) = label.strip_prefix(name).and_then(|rest| rest.strip_prefix(": ")) {
             return vec![tag(&format!("{name}:"), color), plain(&format!(" {rest}"))];
         }
@@ -501,7 +501,7 @@ mod tests {
         assert_eq!(text(&you), "You: make it pretty");
         assert_eq!(you[0].style.fg, Some(Color::Cyan));
         assert!(you[0].style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(label_spans("Odle: done", false)[0].style.fg, Some(Color::Rgb(97, 145, 214)));
+        assert_eq!(label_spans("Odla: done", false)[0].style.fg, Some(Color::Rgb(97, 145, 214)));
         assert_eq!(text(&label_spans("monitor: CI passed", false)), "monitor: CI passed");
         assert_eq!(label_spans("monitor: CI passed", false)[0].style.fg, Some(Color::Magenta));
     }

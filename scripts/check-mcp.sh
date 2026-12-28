@@ -1,8 +1,8 @@
 #!/bin/bash
 # Checks MCP servers, local and remote, and signing in to them, against mocks.
-# Usage: scripts/check-mcp.sh path/to/odle
+# Usage: scripts/check-mcp.sh path/to/odla
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir "$T/work" "$T/home" "$T/apart" "$T/tools" "$T/many"; cd "$T/work" || exit
-# Keeps odle from opening the browser.
+# Keeps odla from opening the browser.
 export SSH_CONNECTION=test ODLE_HOME=$T/home; unset TMUX
 python3 -I "$here/mock-server.py" "$T/port" & model=$!; python3 -I "$here/mock-mcp.py" http "$T/mcp" & mcp=$!; disown -a
 X="tmux -L odlemcp-$$ -f /dev/null"; trap 'kill $model $mcp; $X kill-server 2>/dev/null; rm -rf "$T"' EXIT
@@ -76,7 +76,7 @@ ok "a word finds some of many" "$(say 'lua:print(mcp.help("many", "logs"))' | cu
 ok "a decision model finds those for a task" "$(say "lua:print(mcp.help('many', $slow))" | sed -n '1p;2p;$=' | tr '\n' ' ')" "Those that fit best, of 50: start_trace{}: Records what the page does 11 "
 ok "a wrong name of many" "$(say 'lua:print(pcall(mcp.many.serch_log))' | sed -n '1p;2p' | tr '\n' ' ')" "false	mcp: \`many\` has no tool \`serch_log\`. The closest are: search_logs{}: Searches log lines "
 decisions wrong; ok "by words when the decision model fails" "$(say "lua:print(mcp.help('many', $slow))" | head -3 | cut -c1-75 | tr '\n' '|')" "[Searched by words only: asking box/typesafe/jev-1.16: 401 Unauthorized: wr|Those with the most of these words, of 50:|start_trace{}: Records what the page does|"
-ok "local servers end with odle" "$(sleep .5; pgrep -f "$T/tools/mock-mcp.py stdio" | wc -l | tr -d ' ')" 0
+ok "local servers end with odla" "$(sleep .5; pgrep -f "$T/tools/mock-mcp.py stdio" | wc -l | tr -d ' ')" 0
 
 }
 
@@ -87,14 +87,14 @@ browser(){ local s=$1; shift; "$B" mcp login "$s" < /dev/null > "$T/$s.out" 2>&1
   page=$(grep '^http' "$T/$s.out") && curl -sL "$@" "$page" > "$T/$s.page"; wait $p; tail -1 "$T/$s.out"; }
 ok "a sign-in that is refused" "$(browser atlassian -A deny)" "Error: The user said no"
 ok "an app is registered" "$(browser atlassian)" "Signed in."
-ok "the browser gets a page" "$(cat "$T/atlassian.page")" "You can close this page and go back to odle."
+ok "the browser gets a page" "$(cat "$T/atlassian.page")" "You can close this page and go back to odla."
 ok "one's own app" "$(browser slack)" "Signed in."
 ok "a server that wants one's own app" "$(browser noapp > /dev/null; grep -c 'takes only apps that it knows.*clientId' "$T/noapp.out")" 1
 ok "only the user can read it" "$(stat -f %Lp "$T/home/mcp-auth" "$T/home/mcp-auth/slack.json" 2>/dev/null | tr '\n' ' ' || stat -c %a "$T/home/mcp-auth" "$T/home/mcp-auth/slack.json" | tr '\n' ' ')" "700 600 "
 ok "sign-ins are not in plain text" "$(cd "$T/home/mcp-auth"; grep -lE '"secret":"sealed:' *.json | tr '\n' ' '; grep -lE 'access_token|refresh|s3cret' *.json)" "atlassian.json slack.json "
 sleep 2.1; renewing=
 for s in atlassian slack; do for i in 1 2 3; do say "lua:print(mcp.$s.search_issues{text = \"$i\"}.data.found[1])" > "$T/$s.$i" & renewing+=" $!"; done; done; wait $renewing
-ok "access is renewed, by one odle at a time" "$(cat "$T"/{atlassian,slack}.[123] | tr '\n' ' ')$(grep -vc renewed "$T/mcp.log")" "1 2 3 1 2 3 0"
+ok "access is renewed, by one odla at a time" "$(cat "$T"/{atlassian,slack}.[123] | tr '\n' ' ')$(grep -vc renewed "$T/mcp.log")" "1 2 3 1 2 3 0"
 sed "s#$url/own#$url/dcr#" "$T/home/mcp.json" > "$T/m"; cp "$T/home/mcp.json" "$T/keep"; cp "$T/m" "$T/home/mcp.json"
 ok "a sign-in is not sent to another address" "$(say 'lua:print(pcall(mcp.slack.fail))' | grep -c 'sign in first')" 1; cp "$T/keep" "$T/home/mcp.json"
 ok "all servers in a list" "$("$B" mcp | grep -cE '^(my-jira: 4|open: 5|fixed: 5|atlassian: 5|slack: 5) tools$')" 5

@@ -1,7 +1,7 @@
-# Working on odle
+# Working on odla
 
-odle is a small coding agent in Rust. `README.md` says what it does, and
-`docs/layout.md` how the code is laid out. You may well be running in odle while
+odla is a small coding agent in Rust. `README.md` says what it does, and
+`docs/layout.md` how the code is laid out. You may well be running in odla while
 you change it.
 
 ## What matters
@@ -20,7 +20,7 @@ you change it.
 
 ## How pi does it
 
-odle follows [pi](https://github.com/earendil-works/pi) in much of its behaviour.
+odla follows [pi](https://github.com/earendil-works/pi) in much of its behaviour.
 Look in its source, in a checkout of your own, before designing something pi already
 has. In `packages/`:
 
@@ -59,8 +59,8 @@ checks: after an edit it takes seconds on a fast machine, the first in a slot
 longer. Name sections to run only those:
 
 ```sh
-cargo build && scripts/check-tui.sh target/debug/odle
-scripts/check-tui.sh target/debug/odle tree         # or: separate tree
+cargo build && scripts/check-tui.sh target/debug/odla
+scripts/check-tui.sh target/debug/odla tree         # or: separate tree
 ```
 
 If linking takes seconds on Linux, install mold and set it in `~/.cargo/config.toml` of
@@ -83,24 +83,24 @@ saying that a change is done:
 cargo clippy --all-targets --message-format=short   # no warnings
 cargo test
 cargo build                                   # `cargo test` does not build the program
-scripts/check-tui.sh target/debug/odle        # the interface, in its own tmux
-scripts/check-tui.sh target/debug/odle separate   # when tools are concerned
-scripts/check-tmux.sh target/debug/odle       # when tmux is concerned
-scripts/check-trust.sh target/debug/odle      # when AGENTS.md files, skills or approving settings are concerned
-scripts/check-agents.sh target/debug/odle     # when messages between odles are concerned
-scripts/check-decide.sh target/debug/odle     # when `decide` is concerned
-scripts/check-session.sh target/debug/odle    # when `history`, `status`, `ask` or `compact` is concerned
-scripts/check-sleep.sh target/debug/odle      # when starting, sockets or `odle-ghost` are concerned
-scripts/check-mcp.sh target/debug/odle        # when MCP servers are concerned
-scripts/check-extensions.sh target/debug/odle # when extensions are concerned
+scripts/check-tui.sh target/debug/odla        # the interface, in its own tmux
+scripts/check-tui.sh target/debug/odla separate   # when tools are concerned
+scripts/check-tmux.sh target/debug/odla       # when tmux is concerned
+scripts/check-trust.sh target/debug/odla      # when AGENTS.md files, skills or approving settings are concerned
+scripts/check-agents.sh target/debug/odla     # when messages between odlas are concerned
+scripts/check-decide.sh target/debug/odla     # when `decide` is concerned
+scripts/check-session.sh target/debug/odla    # when `history`, `status`, `ask` or `compact` is concerned
+scripts/check-sleep.sh target/debug/odla      # when starting, sockets or `odla-ghost` are concerned
+scripts/check-mcp.sh target/debug/odla        # when MCP servers are concerned
+scripts/check-extensions.sh target/debug/odla # when extensions are concerned
 ```
 
 Only these need an optimised build, with the profile of `/reload-quick`:
 
 ```sh
 cargo build --profile quick
-scripts/check-tui.sh target/quick/odle reload reload-tool   # when reloading is concerned
-scripts/measure-memory.sh target/quick/odle   # when memory may change; its limits are
+scripts/check-tui.sh target/quick/odla reload reload-tool   # when reloading is concerned
+scripts/measure-memory.sh target/quick/odla   # when memory may change; its limits are
                                                 # loose, so compare with the same profile
 ```
 
@@ -109,14 +109,14 @@ without `head` or `tail`, fix everything on it, and only then run it again. Erro
 hide those of the crates that depend on the broken one, so then a second list may come.
 
 The scripts can run at the same time, so start those you need together once the build is
-done. Not the `cargo` commands: they wait for each other's lock. In odle:
+done. Not the `cargo` commands: they wait for each other's lock. In odla:
 
 ```lua
 local o = {cwd = "<slot>", timeout = 600}
 for _, r in ipairs(parallel(
-  {bash, "scripts/check-tui.sh target/debug/odle", o},
-  {bash, "scripts/check-tui.sh target/debug/odle separate", o},
-  {bash, "scripts/check-mcp.sh target/debug/odle", o})) do
+  {bash, "scripts/check-tui.sh target/debug/odla", o},
+  {bash, "scripts/check-tui.sh target/debug/odla separate", o},
+  {bash, "scripts/check-mcp.sh target/debug/odla", o})) do
   print(select(2, r.output:gsub("PASS", "")), r.output:match("FAIL.*") or "no FAIL")
 end
 ```
@@ -128,13 +128,13 @@ appear (`ok`, `await`, `idle`) rather than sleep. The scripts use a mock server
 and no quota. Do not send prompts to a real model from a test or script without
 asking.
 
-`bash` in `odle "..."` stops after 120 seconds unless it is given a longer `timeout`;
+`bash` in `odla "..."` stops after 120 seconds unless it is given a longer `timeout`;
 the first build in a new worktree may need one.
 
 ## Rules
 
 - Test changes with the binaries in `target`. Do not run `cargo install` unless
-  asked: the installed `odle` is what is used to work on this repository.
+  asked: the installed `odla` is what is used to work on this repository.
 - Commit a change in the slot once it is done and the checks pass, without asking.
   First read `git status` and the diff, to commit only what belongs to the change:
   no work of others, stray files or secrets.

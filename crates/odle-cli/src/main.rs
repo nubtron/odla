@@ -35,7 +35,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 struct Cli {
     #[command(subcommand)]
     action: Option<Action>,
-    /// Do this and exit. Without it, odle is interactive, or reads one prompt
+    /// Do this and exit. Without it, odla is interactive, or reads one prompt
     /// per line when stdin is not a terminal.
     prompt: Option<String>,
     /// Be interactive also when there is a prompt, which is then the first one
@@ -53,7 +53,7 @@ struct Cli {
     #[arg(short, long)]
     r#continue: bool,
     /// With --continue or --session: go on in a copy with an id of its own, also
-    /// while another odle has the session open
+    /// while another odla has the session open
     #[arg(long, conflicts_with = "resume")]
     fork: bool,
     /// Choose a session started in this directory to continue
@@ -72,7 +72,7 @@ struct Cli {
     /// and model. More can be set in ~/.odle/init.lua
     #[arg(long, value_name = "TYPE")]
     agent: Option<String>,
-    /// The same as `--agent scout`, for an odle from before there were other types
+    /// The same as `--agent scout`, for an odla from before there were other types
     #[arg(long, hide = true, conflicts_with = "agent")]
     scout: bool,
     /// Do not offer these tools, separated by commas. Without `bash`, there is no
@@ -82,7 +82,7 @@ struct Cli {
     /// Start with this in the editor; how /reload keeps a draft
     #[arg(long, hide = true)]
     draft: Option<String>,
-    /// Say so when it starts; how /reload tells the new Odle it is one
+    /// Say so when it starts; how /reload tells the new Odla it is one
     #[arg(long, hide = true)]
     reloaded: bool,
     /// Start with the results of tools shown; how /reload keeps that
@@ -100,7 +100,7 @@ struct Cli {
     /// Start with the chat and all calls shown, against the compact default
     #[arg(long, hide = true)]
     hide_compact: bool,
-    /// What the odle left that slept in this process
+    /// What the odla left that slept in this process
     #[arg(long, hide = true, value_parser = |text: &str| serde_json::from_str::<tui::Woken>(text))]
     woken: Option<tui::Woken>,
     /// Who woke it: a connection to its socket
@@ -120,7 +120,7 @@ enum Action {
         #[command(subcommand)]
         action: Option<McpAction>,
     },
-    /// Print what the catalog says about models, for the running odle: a line for each
+    /// Print what the catalog says about models, for the running odla: a line for each
     /// vendor and model, empty when it knows nothing.
     #[command(name = "__model", hide = true)]
     Model { names: Vec<String> },
@@ -197,7 +197,7 @@ impl Shared {
         self.types.get(self.agent.as_ref()?)
     }
 
-    /// The arguments that make another odle one like this.
+    /// The arguments that make another odla one like this.
     fn arguments(&self) -> impl Iterator<Item = String> {
         let agent = self.agent.iter().map(|name| format!("--agent={name}"));
         let excluded = (!self.exclude_tools.is_empty()).then(|| format!("--exclude-tools={}", self.exclude_tools.join(",")));
@@ -216,7 +216,7 @@ impl Shared {
     }
 }
 
-/// What the user asked for when starting odle.
+/// What the user asked for when starting odla.
 #[derive(Default)]
 struct Asked {
     model: Option<String>,
@@ -281,7 +281,7 @@ struct Setup {
     trust: Option<bool>,
 }
 
-/// Ask a second odle about `model`; see [`model_infos`]. `None` leaves that to the
+/// Ask a second odla about `model`; see [`model_infos`]. `None` leaves that to the
 /// first reply.
 fn model_info(model: &ModelConfig) -> Option<ModelInfo> {
     model_infos([model]).pop()?
@@ -331,7 +331,7 @@ impl Setup {
         self.trust.is_none() && !trust::files(&self.cwd).is_empty()
     }
 
-    /// The argument that gives another odle the same answer.
+    /// The argument that gives another odla the same answer.
     fn trust_argument(&self) -> &'static str {
         if self.trusted() { "--approve" } else { "--no-approve" }
     }
@@ -340,7 +340,7 @@ impl Setup {
     fn system(&self) -> String {
         let agent = self.shared.agent_type();
         let task = agent.and_then(|agent| agent.prompt.as_deref()).unwrap_or(
-            "You are odle, a coding agent working in the user's terminal. Use the tools to inspect and change \
+            "You are odla, a coding agent working in the user's terminal. Use the tools to inspect and change \
              files and to run commands. Read a file before you edit it. Check your work when you can. Be concise.",
         );
         let mut system = format!("{task}\n\nEach round of calls costs time. Before one, think of everything you can already do that does \
@@ -355,7 +355,7 @@ impl Setup {
         }
         if self.unanswered() && is_child() {
             system += "\n\nThis project has its own instructions or skills, which you were not given because the user has \
-                       not said whether to trust it. Say so in your final reply, and that /trust in an odle opened in \
+                       not said whether to trust it. Say so in your final reply, and that /trust in an odla opened in \
                        this directory changes it.";
         }
         let skills = skills::describe(&skills::load(&self.cwd, self.trusted()).found);
@@ -427,7 +427,7 @@ impl Setup {
         if self.shared.agent.is_some() {
             return Ok(Vec::new());
         }
-        let program = std::env::current_exe()?.to_str().context("odle's path is not text")?.to_owned();
+        let program = std::env::current_exe()?.to_str().context("odla's path is not text")?.to_owned();
         let command = |more: &[&str]| [&[program.as_str(), "-i"], more].concat().into_iter().map(str::to_owned).collect();
         // A fork gets the same descriptions as its parent, and is told in other ways.
         let child = is_child() && forked_from().is_none();
@@ -481,11 +481,11 @@ impl Setup {
 fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     memory::spare();
-    odle()
+    odla()
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn odle() -> anyhow::Result<()> {
+async fn odla() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.action {
         Some(Action::Login) => {
@@ -506,7 +506,7 @@ async fn odle() -> anyhow::Result<()> {
     }
 
     let _lock = match &cli.woken {
-        // SAFETY: only `odle-ghost` passes this, with files that are open for us.
+        // SAFETY: only `odla-ghost` passes this, with files that are open for us.
         Some(woken) => unsafe { odle_core::sleep::wake(&woken.left, cli.caller)? },
         None => None,
     };
@@ -515,7 +515,7 @@ async fn odle() -> anyhow::Result<()> {
     let path = match cli.session {
         Some(name) => Some(Session::find(&cwd, &name)?),
         None if cli.r#continue => Some(Session::latest(&cwd)?.context("no session to continue in this directory")?),
-        // A pane whose odle ended without clearing its marker (it was replaced
+        // A pane whose odla ended without clearing its marker (it was replaced
         // by a reload, killed, or tmux is restoring it) goes on in that session.
         None if !cli.fork && !cli.resume && cli.woken.is_none() && !is_child()
             && (cli.interactive || (terminal && cli.prompt.is_none())) =>
@@ -600,7 +600,7 @@ async fn start(
         eprintln!("warning: {problem}");
     }
     if setup.unanswered() {
-        eprintln!("warning: this project's instructions and skills are left out: use --approve, or answer once in an interactive odle");
+        eprintln!("warning: this project's instructions and skills are left out: use --approve, or answer once in an interactive odla");
     }
     let mut agent = setup.spawn(session, history)?;
 

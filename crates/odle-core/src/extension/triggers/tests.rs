@@ -21,7 +21,7 @@ struct One {
     dir: PathBuf,
 }
 
-/// An odle with the session `s` in `dir`.
+/// An odla with the session `s` in `dir`.
 fn one(dir: &Path) -> One {
     let one = one_without_session(dir);
     one.triggers.session_start("s", dir, &one.host);
@@ -107,7 +107,7 @@ impl One {
 
     async fn close(self) {
         self.host.close().await;
-        // Another odle would be another process, and this one gone.
+        // Another odla would be another process, and this one gone.
         *self.triggers.0.now.lock().unwrap() = Now::default();
     }
 }
@@ -178,7 +178,7 @@ async fn a_turn_that_failed_is_told_again() {
     assert!(first.command("").await.contains("due: your turn for it failed (no network)"));
     first.close().await;
 
-    // It is not forgotten when odle ends meanwhile.
+    // It is not forgotten when odla ends meanwhile.
     let mut second = one(dir.path());
     let text = second.turn().await;
     assert!(text.contains("your turn for it failed (no network)") && text.contains("Read it"), "{text}");
@@ -290,7 +290,7 @@ async fn it_goes_on_when_the_session_is_opened_again() {
     let mut second = one(dir.path());
     let notes = std::iter::from_fn(|| second.events.try_recv().ok()).filter(|event| matches!(event, Event::Note(_)));
     assert_eq!(notes.count(), 1);
-    assert!(second.command("").await.contains("and runs them") && second.command("run list").await.contains("Another odle"));
+    assert!(second.command("").await.contains("and runs them") && second.command("run list").await.contains("Another odla"));
     assert!(second.set(json!({"name": "x", "at": "+1s", "prompt": "y"})).await.is_error);
     assert!(second.commands.try_recv().is_err());
 
@@ -308,7 +308,7 @@ async fn it_goes_on_when_the_session_is_opened_again() {
     let rest = third.turn().await + &third.turn().await;
     let all = text.clone() + &rest;
     assert!(all.contains("Drink") && all.contains("new line"), "{all}");
-    assert!(rest.contains("odle ended while") && !text.contains("odle ended while"), "{rest}");
+    assert!(rest.contains("odla ended while") && !text.contains("odla ended while"), "{rest}");
     third.looks("list").await;
     assert!(third.command("").await.lines().count() == 2);
 }
@@ -645,7 +645,7 @@ async fn what_waits_is_judged_only_where_it_is_new() {
     let first = one(dir.path());
     let asked = judged_by_a_mock(&first).await;
     first.set(json!({"name": "list", "watch": "cat list", "only_if": "Is it?"})).await;
-    // It is due, but odle ends before the agent is told.
+    // It is due, but odla ends before the agent is told.
     let due = Due { text: "yes 1".into(), seen: vec![hash("yes 1")], ..Due::new(Kind::Look, "there is a new line") };
     first.triggers.0.record(&mut first.triggers.0.now.lock().unwrap(), "list", What::Due(due)).unwrap();
     assert_eq!(asked.load(Ordering::SeqCst), 0);

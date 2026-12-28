@@ -1,9 +1,9 @@
 [package]
-name = "odle"
+name = "odla"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-default-run = "odle"
+default-run = "odla"
 
 [dependencies]
 anyhow = "1.0.105"

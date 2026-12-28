@@ -226,7 +226,7 @@ pub fn builtin(patient: bool) -> Vec<Arc<dyn Tool>> {
     vec![Arc::new(Read), Arc::new(Write), Arc::new(Edit), Arc::new(Glob), Arc::new(Bash { patient })]
 }
 
-/// All that odle can have, also those that only some have: outside tmux, say, there
+/// All that odla can have, also those that only some have: outside tmux, say, there
 /// is no `tmux_run`. Types of agents are tools as well, and extensions of the user's own
 /// can have more.
 pub const NAMES: [&str; 25] = [

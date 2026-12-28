@@ -1,7 +1,7 @@
 #!/bin/bash
 # Idle memory after 1, 10 and 40 turns with 44 KB of tool output each (macOS), or 12 KB
 # with `separate`, where a command shows no more.
-# Usage: scripts/measure-memory.sh path/to/odle [separate]
+# Usage: scripts/measure-memory.sh path/to/odla [separate]
 # Then PASS or FAIL for limits that a debug build stays below, too. What it takes at
 # first is 3.2 MB with the quick profile, and a turn adds 48 KB: its output, kept once.
 FIRST=5000 TURN=75 # KB

@@ -22,14 +22,14 @@
   - `settings`: the rest of `init.lua`
   - `secrets`: encrypting sign-ins, with a key in the system's keychain
   - `session`: conversations as JSON lines
-  - `sleep`: the open files that an idle odle leaves to `odle-ghost` and gets back
-- `crates/odle-cli`: the `odle` command, and in `tui` its terminal interface,
+  - `sleep`: the open files that an idle odla leaves to `odla-ghost` and gets back
+- `crates/odle-cli`: the `odla` command, and in `tui` its terminal interface,
   which prints finished lines to the terminal's own scrollback, and all of them again
   when the width changes. On Linux with glibc the interface asks the allocator
   to return unused heap pages when the session goes idle.
   - `memory`: on macOS, map large buffers directly so freeing them returns the
-    pages to the system between turns, and start odle again at once with
+    pages to the system between turns, and start odla again at once with
     `MallocSpaceEfficient` set, which does the same for small ones
-  - `bin/odle-ghost`: a program of its own that waits in the place of an idle odle, and
-    becomes odle again. It uses only the standard library and libc, to stay at 1 MB
+  - `bin/odla-ghost`: a program of its own that waits in the place of an idle odla, and
+    becomes odla again. It uses only the standard library and libc, to stay at 1 MB
 - `scripts`: checks of the built program: the interface in tmux, and memory use

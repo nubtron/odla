@@ -7,8 +7,8 @@
 #        git config odle.slots /mnt/fast/odle.worktrees
 # There are up to 5, made when needed. To have another number:
 #        git config odle.slotCount 3
-# odle may be in a directory of a larger repository: a slot is then a worktree of all of
-# it, and `take` prints where odle is in there. The main branch is that of `origin`, or else
+# odla may be in a directory of a larger repository: a slot is then a worktree of all of
+# it, and `take` prints where odla is in there. The main branch is that of `origin`, or else
 # `main`. To name another:
 #        git config odle.main master
 # A slot with a branch is taken; a free one is clean and detached at a commit of main.
@@ -16,7 +16,7 @@
 # taken starts with a clone of it, which takes no room on the disk until it changes.
 die(){ echo "$*" >&2; exit 1; }
 common=$(git -C "$(dirname "$0")" rev-parse --path-format=absolute --git-common-dir) || exit 1
-# Where odle is in the repository, such as `tools/odle/`: empty at the root.
+# Where odla is in the repository, such as `tools/odle/`: empty at the root.
 prefix=$(git -C "$(dirname "$0")/.." rev-parse --show-prefix) || exit 1
 main=$(git -C "$common" config odle.main || git -C "$common" symbolic-ref -q --short refs/remotes/origin/HEAD || echo main)
 main=${main#origin/}
@@ -44,7 +44,7 @@ state(){
 # Also those from when there were more, as they can still have work.
 list(){ for i in $(seq 99); do [ "$i" -gt "$count" ] && [ ! -e "$dir/slot-$i" ] || echo "slot-$i: $(state "$dir/slot-$i")"; done; }
 warm(){
-    # A branch from before odle was copied into the repository does not have it.
+    # A branch from before odla was copied into the repository does not have it.
     [ -d "$1" ] && [ ! -e "$1/target" ] && [ -e "$cache" ] || return 0
     local clone=(-Rp --reflink=always); [ "$(uname)" != Darwin ] || clone=(-Rpc)
     # Where files cannot be cloned, the first to come has it.
@@ -54,7 +54,7 @@ keep(){
     [ -e "$1/target" ] || return 0
     # Only the dependencies: our own crates differ per branch, and build in seconds.
     # What old versions of dependencies leave adds up, so start anew at times.
-    if (cd "$1" && for profile in dev quick; do cargo clean -q --offline --target-dir target --profile $profile -p odle -p odle-core || exit; done) &&
+    if (cd "$1" && for profile in dev quick; do cargo clean -q --offline --target-dir target --profile $profile -p odla -p odle-core || exit; done) &&
         [ "$(du -sm "$1/target" | cut -f1)" -lt 4000 ]; then
         rm -rf "$cache"; mv "$1/target" "$cache"
     else

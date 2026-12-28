@@ -74,7 +74,7 @@ impl<W: Write> Screen<W> {
     }
 
     /// Empty the terminal and its scrollback on the next draw. That also takes
-    /// what was there before odle: a terminal cannot clear only a part.
+    /// what was there before odla: a terminal cannot clear only a part.
     pub fn clear(&mut self) {
         self.live.clear();
         self.clear = true;

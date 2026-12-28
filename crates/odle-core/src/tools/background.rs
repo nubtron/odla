@@ -16,7 +16,7 @@ pub(super) fn stop_foreground(group: Pid) -> Vec<Pid> {
     // So that none starts another between the look and the end.
     let _ = kill_process_group(group, Signal::STOP);
     let (background, foreground): (Vec<_>, Vec<_>) = members(group).into_iter().partition(|(_, ignores)| *ignores);
-    // The shell ignores it when odle was started so and does not handle it: then it says nothing.
+    // The shell ignores it when odla was started so and does not handle it: then it says nothing.
     if background.is_empty() || !foreground.iter().any(|(pid, _)| *pid == group) {
         let _ = kill_process_group(group, Signal::KILL);
         return Vec::new();
@@ -29,7 +29,7 @@ pub(super) fn stop_foreground(group: Pid) -> Vec<Pid> {
 }
 
 /// Reads on from a pipe that a process in the background holds, as it would end at the
-/// next thing it prints if nobody did. `cat` does that also after odle exits or reloads.
+/// next thing it prints if nobody did. `cat` does that also after odla exits or reloads.
 /// A file instead of the pipe would lose output on Linux, where `> /dev/stderr` empties it.
 pub(super) fn keep_reading(pipe: pipe::Receiver) -> std::io::Result<()> {
     Command::new("cat")

@@ -1,5 +1,5 @@
-//! What an odle that sleeps leaves to the small program that waits in its place, and
-//! the odle after that gets back. These are open files, as they stay with the process
+//! What an odla that sleeps leaves to the small program that waits in its place, and
+//! the odla after that gets back. These are open files, as they stay with the process
 //! when it becomes another program: nobody else can open the session meanwhile, and who
 //! connects at the wrong moment only waits a little. Keys are in a pipe, so on no disk.
 
@@ -27,7 +27,7 @@ pub struct Left {
     keys: RawFd,
 }
 
-/// Dropped if odle does not sleep in the end, and goes on as before.
+/// Dropped if odla does not sleep in the end, and goes on as before.
 pub struct Leaving {
     pub left: Left,
     /// What others ask to know who is there, and the answer.
@@ -64,7 +64,7 @@ pub async fn leave(host: &Host) -> anyhow::Result<Leaving> {
     Ok(Leaving { left, question, answer, _files: files, _held: held })
 }
 
-/// Take back what was `left`, and `caller`, whose request woke this odle. Keep the
+/// Take back what was `left`, and `caller`, whose request woke this odla. Keep the
 /// result until the session is open.
 ///
 /// # Safety

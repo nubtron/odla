@@ -45,7 +45,7 @@ struct Saved {
     credentials: StoredCredentials,
 }
 
-/// The file with one server's sign-in. All running odles share it.
+/// The file with one server's sign-in. All running odlas share it.
 #[derive(Clone)]
 pub struct Store {
     name: String,
@@ -90,7 +90,7 @@ impl Store {
         DirBuilder::new().recursive(true).mode(0o700).create(paths::mcp_auth())?;
         let client = self.client.clone().or(self.read()?.and_then(|saved| saved.client));
         let secret = secrets::seal(&serde_json::to_string(&Saved { client, credentials })?, &self.url)?;
-        // Another odle never sees half a file. Only the user can read it.
+        // Another odla never sees half a file. Only the user can read it.
         let mut file = tempfile::NamedTempFile::new_in(paths::mcp_auth())?;
         file.write_all(&serde_json::to_vec(&Entry { url: self.url.clone(), secret })?)?;
         file.persist(self.path("json"))?;
@@ -130,7 +130,7 @@ impl CredentialStore for Store {
         self.remove().map(|_| ()).map_err(failed)
     }
 
-    /// One odle renews at a time. Many servers replace the renewal token
+    /// One odla renews at a time. Many servers replace the renewal token
     /// each time, and take a second use of the old one for a theft. The system
     /// releases the lock when its holder ends in any way.
     async fn acquire_refresh_guard(&self) -> Result<Option<CredentialRefreshGuard>, AuthError> {
@@ -287,7 +287,7 @@ async fn asked(mut stream: TcpStream, callback: &Url, state: &str) -> anyhow::Re
         url.origin() == callback.origin() && url.path() == callback.path() && parameter(url, "state").as_deref() == Some(state)
     });
     let (status, text) = match &answer {
-        Some(_) => ("200 OK", "You can close this page and go back to odle."),
+        Some(_) => ("200 OK", "You can close this page and go back to odla."),
         None => ("404 Not Found", "There is nothing here."),
     };
     let reply = format!("HTTP/1.1 {status}\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}", text.len());

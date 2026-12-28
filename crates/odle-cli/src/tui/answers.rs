@@ -1,5 +1,5 @@
 //! The view of /reply: the last reply in parts, to answer them one by one. It
-//! is drawn below what is printed, as odle gets no keys while tmux scrolls.
+//! is drawn below what is printed, as odla gets no keys while tmux scrolls.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::style::{Color, Modifier, Style};

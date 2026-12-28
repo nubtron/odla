@@ -492,7 +492,7 @@ impl Drop for Pending {
 }
 
 /// A summary for later in a file beside the session, so that it survives a reload.
-/// Not an entry of the session: other versions of odle could not open that.
+/// Not an entry of the session: other versions of odla could not open that.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Saved {
     id: Uuid,
@@ -540,7 +540,7 @@ impl Log {
         if let (Some(entry), Value::Object(more)) = (entry.as_object_mut(), more) {
             entry.extend(more);
         }
-        // All odles write to it, so each line goes in one piece. The work does not
+        // All odlas write to it, so each line goes in one piece. The work does not
         // depend on it.
         let _ = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(path)
             .and_then(|mut file| file.write_all(format!("{entry}\n").as_bytes()));

@@ -1,11 +1,11 @@
--- Settings of odle. Copy this file to ~/.odle/init.lua and edit it there:
+-- Settings of odla. Copy this file to ~/.odle/init.lua and edit it there:
 --
 -- mkdir -p ~/.odle && cp -n init.lua.example ~/.odle/init.lua
 --
 -- All settings are commented out, so the copy changes nothing at first. Remove the `--`
 -- right before a setting to use it, up to its closing brace if it has several lines.
 --
--- This is a Lua script. What it assigns is a setting, and a name that odle does not
+-- This is a Lua script. What it assigns is a setting, and a name that odla does not
 -- know is an error, so use `local` for your own. docs/models.md, docs/extensions.md and
 -- docs/usage.md (for keys) say more. MCP servers go in ~/.odle/mcp.json instead; see
 -- docs/mcp.md.
@@ -62,7 +62,7 @@
 --  api_key_command = "op read op://vault/openrouter/key",
 --}
 
--- One that odle does not know.
+-- One that odla does not know.
 --providers["my-gateway"] = {
 --  vendor = "openrouter", -- the API it speaks
 --  base_url = "https://gateway.example/v1",
@@ -87,7 +87,7 @@
 -- MCP servers go to all of them, unless mcp.json excludes one.
 --agents.reviewer = {
 --  about = "Review a change and report what is wrong with it.",
---  model = "worker", -- a role or provider/model; that of the odle that starts it if not set
+--  model = "worker", -- a role or provider/model; that of the odla that starts it if not set
 --  prompt = "You review changes. Report only what is wrong, with file and line.",
 --  exclude_tools = {"write", "edit", "bash"}, -- without `bash` also no other way to run commands
 --}
@@ -108,7 +108,7 @@
 
 -- Keys -----------------------------------------------------------------------------
 
--- What a key does in the prompt: an action of odle, or a command as you would type it.
+-- What a key does in the prompt: an action of odla, or a command as you would type it.
 -- `false` turns off what it does otherwise. docs/usage.md lists the actions.
 --keys["f2"] = "/diff"
 --keys["alt+g"] = "!git status"
@@ -116,9 +116,9 @@
 
 -- Reloading ------------------------------------------------------------------------
 
--- How /reload gets a new odle; see docs/installing.md.
---reload.from = "~/repos/odle" -- the checkout, if not the one that built this odle
---reload.command = "scripts/my-build.sh" -- run there instead of Cargo; prints the path of the new odle last
+-- How /reload gets a new odla; see docs/installing.md.
+--reload.from = "~/repos/odle" -- the checkout, if not the one that built this odla
+--reload.command = "scripts/my-build.sh" -- run there instead of Cargo; prints the path of the new odla last
 
 -- Sign-ins -------------------------------------------------------------------------
 

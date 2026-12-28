@@ -3,7 +3,7 @@
 - Status: steps 1 and 2 are built, in `crates/odle-core/src/extension/triggers`. 2026-12-27.
 - It replaced the extension `monitor`.
 
-A trigger is "when X, if Y, do Z", attached to a session. It lets odle react to a
+A trigger is "when X, if Y, do Z", attached to a session. It lets odla react to a
 time or to something outside, without the model looking for it and without anyone typing.
 
 ```yaml
@@ -16,7 +16,7 @@ prompt: "Address the new comments"
 
 ## Decided
 
-- **It belongs to a session.** It runs while that session is open in an odle, and is
+- **It belongs to a session.** It runs while that session is open in an odla, and is
   kept on disk, so it survives `/reload` and closing and resuming. No launchd, no daemon.
   `/new` leaves the session, so its triggers wait until it is resumed.
 - **The model sets it up** when asked in plain words, with a tool `trigger`. `/triggers`
@@ -102,10 +102,10 @@ that happens: created, due, left out, started, done, failed, cancelled,
 paused, ended. It is the only storage: resuming reads it back. Not in the session's own
 file, as going back in `/tree` must not bring deleted triggers back.
 
-- `due` when odle ended: still delivered. It was written before anything was started.
-- `running` when odle ended: not repeated, as it may have half done something. The
+- `due` when odla ended: still delivered. It was written before anything was started.
+- `running` when odla ended: not repeated, as it may have half done something. The
   agent is told that it was interrupted.
-- A turn that failed: the agent is told again after 1, 5 and 15 minutes, also when odle
+- A turn that failed: the agent is told again after 1, 5 and 15 minutes, also when odla
   was closed meanwhile. What was found counts as known once the turn starts, so it would
   not come again. The agent is pointed to the conversation, to not do things twice.
 - Paused while `due`: it stays due, and is delivered after `resume`. The limit on loops does
@@ -115,7 +115,7 @@ file, as going back in `/tree` must not bring deleted triggers back.
   outcome. A new wording can then be tried on old events, with `decide` in a Lua script.
   The last 200 stay when old lines are trimmed. Whether an answer was right is not known.
 - Quiet looks are not written. Old lines are trimmed when the session is opened.
-- The file is locked while an odle runs its triggers. A second one on the same session
+- The file is locked while an odla runs its triggers. A second one on the same session
   shows them and leaves them alone.
 
 **A trigger that stops working must say so.** Three failed looks in a row are reported

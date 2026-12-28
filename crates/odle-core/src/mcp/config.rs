@@ -39,7 +39,7 @@ pub struct ServerConfig {
     pub oauth: OAuth,
     /// What the server is for; the model sees it before it connects.
     pub description: Option<String>,
-    /// The types of agents that do not get it, of which an odle without one is
+    /// The types of agents that do not get it, of which an odla without one is
     /// `main`; see [`super::Servers::split`].
     #[serde(alias = "exclude_agents")]
     pub exclude_agents: Vec<String>,

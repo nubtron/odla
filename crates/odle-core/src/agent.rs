@@ -43,8 +43,8 @@ const STUCK: u32 = 20;
 /// A call that takes so long is taken to wait for something, and does not count.
 const WAITS: Duration = Duration::from_secs(10);
 
-/// The result of a call when odle was killed or crashed during it.
-const CUT_OFF: &str = "[Odle ended while this ran, so its result is lost. It may have done all, a part or none of its \
+/// The result of a call when odla was killed or crashed during it.
+const CUT_OFF: &str = "[Odla ended while this ran, so its result is lost. It may have done all, a part or none of its \
 work. Check how things stand before you do it again.]";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,7 +121,7 @@ pub enum Event {
     Warning(String),
     /// From an extension, for the user.
     Note(String),
-    /// Another odle installed this binary. Restart into it when nothing is lost
+    /// Another odla installed this binary. Restart into it when nothing is lost
     /// by that; see [`Host::is_busy`].
     Restart(PathBuf),
     /// An extension wants another model; see [`Host::set_model`]. Go on with the session
@@ -514,7 +514,7 @@ enum Compaction {
 impl Worker {
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
         self.hooks.session_start(&self.session.id, &self.config.cwd);
-        // In `odle "..."`, the model waits for them itself.
+        // In `odla "..."`, the model waits for them itself.
         let _panes = self.config.patience.map(|_| AbortOnDropHandle::new(tokio::spawn(tmux::report(self.config.host.clone()))));
         let _agents = self.config.patience.map(|_| AbortOnDropHandle::new(tokio::spawn(tree::show(self.config.host.clone()))));
         self.resume().await;
@@ -804,12 +804,12 @@ impl Worker {
         self.idled = self.is_forgotten();
         self.timed = self.config.summarize_after.zip(self.replied).is_some_and(|(after, replied)| since(replied) >= after);
         if self.cut_off().is_some() {
-            self.emit(Event::Warning("Odle ended during the last call, so it is not known how far that got. \
+            self.emit(Event::Warning("Odla ended during the last call, so it is not known how far that got. \
                 The model is told to check, with your next prompt.".into()));
         }
     }
 
-    /// The last reply, if its calls have no results. That only happens when odle
+    /// The last reply, if its calls have no results. That only happens when odla
     /// was killed or crashed.
     fn cut_off(&self) -> Option<&Message> {
         self.messages.last().map(|message| &**message)

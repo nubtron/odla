@@ -1,7 +1,7 @@
 #!/bin/bash
-# Checks what odle does with tmux: the pane's status, work in panes, popups.
+# Checks what odla does with tmux: the pane's status, work in panes, popups.
 # It uses its own tmux server with a client attached, and a mock model.
-# Usage: scripts/check-tmux.sh path/to/odle
+# Usage: scripts/check-tmux.sh path/to/odla
 # Its parts do not depend on each other, so they run at the same time.
 if [ $# = 1 ]; then
     out=$(mktemp -d)
@@ -30,7 +30,7 @@ shown(){ X capture-pane -p -J -t %0 -S - | grep -cF -- "$1"; }
 jobs_(){ X list-panes -a -f '#{==:#{@odle_owner},%0}' -F '#{pane_id}' | tr '\n' ' '; }
 # How often a text is in the sessions, in JSON.
 logged(){ cat "$T"/home/sessions/*/*.jsonl 2>/dev/null | grep -cF -- "$1"; }
-# once <prompt>: what `odle "..."` does, in another pane.
+# once <prompt>: what `odla "..."` does, in another pane.
 once(){ rm -f "$T/over"; printf %s "$1" > "$T/ask"; X send-keys -t other "$run \"\$(cat $T/ask)\" > $T/out 2>&1; touch $T/over" Enter; until_is 20 yes over > /dev/null; }
 over(){ [ -e "$T/over" ] && echo yes; }
 # What is kept until it is told.
@@ -82,10 +82,10 @@ for _ in $(seq 50); do pgrep -P "$shell" >/dev/null || break; sleep .1; done
 X clear-history -t %0; X send-keys -t %0 "$run" Enter
 for _ in $(seq 100); do [ "$(raw)" = 1 ] && break; sleep .1; done
 say "again"; until_is 8 1 logged '"again"' >/dev/null; until_is 8 ready status >/dev/null
-ok "a killed odle's pane goes on in its session" "$(ls "$T"/home/sessions/*/*.jsonl | wc -l | tr -d ' ')/$(logged '"hello"')/$(logged '"again"')" "$one/1/1"
+ok "a killed odla's pane goes on in its session" "$(ls "$T"/home/sessions/*/*.jsonl | wc -l | tr -d ' ')/$(logged '"hello"')/$(logged '"again"')" "$one/1/1"
 X send-keys -t %0 C-c; X send-keys -t %0 C-c
 until_is 8 "" opt %0 @odle_session_resurrect_v1 >/dev/null
-ok "an exited odle clears the marker" "$(opt %0 @odle_session_resurrect_v1)" ""
+ok "an exited odla clears the marker" "$(opt %0 @odle_session_resurrect_v1)" ""
 X clear-history -t %0; X send-keys -t %0 "$run" Enter
 for _ in $(seq 100); do [ "$(raw)" = 1 ] && break; sleep .1; done
 say "hello"; until_is 8 $((one + 1)) files >/dev/null

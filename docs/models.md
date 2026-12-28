@@ -66,18 +66,18 @@ providers["my-gateway"] = {
 ```
 
 A model has the `defaults` of all models, then those of its provider, then what is
-set under its own name; the last one wins. So to change what odle itself sets for a
-model, set it for that model. Your file adds to what comes with odle, field by field.
+set under its own name; the last one wins. So to change what odla itself sets for a
+model, set it for that model. Your file adds to what comes with odla, field by field.
 
-The file is a Lua 5.4 script. What it assigns is a setting, and a name that odle does
+The file is a Lua 5.4 script. What it assigns is a setting, and a name that odla does
 not know is an error, so use `local` for your own. `extend(parent, more)` gives a
 copy of a table with more fields. `defaults`, `roles`, `providers` and `extensions` are
 there to add to. The script has tables, strings, maths and `os.getenv`, for what differs
 between machines, but no files, commands, `print` or `pcall`, and has to end within 2 seconds.
 This is against accidents and is not a sandbox: `api_key_command` runs in your shell.
-Odle never reads such a file from a project.
+Odla never reads such a file from a project.
 
-The entries that come with odle are in `crates/odle-core/models.lua`.
+The entries that come with odla are in `crates/odle-core/models.lua`.
 Whatever the provider, the system prompt goes before the conversation, so that it is
 read from the provider's cache.
 The built-in picker offers one Codex model per OpenAI family: Sol, Astra, Terra,
@@ -92,7 +92,7 @@ The key of a provider is in the variable that `api_key_env` names, or else is wh
 `api_key_command` prints. The command runs when a model is first used, and again when
 the provider answers 401, as it does to a token that expired. If that gives another
 key, the request is sent once more with it, and you see nothing of this. A key from
-the variable stays the same until Odle restarts.
+the variable stays the same until Odla restarts.
 
 Claude's API gets the key in `x-api-key` and Gemini's in `x-goog-api-key`. A gateway
 may want `Authorization: Bearer` for these too, which `bearer = true` sends instead:
@@ -109,10 +109,10 @@ providers["my-gateway"] = {
 ## Headers
 
 `headers` of a provider go with every request to its models, also to its decision
-models, in place of a header of the same name that Odle would send. They do not go
+models, in place of a header of the same name that Odla would send. They do not go
 to the server of a login. A variable that is not set gives no header, without an
 error; `assert(os.getenv("GATEWAY_TOKEN"), "set GATEWAY_TOKEN")` makes it one, but
-then for every start of Odle, whichever model it uses.
+then for every start of Odla, whichever model it uses.
 
 ## Prices
 
@@ -161,7 +161,7 @@ own. A `worker` or `flash` that is not set is `main`.
 
 ## Effort
 
-The levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. Odle
+The levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. Odla
 offers those that the catalog, or `efforts` in `init.lua`, lists for the model;
 for one that is in neither, `low`, `medium` and `high`. When a default or `--effort`
 is not among them, the next one up is used, or else the highest.
@@ -175,7 +175,7 @@ or Shift+Tab can change it for subsequent requests.
 ## Verbosity
 
 `verbosity` sets how long the answers of a model are, apart from its thinking. It is
-a field of OpenAI's API, not a line in the prompt, and Odle sends none unless you
+a field of OpenAI's API, not a line in the prompt, and Odla sends none unless you
 set it, here for all Codex models:
 
 ```lua
@@ -188,7 +188,7 @@ provider without this setting, such as Claude, fails and says so.
 ## Service tiers
 
 `service_tier` asks a provider for cheaper, slower processing (`"flex"`), or for
-dearer, sooner (`"priority"`), besides `"auto"` and `"default"`. Odle sends none
+dearer, sooner (`"priority"`), besides `"auto"` and `"default"`. Odla sends none
 unless you set it, per model or for all models of a provider, here through Datadog
 AI Gateway, whose base URL follows its site:
 
@@ -221,8 +221,8 @@ compaction_model = "codex/gpt-6.1-terra"
 
 A separate model uses its own `default_effort`, or the `effort` of the role it is named
 by, not the active session's effort.
-If the configured model is already active, Odle uses the current session effort.
-A smaller context window can make Odle compact earlier to give the summary room.
+If the configured model is already active, Odla uses the current session effort.
+A smaller context window can make Odla compact earlier to give the summary room.
 It receives the older text of your conversation, including tool calls and
 results, so only configure a provider you're comfortable sending that history to.
 
@@ -258,6 +258,6 @@ providers["my-box"] = {
 }
 ```
 
-None is set at first, because what it judges is sent to its provider. Odle also
+None is set at first, because what it judges is sent to its provider. Odla also
 asks it where to [sum up](sessions.md#summing-up) the conversation, and what a
 [trigger](extensions.md) with `only_if` should leave out.

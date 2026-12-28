@@ -1,4 +1,4 @@
-//! Messages between the odles that are open. Each listens on a socket named
+//! Messages between the odlas that are open. Each listens on a socket named
 //! after its process, so who can be connected to is there, and an answer means
 //! that the message arrived. Nothing is kept in files, and nothing looks from
 //! time to time. tmux is not needed, but the id of a pane is an address.
@@ -39,7 +39,7 @@ pub const NAME: &str = "agents";
 /// [`MAX_BYTES`], and JSON escapes make it longer still.
 const MAX_TEXT: usize = 32 * 1024;
 const MAX_LINE: u64 = 8 * MAX_BYTES as u64;
-/// How long another odle may take to answer.
+/// How long another odla may take to answer.
 const PATIENCE: Duration = Duration::from_secs(2);
 /// How long one that restarts, as on `/reload`, is waited for.
 const RESTART: Duration = Duration::from_secs(3);
@@ -80,7 +80,7 @@ pub enum Delivery {
     FollowUp,
 }
 
-/// What others are told about an odle.
+/// What others are told about an odla.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Peer {
@@ -215,7 +215,7 @@ struct State {
 pub struct Agents(Arc<State>);
 
 impl Agents {
-    /// The other odles that are open. This asks each of them, so do not call it all
+    /// The other odlas that are open. This asks each of them, so do not call it all
     /// the time.
     pub async fn peers(&self) -> Vec<Peer> {
         self.0.peers().await
@@ -249,7 +249,7 @@ pub(crate) struct Held {
     _end: oneshot::Sender<()>,
 }
 
-/// What an odle that slept has for the first to listen: its socket, and who is
+/// What an odla that slept has for the first to listen: its socket, and who is
 /// connected already.
 static BACK: Mutex<Option<(net::UnixListener, Option<net::UnixStream>)>> = Mutex::new(None);
 
@@ -284,7 +284,7 @@ impl Extension for Agents {
     }
 
     fn commands(&self) -> &'static [CommandSpec] {
-        &[CommandSpec { name: "agents", about: "List the odles that are open" }]
+        &[CommandSpec { name: "agents", about: "List the odlas that are open" }]
     }
 
     async fn command(&self, _: &str, arguments: &str, _: &Host) -> anyhow::Result<String> {
@@ -703,7 +703,7 @@ impl State {
     }
 }
 
-/// The odles but for `own`, with their sockets, and how many did not answer.
+/// The odlas but for `own`, with their sockets, and how many did not answer.
 /// Those may be restarting.
 async fn others(dir: &Path, own: u32) -> (Vec<(PathBuf, Peer)>, usize) {
     let pids = fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|entry| {
@@ -729,7 +729,7 @@ async fn others(dir: &Path, own: u32) -> (Vec<(PathBuf, Peer)>, usize) {
     (found, silent)
 }
 
-/// Tell the other odles to go on in `binary`. Returns how many will, and how
+/// Tell the other odlas to go on in `binary`. Returns how many will, and how
 /// many could not be told.
 pub async fn restart_others(binary: &Path) -> (usize, usize) {
     restart_in(&paths::run(), std::process::id(), binary).await

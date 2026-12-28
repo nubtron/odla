@@ -1,6 +1,6 @@
 //! What is left of a pane after it closed: a directory with files, which the script in
-//! the pane and the odle that opened it write. It is named after the session of that
-//! odle, the tmux server and the pane, so all of them can find it.
+//! the pane and the odla that opened it write. It is named after the session of that
+//! odla, the tmux server and the pane, so all of them can find it.
 
 use std::fs::{self, DirBuilder, File};
 use std::io::Read;

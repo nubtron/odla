@@ -21,7 +21,7 @@ use crate::paths;
 const MAX_SIDE: u32 = 2000;
 /// Some providers take 5 MB, in base64.
 const MAX_BYTES: usize = 3_500_000;
-/// What a name starts with in a message, in place of a web address.
+/// What a name starts with in a saved message. Keep the old scheme so both names of the program can read it.
 const SCHEME: &str = "odle:";
 
 /// The kind of image that starts with these bytes, if models can see it.
@@ -104,7 +104,7 @@ pub(crate) async fn keep(path: &Path) -> io::Result<String> {
 }
 
 /// The image with its longest side at most `side`, by a program that the system
-/// has: a library for this would be larger than the rest of odle's tools.
+/// has: a library for this would be larger than the rest of odla's tools.
 async fn shrink(path: &Path, side: u32, format: &str) -> io::Result<Vec<u8>> {
     let directory = tempfile::tempdir()?;
     let out = directory.path().join(format!("image.{format}"));

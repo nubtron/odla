@@ -3,7 +3,7 @@
 ## MCP servers
 
 They go in `~/.odle/mcp.json`, in the format of other clients, so entries can be
-copied. Odle reads only that file, never one in a project, as an entry can run
+copied. Odla reads only that file, never one in a project, as an entry can run
 any program.
 
 ```json
@@ -30,9 +30,9 @@ any program.
 }
 ```
 
-When a server is new or changed, odle [asks](sessions.md#changed-settings) before it uses that.
+When a server is new or changed, odla [asks](sessions.md#changed-settings) before it uses that.
 
-`odle mcp` tries them all. `odle mcp login <server>` signs in, in the browser.
+`odla mcp` tries them all. `odla mcp login <server>` signs in, in the browser.
 `/mcp` (or `/mc` then Tab or Enter) lists them, to search as you type, like /model:
 what each is for, where it is, and whether it needs a sign-in or is running, those
 that need a sign-in first. A coloured dot at the left of each says how it stands
@@ -43,7 +43,7 @@ runs, or shows its details, including why its last start failed; `/mcp <server>`
 opens the same for one server, and
 `/mcp login <server>` signs in without the list, also within a session. If the browser is on
 another computer, paste the address that it ends at. Sign-ins are kept
-[encrypted](sessions.md#secrets) in `~/.odle/mcp-auth`, are shared by all odles, and renew
+[encrypted](sessions.md#secrets) in `~/.odle/mcp-auth`, are shared by all odlas, and renew
 themselves.
 
 Do not write keys into `mcp.json`. `${NAME}` stands for an environment variable, and a
@@ -56,14 +56,14 @@ security add-generic-password -a "$USER" -s brave -w     # asks for the key
 
 It is then `"!security find-generic-password -s brave -w"`.
 
-What a command prints is kept in memory, never in a file, until odle ends or
+What a command prints is kept in memory, never in a file, until odla ends or
 reloads. So one that asks you, as `op read` may, does so once, also when a server
-starts again. Scouts and other agents get it from the odle that started them. If a
+starts again. Scouts and other agents get it from the odla that started them. If a
 server does not start with a value that was kept, the command runs again.
 
-Atlassian lets odle register itself. Slack and Google take only an app that you or
+Atlassian lets odla register itself. Slack and Google take only an app that you or
 an administrator registered, with `http://127.0.0.1:<callbackPort>/callback` as its
-redirect address (`callbackUrl` sets another). `scope` limits what odle may do.
+redirect address (`callbackUrl` sets another). `scope` limits what odla may do.
 
 A server starts when one of its tools is first used, and stops after ten minutes
 without use. The model sees only the names and descriptions of servers, and looks
@@ -87,7 +87,7 @@ transport are not supported.
 
 ## Which agents get a server
 
-Every [type of agent](agents.md) gets a server, unless the server excludes it. An odle
+Every [type of agent](agents.md) gets a server, unless the server excludes it. An odla
 without a type, such as your own, is `main`:
 
 ```json
@@ -106,16 +106,16 @@ without a type, such as your own, is `main`:
 
 A new server reaches scouts too, which read pages that strangers wrote: exclude `scout`
 from those with something private. A server that excludes a type that does not exist is
-for nobody, and odle says so at the start. `"scout": true`, from before there were other
+for nobody, and odla says so at the start. `"scout": true`, from before there were other
 types, is the same as excluding `main`.
 
-An odle sees only the names and descriptions of the servers that others have, and never
-starts them. `/mcp` marks them, such as `not for main`, and puts them last; `odle mcp` tries them and
-`odle mcp login` signs in.
+An odla sees only the names and descriptions of the servers that others have, and never
+starts them. `/mcp` marks them, such as `not for main`, and puts them last; `odla mcp` tries them and
+`odla mcp login` signs in.
 
 ## Scouts
 
-A scout is an odle with a small model that looks something up and reports the facts with
+A scout is an odla with a small model that looks something up and reports the facts with
 their sources. The searches fill its context, not yours. In tmux, the model gets
 `scout(task)` once there is a server that scouts have and `main` does not, or once
 `init.lua` sets something for `agents.scout`. Several can run at once. An agent can start
@@ -128,4 +128,4 @@ A scout uses the model with the [role](models.md#roles) `scout`. It reads your i
 files, but no skills. It gets no tools to edit files or to start agents. That is not a
 sandbox: it still has `bash`, and is only told to change nothing.
 
-`odle --agent scout "when was tmux 3.6 released?"` does the same from a shell.
+`odla --agent scout "when was tmux 3.6 released?"` does the same from a shell.

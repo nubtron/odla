@@ -74,7 +74,7 @@ impl Approval {
 }
 
 /// Ask before the settings are used. `false` is to exit instead. This comes before all
-/// else, so it can wait for keys itself, and a signal just ends odle.
+/// else, so it can wait for keys itself, and a signal just ends odla.
 pub async fn at_start(presence: Option<(&Path, Option<&str>)>) -> anyhow::Result<bool> {
     let Some(asked) = Approval::new() else {
         // The first time, or something is gone or forbids more.
@@ -108,7 +108,7 @@ fn ask(mut asked: Approval) -> anyhow::Result<bool> {
         shown = changes;
         screen.draw(size, &new, &asked.lines(width))?;
         if !poll(Duration::from_secs(1))? {
-            // Another odle may have got the answer, or the files may have changed again.
+            // Another odla may have got the answer, or the files may have changed again.
             match Approval::new() {
                 None => break,
                 Some(now) if now.changes() != shown => asked = now,

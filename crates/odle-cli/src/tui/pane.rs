@@ -100,7 +100,7 @@ impl Pane {
 
     /// Show what the shell command `command` prints in `less`, over the pane.
     fn popup(&self, title: &str, cwd: &Path, command: &[u8]) -> anyhow::Result<()> {
-        let id = self.0.as_deref().context("This opens a tmux popup, and odle is not in tmux.")?;
+        let id = self.0.as_deref().context("This opens a tmux popup, and odla is not in tmux.")?;
         let command = [command, b" | less -R"].concat();
         let mut tmux = Command::new("tmux");
         tmux.args(["display-popup", "-E", "-w", "90%", "-h", "90%", "-t", id, "-T", title, "-d"]).arg(cwd);
@@ -126,7 +126,7 @@ impl Pane {
     }
 }
 
-/// The session this pane's last odle was in, when it ended without clearing the
+/// The session this pane's last odla was in, when it ended without clearing the
 /// marker and that session is in `cwd` and not in use elsewhere: it was
 /// replaced by a reload, killed, or tmux is restoring its panes.
 pub fn left(cwd: &Path) -> Option<PathBuf> {

@@ -25,9 +25,9 @@ const BUILT_IN: &str = include_str!("../models.lua");
 /// for others, and is `flash` if not set.
 const ROLES: [&str; 4] = ["main", "worker", "flash", SCOUT];
 pub const SCOUT: &str = "scout";
-/// The type of an odle that has no other: the user's own, and the agents like it.
+/// The type of an odla that has no other: the user's own, and the agents like it.
 pub const MAIN: &str = "main";
-/// What a type of agent cannot be called: this has a meaning in odle or in Lua.
+/// What a type of agent cannot be called: this has a meaning in odla or in Lua.
 const TAKEN: [&str; 13] =
     [MAIN, "agent", "command", "coroutine", "debug", "io", "json", "math", "os", "package", "string", "table", "utf8"];
 /// Also a role, but its model does not chat.
@@ -84,13 +84,13 @@ struct Role {
     effort: Option<Effort>,
 }
 
-/// A type of agent, which an odle starts for a part of its work.
+/// A type of agent, which an odla starts for a part of its work.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AgentType {
     /// What to use it for, for the model that can start it.
     pub about: Option<String>,
-    /// `provider/model` or a role; that of the odle that starts it if not set.
+    /// `provider/model` or a role; that of the odla that starts it if not set.
     pub model: Option<String>,
     /// What it is told to be, instead of a coding agent.
     pub prompt: Option<String>,
@@ -384,7 +384,7 @@ impl Config {
         minutes(self.files.iter().rev().find_map(|file| file.summarize_after)?)
     }
 
-    /// How long an odle is idle before a smaller program waits in its place, if ever.
+    /// How long an odla is idle before a smaller program waits in its place, if ever.
     pub fn sleep_after(&self) -> Option<Duration> {
         minutes(self.files.iter().rev().find_map(|file| file.sleep_after).unwrap_or(SLEEP_AFTER))
     }

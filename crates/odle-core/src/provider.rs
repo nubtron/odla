@@ -140,7 +140,7 @@ impl Key {
 
 #[derive(Clone)]
 pub enum Auth {
-    /// The ChatGPT login made by `odle login`, refreshed as needed.
+    /// The ChatGPT login made by `odla login`, refreshed as needed.
     ChatGpt(Authenticator),
     ApiKey(String),
     /// The key that is set for a provider, got anew when it is refused.
@@ -154,7 +154,7 @@ impl Auth {
                 let offline = is_offline(&error);
                 let report = rig_core::client::signed_in::failed_sign_in(error);
                 let error = to_error(report, offline);
-                ModelError { message: format!("{}. Run `odle login`", error.message), ..error }
+                ModelError { message: format!("{}. Run `odla login`", error.message), ..error }
             }),
             Self::ApiKey(key) => Ok(with_key(key.clone())),
             Self::Configured(key) => key.get().await.map(with_key).map_err(no_key),

@@ -1,5 +1,5 @@
-//! For the extensions of a fork. odle itself leaves this directory as it is, so
-//! that what a fork adds here does not conflict when it gets the changes of odle.
+//! For the extensions of a fork. odla itself leaves this directory as it is, so
+//! that what a fork adds here does not conflict when it gets the changes of odla.
 //!
 //! Put each in a module of its own here, and list it like those of `BUILT_IN`:
 //! `mod mine;` and `(mine::NAME, mine::load)`.

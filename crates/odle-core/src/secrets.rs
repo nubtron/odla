@@ -4,7 +4,7 @@
 //!
 //! Only the key is in there: `security` cuts off what is longer than 4 KB, as
 //! tokens can be. It is used rather than the system's own interface, which
-//! would ask the user again after each build of odle.
+//! would ask the user again after each build of odla.
 
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
@@ -21,6 +21,7 @@ use crate::settings::{Secrets, Settings};
 
 /// What encrypted text starts with.
 const SEALED: &str = "sealed:";
+// Keep the same keychain entry as before the rename to Odla.
 const SERVICE: &str = "odle";
 const ACCOUNT: &str = "sign-ins";
 
@@ -78,7 +79,7 @@ fn key(create: bool) -> anyhow::Result<Option<Key>> {
         let mut new = Key::default();
         aws_lc_rs::rand::fill(&mut new)?;
         let kept = keep(&STANDARD.encode(new));
-        // Another odle may have been first, so what counts is what is there.
+        // Another odla may have been first, so what counts is what is there.
         found = look_up()?;
         if found.is_none() {
             kept?;
@@ -95,7 +96,7 @@ fn look_up() -> anyhow::Result<Option<Key>> {
     };
     if output.status.success() {
         let key = STANDARD.decode(output.stdout.trim_ascii()).ok().and_then(|key| key.try_into().ok());
-        return Ok(Some(key.with_context(|| format!("the keychain's entry `{SERVICE}` is not a key of odle; remove it"))?));
+        return Ok(Some(key.with_context(|| format!("the keychain's entry `{SERVICE}` is not a key of odla; remove it"))?));
     }
     // 44: there is no such entry. `secret-tool` says nothing then.
     let missing = if cfg!(target_os = "macos") { output.status.code() == Some(44) } else { output.stderr.is_empty() };

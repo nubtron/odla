@@ -79,9 +79,9 @@ const FRAME: Duration = Duration::from_millis(33);
 /// that dragging the border of a pane does it once.
 const SETTLE: Duration = Duration::from_millis(100);
 const SPIN: Duration = Duration::from_millis(120);
-/// How long nothing has to happen before a restart that another odle asked for.
+/// How long nothing has to happen before a restart that another odla asked for.
 const QUIET: Duration = Duration::from_secs(1);
-/// The o of odle, rolling.
+/// The o of odla, rolling.
 const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
 /// How many of them show calls that run at the same time; more are a number.
 const SPINNERS: usize = 8;
@@ -107,7 +107,7 @@ Esc Esc or /tree browses branches when idle; Alt+Enter there also sums up the on
 /diff and /log show the uncommitted changes and the whole session, in a tmux popup.\n\
 /<skill> <what to do> uses a skill. Tab completes a name after /.";
 
-const NO_EFFORT: &str = "Odle sends this model no effort.";
+const NO_EFFORT: &str = "Odla sends this model no effort.";
 
 pub enum Start {
     New,
@@ -166,7 +166,7 @@ type Inputs = mpsc::UnboundedReceiver<std::io::Result<Input>>;
 
 /// Read what is typed on a thread of its own. Once the terminal is gone, crossterm
 /// never returns from reading it, and here that must not keep a signal from ending
-/// odle. Its `EventStream` reads on the thread that polls it.
+/// odla. Its `EventStream` reads on the thread that polls it.
 fn read_inputs() -> Inputs {
     let (tx, inputs) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
@@ -223,7 +223,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     match before {
         Before::Nothing => {}
         Before::Reload => {
-            app.note("Reloaded Odle.", dim());
+            app.note("Reloaded Odla.", dim());
             if let Some((build, quick)) = reload::without_ghost(&app.setup.cwd) {
                 app.reload = Some(Reload { build, quick, all: false, force: false, by_model: false, only_ghost: true });
             }
@@ -415,14 +415,14 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
         };
         let more: String = app.setup.shared.arguments().map(|argument| format!(" {argument}")).collect();
         // On a line of its own, a triple click selects the command.
-        println!("\x1b[2mTo resume this session:\x1b[0m\nodle{more} --session {name}");
+        println!("\x1b[2mTo resume this session:\x1b[0m\n{}{more} --session {name}", env!("CARGO_PKG_NAME"));
     }
     Ok(())
 }
 
 /// Go on with this session in `binary`. Returns only if that fails.
 async fn restart(raw: RawMode, app: &mut App, screen: &mut Screen<Stdout>, binary: &Path) -> anyhow::Result<RawMode> {
-    app.note("Odle installed. Reloading this session…", dim());
+    app.note("Odla installed. Reloading this session…", dim());
     // Only what is in the editor goes along.
     app.keep_answers();
     app.unstash();
@@ -478,7 +478,7 @@ struct Reload {
     /// Whether to stop the work rather than wait for it.
     force: bool,
     by_model: bool,
-    /// Whether this odle is new already, and only `odle-ghost` is missing.
+    /// Whether this odla is new already, and only `odla-ghost` is missing.
     only_ghost: bool,
 }
 
@@ -495,7 +495,7 @@ struct App {
     /// Since when the build of a reload runs.
     building: Option<Instant>,
     /// What was installed, to restart into once this one is free, and whether
-    /// a draft goes along: not when another odle asked, unknown to the user.
+    /// a draft goes along: not when another odla asked, unknown to the user.
     restart: Option<(PathBuf, bool)>,
     /// The model that an extension wants, once the work is done, and who to tell.
     model: Option<(String, mpsc::UnboundedSender<anyhow::Result<()>>)>,
@@ -885,7 +885,7 @@ impl App {
     }
 
     fn switch_model(&mut self, name: &str) -> anyhow::Result<()> {
-        // Read again so edits to init.lua take effect without restarting Odle.
+        // Read again so edits to init.lua take effect without restarting Odla.
         let config = Config::load()?;
         let model = config.model(name)?;
         let effort = config.default_effort(&model);
@@ -1143,7 +1143,7 @@ impl App {
             let elapsed = since.elapsed();
             let frame = SPINNER[(elapsed.as_millis() / SPIN.as_millis()) as usize % SPINNER.len()];
             if self.building.is_some() {
-                let text = format!("{frame} Reloading Odle · {}", duration::human(elapsed));
+                let text = format!("{frame} Reloading Odla · {}", duration::human(elapsed));
                 lines.push(cut(Line::styled(text, Style::new().fg(Color::Yellow)), width));
                 return lines;
             }
@@ -1165,7 +1165,7 @@ impl App {
         if self.reload.as_ref().is_some_and(|reload| !reload.by_model || self.working.is_none()) {
             lines.push(cut(Line::styled("Reloads when this session is free", dim()), width));
         } else if self.restart.is_some() && !self.can_restart() {
-            lines.push(cut(Line::styled("New Odle installed · reloads when this session is free", dim()), width));
+            lines.push(cut(Line::styled("New Odla installed · reloads when this session is free", dim()), width));
         }
         if self.leaving.is_some() {
             return lines;
@@ -1380,7 +1380,7 @@ impl App {
             Event::Note(text) => self.note(&text, dim()),
             Event::Restart(binary) => {
                 if !self.is_free() {
-                    self.note("Another session installed a new Odle. This one reloads once it is free.", dim());
+                    self.note("Another session installed a new Odla. This one reloads once it is free.", dim());
                 }
                 self.restart = Some((binary, false));
             }
@@ -1776,7 +1776,7 @@ impl App {
         let free = self.is_free();
         let stopped = self.working.is_none() && self.shell.is_none();
         if let Some(reload) = self.reload.take_if(|reload| free || (with_draft && !reload.by_model) || (reload.force && stopped)) {
-            self.note(&format!("Building and installing Odle from {}", reload.build.source.display()), dim());
+            self.note(&format!("Building and installing Odla from {}", reload.build.source.display()), dim());
             self.build = Some(reload);
         }
     }
@@ -1913,7 +1913,7 @@ impl App {
 
     /// Open a copy of this session in a new pane. The work here goes on.
     fn fork_tmux(&self) -> anyhow::Result<()> {
-        let pane = tmux::pane().context("This opens a tmux pane, and odle is not in tmux.")?;
+        let pane = tmux::pane().context("This opens a tmux pane, and odla is not in tmux.")?;
         anyhow::ensure!(self.session.exists(), "There is nothing in this session yet.");
         let program = std::env::current_exe()?;
         let copy = Session::copy(&self.session, &self.setup.cwd)?;
