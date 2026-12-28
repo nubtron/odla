@@ -54,6 +54,9 @@ pub enum Item {
     /// Markdown that the model thought.
     Thought(String),
     Note(String, Style),
+    /// A rule with words in it, where a new session begins. Shown also in
+    /// compact view, so what was before stays apart from what comes after.
+    Separator(String),
     /// Lines that are cut off where they do not fit.
     List(Vec<Line<'static>>),
     /// Settings to approve, all of which has to be seen.
@@ -65,7 +68,7 @@ impl Item {
     fn is_shown(&self, shows: Shows) -> bool {
         // In compact view the chat stays; calls, thinking and notes do not.
         if shows.compact {
-            return matches!(self, Self::Prompt(_) | Self::Reply { .. });
+            return matches!(self, Self::Prompt(_) | Self::Reply { .. } | Self::Separator(_));
         }
         shows.thinking || !matches!(self, Self::Thought(_))
     }
@@ -81,6 +84,21 @@ impl Item {
             Self::Thought(text) => thought_lines(text, width),
             Self::Note(text, style) => {
                 clean(text).lines().flat_map(|line| wrap(&Line::styled(line.to_owned(), *style), width, &[])).collect()
+            }
+            Self::Separator(text) => {
+                let text = clean(text);
+                let label = format!(" {text} ");
+                let label_width = label.chars().count();
+                if width <= label_width {
+                    vec![cut(Line::styled(text, Style::new().add_modifier(Modifier::BOLD)), width)]
+                } else {
+                    let rest = width - label_width;
+                    vec![Line::from(vec![
+                        Span::styled("─".repeat(rest / 2), dim()),
+                        Span::styled(label, Style::new().add_modifier(Modifier::BOLD)),
+                        Span::styled("─".repeat(rest - rest / 2), dim()),
+                    ])]
+                }
             }
             // A wrapped row goes on under the indent the row starts with.
             Self::List(lines) => lines.iter().flat_map(|line| {
@@ -120,7 +138,7 @@ impl Item {
         let line = |line: &Line| size_of::<Row>() + line.spans.iter().map(|span| size_of::<Span>() + span.content.len()).sum::<usize>();
         size_of::<Self>()
             + match self {
-                Self::Prompt(text) | Self::Thought(text) | Self::Note(text, _) => text.len(),
+                Self::Prompt(text) | Self::Thought(text) | Self::Note(text, _) | Self::Separator(text) => text.len(),
                 Self::Reply { text, shown } => text.len() + shown.as_ref().map_or(0, String::len),
                 Self::List(lines) | Self::Changes(lines) => lines.iter().map(line).sum(),
                 Self::Tool { name, about, output, .. } => {
@@ -170,6 +188,7 @@ impl Printed {
         for item in self.items.iter().rev() {
             match item {
                 Item::Reply { text, .. } => pieces.push(text.as_str()),
+                Item::Separator(..) => break,
                 Item::Note(..) | Item::Thought(_) => {}
                 _ if pieces.is_empty() => {}
                 _ => break,
@@ -304,6 +323,20 @@ mod tests {
         let lines = text(&printed.lines(40, SHOWN));
         assert!(lines[0].starts_with("Earlier output"));
         assert_eq!(lines[2..], ["done", "", "› hi", "", "● bash ls", "  x", "  x", "", "noted"]);
+    }
+
+    #[test]
+    fn a_separator_marks_a_new_session() {
+        let compact = Shows { compact: true, ..SHOWN };
+        let mut printed = Printed::default();
+        printed.add(reply("before"), 40, compact);
+        // Shown in compact view, across the width there is.
+        assert_eq!(text(&printed.add(Item::Separator("New session.".into()), 24, compact)), ["", "───── New session. ─────"]);
+        assert_eq!(text(&printed.lines(20, compact)), ["before", "", "─── New session. ───"]);
+        // Too narrow for the rule: the words alone, cut off.
+        assert_eq!(text(&printed.lines(10, compact)).last().unwrap(), "New sessi…");
+        // The reply before it is not the last reply of the new session.
+        assert!(printed.last_reply().is_empty());
     }
 
     #[test]

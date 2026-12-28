@@ -939,6 +939,10 @@ impl App {
         self.add(Item::Note(text.to_owned(), style));
     }
 
+    fn separator(&mut self, text: &str) {
+        self.add(Item::Separator(text.to_owned()));
+    }
+
     fn add_tool(&mut self, call: &ToolCall, dot: Style, output: Output) {
         let about = self.agent.show(call).shortened(LINE_CHARS);
         let name = odle_core::tools::lua::shown(call.function.name.as_str()).to_owned();
@@ -1798,7 +1802,7 @@ impl App {
             "quit" | "exit" => self.quit = true,
             "new" => {
                 self.open(Self::agent_config(&self.setup)?, self.setup.new_session(), Vec::new());
-                self.note("New session.", Style::new().add_modifier(Modifier::BOLD));
+                self.separator("New session.");
                 self.show_context();
             }
             "skills" => self.list_skills(),
