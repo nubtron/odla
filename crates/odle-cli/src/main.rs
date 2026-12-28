@@ -94,6 +94,9 @@ struct Cli {
     /// Start with the thinking shown, likewise
     #[arg(long, hide = true)]
     show_thinking: bool,
+    /// Start showing only the calls that are running, likewise
+    #[arg(long, hide = true)]
+    compact: bool,
     /// What the odle left that slept in this process
     #[arg(long, hide = true, value_parser = |text: &str| serde_json::from_str::<tui::Woken>(text))]
     woken: Option<tui::Woken>,
@@ -554,7 +557,7 @@ async fn odle() -> anyhow::Result<()> {
         }),
     };
     let mut shared = Shared::new(&cwd, interactive, types, agent, cli.exclude_tools)?;
-    shared.shows = tui::Shows { results: cli.show_results || (!cli.hide_results && config.show_results()), thinking: cli.show_thinking };
+    shared.shows = tui::Shows { results: cli.show_results || (!cli.hide_results && config.show_results()), thinking: cli.show_thinking, compact: cli.compact };
     let (mcp, host) = (Arc::clone(&shared.mcp), shared.host.clone());
     let setup = Setup::new(model, &config, effort, cwd, shared, trust)?;
     let before = match cli.woken {

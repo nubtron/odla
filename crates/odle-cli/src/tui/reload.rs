@@ -178,6 +178,9 @@ pub fn arguments(setup: &Setup, session: &Path) -> Vec<OsString> {
     if setup.shared.shows.thinking {
         arguments.push("--show-thinking".into());
     }
+    if setup.shared.shows.compact {
+        arguments.push("--compact".into());
+    }
     arguments
 }
 
