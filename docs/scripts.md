@@ -76,6 +76,10 @@ the other scripts too, as Lua cannot pause there.
 `tools: separate` gives a model each tool by itself instead, including `glob`
 and `bash` with `cwd`, but not the Lua helpers.
 
+If a reply has several tool calls, they run at the same time too, with either kind of tools,
+also those that change something. Only changes of the same file wait for each other. The system
+prompt tells the model to make a call that needs another only once it has the result.
+
 ## The session itself
 
 The model also has tools about its own session:

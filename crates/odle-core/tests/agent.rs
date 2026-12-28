@@ -1320,6 +1320,39 @@ async fn scripts_of_a_call_run_together() {
 }
 
 #[tokio::test]
+async fn calls_of_a_reply_run_together() {
+    // Each waits for the other, and results keep the order of the calls, not that of their ends.
+    let first = "touch a; until [ -e b ]; do sleep .01; done; sleep .1; echo first";
+    let second = "touch b; until [ -e a ]; do sleep .01; done; echo second";
+    for tool_mode in [ToolMode::Separate, ToolMode::Lua] {
+        let bash = |command: &str| match tool_mode {
+            ToolMode::Separate => ("bash", json!({"command": command})),
+            ToolMode::Lua => ("run_parallel", json!({"scripts": [format!("print(bash('{command}').output)")]})),
+        };
+        let mut t = start_with(tool_mode, vec![Step::Calls(vec![bash(first), bash(second)]), Step::Say("ok")], vec![]);
+        t.agent.send(Command::Prompt("go".into()));
+        let ended = tokio::time::timeout(Duration::from_secs(20), t.until_idle()).await;
+        assert_eq!(ended.expect("the calls wait for each other").1, Outcome::Done);
+        let Message::User { content } = &t.saved()[2] else { panic!() };
+        let texts: Vec<String> = content.iter().map(|part| match part {
+            UserContent::ToolResult(result) => result.content[0].to_text(""),
+            other => panic!("{other:?}"),
+        }).collect();
+        assert!(texts.len() == 2 && texts[0].contains("first") && texts[1].contains("second"), "{texts:?}");
+    }
+}
+
+#[tokio::test]
+async fn changes_of_one_file_in_a_reply_keep_their_order() {
+    let edit = |old: &str, new: &str| ("edit", json!({"path": "f", "edits": [{"old_text": old, "new_text": new}]}));
+    let calls = vec![("write", json!({"path": "f", "content": "one"})), edit("one", "two"), edit("two", "three")];
+    let mut t = start(vec![Step::Calls(calls), Step::Say("ok")], vec![]);
+    t.agent.send(Command::Prompt("go".into()));
+    t.until_idle().await;
+    assert_eq!(std::fs::read_to_string(t.dir.path().join("f")).unwrap(), "three", "{:?}", t.saved());
+}
+
+#[tokio::test]
 async fn a_model_that_makes_one_call_at_a_time_is_reminded() {
     let call = |code: &str| Step::Call("run_parallel", json!({"scripts": [code]}));
     let steps = vec![
