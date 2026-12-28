@@ -61,6 +61,8 @@ say %0 /agents; ok "startup trust is visible" "$(until_is 5 "waiting for a trust
 say %0 'lua:print(pcall(agent_send, "%1", "not yet"))'
 ok "cannot send to a starting peer" "$(until_is 5 2 shown %0 'it is starting and waiting for a trust decision')" 2
 X send-keys -t %1 Escape; until_is 5 ready status %1 > /dev/null
+# The pane can be ready just before the session listener replaces the startup listener.
+ok "the session starts listening after trust" "$(until_is 5 2 sockets)" 2
 say %0 /agents; ok "the peer becomes idle after startup trust" "$(until_is 5 idle peer_status %1)" idle
 say %1 /trust; until_is 5 1 shown %1 'Do you trust' > /dev/null
 say %0 /agents; ok "the trust command is visible too" "$(until_is 5 "waiting for a trust decision" peer_status %1)" "waiting for a trust decision"
@@ -82,6 +84,7 @@ X new-window -d -c "$T/two" "$B --hide-compact --no-approve"
 until_is 5 1 shown %2 'Use the new ones' > /dev/null
 say %0 /agents; ok "startup approval is visible" "$(until_is 5 "waiting for approval" peer_status %2)" "waiting for approval"
 X send-keys -t %2 Enter; until_is 5 ready status %2 > /dev/null
+ok "the session starts listening after approval" "$(until_is 5 3 sockets)" 3
 say %0 /agents; ok "startup approval clears" "$(until_is 5 idle peer_status %2)" idle
 say %1 /model; until_is 5 1 shown %1 'Use the new ones' > /dev/null
 say %0 /agents; ok "later settings approval is visible too" "$(until_is 5 "waiting for approval" peer_status %1)" "waiting for approval"
