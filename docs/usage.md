@@ -10,7 +10,8 @@ In the interactive prompt, where you can [change the keys](#keys):
 - **`/m` then Tab or Enter**, **Ctrl+L** or **`/model`** opens the model picker when idle. ✓ marks the current model, and each has the size of its context window behind it, as in the status bar. Use ↑/↓ right away or type to fuzzy-search the provider and model ID (`gptsol` matches `codex/gpt-6.2-sol`). Enter switches, Esc cancels. `/model sol` opens it with that search, unless it names a [role](models.md#roles).
 - **Ctrl+V** pastes an image from the clipboard, as the path of a file. You can also drag one into the terminal, or name it. See [Images](scripts.md#images).
 - **Ctrl+S** stashes what you typed, so you can send something else first, such as `/model`. It comes back after that, or with **Ctrl+S** in the empty editor or **`/unstash`**.
-- **Ctrl+O** hides what tools gave and shows only the calls, or shows it again. The dot of a call that failed is red. What your own `!` commands print stays. See [What is shown](#what-is-shown).
+- **Ctrl+O** hides what tools gave and shows only the calls, or shows it again. The dot of a call that failed is red. What your own `!` commands print stays. Results start hidden, unless `show_results = true`
+in `~/.odle/init.lua`. See [What is shown](#what-is-shown).
 - **Ctrl+T** shows what the model thinks, dim and in italics, or hides it again, as at the start. See [What is shown](#what-is-shown).
 - **`!git status`** runs a command and shows the model its output, with your next prompt or during the current turn. **`!!git status`** keeps it from the model. It runs at once, also while the agent works, for as long as it takes; **Esc** stops it. A prompt sent meanwhile to an idle agent waits for the output of a `!` command.
 - **`/reply`** answers the last reply part by part, also while the agent works. It shows the paragraphs and list items of that reply: type below the marked one, and go to others with ↑/↓, Tab or Page Up/Down. **Enter** sends all answers as one prompt, each below a quote of its part, and **Alt+Enter** queues them. **Esc** moves them to the prompt, to add to them there; Ctrl+C drops them.
@@ -97,10 +98,12 @@ sends either one elsewhere, such as to an AI gateway.
 
 ## What is shown
 
-While Ctrl+O hides the results of tools, the status bar says `results hidden`. The model
-gets them all the same. While Ctrl+T shows the thinking, it says `thinking shown`; else
+While Ctrl+O hides the results of tools, the status bar says `results hidden`, and not
+even the `…` that ends a call too long to show whole is printed. The model gets them
+all the same. While Ctrl+T shows the thinking, it says `thinking shown`; else
 only its last line is next to the spinner. Both stay that way after `/new`, `/reload` and
-sleeping, and each new odle starts with results and without thinking.
+sleeping, and each new odle starts without results and without thinking, unless
+`show_results = true` is set.
 
 There is one spinner for each call that runs at that moment, so `◐◐◐ 12s` means three at
 the same time. Of more than eight, the rest is a number, as in `◐◐◐◐◐◐◐◐ +4 12s`. A script

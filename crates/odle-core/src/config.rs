@@ -55,6 +55,8 @@ struct File {
     summarize_after_unknown_cache_only: Option<bool>,
     /// In minutes; 0 is never.
     sleep_after: Option<f64>,
+    /// Whether the results of tools are shown at the start, as Ctrl+O toggles.
+    show_results: Option<bool>,
     /// Models by what they are for. These names go wherever a model is named.
     roles: BTreeMap<String, Role>,
     /// See [`Config::agents`].
@@ -387,6 +389,11 @@ impl Config {
         minutes(self.files.iter().rev().find_map(|file| file.sleep_after).unwrap_or(SLEEP_AFTER))
     }
 
+    /// Whether the results of tools are shown at the start.
+    pub fn show_results(&self) -> bool {
+        self.files.iter().rev().find_map(|file| file.show_results).unwrap_or(false)
+    }
+
     /// The model that has `role`: the user's choice, else the one that goes with
     /// the main model, else the main model.
     fn role(&self, role: &str) -> anyhow::Result<Role> {
@@ -565,6 +572,13 @@ mod tests {
         // 0 turns the other timer off, so this one is all there is.
         assert_eq!(after(&format!("{only}providers.codex = {{defaults = {{cache_minutes = 0}}}}"), known), ten);
         assert_eq!(after(&format!("{only}providers.a = {{defaults = {{cache_minutes = 5}}}}"), unknown), None);
+    }
+
+    #[test]
+    fn results_start_hidden_unless_asked() {
+        assert!(!config("").unwrap().show_results());
+        assert!(config("show_results = true").unwrap().show_results());
+        assert!(!config("show_results = false").unwrap().show_results());
     }
 
     #[test]

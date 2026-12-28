@@ -35,16 +35,17 @@ once(){ rm -f "$T/over"; printf %s "$1" > "$T/ask"; X send-keys -t other "$run \
 over(){ [ -e "$T/over" ] && echo yes; }
 popup(){ O capture-pane -p | grep -cF -- "$1"; }
 
-[ "$2" != separate ] || echo 'defaults.tools = "separate"' > "$T/home/init.lua"
+echo 'show_results = true' > "$T/home/init.lua"
+[ "$2" != separate ] || echo 'defaults.tools = "separate"' >> "$T/home/init.lua"
 if [ "$2" = types ]; then
     server="\"command\": \"python3\", \"args\": [\"-I\", \"$here/mock-mcp.py\", \"stdio\"]"
     echo "{\"mcpServers\": {\"open\": {$server}, \"private\": {$server, \"excludeAgents\": [\"reviewer\"]}, \"typo\": {$server, \"excludeAgents\": [\"reviwer\"]}}}" > "$T/home/mcp.json"
-    echo 'agents.reviewer = {about = "Reviews a change.", model = "openrouter/z-ai/small", prompt = "You review.", exclude_tools = {"write", "edit", "bash"}}' > "$T/home/init.lua"
+    echo 'agents.reviewer = {about = "Reviews a change.", model = "openrouter/z-ai/small", prompt = "You review.", exclude_tools = {"write", "edit", "bash"}} show_results = true' > "$T/home/init.lua"
 fi
 if [ "$2" = scout ]; then
     server="\"command\": \"python3\", \"args\": [\"-I\", \"$here/mock-mcp.py\", \"stdio\"]"
     echo "{\"mcpServers\": {\"web\": {$server, \"excludeAgents\": [\"main\"], \"description\": \"Finds pages\", \"env\": {\"KEY\": \"!echo x >> $T/asked; echo k\"}}, \"own\": {$server, \"excludeAgents\": [\"scout\"]}}}" > "$T/home/mcp.json"
-    echo 'roles.scout = "openrouter/z-ai/small"' > "$T/home/init.lua"
+    echo 'roles.scout = "openrouter/z-ai/small" show_results = true' > "$T/home/init.lua"
     # The model of a scout is not that of the environment.
     run="ODLE_MODEL=openrouter/z-ai/glm-5.3-flash $run"
     # Notes what each pane says of itself, in order.

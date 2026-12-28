@@ -6,7 +6,7 @@ python3 -I "$here/mock-server.py" "$T/port" & mock=$!; disown; trap 'kill $mock;
 until [ -s "$T/port" ]; do sleep .1; done; url=http://127.0.0.1:$(cat "$T/port")
 ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; fi; }
 # settings <home>, from stdin
-settings(){ mkdir "$T/$1"; { echo 'providers.gate = {vendor = "openrouter"}'; cat; } > "$T/$1/init.lua"; }
+settings(){ mkdir "$T/$1"; { echo 'providers.gate = {vendor = "openrouter"} show_results = true'; cat; } > "$T/$1/init.lua"; }
 decisions="decisions = {url = '$url/decisions', format = 'system_one'}"
 settings on <<< "decision_model = 'openrouter/typesafe/jev-1.16' providers.openrouter = {api_key_command = 'echo the-key', $decisions}"
 settings bad <<< "decision_model = 'openrouter/typesafe/jev-1.16' providers.openrouter = {api_key_command = 'echo other-key', $decisions}"

@@ -1054,10 +1054,10 @@ impl App {
             lines.push(Line::default());
         }
         for (call, about) in &self.running {
-            lines.extend(about_lines(odle_core::tools::lua::shown(call.function.name.as_str()), about, width, Style::new().fg(Color::Yellow)));
+            lines.extend(about_lines(odle_core::tools::lua::shown(call.function.name.as_str()), about, width, Style::new().fg(Color::Yellow), self.setup.shared.shows.results));
         }
         if let Some((command, tell)) = &self.shell {
-            lines.extend(about_lines(mark(*tell), &View::code("sh", command.as_str()).shortened(LINE_CHARS), width, Style::new().fg(Color::Yellow)));
+            lines.extend(about_lines(mark(*tell), &View::code("sh", command.as_str()).shortened(LINE_CHARS), width, Style::new().fg(Color::Yellow), self.setup.shared.shows.results));
             lines.push(Line::styled("  Running", dim()));
         }
         for (kind, prompt) in &self.pending {
@@ -2028,7 +2028,7 @@ fn mark(tell: bool) -> &'static str {
 }
 
 /// A call: its name, and what the tool shows of it.
-fn about_lines(name: &str, about: &View, width: usize, dot: Style) -> Vec<Line<'static>> {
+fn about_lines(name: &str, about: &View, width: usize, dot: Style, results: bool) -> Vec<Line<'static>> {
     let hang = [Span::raw("  ")];
     let mut lines = Vec::new();
     let mut parts = view::parts(about, width.saturating_sub(2).max(1));
@@ -2054,7 +2054,10 @@ fn about_lines(name: &str, about: &View, width: usize, dot: Style) -> Vec<Line<'
         }
         if lines.len() > most {
             lines.truncate(most);
-            lines.push(Line::styled("  …", dim()));
+            // Hidden results hide even the …: nothing stands in for what is not there.
+            if results {
+                lines.push(Line::styled("  …", dim()));
+            }
             break;
         }
     }

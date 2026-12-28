@@ -47,7 +47,8 @@ setup(){
     printf -- '---\ndescription: Another.\n---\n' > $T/work/.agents/skills/try-too/SKILL.md
     echo '{"/": true}' > $T/home/trust.json
     printf 'old odle\n' > "$T/install/bin/odle"
-    [ -z "$mode" ] || echo 'defaults.tools = "separate"' > $T/home/init.lua
+    echo 'show_results = true' > $T/home/init.lua
+    [ -z "$mode" ] || echo 'defaults.tools = "separate"' >> $T/home/init.lua
     # Only a quick or release build reloads through Cargo itself, with its own
     # profile. For others a stand-in installs the given binary; Cargo itself
     # still answers for a bad checkout.
@@ -71,6 +72,7 @@ EOF
 
 configure(){
     cat > "$T/home/init.lua" <<'EOF'
+show_results = true
 compaction_model = "openrouter/odle-compaction-test"
 selectable_models = {
   "openrouter/z-ai/glm-5.3-flash",
@@ -217,7 +219,7 @@ images(){
     keys C-v; ok "there may be none to paste" 'n "There is no image in the clipboard"' 1
     touch $T/work/copied; keys "see " C-v; ok "Ctrl+V pastes one as a file" 'all | tr -d "\n " | grep -c "›see/.*odle-paste-.*\.png"' 1
     keys C-c; await 'n "› see"' 0; leave
-    echo "defaults = {images = false${mode:+, tools = 'separate'}}" > $T/home/init.lua; $X clear-history; start "" -c; look small.png
+    echo "show_results = true defaults = {images = false${mode:+, tools = 'separate'}}" > $T/home/init.lua; $X clear-history; start "" -c; look small.png
     ok "a model without eyes gets a note" 'n "SAW NOTHING"' 1
 }
 

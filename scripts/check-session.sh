@@ -7,8 +7,8 @@ until [ -s "$T/port" ]; do sleep .1; done; url=http://127.0.0.1:$(cat "$T/port")
 ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; fi; }
 for home in on apart; do mkdir "$T/$home"; done
 rest="default_model = 'gate/z-ai/glm-5.3-flash' roles.flash = 'gate/odle-ask-test'"
-echo "$rest providers.gate = {vendor = 'openrouter', models = {['z-ai/glm-5.3-flash'] = {context_window = 60000}}}" > "$T/on/init.lua"
-echo "$rest providers.gate = {vendor = 'openrouter'} defaults.tools = 'separate'" > "$T/apart/init.lua"
+echo "$rest show_results = true providers.gate = {vendor = 'openrouter', models = {['z-ai/glm-5.3-flash'] = {context_window = 60000}}}" > "$T/on/init.lua"
+echo "$rest show_results = true providers.gate = {vendor = 'openrouter'} defaults.tools = 'separate'" > "$T/apart/init.lua"
 # say <home> <prompts, a line for each>: what the last tool call returned
 say(){ ODLE_HOME=$T/$1 GATE_API_KEY=x GATE_BASE_URL=$url "$B" <<< "$2" > "$T/out" 2>&1 || cat "$T/out"; python3 -c '
 import glob,json,os,sys

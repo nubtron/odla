@@ -19,6 +19,7 @@ python3 -I "$here/mock-server.py" "$T/port" & mock=$!; disown
 trap 'X kill-server 2>/dev/null; kill $mock; rm -rf "$T"' EXIT
 until [ -s "$T/port" ]; do sleep .1; done
 # The user's own instructions and skills would be counted too.
+echo 'show_results = true' > "$T/home/init.lua"
 export HOME=$T/user ODLE_HOME=$T/home OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") ODLE_MODEL=openrouter/z-ai/glm-5.3-flash
 X -f /dev/null new-session -d -x 150 -y 40 sh
 ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; X capture-pane -p; fi; }
@@ -97,7 +98,7 @@ ok "a directory that is not there" "$(sees 'No such file or directory')" 1
 ;;
 settings)
 # set_up <more>: an init.lua, and what it leads to
-set_up(){ echo "providers.mine = {vendor = 'openrouter', api_key_command = '$1'} ${*:2}" > "$T/home/init.lua"; }
+set_up(){ echo "show_results = true providers.mine = {vendor = 'openrouter', api_key_command = '$1'} ${*:2}" > "$T/home/init.lua"; }
 approved(){ grep -c -- "$1" "$T/home/approved.json"; }
 set_up "echo old"; open plain; ok "the first time, nothing is asked" "$(sees 'glm-5.3-flash 1M ')/$(n 'settings changed')/$(approved 'echo old')" 1/0/1
 long="echo $(printf 'x%.0s' $(seq 200)) END-OF-IT"

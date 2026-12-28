@@ -85,7 +85,10 @@ struct Cli {
     /// Say so when it starts; how /reload tells the new Odle it is one
     #[arg(long, hide = true)]
     reloaded: bool,
-    /// Start with the results of tools hidden; how /reload keeps that
+    /// Start with the results of tools shown; how /reload keeps that
+    #[arg(long, hide = true, conflicts_with = "hide_results")]
+    show_results: bool,
+    /// Start with them hidden, against show_results in init.lua
     #[arg(long, hide = true)]
     hide_results: bool,
     /// Start with the thinking shown, likewise
@@ -543,7 +546,7 @@ async fn odle() -> anyhow::Result<()> {
         }),
     };
     let mut shared = Shared::new(&cwd, interactive, types, agent, cli.exclude_tools)?;
-    shared.shows = tui::Shows { results: !cli.hide_results, thinking: cli.show_thinking };
+    shared.shows = tui::Shows { results: cli.show_results || (!cli.hide_results && config.show_results()), thinking: cli.show_thinking };
     let (mcp, host) = (Arc::clone(&shared.mcp), shared.host.clone());
     let setup = Setup::new(model, &config, effort, cwd, shared, trust)?;
     let before = match cli.woken {
