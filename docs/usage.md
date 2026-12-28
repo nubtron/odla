@@ -28,6 +28,11 @@ in `~/.odle/init.lua`. See [What is shown](#what-is-shown).
 After five minutes idle with an empty prompt, odle shows a random grey 💡 tip in the
 input bar. It disappears when you press a key or paste; shortcut tips use your key bindings.
 
+When the model needs an answer to go on, it can open an `ask_user` dialog. Type a
+reply and press Enter, or dismiss it with Esc. `/agents` shows when another odle is
+waiting for an answer, an approval or a trust decision, even during startup. It does
+not show what the dialog says. Ordinary questions in the chat do not change this status.
+
 At the start, after `/new` and after `/trust`, odle lists under bold headings the
 instruction files it uses (one indented line for each), how many skills it found, and
 its MCP servers.

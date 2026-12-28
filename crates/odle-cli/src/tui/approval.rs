@@ -2,6 +2,7 @@
 //! changed: at the start, and before a command that reads them again.
 
 use std::io::stdout;
+use std::path::Path;
 use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, poll};
@@ -9,7 +10,8 @@ use crossterm::terminal;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use odle_core::approval::{self, Pending};
-use odle_core::dialog::Choices;
+use odle_core::dialog::{Choices, WaitReason};
+use odle_core::extension::startup_wait;
 use odle_core::paths;
 
 use super::{Input, RawMode, Screen, cut, dialog, dim, home_relative, read, text, view};
@@ -73,14 +75,24 @@ impl Approval {
 
 /// Ask before the settings are used. `false` is to exit instead. This comes before all
 /// else, so it can wait for keys itself, and a signal just ends odle.
-pub fn at_start() -> anyhow::Result<bool> {
-    let Some(mut asked) = Approval::new() else {
+pub async fn at_start(presence: Option<(&Path, Option<&str>)>) -> anyhow::Result<bool> {
+    let Some(asked) = Approval::new() else {
         // The first time, or something is gone or forbids more.
         if let Err(error) = approval::pending().map_or(Ok(()), |pending| pending.approve()) {
             eprintln!("warning: {error:#}");
         }
         return Ok(true);
     };
+    // This reads the terminal before the normal input thread starts. Peers must
+    // still be able to ask who is there while it waits on the terminal.
+    let answer = async { tokio::task::spawn_blocking(move || ask(asked)).await? };
+    match presence {
+        Some((cwd, session)) => startup_wait(cwd, session, WaitReason::Approval, answer).await,
+        None => answer.await,
+    }
+}
+
+fn ask(mut asked: Approval) -> anyhow::Result<bool> {
     let _raw = RawMode::enter()?;
     let mut screen = Screen::new(stdout());
     // Keys typed before the question can be seen are no answer to it.

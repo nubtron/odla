@@ -43,8 +43,8 @@ use odle_core::mcp::Server;
 use odle_core::model::{Delta, Effort};
 use odle_core::config::{Config, ModelConfig};
 use odle_core::context;
-use odle_core::dialog::{Input as DialogInput, Step};
-use odle_core::extension::{JOBS, restart_others, woken};
+use odle_core::dialog::{Input as DialogInput, Step, WaitReason};
+use odle_core::extension::{JOBS, restart_others, startup_wait, woken};
 use odle_core::session::{InUse, Session, TreeNode, branch_message, branch_summary, is_summary, ran};
 use odle_core::settings::Settings;
 use odle_core::skills;
@@ -193,11 +193,15 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     let mut inputs = read_inputs();
     let mut problem = None;
     if asks {
-        let answered = tokio::select! {
-            answered = ask(&mut setup, &mut screen, &mut inputs) => answered,
-            _ = hangup.recv() => return Ok(()),
-            _ = terminate.recv() => return Ok(()),
-        };
+        let cwd = setup.cwd.clone();
+        let session = match &start { Start::Open(session, _) => Some(session.id.as_str()), _ => None };
+        let answered = startup_wait(&cwd, session, WaitReason::Trust, async {
+            tokio::select! {
+                answered = ask(&mut setup, &mut screen, &mut inputs) => answered,
+                _ = hangup.recv() => Ok(false),
+                _ = terminate.recv() => Ok(false),
+            }
+        }).await;
         match answered {
             Ok(true) => {}
             Ok(false) => return Ok(()),
@@ -915,6 +919,9 @@ impl App {
         self.session = session.path.clone();
         self.pane.session(&session);
         self.agent = Agent::spawn(config, session, history);
+        if let Some(reason) = self.approval.as_ref().map(|_| WaitReason::Approval).or(self.question.as_ref().map(|_| WaitReason::Trust)) {
+            self.agent.send(Command::UserWait(Some(reason)));
+        }
         Ok(())
     }
 
@@ -1621,7 +1628,9 @@ impl App {
         if let Some(open) = self.dialog.take() {
             // It goes at once, whatever the extension does.
             self.agent.send(Command::Dialog { id: open.id, input: DialogInput::Closed });
-        } else if self.picker.take().is_some() || self.answers.take().is_some() || self.question.take().is_some() || self.approval.take().is_some() {
+        } else if self.picker.take().is_some() || self.answers.take().is_some() {
+        } else if self.question.take().is_some() || self.approval.take().is_some() {
+            self.agent.send(Command::UserWait(None));
         } else if !self.editor.is_empty() {
             self.editor.set("");
         } else if self.shell.is_some() {
@@ -1777,6 +1786,7 @@ impl App {
         if matches!(command.split_whitespace().next(), Some("reload" | "reload-quick" | "model")) && let Some(approval) = Approval::new() {
             self.add(Item::Changes(approval.changes()));
             self.approval = Some((approval, command.to_owned()));
+            self.agent.send(Command::UserWait(Some(WaitReason::Approval)));
             return Ok(true);
         }
         self.run_command(command)
@@ -1785,6 +1795,7 @@ impl App {
     fn approval_key(&mut self, key: KeyEvent) {
         let Some(answer) = self.approval.as_mut().and_then(|(approval, _)| approval.key(key)) else { return };
         let Some((_, command)) = self.approval.take() else { return };
+        self.agent.send(Command::UserWait(None));
         if let Err(error) = answer.and_then(|()| self.run_command(&command)) {
             self.note(&format!("{error:#}"), Style::new().fg(Color::Red));
         }
@@ -1820,7 +1831,10 @@ impl App {
                     self.picker = Some(Picker::server_actions(&row));
                 }
             },
-            "trust" => self.question = Some(Question::new(&self.setup)),
+            "trust" => {
+                self.question = Some(Question::new(&self.setup));
+                self.agent.send(Command::UserWait(Some(WaitReason::Trust)));
+            }
             "resume" => self.pick(Asked::default())?,
             "tree" => {
                 let nodes = if self.session.exists() { Session::tree(&self.session)? } else { Vec::new() };
@@ -1922,6 +1936,7 @@ impl App {
             return;
         }
         self.question = None;
+        self.agent.send(Command::UserWait(None));
         if let Err(error) = &result {
             self.note(&format!("{error:#}"), Style::new().fg(Color::Red));
         }

@@ -27,6 +27,7 @@ use tokio::time::{Instant, sleep, timeout};
 
 use super::{CommandSpec, Extension, Host, Loader};
 use crate::agent::{Event, Outcome, PromptKind};
+use crate::dialog::WaitReason;
 use crate::mcp::keys;
 use crate::tools::{MAX_BYTES, Tool, ToolCtx, ToolOutput, ToolSpec, fit, parse, tmux, argument};
 use crate::session::{self, Session};
@@ -88,6 +89,8 @@ pub struct Peer {
     pub pane: Option<String>,
     pub cwd: PathBuf,
     pub working: bool,
+    /// A human needs to answer, whether or not a turn is active.
+    pub waiting: Option<WaitReason>,
     /// The start of the last prompt.
     pub about: String,
     /// Whether it started this one.
@@ -102,7 +105,18 @@ impl Peer {
     }
 
     fn is(&self, address: &str) -> bool {
-        self.pane.as_deref() == Some(address) || self.session == address
+        self.pane.as_deref() == Some(address) || (!self.session.is_empty() && self.session == address)
+    }
+
+    fn status(&self) -> &'static str {
+        match self.waiting {
+            Some(WaitReason::Approval) => "waiting for approval",
+            Some(WaitReason::Trust) => "waiting for a trust decision",
+            Some(WaitReason::Question) => "waiting for an answer",
+            Some(WaitReason::Dialog) => "waiting for the user",
+            None if self.working => "working",
+            None => "idle",
+        }
     }
 }
 
@@ -210,7 +224,7 @@ impl Agents {
     /// Send `text` to the agent at `to`: its pane, its session, or `parent`. One that
     /// this session started and that was closed is opened again by its session, in tmux.
     /// `host` is that of the extension that sends this, which the other is told. Gives
-    /// what the other was doing when it got this.
+    /// what the other was doing when looked up, just before sending.
     pub async fn send(&self, host: &Host, to: &str, text: &str, delivery: Delivery) -> anyhow::Result<Peer> {
         let peer = self.0.message(Some(host.name()), host, to, text, delivery).await?;
         host.look_for_agents();
@@ -294,7 +308,7 @@ impl Extension for Agents {
                 let (tx, holds) = mpsc::channel(1);
                 now.listening = Some(tx);
                 // Not with `Host::spawn`: it goes on when the session changes.
-                tokio::spawn(serve(listening, holds, Arc::clone(&self.0), host.clone()));
+                tokio::spawn(serve(listening, holds, Endpoint::Session(Arc::clone(&self.0), host.clone())));
             }
             Err(error) => host.note(format!("Other agents cannot reach this one: {error:#}")),
         }
@@ -337,14 +351,16 @@ fn socket(dir: &Path, pid: u32) -> PathBuf {
 
 struct Listening {
     socket: UnixListener,
-    path: PathBuf,
+    path: Option<PathBuf>,
     /// Who was connected before.
     caller: Option<UnixStream>,
 }
 
 impl Drop for Listening {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if let Some(path) = &self.path {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -355,7 +371,7 @@ fn listen(dir: &Path, pid: u32) -> anyhow::Result<Listening> {
     if let Some((socket, caller)) = BACK.lock().unwrap().take() {
         socket.set_nonblocking(true)?;
         let caller = caller.map(|caller| caller.set_nonblocking(true).and_then(|()| UnixStream::from_std(caller))).transpose()?;
-        return Ok(Listening { socket: UnixListener::from_std(socket)?, path, caller });
+        return Ok(Listening { socket: UnixListener::from_std(socket)?, path: Some(path), caller });
     }
     // Left by this process before `/reload`, or by an earlier one.
     match fs::remove_file(&path) {
@@ -363,10 +379,57 @@ fn listen(dir: &Path, pid: u32) -> anyhow::Result<Listening> {
         _ => {}
     }
     let socket = UnixListener::bind(&path).with_context(|| format!("listening on {}", path.display()))?;
-    Ok(Listening { socket, path, caller: None })
+    Ok(Listening { socket, path: Some(path), caller: None })
 }
 
-async fn serve(mut listening: Listening, mut holds: mpsc::Receiver<oneshot::Sender<Held>>, state: Arc<State>, host: Host) {
+/// Let peers see an interactive startup prompt before the session can take messages.
+/// Do not start extensions or use settings that are still awaiting approval.
+pub async fn startup_wait<T>(cwd: &Path, session: Option<&str>, reason: WaitReason, answer: impl Future<Output = T>) -> T {
+    let settings = crate::settings::Settings::load();
+    if !settings.enabled(NAME, false) || settings.of::<Settings>(NAME).is_err() {
+        return answer.await;
+    }
+    let Ok(listening) = listen_startup() else { return answer.await };
+    let peer = Peer { session: session.unwrap_or_default().into(), pane: tmux::pane(), cwd: cwd.into(), waiting: Some(reason), ..Peer::default() };
+    let (_, holds) = mpsc::channel(1);
+    tokio::select! {
+        biased;
+        result = answer => result,
+        () = serve(listening, holds, Endpoint::Starting(Arc::new(peer))) => unreachable!("the peer listener never returns"),
+    }
+}
+
+fn listen_startup() -> anyhow::Result<Listening> {
+    // If woken, leave the original socket and caller for the session to take back.
+    let back = BACK.lock().unwrap().as_ref().map(|(socket, _)| socket.try_clone()).transpose()?;
+    if let Some(socket) = back {
+        socket.set_nonblocking(true)?;
+        return Ok(Listening { socket: UnixListener::from_std(socket)?, path: None, caller: None });
+    }
+    listen(&paths::run(), std::process::id())
+}
+
+#[derive(Clone)]
+enum Endpoint {
+    Session(Arc<State>, Host),
+    Starting(Arc<Peer>),
+}
+
+impl Endpoint {
+    async fn receive(&self, request: Request) -> anyhow::Result<Reply> {
+        Ok(match (self, request) {
+            (Self::Starting(peer), Request::Who) => Reply::Peer((**peer).clone()),
+            (Self::Starting(peer), _) => Reply::Refused(format!("it is starting and {}", peer.status())),
+            (Self::Session(..), Request::Key { command, wrong }) => {
+                let key = tokio::task::spawn_blocking(move || keys::get(&command, wrong.as_deref())).await?;
+                Reply::Key(key.map_err(|error| format!("{error:#}")))
+            }
+            (Self::Session(state, host), request) => state.receive(request, host),
+        })
+    }
+}
+
+async fn serve(mut listening: Listening, mut holds: mpsc::Receiver<oneshot::Sender<Held>>, endpoint: Endpoint) {
     let mut calls = JoinSet::new();
     let mut caller = listening.caller.take();
     loop {
@@ -375,8 +438,8 @@ async fn serve(mut listening: Listening, mut holds: mpsc::Receiver<oneshot::Send
             None => tokio::select! {
                 Some(_) = calls.join_next() => continue,
                 Some(hold) = holds.recv() => {
-                    if calls.is_empty() {
-                        state.held(&listening.socket, hold).await;
+                    if calls.is_empty() && let Endpoint::Session(state, host) = &endpoint {
+                        state.held(&listening.socket, hold, host).await;
                     }
                     continue;
                 }
@@ -388,17 +451,13 @@ async fn serve(mut listening: Listening, mut holds: mpsc::Receiver<oneshot::Send
             sleep(Duration::from_secs(1)).await;
             continue;
         };
-        let (state, host) = (Arc::clone(&state), host.clone());
+        let endpoint = endpoint.clone();
         calls.spawn(async move {
             let mut stream = BufReader::new(stream);
             let mut line = String::new();
             timeout(PATIENCE, (&mut stream).take(MAX_LINE).read_line(&mut line)).await??;
             let reply = match serde_json::from_str(&line) {
-                Ok(Request::Key { command, wrong }) => {
-                    let key = tokio::task::spawn_blocking(move || keys::get(&command, wrong.as_deref())).await?;
-                    Reply::Key(key.map_err(|error| format!("{error:#}")))
-                }
-                Ok(request) => state.receive(request, &host),
+                Ok(request) => endpoint.receive(request).await?,
                 Err(error) => Reply::Refused(format!("not understood: {error}")),
             };
             timeout(PATIENCE, write_line(stream.get_mut(), &reply)).await??;
@@ -488,10 +547,10 @@ async fn tell_parent(state: Arc<State>, parent: String, outcome: Outcome, sessio
 
 impl State {
     /// Give `socket` away through `hold`, and wait until that is over.
-    async fn held(&self, socket: &UnixListener, hold: oneshot::Sender<Held>) {
+    async fn held(&self, socket: &UnixListener, hold: oneshot::Sender<Held>, host: &Host) {
         let line = |value: serde_json::Result<String>| Some(value.ok()? + "\n");
         let question = line(serde_json::to_string(&Request::Who));
-        let answer = line(serde_json::to_string(&Reply::Peer(self.me())));
+        let answer = line(serde_json::to_string(&self.peer(host)));
         let (end, ended) = oneshot::channel();
         if let (Ok(socket), Some(question), Some(answer)) = (socket.as_fd().try_clone_to_owned(), question, answer) {
             let _ = hold.send(Held { socket, question, answer, _end: end });
@@ -503,18 +562,25 @@ impl State {
         self.now.lock().unwrap().me.clone()
     }
 
+    fn peer(&self, host: &Host) -> Reply {
+        Reply::Peer(Peer { waiting: host.user_wait(), ..self.me() })
+    }
+
     fn is_parent(&self, peer: &Peer) -> bool {
         self.parent.as_ref() == Some(&peer.session)
     }
 
     fn receive(&self, request: Request, host: &Host) -> Reply {
+        if matches!(request, Request::Who) {
+            return self.peer(host);
+        }
         let now = self.now.lock().unwrap();
         let give = |delivery, text: &str| match delivery {
             Delivery::Steer => host.wake(text),
             Delivery::FollowUp => host.queue(text),
         };
         match request {
-            Request::Who => return Reply::Peer(now.me.clone()),
+            Request::Who => unreachable!(),
             Request::Send { ref to, .. } | Request::Report(Report { ref to, .. }) if *to != now.me.session => {
                 return Reply::Refused("it has left that session".into());
             }
@@ -628,8 +694,8 @@ impl State {
             format!(
                 "{} · {} · {} · {}{parent}{about}",
                 peer.pane.as_deref().unwrap_or("no pane"),
-                peer.session,
-                if peer.working { "working" } else { "idle" },
+                if peer.session.is_empty() { "starting" } else { &peer.session },
+                peer.status(),
                 peer.cwd.display()
             )
         };
@@ -690,7 +756,7 @@ impl Tool for List {
         ToolSpec {
             name: NAME.into(),
             description: "List the other agents like you that are open on this computer, a line for each: tmux pane, \
-                          session, whether it works, directory, and what its user last asked."
+                          session, whether it is working, idle or waiting for the user, directory, and what its user last asked."
                 .into(),
             parameters: json!({"type": "object", "properties": {}}),
         }
@@ -770,6 +836,9 @@ impl Tool for Send {
         tokio::select! {
             () = ctx.cancel.cancelled() => ToolOutput::error("[Cancelled. The message may have arrived]"),
             sent = self.0.message(None, &self.1, &args.to, &args.message, args.delivery) => match sent {
+                Ok(peer) if peer.waiting.is_some() => {
+                    ToolOutput::ok(format!("Delivered. When checked, it was {}.", peer.status()))
+                }
                 Ok(peer) if peer.working && args.delivery == Delivery::FollowUp => {
                     ToolOutput::ok("Delivered. It is working, and gets it once that is done.")
                 }
@@ -789,6 +858,7 @@ mod tests {
     use super::super::woken;
     use super::*;
     use crate::agent::Command;
+    use crate::dialog::Input;
 
     struct One {
         agents: Agents,
@@ -847,6 +917,36 @@ mod tests {
 
     fn prompt(kind: PromptKind) -> Event {
         Event::Prompt { kind, text: "do  it".into() }
+    }
+
+    #[test]
+    fn peer_wait_reasons_are_compatible() {
+        let old: Peer = serde_json::from_value(json!({"working": true})).unwrap();
+        assert_eq!(old.waiting, None);
+        let new: Peer = serde_json::from_value(json!({"waiting": "another_reason"})).unwrap();
+        assert_eq!(new.waiting, Some(WaitReason::Dialog));
+    }
+
+    #[tokio::test]
+    async fn a_peer_can_work_and_wait_for_its_user_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, mut b) = (one(dir.path(), pids().0, "a", None), one(dir.path(), pids().1, "b", None));
+        b.event(prompt(PromptKind::Steering));
+        b.host.front_end_wait(&b._links.1, Some(WaitReason::Trust));
+        let (id, _) = b.host.open_dialog();
+        let peer = |mut peers: Vec<Peer>| peers.pop().unwrap();
+        assert_eq!(peer(a.agents.peers().await).waiting, Some(WaitReason::Trust), "not shown yet");
+        b.host.dialog_ready(id, WaitReason::Approval);
+        let asked = peer(a.agents.peers().await);
+        assert!(asked.working);
+        assert_eq!(asked.waiting, Some(WaitReason::Approval));
+        assert_eq!(a.send("b", "hello").await, ToolOutput::ok("Delivered. When checked, it was waiting for approval."));
+        assert!(b.woken().await.ends_with("hello"));
+        b.host.dialog_input(id, Input::Closed);
+        assert_eq!(peer(a.agents.peers().await).waiting, Some(WaitReason::Trust));
+        b.host.close_dialog(id);
+        b.host.front_end_wait(&b._links.1, None);
+        assert_eq!(peer(a.agents.peers().await).status(), "working");
     }
 
     #[tokio::test]
@@ -963,7 +1063,7 @@ mod tests {
         let (a, mut b) = (one(dir.path(), pids().0, "a", None), one(dir.path(), pids().1, "b", None));
         let held = b.agents.hold().await.unwrap();
         assert_eq!(held.question, "\"who\"\n");
-        assert!(matches!(serde_json::from_str(&held.answer), Ok(Reply::Peer(peer)) if peer.session == "b" && !peer.working));
+        assert!(matches!(serde_json::from_str(&held.answer), Ok(Reply::Peer(peer)) if peer.session == "b" && !peer.working && peer.waiting.is_none()));
         let (sent, ()) = tokio::join!(a.send("b", "hello"), async {
             sleep(Duration::from_millis(100)).await;
             assert!(b.commands.try_recv().is_err());

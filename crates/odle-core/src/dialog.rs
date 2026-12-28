@@ -2,6 +2,7 @@
 //! as long as it holds a [`Dialog`]. The parts below are for what many need; they
 //! are ordinary values, and an extension can have others of its own.
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{OwnedMutexGuard, watch};
 use unicode_width::UnicodeWidthChar;
@@ -60,6 +61,17 @@ pub enum Input {
     Closed,
 }
 
+/// Why a human needs to answer. Only the kind, never the text, is shared with peers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitReason {
+    Approval,
+    Trust,
+    Question,
+    #[serde(other)]
+    Dialog,
+}
+
 /// What a front end is told of a dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -85,14 +97,17 @@ pub struct Dialog {
 
 impl Dialog {
     /// `None` when there is nobody to ask.
-    pub(crate) async fn open(host: &Host) -> Option<Self> {
+    pub(crate) async fn open(host: &Host, reason: WaitReason) -> Option<Self> {
         let (asking, held) = (Asking::new(host.asking()), hold());
         let turn = host.dialog_turn().lock_owned().await;
         let (id, inputs) = host.open_dialog();
         let mut dialog = Self { host: host.clone(), id, area: Area::default(), inputs, closed: false, _turn: turn, _asking: asking, _held: held };
         loop {
             match dialog.next().await {
-                Input::Resize(_) => return Some(dialog),
+                Input::Resize(_) => {
+                    host.dialog_ready(id, reason);
+                    return Some(dialog);
+                }
                 Input::Closed => return None,
                 // It cannot be about what is not there yet.
                 Input::Key(_) | Input::Paste(_) => {}
