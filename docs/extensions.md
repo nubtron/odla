@@ -20,9 +20,13 @@ A mistake in one of these turns off only the extension it is about, and is shown
   - `at`: once, or on a schedule in the five fields of cron, in local time,
     or in another timezone if you name one, such as "weekdays at 9, Rome time"
   - `wait_for`: when a script exits with 0. 1 is "not yet", and other codes a failure.
-    `within` gives up after some seconds, and `again` goes on after it fired. The model
-    sees what the first look printed, as many commands exit with 1 on errors too.
-  - `watch`: when a script prints lines that it did not print before
+    `within` gives up after that many seconds without it, and `again` goes on after it fired.
+    The model sees what the first look printed, as many commands exit with 1 on errors too.
+  - `watch`: when a script prints lines that it did not print before. `within` gives up
+    after that many seconds without a new line.
+
+  A slow script of either kind may set its own `timeout`: how long one look may take,
+  instead of the session's `check_timeout` (for example, a network call that takes over a minute).
 
   A `watch` can also be in Lua, to look with an [MCP server](mcp.md) without the model:
 
@@ -97,9 +101,10 @@ A mistake in one of these turns off only the extension it is about, and is shown
   `resume` without a name are for all. What was due by then comes when it goes on. `/triggers log` shows what happened. It is kept
   in a journal next to the session's file, ending in `.triggers`.
 
-  Scripts look every 30 seconds (`every`) for at most a minute (`check_timeout`), and a
-  command may `run` for an hour (`run_timeout`). After triggers told the model 20 things
-  within an hour (`limit`) all are paused, as one can set itself off. There is no
+  Scripts look every 30 seconds (`every`) for at most a minute (`check_timeout`, unless the
+  trigger sets its own `timeout`), and a command may `run` for an hour (`run_timeout`). After
+  triggers told the model 20 things within an hour (`limit`) all are paused, as one can set
+  itself off. There is no
   sandbox: what a script prints, such as a stranger's comment, goes to a model that can
   run commands.
 

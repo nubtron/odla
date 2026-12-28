@@ -35,7 +35,7 @@ use crate::tools::{Bash, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, l
 use crate::view::{Line, Place, Span, Style, View};
 pub use filter::OnlyIf;
 use filter::{Verdict, check_cutoff};
-use journal::{All, Journal, Opened, Record, Trigger, What, YEAR, apply, check_budget, hash};
+use journal::{All, Journal, LOOK_MAX, Opened, Record, Trigger, What, YEAR, apply, check_budget, hash};
 pub use journal::{Due, Kind, Phase, Spec, When};
 pub use when::Schedule;
 
@@ -391,7 +391,7 @@ impl State {
         let (mut seen, mut found) = (None, String::new());
         // A mistake in the script shows at once, and what is there now is known.
         if !matches!(spec.when, When::At(_)) {
-            let first = look(&spec.when, None, cwd, host, self.settings.check_timeout);
+            let first = look(&spec.when, None, cwd, host, spec.look_timeout(self.settings.check_timeout));
             // A `WaitFor` can do without, and its script may itself wait.
             let limit = if matches!(spec.when, When::WaitFor { .. }) { FIRST } else { Duration::MAX };
             match timeout(limit, first).await {
@@ -674,8 +674,26 @@ fn describe(spec: &Spec, cutoff: Option<f64>) -> String {
         When::At(Schedule::Once(_)) => "once".into(),
         When::At(Schedule::Cron(cron)) => format!("at {cron}"),
         When::At(Schedule::Zoned { cron, tz }) => format!("at {cron} {tz}"),
-        When::WaitFor { script, every, .. } => format!("waits for `{script}` every {every} s"),
-        When::Watch { script, every, .. } => format!("watches `{script}` every {every} s"),
+        When::WaitFor { script, every, within, timeout, .. } => {
+            let mut text = format!("waits for `{script}` every {every} s");
+            if let Some(within) = within {
+                text += &format!(" · gives up after {within} s without it");
+            }
+            if let Some(timeout) = timeout {
+                text += &format!(" · looks up to {timeout} s");
+            }
+            text
+        }
+        When::Watch { script, every, within, timeout, .. } => {
+            let mut text = format!("watches `{script}` every {every} s");
+            if let Some(within) = within {
+                text += &format!(" · gives up after {within} s without a new line");
+            }
+            if let Some(timeout) = timeout {
+                text += &format!(" · looks up to {timeout} s");
+            }
+            text
+        }
     };
     let when = spec.only_if.as_ref().map_or(when.clone(), |filter| format!("{when} · only if: {}", filter.describe(cutoff)));
     match (&spec.run, &spec.prompt) {
@@ -890,7 +908,7 @@ impl Tend {
     async fn look(&self, trigger: &Trigger) -> Look {
         let cwd = self.state.now.lock().unwrap().cwd.clone();
         let known = self.trigger().and_then(|trigger| trigger.known);
-        let look = look(&trigger.spec.when, known.as_deref(), &cwd, &self.host, self.state.settings.check_timeout).await;
+        let look = look(&trigger.spec.when, known.as_deref(), &cwd, &self.host, trigger.spec.look_timeout(self.state.settings.check_timeout)).await;
         let mut now = self.state.now.lock().unwrap();
         if self.state.is(&now, &self.name, self.id) {
             let got = look.got();
@@ -997,7 +1015,7 @@ impl Tend {
                 }
             }
             When::WaitFor { every, within, again, .. } => (*every, *within, !again),
-            When::Watch { every, .. } => (*every, None, false),
+            When::Watch { every, within, .. } => (*every, *within, false),
         };
         let deadline = within.map(|within| trigger.since + SignedDuration::from_secs(within as i64));
         let (mut armed, mut failures) = (trigger.armed, 0);
@@ -1143,6 +1161,7 @@ struct Args {
     lua: bool,
     every: Option<u64>,
     within: Option<u64>,
+    timeout: Option<u64>,
     again: Option<bool>,
     only_if: Option<OnlyIf>,
     judging: Option<u64>,
@@ -1167,11 +1186,19 @@ impl Args {
                 every,
                 within: self.within.map(|within| within.clamp(1, YEAR)),
                 again: self.again.unwrap_or_default(),
+                timeout: self.timeout.map(|timeout| timeout.clamp(1, LOOK_MAX)),
             },
-            (None, None, Some(script)) => When::Watch { script: script.clone(), every, lua: self.lua },
+            (None, None, Some(script)) => When::Watch {
+                script: script.clone(),
+                every,
+                lua: self.lua,
+                timeout: self.timeout.map(|timeout| timeout.clamp(1, LOOK_MAX)),
+                within: self.within.map(|within| within.clamp(1, YEAR)),
+            },
             _ => bail!("give one of `at`, `wait_for` and `watch`"),
         };
-        ensure!(self.wait_for.is_some() || (self.within.is_none() && self.again.is_none()), "`within` and `again` are for `wait_for`");
+        ensure!(self.again.is_none() || self.wait_for.is_some(), "`again` is for `wait_for`");
+        ensure!(self.at.is_none() || (self.within.is_none() && self.timeout.is_none()), "`within` and `timeout` are for `wait_for` or `watch`");
         ensure!(self.at.is_some() || self.tz.is_none(), "`tz` is for `at`");
         ensure!(self.watch.is_some() || !self.lua, "`lua` is for `watch`");
         let only_if = self.only_if.clone().filter(|filter| !matches!(filter, OnlyIf::Plain(ask) if ask.trim() == ALWAYS));
@@ -1286,7 +1313,11 @@ impl Tool for Create {
                         "type": "integer", "minimum": 1,
                         "description": format!("Seconds between two runs of the script (default {})", self.0.settings.every)
                     },
-                    "within": {"type": "integer", "minimum": 1, "description": "With `wait_for`: seconds after which to give up and tell you"},
+                    "within": {"type": "integer", "minimum": 1, "description": "With `wait_for` or `watch`: give up and tell you after this many seconds without it coming or a new line"},
+                    "timeout": {
+                        "type": "integer", "minimum": 1, "maximum": LOOK_MAX,
+                        "description": format!("With `wait_for` or `watch`: seconds one run of the script may take (default {})", self.0.settings.check_timeout)
+                    },
                     "again": {"type": "boolean", "description": "With `wait_for`: go on, and fire each time it is there again"},
                     "only_if": filter_schema(),
                     "judging": {

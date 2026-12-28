@@ -25,6 +25,8 @@ const LONG: usize = 400;
 const KEEP: usize = 100;
 /// The longest `within`: far enough for any use, and near enough for the clock.
 pub const YEAR: u64 = 365 * 24 * 3600;
+/// The longest one look may take, however long its script needs.
+pub const LOOK_MAX: u64 = 3600;
 /// So many judgments from before those stay too, to try another question on them.
 const JUDGED: usize = 200;
 /// How many lines of what is watched are remembered, at least.
@@ -34,14 +36,29 @@ const KNOWN: usize = 5000;
 #[serde(rename_all = "snake_case")]
 pub enum When {
     At(Schedule),
-    /// Until `script` exits with 0. With `within`, only for so many seconds.
-    WaitFor { script: String, every: u64, within: Option<u64>, again: bool },
+    /// Until `script` exits with 0. With `within`, only for so many seconds without it.
+    WaitFor {
+        script: String,
+        every: u64,
+        within: Option<u64>,
+        again: bool,
+        /// Seconds one look may take; the session's `check_timeout` if absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout: Option<u64>,
+    },
     /// Until `script` prints a line that it did not print before. It is for bash, or Lua.
+    /// With `within`, it ends after that many seconds without a new line.
     Watch {
         script: String,
         every: u64,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         lua: bool,
+        /// Seconds one look may take; the session's `check_timeout` if absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout: Option<u64>,
+        /// Seconds without a new line before it gives up; absent if it goes on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        within: Option<u64>,
     },
 }
 
@@ -66,17 +83,19 @@ pub struct Spec {
 impl Spec {
     /// What is wrong with it, whoever made it.
     pub(super) fn check(&self) -> anyhow::Result<()> {
+        let (within, timeout) = match &self.when {
+            When::WaitFor { within, timeout, .. } | When::Watch { within, timeout, .. } => (*within, *timeout),
+            When::At(_) => (None, None),
+        };
+        ensure!(within.is_none_or(|within| (1..=YEAR).contains(&within)), "`within` has to be from 1 second to a year");
+        ensure!(timeout.is_none_or(|timeout| (1..=LOOK_MAX).contains(&timeout)), "`timeout` has to be from 1 second to an hour");
         match &self.when {
             When::At(schedule) => {
                 ensure!(self.prompt.is_some() || self.run.is_some(), "say what to do then, with `prompt` or `run`");
                 ensure!(self.only_if.is_none(), "`only_if` is about what a script printed, and `at` has none");
                 ensure!(schedule.next(Timestamp::now(), &TimeZone::system()).is_some(), "this schedule never comes: {schedule:?}");
             }
-            When::WaitFor { every, within, .. } => {
-                ensure!(*every > 0, "`every` has to be 1 or more");
-                ensure!(within.is_none_or(|within| (1..=YEAR).contains(&within)), "`within` has to be from 1 second to a year");
-            }
-            When::Watch { every, .. } => ensure!(*every > 0, "`every` has to be 1 or more"),
+            When::WaitFor { every, .. } | When::Watch { every, .. } => ensure!(*every > 0, "`every` has to be 1 or more"),
         }
         check_budget(self.judging, self.judged)?;
         if let Some(filter) = &self.only_if {
@@ -86,6 +105,14 @@ impl Spec {
         }
         ensure!(self.prompt.is_none() || self.run.is_none(), "give only one of `prompt` and `run`");
         Ok(())
+    }
+
+    /// Seconds one look may take: this trigger's `timeout`, or `default`.
+    pub(super) fn look_timeout(&self, default: u64) -> u64 {
+        match &self.when {
+            When::WaitFor { timeout, .. } | When::Watch { timeout, .. } => timeout.unwrap_or(default),
+            When::At(_) => default,
+        }
     }
 
     /// Whether it is over once it has fired.
@@ -383,7 +410,7 @@ mod tests {
     }
 
     fn watch() -> What {
-        What::Created { spec: Spec { when: When::Watch { script: "ls".into(), every: 5, lua: false }, only_if: None, judging: None, judged: None, prompt: None, run: None } }
+        What::Created { spec: Spec { when: When::Watch { script: "ls".into(), every: 5, lua: false, timeout: None, within: None }, only_if: None, judging: None, judged: None, prompt: None, run: None } }
     }
 
     fn due() -> What {
@@ -394,6 +421,25 @@ mod tests {
         match Journal::open(path).unwrap() {
             Opened::Here(journal, all) => (journal, all),
             Opened::Elsewhere(_) => panic!("it is locked"),
+        }
+    }
+
+    #[test]
+    fn records_from_before_timeout_and_watch_within_still_read() {
+        for (line, want) in [
+            (
+                r#"{"at":"2026-01-01T00:00:00Z","name":"w","event":"created","spec":{"when":{"watch":{"script":"ls","every":5}},"prompt":"x"}}"#,
+                When::Watch { script: "ls".into(), every: 5, lua: false, timeout: None, within: None },
+            ),
+            (
+                r#"{"at":"2026-01-01T00:00:00Z","name":"w","event":"created","spec":{"when":{"wait_for":{"script":"ls","every":5,"within":null,"again":false}},"prompt":"x"}}"#,
+                When::WaitFor { script: "ls".into(), every: 5, within: None, again: false, timeout: None },
+            ),
+        ] {
+            let record: Record = serde_json::from_str(line).unwrap();
+            let mut all = All::new();
+            apply(&mut all, &record);
+            assert_eq!(all["w"].spec.when, want);
         }
     }
 

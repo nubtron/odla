@@ -149,6 +149,33 @@ async fn it_says_when_nothing_came_or_the_script_is_broken() {
 }
 
 #[tokio::test]
+async fn a_watch_gives_up_without_a_new_line_and_a_slow_first_look_times_out() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("list"), "").unwrap();
+    let mut one = one(dir.path());
+    let set = one.set(json!({"name": "list", "watch": "cat list", "within": 1, "prompt": "Read it"})).await;
+    assert!(!set.is_error, "{}", set.text);
+    assert!(one.command("").await.contains("gives up after 1 s without a new line"));
+    assert!(one.turn().await.contains("gave up, as nothing came within 1 s"));
+    assert_eq!(one.command("").await, "There are no triggers in this session.");
+
+    // One look may take this trigger's own timeout, not the session's minute.
+    let slow = one.set(json!({"name": "slow", "watch": "sleep 2; echo late", "timeout": 1})).await;
+    assert!(slow.is_error && slow.text.contains("the script did not finish"), "{}", slow.text);
+}
+
+#[tokio::test]
+async fn a_watch_look_that_takes_too_long_fails_and_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut one = one(dir.path());
+    let set = one.set(json!({"name": "slow", "watch": "if [ -e begun ]; then sleep 2; echo late; else touch begun; echo a; fi", "timeout": 1, "prompt": "Read it"})).await;
+    assert!(!set.is_error, "{}", set.text);
+    let text = one.turn().await;
+    assert!(text.contains("the script did not finish, 3 times in a row. It goes on looking"), "{text}");
+    one.command("delete slow").await;
+}
+
+#[tokio::test]
 async fn the_first_look_shows_what_was_printed() {
     let dir = tempfile::tempdir().unwrap();
     let mut one = one(dir.path());
@@ -410,7 +437,9 @@ fn mistakes_in_the_arguments_are_named() {
         (json!({"name": "a", "at": "+1m", "watch": "ls"}), "give one of"),
         (json!({"name": "a", "at": "+1m"}), "say what to do"),
         (json!({"name": "a", "at": "+1m", "prompt": "x", "every": 5}), "cron"),
-        (json!({"name": "a", "watch": "ls", "within": 5}), "are for `wait_for`"),
+        (json!({"name": "a", "watch": "ls", "again": true}), "is for `wait_for`"),
+        (json!({"name": "a", "at": "+1m", "prompt": "x", "within": 5}), "are for `wait_for` or `watch`"),
+        (json!({"name": "a", "at": "+1m", "prompt": "x", "timeout": 5}), "are for `wait_for` or `watch`"),
         (json!({"name": "a", "watch": "ls", "tz": "Europe/Rome"}), "`tz` is for `at`"),
         (json!({"name": "a", "at": "09:00", "prompt": "x", "tz": "Rome"}), "not a timezone"),
         (json!({"name": "a", "watch": "ls", "prompt": "x", "run": "y"}), "only one of"),
@@ -602,7 +631,7 @@ async fn an_extension_can_override_the_filter_defaults() {
         only_if: Some(OnlyIf::Question { ask: "Is it?".into(), yes: None, no: None, sure_no: Some(0.5) }),
         judging: Some(1),
         judged: Some(1),
-        ..script(When::Watch { script: "cat list".into(), every: 1, lua: false }, "Review")
+        ..script(When::Watch { script: "cat list".into(), every: 1, lua: false, timeout: None, within: None }, "Review")
     };
     one.triggers.set(&host, "checks", spec).await.unwrap();
     let shown = one.command("").await;
@@ -804,7 +833,7 @@ async fn a_lua_script_that_takes_too_long_is_stopped() {
     let dir = tempfile::tempdir().unwrap();
     let host = Host::new(|_| None);
     for script in ["while true do end", "bash('sleep .3; touch late')"] {
-        let when = When::Watch { script: script.into(), every: 1, lua: true };
+        let when = When::Watch { script: script.into(), every: 1, lua: true, timeout: None, within: None };
         let Look::Failed { why, .. } = look(&when, None, dir.path(), &host, 0).await else { panic!("{script}") };
         assert_eq!(why, "the script did not finish");
     }
@@ -821,7 +850,7 @@ async fn another_extension_can_set_triggers() {
     let dir = tempfile::tempdir().unwrap();
     let list = dir.path().join("list");
     fs::write(&list, "a\n").unwrap();
-    let watch = script(When::Watch { script: "cat list".into(), every: 1, lua: false }, "Read it");
+    let watch = script(When::Watch { script: "cat list".into(), every: 1, lua: false, timeout: None, within: None }, "Read it");
     let first = one(dir.path());
     let other = first.host.named("other");
     let outset = first.triggers.set(&other, "my list", watch.clone()).await.unwrap().unwrap();
@@ -869,7 +898,7 @@ async fn an_extension_can_see_what_a_trigger_found() {
     let other = one.host.named("other");
     let status = dir.path().join("status");
     fs::write(&status, "initial check\n").unwrap();
-    let wait = script(When::WaitFor { script: "cat status; exit 1".into(), every: 1, within: None, again: false }, "Review");
+    let wait = script(When::WaitFor { script: "cat status; exit 1".into(), every: 1, within: None, again: false, timeout: None }, "Review");
     let outset = one.triggers.set(&other, "review", wait).await.unwrap().unwrap();
     assert!(!outset.replaced && outset.known.is_none() && outset.next.is_none());
     assert!(outset.found.contains("\ninitial check\n"), "{}", outset.found);
@@ -893,7 +922,7 @@ async fn another_extension_is_told_what_is_wrong() {
     let one = one(dir.path());
     let other = one.host.named("other");
     let at = |schedule| When::At(schedule);
-    let wait = |script: &str, every, within| When::WaitFor { script: script.into(), every, within, again: false };
+    let wait = |script: &str, every, within| When::WaitFor { script: script.into(), every, within, again: false, timeout: None };
     let cron = || at(Schedule::Cron("0 9 * * *".into()));
     for (spec, why) in [
         (script(at(Schedule::Cron("often".into())), "x"), "never comes"),
@@ -904,6 +933,8 @@ async fn another_extension_is_told_what_is_wrong() {
         (Spec { only_if: Some("Is it?".into()), ..script(cron(), "x") }, "`at` has none"),
         (script(wait("exit 1", 0, None), "x"), "`every` has to be"),
         (script(wait("exit 1", 1, Some(u64::MAX)), "x"), "`within` has to be"),
+        (script(When::Watch { script: "ls".into(), every: 1, lua: false, timeout: Some(0), within: None }, "x"), "`timeout` has to be"),
+        (script(When::WaitFor { script: "ls".into(), every: 1, within: None, again: false, timeout: Some(LOOK_MAX + 1) }, "x"), "`timeout` has to be"),
         (script(wait("echo oops; exit 3", 1, None), "x"), "(exit code 3): oops"),
     ] {
         let error = one.triggers.set(&other, "it", spec).await.unwrap_err().to_string();
@@ -918,7 +949,7 @@ async fn one_is_not_set_in_a_session_opened_meanwhile() {
     let dir = tempfile::tempdir().unwrap();
     let one = one(dir.path());
     let other = one.host.named("other");
-    let slow = script(When::Watch { script: "touch begun; until [ -e go ]; do sleep .01; done".into(), every: 1, lua: false }, "x");
+    let slow = script(When::Watch { script: "touch begun; until [ -e go ]; do sleep .01; done".into(), every: 1, lua: false, timeout: None, within: None }, "x");
     let leave = async {
         while !dir.path().join("begun").exists() {
             sleep(Duration::from_millis(5)).await;
