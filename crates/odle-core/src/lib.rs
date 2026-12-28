@@ -11,6 +11,7 @@ pub mod config;
 pub mod context;
 pub mod decision;
 pub mod dialog;
+pub mod duration;
 pub mod extension;
 mod images;
 mod init;

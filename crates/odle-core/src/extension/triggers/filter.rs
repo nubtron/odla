@@ -1,6 +1,7 @@
 //! Decide what gets through, separately from looking and delivering.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use mlua::chunk::{Chunk, ChunkMode};
@@ -139,7 +140,7 @@ impl Prepared<'_> {
         let scores = if let Some(model) = model {
             let mut state = json!({"event": event});
             if let Some(there_for) = there_for {
-                state["there_for"] = if there_for < 120 { format!("{there_for} s") } else { format!("{} min", there_for / 60) }.into();
+                state["there_for"] = crate::duration::human(Duration::from_secs(there_for.max(0) as u64)).into();
             }
             let answers = model.ask(&state, &self.questions).await?;
             self.questions.keys().map(|key| match answers.get(key) {

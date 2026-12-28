@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
+use odle_core::duration;
 use odle_core::view::{self, Block, Content, Panel, Place, View};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -59,18 +60,10 @@ fn span(span: &view::Span, now: SystemTime) -> Span<'static> {
             let time = now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
             SPINNER[(time.as_millis() / SPIN.as_millis()) as usize % SPINNER.len()].into()
         }
-        Content::Since(start) => lasted(now.duration_since(*start).unwrap_or_default()),
+        Content::Since(start) => duration::human(now.duration_since(*start).unwrap_or_default()),
     };
     let style = style(span.style);
     Span::styled(text, span.link.as_deref().map_or(style, |page| screen::link(style, page)))
-}
-
-fn lasted(time: Duration) -> String {
-    match time.as_secs() {
-        seconds @ ..60 => format!("{seconds}s"),
-        seconds @ ..3600 => format!("{}m {:02}s", seconds / 60, seconds % 60),
-        seconds => format!("{}h {:02}m", seconds / 3600, seconds % 3600 / 60),
-    }
 }
 
 fn style(from: view::Style) -> Style {
@@ -205,6 +198,6 @@ mod tests {
         assert_eq!(panels.moves(), Some(Duration::from_secs(1)));
         panels.set("c", String::new(), panel(Place::Above, view::Line(vec![view::Span::spinner(view::Style::WARN)])));
         assert_eq!(panels.moves(), Some(SPIN));
-        assert_eq!([5, 65, 3720].map(|seconds| lasted(Duration::from_secs(seconds))), ["5s", "1m 05s", "1h 02m"]);
+        assert_eq!([5, 65, 3720].map(|seconds| duration::human(Duration::from_secs(seconds))), ["5s", "1m 05s", "1h 02m"]);
     }
 }

@@ -15,6 +15,7 @@
   - `approval`: settings that wait for the user to agree to them
   - `trust`: which projects may bring instructions and skills
   - `images`: those that the model is shown
+  - `duration`: how long something took, written as the two largest units
   - `tools`: read, write, edit, glob, bash, `tmux`, `decide`, `ask`, `mcp`,
     those about the session, and `run_parallel` to call them from scripts
   - `extension`: what extensions can do, and those there are; all are compiled in

@@ -494,7 +494,7 @@ async fn judged_by_a_mock(one: &One) -> Arc<AtomicU64> {
             count.fetch_add(1, Ordering::SeqCst);
             let event = body["state"]["event"].as_str().unwrap();
             // As a model would that is told how long it has been there.
-            let lasts = event == "lasting" && body["state"]["there_for"].as_str().unwrap() != "0 s";
+            let lasts = event == "lasting" && body["state"]["there_for"].as_str().unwrap() != "0s";
             if event == "slow" {
                 sleep(Duration::from_secs(2)).await;
             }
