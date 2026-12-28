@@ -95,14 +95,17 @@ struct Task {
     stop: CancellationToken,
 }
 
-/// How it is with a trigger that was just set.
-struct Outset {
-    replaced: bool,
-    /// How many lines a `Watch` printed.
-    known: Option<usize>,
-    /// What the first look of a `WaitFor` found, for the model.
-    found: String,
-    next: Option<Timestamp>,
+/// The result of creating or replacing a trigger.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outset {
+    /// Whether there was already a trigger of this name.
+    pub replaced: bool,
+    /// How many lines the first look of a `Watch` printed and took as known.
+    pub known: Option<usize>,
+    /// A summary of the first look of a `WaitFor`, empty for other triggers.
+    pub found: String,
+    /// When a time-based trigger is next scheduled to fire.
+    pub next: Option<Timestamp>,
 }
 
 /// What the agent was told, until it is done with it.
@@ -154,6 +157,9 @@ pub struct Info {
     pub name: String,
     pub spec: Spec,
     pub phase: Phase,
+    /// The latest background look in this run of the trigger, with the same summary
+    /// as `/triggers`. An empty summary means there was nothing to report here.
+    pub looked: Option<(Timestamp, String)>,
 }
 
 impl Triggers {
@@ -162,13 +168,14 @@ impl Triggers {
     /// can change it as well. One with this name is replaced, but goes on as it is if
     /// `spec` is the same, so this can come at each start of a session.
     ///
-    /// A script runs once before this returns, and an error of it is one here.
-    pub async fn set(&self, host: &Host, name: &str, spec: Spec) -> anyhow::Result<()> {
+    /// Returns `None` if the trigger is unchanged, without running its script again.
+    /// Otherwise, returns the first look (if any), or an error if the script failed.
+    pub async fn set(&self, host: &Host, name: &str, spec: Spec) -> anyhow::Result<Option<Outset>> {
         let name = name_for(host, name)?;
         let cwd = {
             let now = self.0.now.lock().unwrap();
             if now.all.get(&name).is_some_and(|trigger| trigger.spec == spec) {
-                return Ok(());
+                return Ok(None);
             }
             now.cwd.clone()
         };
@@ -176,8 +183,7 @@ impl Triggers {
             ensure!(time > Timestamp::now(), "{time} is over");
         }
         // The agent's events tell which prompts are of triggers by the name of the host.
-        self.0.set(&name, &spec, &cwd, &host.named(NAME)).await?;
-        Ok(())
+        self.0.set(&name, &spec, &cwd, &host.named(NAME)).await.map(Some)
     }
 
     /// Remove one that the extension of `host` set, by the name it gave. Nothing happens
@@ -193,7 +199,12 @@ impl Triggers {
     /// All of the session.
     pub fn list(&self) -> Vec<Info> {
         let now = self.0.now.lock().unwrap();
-        now.all.iter().map(|(name, Trigger { spec, phase, .. })| Info { name: name.clone(), spec: spec.clone(), phase: phase.clone() }).collect()
+        now.all.iter().map(|(name, Trigger { spec, phase, .. })| Info {
+            name: name.clone(),
+            spec: spec.clone(),
+            phase: phase.clone(),
+            looked: now.looked.get(name).cloned(),
+        }).collect()
     }
 }
 
@@ -881,10 +892,12 @@ impl Tend {
         let known = self.trigger().and_then(|trigger| trigger.known);
         let look = look(&trigger.spec.when, known.as_deref(), &cwd, &self.host, self.state.settings.check_timeout).await;
         let mut now = self.state.now.lock().unwrap();
-        let got = look.got();
-        let before = now.looked.insert(self.name.clone(), (Timestamp::now(), got.clone()));
-        if before.map_or(String::new(), |(_, got)| got) != got {
-            self.state.show(&now, &self.host);
+        if self.state.is(&now, &self.name, self.id) {
+            let got = look.got();
+            let before = now.looked.insert(self.name.clone(), (Timestamp::now(), got.clone()));
+            if before.map_or(String::new(), |(_, got)| got) != got {
+                self.state.show(&now, &self.host);
+            }
         }
         look
     }

@@ -142,6 +142,13 @@ set_up; "$B" 'lua:print("is", create_pull_request)' > /dev/null 2>&1; ok "withou
 settings(){
 quick; open; key 'lua:trigger("x", {at = "+0s", prompt = "Say it"})' Enter; until_ 5 'Say it' > /dev/null; until_ 5 'fired: it is' > /dev/null; sleep .5; key C-d; sleep .5
 open --session "$(grep -l "fired: it is" "$T"/home/sessions/*/*.jsonl)"; ok "an old session shows who spoke" "$(until_ 3 'fired: it is')/$(n '<from')" 1/0
+echo 'waiting for checks' > status
+key 'lua:print(trigger("ci", {wait_for = "cat status; exit 1"}))' Enter
+ok "the first look reports what the script printed" "$(until_ 5 'If this shows a mistake, set it again' > /dev/null; shot | grep -Eq '^ *waiting for checks *$' && echo yes)" yes
+echo 'waiting for review' > status
+ok "the last look updates on its own" "$(until_ 5 '• ci  waiting · waiting for review')" 1
+key /triggers Enter
+ok "the list shows when it last looked and what it found" "$(until_ 3 'ci · waits for `cat status; exit 1` every 1 s · looked' > /dev/null; shot | grep -c 'looked .*: waiting for review')" 1
 set_up 'extensions.triggers = {evry = 1}'; open
 ok "a mistake is shown" "$(until_ 3 'The extension triggers is off')" 1; key 'lua:print("is", trigger)' Enter; until_ 5 LAST-LINE > /dev/null; ok "and turns it off" "$(shot | grep -cE '^  is +nil')" 1
 key "/trig"; sleep .3; ok "with its command" "$(n 'List the triggers')" 0

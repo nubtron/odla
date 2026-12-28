@@ -824,7 +824,8 @@ async fn another_extension_can_set_triggers() {
     let watch = script(When::Watch { script: "cat list".into(), every: 1, lua: false }, "Read it");
     let first = one(dir.path());
     let other = first.host.named("other");
-    first.triggers.set(&other, "my list", watch.clone()).await.unwrap();
+    let outset = first.triggers.set(&other, "my list", watch.clone()).await.unwrap().unwrap();
+    assert_eq!(outset, Outset { replaced: false, known: Some(1), found: String::new(), next: None });
     first.set(json!({"name": "my list", "at": "+1h", "prompt": "Stretch"})).await;
     let names = |one: &One| one.triggers.list().into_iter().map(|info| info.name).collect::<Vec<_>>();
     assert_eq!(names(&first), ["my-list", "other:my-list"]);
@@ -834,16 +835,22 @@ async fn another_extension_can_set_triggers() {
     fs::write(&list, "a\nb\n").unwrap();
     let mut second = one(dir.path());
     let other = second.host.named("other");
-    second.triggers.set(&other, "my list", watch.clone()).await.unwrap();
+    assert_eq!(second.triggers.set(&other, "my list", watch.clone()).await.unwrap(), None);
     // It knows when the turn is over, and waits again.
     let text = second.turn().await;
     assert!(text.contains("The trigger `other:my-list` fired: there is a new line.\n\nRead it"), "{text}");
-    assert_eq!(second.triggers.list()[1], Info { name: "other:my-list".into(), spec: watch.clone(), phase: Phase::Waiting });
+    let info = second.triggers.list().pop().unwrap();
+    assert_eq!(info.name, "other:my-list");
+    assert_eq!(info.spec, watch);
+    assert_eq!(info.phase, Phase::Waiting);
+    assert!(info.looked.is_some_and(|(_, got)| got.is_empty()));
     second.command("pause other:my-list").await;
-    second.triggers.set(&other, "my list", watch.clone()).await.unwrap();
+    assert_eq!(second.triggers.set(&other, "my list", watch.clone()).await.unwrap(), None);
     assert_eq!(second.triggers.list()[1].phase, Phase::Paused);
+    assert!(second.triggers.list()[1].looked.is_none());
     // Another one replaces it.
-    second.triggers.set(&other, "my list", Spec { prompt: Some("Look".into()), ..watch }).await.unwrap();
+    let outset = second.triggers.set(&other, "my list", Spec { prompt: Some("Look".into()), ..watch }).await.unwrap().unwrap();
+    assert_eq!(outset, Outset { replaced: true, known: Some(2), found: String::new(), next: None });
     assert_eq!(second.triggers.list()[1].phase, Phase::Waiting);
 
     // Only its own, and also when it is gone.
@@ -853,6 +860,31 @@ async fn another_extension_can_set_triggers() {
         second.triggers.remove(&other, "my list").unwrap();
         assert_eq!(names(&second), ["my-list"]);
     }
+}
+
+#[tokio::test]
+async fn an_extension_can_see_what_a_trigger_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut one = one(dir.path());
+    let other = one.host.named("other");
+    let status = dir.path().join("status");
+    fs::write(&status, "initial check\n").unwrap();
+    let wait = script(When::WaitFor { script: "cat status; exit 1".into(), every: 1, within: None, again: false }, "Review");
+    let outset = one.triggers.set(&other, "review", wait).await.unwrap().unwrap();
+    assert!(!outset.replaced && outset.known.is_none() && outset.next.is_none());
+    assert!(outset.found.contains("\ninitial check\n"), "{}", outset.found);
+
+    let looked = |one: &One| one.triggers.list().into_iter().find(|info| info.name == "other:review").unwrap().looked;
+    one.until(|one| looked(one).is_some_and(|(_, got)| got == "initial check")).await;
+    let (first, _) = looked(&one).unwrap();
+    fs::write(&status, "still checking\nwaiting for review\n").unwrap();
+    one.until(|one| looked(one).is_some_and(|(_, got)| got == "waiting for review")).await;
+    assert!(looked(&one).unwrap().0 > first);
+
+    let next = Timestamp::now() + HOUR;
+    let at = script(When::At(Schedule::Once(next)), "Stretch");
+    let outset = one.triggers.set(&other, "stretch", at).await.unwrap().unwrap();
+    assert_eq!(outset, Outset { replaced: false, known: None, found: String::new(), next: Some(next) });
 }
 
 #[tokio::test]
