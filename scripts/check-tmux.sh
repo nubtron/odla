@@ -17,7 +17,7 @@ O(){ tmux -L "odleouter-$$" "$@"; }
 MOCK_REQUESTS=$T/requests python3 -I "$here/mock-server.py" "$T/port" & mock=$!; disown
 trap '{ O kill-server; X kill-server; } 2>/dev/null; kill $mock; rm -rf "$T"; :' EXIT
 until [ -s "$T/port" ]; do sleep .1; done
-run="ODLE_HOME=$T/home OPENROUTER_API_KEY=x ONLY_HERE=\"it's here\" OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") $B -m openrouter/z-ai/glm-5.3-flash"
+run="ODLE_HOME=$T/home OPENROUTER_API_KEY=x ONLY_HERE=\"it's here\" OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") $B -m openrouter/z-ai/glm-5.3-flash --hide-compact"
 X -f /dev/null new-session -d -x 120 -y 40 -c "$T/work" -n main sh; X new-window -d -n other sh
 O -f /dev/null new-session -d -x 122 -y 42 "TMUX= tmux -L odletmux-$$ attach"
 ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; X capture-pane -p -t %0 -S -30; X list-panes -a; fi; }

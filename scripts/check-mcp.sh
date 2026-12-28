@@ -107,13 +107,13 @@ ok "but replaced" "$(browser slack)$(grep -c access_token "$T/home/mcp-auth/slac
 ok "sign out" "$("$B" mcp logout atlassian; "$B" mcp logout atlassian)" "Signed out.
 There was no sign-in."
 
-$X new-session -d -x 200 -y 40 "$B"; sleep 1; shot(){ $X capture-pane -p -S - ; }
+$X new-session -d -x 200 -y 40 "$B --hide-compact"; sleep 1; shot(){ $X capture-pane -p -S - ; }
 ok "servers at the start" "$(shot | grep -c 'atlassian, broken')" 1
 $X send-keys "/mcp" Enter; sleep .4; ok "/mcp" "$(shot | grep -cE '^(→ |  )(●|○) (slack .*own/mcp · signed in|atlassian .*dcr/mcp( · needs sign-in)?)$')" 2
 ok "/mcp shows those for other agents" "$(shot | grep -cE '^(→ |  )(●|○) looker .*stdio · not for main$')" 1
-ok "a scout has them as its own" "$($X new-session -d -x 200 -y 40 -s scout "$B --agent scout --model $ODLE_MODEL"; sleep 1; $X send-keys -t scout /mcp Enter; sleep .4; $X capture-pane -p -t scout | grep -cE '^(→ |  )(●|○) looker .*stdio$'; $X kill-session -t scout)" 1
+ok "a scout has them as its own" "$($X new-session -d -x 200 -y 40 -s scout "$B --agent scout --model $ODLE_MODEL --hide-compact"; sleep 1; $X send-keys -t scout /mcp Enter; sleep .4; $X capture-pane -p -t scout | grep -cE '^(→ |  )(●|○) looker .*stdio$'; $X kill-session -t scout)" 1
 mkdir "$T/only"; echo '{"mcpServers": {"looker": {"command": "x", "scout": true}}}' > "$T/only/mcp.json"
-ok "a server only for other agents is not none" "$($X new-session -d -x 200 -y 40 -s only "ODLE_HOME=$T/only $B"; sleep 1; $X send-keys -t only /mcp Enter; sleep .4; $X capture-pane -p -t only | grep -cE '^(→ |  )(●|○) looker  x · not for main$'; $X kill-session -t only)" 1
+ok "a server only for other agents is not none" "$($X new-session -d -x 200 -y 40 -s only "ODLE_HOME=$T/only $B --hide-compact"; sleep 1; $X send-keys -t only /mcp Enter; sleep .4; $X capture-pane -p -t only | grep -cE '^(→ |  )(●|○) looker  x · not for main$'; $X kill-session -t only)" 1
 $X send-keys Escape; sleep .4; $X send-keys "/mcp" Enter; sleep .4; $X send-keys "jira"; sleep .4; ok "/mcp searches what servers are for" "$(shot | grep -cE 'MCP servers  › jira|Issues of the team')" 2
 $X send-keys Escape; sleep .4; $X send-keys "/mcp" Enter Enter; sleep .4; ok "Enter on a server opens what can be done with it" "$(shot | grep -c '^→ Sign in$')" 1
 $X send-keys Escape; sleep .4; $X send-keys "/mcp slack" Enter; sleep .4; ok "/mcp <server> opens it" "$(shot | grep -c '^→ Sign out$')" 1

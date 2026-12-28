@@ -1547,6 +1547,7 @@ impl App {
             }
             Action::ToggleCompact => {
                 self.setup.shared.shows.compact ^= true;
+                self.setup.shared.host.set_compact_view(self.setup.shared.shows.compact);
                 self.reflow_at = Some(Instant::now());
             }
             Action::Exit => self.quit = true,

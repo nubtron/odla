@@ -479,6 +479,9 @@ pub(crate) async fn reopen(host: &Host, agent: &AgentSession, cwd: &Path, messag
         words.push(OsStr::new(if host.state().trusted { "--approve" } else { "--no-approve" }));
     }
     words.extend([OsStr::new("--session"), agent.path.as_os_str()]);
+    if !host.compact_view() {
+        words.push(OsStr::new("--hide-compact"));
+    }
     // It goes on with the model that it had.
     let mut command = b"unset ODLE_MODEL; exec".to_vec();
     for word in words {
@@ -725,6 +728,9 @@ impl Tool for Agent {
             Some(Ok(copy)) => words.extend([OsStr::new("--session"), copy.as_os_str()]),
             Some(Err(error)) => return ToolOutput::error(format!("Could not copy this conversation: {error:#}")),
             None => {}
+        }
+        if !self.opener.host.compact_view() {
+            words.push(OsStr::new("--hide-compact"));
         }
         for word in words.into_iter().chain([OsStr::new("--"), OsStr::new(&args.task)]) {
             command.push(b' ');
