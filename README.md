@@ -11,9 +11,6 @@ It is meant to be forked: keep your own [extensions](docs/extensions.md), in Rus
 `crates/odle-core/src/extension/local`. odle itself never changes that directory, so you
 can merge its updates without conflicts there.
 
-It is named after the Odle, the peaks above Ortisei in the Dolomites. The name means
-"needles" in Ladin: many thin ones, side by side.
-
 ```sh
 cargo publish-local            # build this checkout and install it as `odle`
 odle login                     # sign in to Codex with a ChatGPT account
