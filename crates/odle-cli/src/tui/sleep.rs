@@ -12,7 +12,7 @@ use crossterm::{execute, terminal};
 use odle_core::sleep::{Left, leave};
 use serde::{Deserialize, Serialize};
 
-use super::{App, Inputs, RawMode, Screen, reload};
+use super::{App, Inputs, RawMode, Screen, reload, until};
 
 /// How long what came before others were held off may take to show.
 const LAST: Duration = Duration::from_millis(50);
@@ -58,6 +58,12 @@ impl App {
         }
         host.close().await;
         self.asleep = true;
+        // A width another process stopped at is only in Seen once the text is
+        // wrapped again for it, or the next waking would not wrap it at all.
+        while self.reflow_at.is_some() {
+            until(self.reflow_at).await;
+            self.draw(screen)?;
+        }
         self.draw(screen)?;
         screen.title(None)?;
         let woken = Woken { left: leaving.left.clone(), seen: Seen { width: self.width, live: screen.live().to_vec() } };

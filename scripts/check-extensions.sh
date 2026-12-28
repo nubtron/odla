@@ -14,7 +14,7 @@ python3 -I "$here/mock-server.py" "$T/port" & mock=$!; disown; trap 'kill $mock;
 until [ -s "$T/port" ]; do sleep .1; done; unset TMUX
 export ODLE_HOME=$T/home OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") ODLE_RELOAD_FROM=$T/none
 # set_up <what to set besides the models>
-set_up(){ echo "default_model = 'openrouter/z-ai/glm-5.3-flash' roles.flash = 'openrouter/z-ai/small' $1" > "$T/home/init.lua"; rm -f "$T/home/approved.json"; }; set_up
+set_up(){ echo "default_model = 'openrouter/z-ai/glm-5.3-flash' roles.flash = 'openrouter/z-ai/small' show_results = true $1" > "$T/home/init.lua"; rm -f "$T/home/approved.json"; }; set_up
 ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; shot; fi; }
 shot(){ X capture-pane -p -J -S -; }
 n(){ shot | grep -cF -- "$1"; }
