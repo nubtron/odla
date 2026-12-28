@@ -32,9 +32,10 @@ pub struct Seen {
 }
 
 impl App {
-    /// What this process alone knows would be lost.
+    /// What this process alone knows would be lost. A draft is not: it goes along
+    /// as --draft, as /reload keeps it.
     pub fn can_sleep(&self) -> bool {
-        self.is_free() && self.stash.is_none() && self.reload.is_none() && self.restart.is_none() && self.session.exists()
+        self.is_idle() && self.stash.is_none() && self.reload.is_none() && self.restart.is_none() && self.session.exists()
     }
 
     /// Returns only if there is something to do instead, or with why it cannot be.
@@ -64,7 +65,12 @@ impl App {
         command.current_dir(&self.setup.cwd);
         command.arg(leaving.left.socket.map_or("none".into(), |socket| socket.to_string()));
         command.args([&leaving.question, &leaving.answer]).arg(odle);
-        command.args(reload::arguments(&self.setup, &self.session)).arg(format!("--woken={}", serde_json::to_string(&woken)?));
+        command.args(reload::arguments(&self.setup, &self.session));
+        if !self.editor.is_empty() {
+            // In one argument, as a draft may start with a dash.
+            command.arg(format!("--draft={}", self.editor.text()));
+        }
+        command.arg(format!("--woken={}", serde_json::to_string(&woken)?));
         // It serves both, and saves the odle after it from starting twice.
         #[cfg(target_os = "macos")]
         command.env(crate::memory::SPARING, "1");

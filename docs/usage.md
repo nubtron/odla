@@ -124,11 +124,13 @@ For another time, set this in `~/.odle/init.lua`:
 sleep_after = 10 -- minutes; 0 is never
 ```
 
-A session stays awake while there is something that only it knows or looks after: a draft
-or a stashed prompt, an open list, a job, a trigger, or a command or an agent in another
-pane. So does one without a prompt yet. An `api_key_command` runs again when odle comes
-back, as at each start; what commands in `mcp.json` printed is kept. After the size of the
-terminal changed, the text is wrapped again only then.
+A session stays awake while there is something that only it knows or looks after: a
+stashed prompt, an open list, a job, a trigger, or a command or an agent in another pane.
+So does one without a prompt yet. A draft in the editor does not keep it awake: the draft
+is kept, and the key that wakes it lands after it. An `api_key_command` runs again when
+odle comes back, as at each start; what commands in `mcp.json` printed is kept. When the
+size of the terminal changes, the ghost wakes odle only to wrap the text again for the
+new size, and odle sleeps again unless a key or a message came meanwhile.
 
 ## Keys
 

@@ -112,7 +112,8 @@ pub enum Start {
 pub enum Before {
     Nothing,
     Reload,
-    Asleep(Seen),
+    /// Asleep, and whether woken only for a new size: wrap again, then sleep again.
+    Asleep(Seen, bool),
 }
 
 /// Puts the terminal back, also when the program panics.
@@ -206,6 +207,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
         Start::Open(session, history) => app.open(App::agent_config(&app.setup)?, *session, history),
         Start::Pick(asked) => app.pick(asked)?,
     }
+    let resized = matches!(before, Before::Asleep(_, true));
     match before {
         Before::Nothing => {}
         Before::Reload => {
@@ -214,7 +216,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                 app.reload = Some(Reload { build, quick, all: false, force: false, by_model: false, only_ghost: true });
             }
         }
-        Before::Asleep(Seen { width, live }) => {
+        Before::Asleep(Seen { width, live }, _) => {
             // All of it is there, unless it has to be wrapped again for another width.
             app.take_done();
             app.width = width;
@@ -228,6 +230,21 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
         app.editor.set(&draft);
     }
     app.draw(&mut screen)?;
+    if resized {
+        // Woken only to wrap again for the new size. Once that is drawn, sleep again,
+        // unless a key or a message arrived meanwhile, which sleep() does instead.
+        if app.reflow_at.is_some() {
+            until(app.reflow_at).await;
+            app.draw(&mut screen)?;
+        }
+        // sleep() stays awake if a key or an event arrived meanwhile; one of those may
+        // be from starting, so try again while it is still free to sleep.
+        for _ in 0..3 {
+            if !app.can_sleep() || app.sleep(&raw, &mut screen, &mut inputs).await.is_err() {
+                break;
+            }
+        }
+    }
     let mut drawn = Instant::now();
     let mut dirty = false;
     while !app.quit {

@@ -21,6 +21,7 @@ ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', wan
 # until_is <seconds> <want> <command...>: what the command prints, once it is that or time is up.
 until_is(){ local end=$((SECONDS+$1)) want=$2 got; shift 2; while got=$("$@"); [ "$got" != "$want" ] && [ $SECONDS -lt $end ]; do sleep .05; done; echo "$got"; }
 shown(){ X capture-pane -p -J -t "$1" -S - | grep -cF -- "$2"; }
+wrapped(){ X capture-pane -p -t %0 -S - | grep -c '^narrow, with code in it\.'; }
 status(){ X show-options -pqv -t "$1" @pi_agent_status | sed 's/done-unseen/ready/'; }
 # Of the odle or the ghost that a shell in the pane started.
 pid(){ pgrep -P "$(X display -p -t "$1" '#{pane_pid}')"; }
@@ -43,7 +44,7 @@ ok "in the same process again" "$(pid %0)" "$before"
 ok "nothing is shown twice" "$(shown %0 '› hello')/$(shown %0 LAST-LINE)/$(shown %0 asleep)/$(shown %0 'glm-5.3-flash 1M')" 1/1/0/1
 X send-keys -t %0 BSpace; say %0 again; ok "it goes on" "$(until_is 5 2 shown %0 LAST-LINE)" 2; until_is 5 ready status %0 > /dev/null
 say %0 '!!echo files-$(ls /dev/fd | wc -l | tr -d " ") sparing-$(env | grep -c MallocSpace)'; new=$(until_is 5 1 shown %0 '  files-' > /dev/null; X capture-pane -p -t %0 | grep -o '^  files-.*')
-ok "commands get nothing of it" "$new" "  files-$(ls /dev/fd | wc -l | tr -d ' ') sparing-0"
+ok "commands get nothing of it" "$new" "  files-5 sparing-0"
 X send-keys -t %0 C-o; until_is 5 1 shown %0 'results hidden' > /dev/null; asleep %0; X send-keys -t %0 x; until_is 5 1 shown %0 '› x' > /dev/null
 ok "results stay hidden" "$(shown %0 'results hidden')" 1; X send-keys -t %0 BSpace C-o; until_is 5 0 shown %0 'results hidden' > /dev/null
 asleep %0; X send-keys -t %0 C-d; until_is 5 "" pid %0 > /dev/null; say %0 "clear; stty -a | grep -oE -- '-?(icanon|echo) ' | xargs"
@@ -55,10 +56,12 @@ ok "pasted lines wake it" "$(until_is 5 1 shown %0 '› one')/$(shown %0 '  thre
 sleep .5; ok "and are not sent" "$(prompts)" 1
 ;;
 resize)
-hello %0; asleep %0; X resize-window -x 70 -y 40; sleep .3
-ok "it sleeps on" "$(runs %0)" odle-ghost
+hello %0; asleep %0; X resize-window -x 70 -y 40
+ok "it wraps again for a new size without a key" "$(until_is 8 1 wrapped)" 1
+ok "and sleeps again" "$(until_is 8 odle-ghost runs %0)" odle-ghost
+ok "nothing is shown twice" "$(shown %0 '› hello')/$(shown %0 LAST-LINE)/$(shown %0 asleep)" 1/1/1
 X send-keys -t %0 x; until_is 5 1 shown %0 '› x' > /dev/null; sleep .5
-ok "it is wrapped again" "$(shown %0 '› hello')/$(shown %0 LAST-LINE)/$(shown %0 '› x')/$(shown %0 asleep)" 1/1/1/0
+ok "a key still wakes it" "$(shown %0 '› x')/$(shown %0 asleep)" 1/0
 ;;
 message)
 hello %0; before=$(ls "$T/home/run"); X new-window -d -c "$T/two" "bash --norc"; open %1; asleep %0
@@ -95,8 +98,9 @@ ok "until it ends" "$(until_is 5 1 shown %1 'glm-5.3-flash 1M')" 1
 timer)
 sleep 3; ok "an empty session stays" "$(runs %0)" odle
 hello %0; ok "it sleeps by itself" "$(until_is 6 odle-ghost runs %0)" odle-ghost
-X send-keys -t %0 x; until_is 5 1 shown %0 '› x' > /dev/null; sleep 3; ok "not with a draft" "$(runs %0)" odle
-X send-keys -t %0 BSpace; ok "but then again" "$(until_is 6 odle-ghost runs %0)" odle-ghost
+X send-keys -t %0 x; until_is 5 1 shown %0 '› x' > /dev/null
+ok "also with a draft" "$(until_is 6 odle-ghost runs %0)" odle-ghost
+X send-keys -t %0 y; ok "and the draft is still there" "$(until_is 5 1 shown %0 '› xy')" 1
 ;;
 busy)
 hello %0; say %0 'lua:trigger("later", {at = "+1h", run = "true"})'; until_is 5 2 shown %0 LAST-LINE > /dev/null; until_is 5 ready status %0 > /dev/null

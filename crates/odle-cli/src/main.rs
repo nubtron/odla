@@ -97,6 +97,9 @@ struct Cli {
     /// Who woke it: a connection to its socket
     #[arg(long, hide = true)]
     caller: Option<i32>,
+    /// Woken only because the terminal changed size: wrap again, then sleep again
+    #[arg(long, hide = true)]
+    resized: bool,
 }
 
 #[derive(Subcommand)]
@@ -544,7 +547,7 @@ async fn odle() -> anyhow::Result<()> {
     let (mcp, host) = (Arc::clone(&shared.mcp), shared.host.clone());
     let setup = Setup::new(model, &config, effort, cwd, shared, trust)?;
     let before = match cli.woken {
-        Some(woken) => tui::Before::Asleep(woken.seen),
+        Some(woken) => tui::Before::Asleep(woken.seen, cli.resized),
         None if cli.reloaded => tui::Before::Reload,
         None => tui::Before::Nothing,
     };
