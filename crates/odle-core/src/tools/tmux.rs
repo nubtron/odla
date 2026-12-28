@@ -1,8 +1,8 @@
 //! Work in tmux panes: long commands, and other agents.
 //!
-//! tmux keeps everything about them. A pane stays when its command ends, and
-//! holds the output and the exit code; other facts are options of the pane.
-//! So they cost this process nothing, outlive it, and the user can see them.
+//! What is known about them is in options of the pane, and in files for what is
+//! needed after it closed; see [`Record`]. So they cost this process nothing,
+//! outlive it, and the user can see them.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -21,7 +21,8 @@ use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep, timeout};
 
 use super::bash::Output;
-use super::{Env, MAX_PRINTED, MAX_WHOLE, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, in_cwd};
+use super::record::{self, Record};
+use super::{Env, MAX_PRINTED, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, in_cwd};
 use crate::view::View;
 use crate::extension::{Host, from};
 use crate::message::Message;
@@ -54,15 +55,12 @@ pub const SEEN: &str = "@odle_seen";
 pub const STATUS: &str = "@pi_agent_status";
 /// On the pane of an agent opened here: the name of its [`Kind`] and its task.
 const AGENT: &str = "@odle_agent";
-/// On a pane opened by an odle that is told when the command or the agent in it
-/// ends: its session, and the same as in [`AGENT`].
-const JOB: &str = "@odle_job";
 /// Who a message about a pane is from, as [`crate::extension::woken`] tells.
 pub const NAME: &str = "tmux";
 /// How much of the task that has, in characters.
 const ABOUT: usize = 200;
 
-/// In [`JOB`], in place of the name of a [`Kind`].
+/// In [`Job::about`], in place of the name of a [`Kind`].
 const COMMAND: &str = "command";
 /// For the descriptions of what [`report`] is about.
 const TOLD: &str = " You get its exit code and output by themselves when it ends, however long that takes: do not wait, \
@@ -101,7 +99,7 @@ pub fn tools(agents: Vec<Kind>, host: Host, interactive: bool) -> Vec<Arc<dyn To
     let opener = Opener { pane, opening: Arc::default(), host, interactive };
     let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Run(opener.clone()))];
     if !interactive {
-        tools.push(Arc::new(Wait));
+        tools.push(Arc::new(Wait(opener.clone())));
     }
     tools.extend(agents.into_iter().map(|kind| {
         Arc::new(Agent { opener: opener.clone(), kind }) as _
@@ -218,18 +216,47 @@ fn script(owner: &str, command: &[u8], job: &Job) -> std::io::Result<PathBuf> {
         text.extend(quote(OsStr::new(&job.about)));
         text.push(b'\n');
     }
-    // Before the command can end.
+    // tmux copies what a command prints, so that it still has a terminal. All of it is in
+    // the file once the mark is, which no terminal shows. The exit code comes last.
+    // An agent draws on its screen, and stderr is for why it could not start.
+    text.extend_from_slice(b"_odle_record=");
+    text.extend(quote(record::prefix(&job.session).as_os_str()));
     text.extend_from_slice(
         format!(
-            "tmux set -p -t \"$TMUX_PANE\" remain-on-exit on \\; set -p -t \"$TMUX_PANE\" remain-on-exit-format '' \\; \
-             set -p -t \"$TMUX_PANE\" {OWNER} '{owner}'\nexec bash -c "
+            "\n_odle_server=${{TMUX%,*}}; _odle_record=$_odle_record${{_odle_server##*,}}.${{TMUX_PANE#%}}; mkdir -p -m 700 \"$_odle_record\"\n\
+             tmux set -p -t \"$TMUX_PANE\" {OWNER} '{owner}'\n"
         )
         .as_bytes(),
     );
-    text.extend(quote(OsStr::from_bytes(command)));
-    text.push(b'\n');
+    let command = quote(OsStr::from_bytes(command));
+    if job.is_agent {
+        text.extend_from_slice(b"exec bash -c ");
+        text.extend(command);
+        text.extend_from_slice(b" 2> \"$_odle_record/output\"\n");
+    } else {
+        text.extend_from_slice(COPY);
+        text.extend(command);
+        text.extend_from_slice(KEEP_CODE);
+    }
     save(&text)
 }
+
+/// tmux expands `#` and `%` in the command. A Ctrl-C is for the command alone, and what
+/// this shell says about its end is not output.
+const COPY: &[u8] = br#"_odle_to=$(printf %q "$_odle_record/output"); _odle_to=${_odle_to//\#/##}; _odle_to=${_odle_to//\%/%%}
+tmux pipe-pane -t "$TMUX_PANE" "exec cat > $_odle_to"
+trap : INT QUIT
+exec 3>&2 2> /dev/null
+bash -c "#;
+const KEEP_CODE: &[u8] = br#" 2>&3 3>&-
+_odle_code=$?
+printf '\033]5379;end-%s\a' $$
+for _ in {1..100}; do
+    tail -c 4096 "$_odle_record/output" | LC_ALL=C grep -aq "5379;end-$$" && break
+    sleep .05
+done
+echo $_odle_code > "$_odle_record/code"
+"#;
 
 /// What is started in a pane.
 struct Job {
@@ -255,6 +282,7 @@ fn about(kind: &str, task: &str) -> String {
 
 /// Run `command` in a new pane, in a window next to the one `owner` is in.
 async fn open(owner: &str, cwd: &Path, command: &[u8], job: &Job) -> anyhow::Result<String> {
+    record::prepare()?;
     let script = script(owner, command, job)?;
     let result = place(owner, cwd, &script).await;
     if result.is_err() {
@@ -262,16 +290,16 @@ async fn open(owner: &str, cwd: &Path, command: &[u8], job: &Job) -> anyhow::Res
     }
     let pane = result?;
     if job.report {
-        // Not by the script, which may only start after `report` looks for it.
-        tmux(&["set", "-p", "-t", &pane, JOB, &format!("{} {}", job.session, job.about)]).await?;
+        // It may have ended already. It is told only from here on.
+        record::of(&job.session, &pane).context("tmux has no server")?.describe(&job.about)?;
     }
     // After opening, so that the window stays where it is.
     tidy(owner, false).await;
     Ok(pane)
 }
 
-/// Close what the odle in the pane `owner` no longer needs of the panes with
-/// collected results. When it is `quitting`, those are all.
+/// Close the agents with collected results that the odle in the pane `owner` no longer
+/// needs. When it is `quitting`, those are all. The pane of a command closes by itself.
 pub async fn tidy(owner: &str, quitting: bool) {
     // With an agent go the panes that it opened.
     while close_unneeded(owner, if quitting { 0 } else { KEEP }).await.unwrap_or(false) {}
@@ -279,9 +307,8 @@ pub async fn tidy(owner: &str, quitting: bool) {
 
 /// Leaves the last `keep` agents. Tells whether any pane was closed.
 async fn close_unneeded(owner: &str, keep: usize) -> anyhow::Result<bool> {
-    let format = format!(
-        "#{{pane_id}}|#{{session_id}}|#{{{OWNER}}}|#{{{SEEN}}}|#{{window_active}}#{{?session_attached,1,0}}|#{{pane_dead}}|#{{?{RESULT},1,0}}"
-    );
+    let format =
+        format!("#{{pane_id}}|#{{session_id}}|#{{{OWNER}}}|#{{{SEEN}}}|#{{window_active}}#{{?session_attached,1,0}}|#{{?{RESULT},1,0}}");
     let panes = tmux(&["list-panes", "-a", "-F", &format]).await?;
     let mut closed = false;
     for pane in unneeded(&panes, owner, keep) {
@@ -292,17 +319,17 @@ async fn close_unneeded(owner: &str, keep: usize) -> anyhow::Result<bool> {
 
 /// Those to close, of `panes` as [`close_unneeded`] lists them.
 fn unneeded<'a>(panes: &'a str, owner: &str, keep: usize) -> Vec<&'a str> {
-    let panes: Vec<Vec<&str>> = panes.lines().map(|line| line.split('|').collect()).filter(|pane: &Vec<_>| pane.len() == 7).collect();
+    let panes: Vec<Vec<&str>> = panes.lines().map(|line| line.split('|').collect()).filter(|pane: &Vec<_>| pane.len() == 6).collect();
     let Some(session) = panes.iter().find(|pane| pane[0] == owner).map(|pane| pane[1]) else { return Vec::new() };
     let mut close = Vec::new();
     let mut agents = Vec::new();
     for pane in panes.iter().filter(|pane| pane[1] == session && !pane[2].is_empty() && !pane[3].is_empty()) {
-        let (ours, ended, result) = (pane[2] == owner, pane[5] == "1", pane[6] == "1");
-        if !ours && panes.iter().any(|other| other[0] == pane[2]) || !ended && !result {
+        let ours = pane[2] == owner;
+        if !ours && panes.iter().any(|other| other[0] == pane[2]) || pane[5] != "1" {
             // Another odle's, or an agent that was given more to do since.
             continue;
         }
-        if ours && !ended { agents.push(pane) } else { close.push(pane) }
+        if ours { agents.push(pane) } else { close.push(pane) }
     }
     agents.sort_by_key(|pane| std::cmp::Reverse(pane[3].parse::<u128>().unwrap_or_default()));
     close.extend(agents.into_iter().skip(keep));
@@ -355,8 +382,6 @@ pub(crate) enum AgentState {
     Failed,
     /// It has nothing to do, or was stopped.
     Idle,
-    /// It was quit.
-    Ended,
 }
 
 /// The agents that work for the one in the pane `owner`, those that wait for
@@ -379,7 +404,7 @@ pub fn agents_work(owner: &str) -> bool {
 fn agents_format() -> [String; 2] {
     // The task is last, as it can have a `|` in it.
     let format =
-        format!("#{{pane_id}}|#{{{OWNER}}}|#{{pane_dead}}|#{{{STATUS}}}|#{{=4:{RESULT}}}|#{{?{SEEN},1,}}|#{{{AGENT}}}");
+        format!("#{{pane_id}}|#{{{OWNER}}}|#{{{STATUS}}}|#{{=4:{RESULT}}}|#{{?{SEEN},1,}}|#{{{AGENT}}}");
     [format!("#{{{AGENT}}}"), format]
 }
 
@@ -389,17 +414,16 @@ fn tree(panes: &str, owner: &str) -> (Vec<AgentPane>, bool) {
     let mut found = Vec::new();
     let mut any = false;
     for line in panes.lines() {
-        let fields: Vec<&str> = line.splitn(7, '|').collect();
-        let [pane, of, dead, status, result, seen, about] = fields[..] else { continue };
+        let fields: Vec<&str> = line.splitn(6, '|').collect();
+        let [pane, of, status, result, seen, about] = fields[..] else { continue };
         if of != owner || pane == owner {
             continue;
         }
-        let state = match (dead, status, result) {
-            ("1", ..) => AgentState::Ended,
-            (_, "working", _) => AgentState::Working,
-            (_, _, "done") if seen.is_empty() => AgentState::Done,
-            (_, _, "fail") if seen.is_empty() => AgentState::Failed,
-            (_, "", "") => AgentState::Starting,
+        let state = match (status, result) {
+            ("working", _) => AgentState::Working,
+            (_, "done") if seen.is_empty() => AgentState::Done,
+            (_, "fail") if seen.is_empty() => AgentState::Failed,
+            ("", "") => AgentState::Starting,
             _ => AgentState::Idle,
         };
         let (agents, below) = tree(panes, pane);
@@ -471,12 +495,27 @@ pub(crate) async fn reopen(host: &Host, agent: &AgentSession, cwd: &Path, messag
 
 /// Whether what was started in `pane` still runs.
 pub(crate) async fn runs(pane: &str) -> bool {
-    matches!(state(pane).await, Ok(State::Working))
+    open_panes().await.is_ok_and(|panes| panes.lines().any(|open| open == pane))
+}
+
+/// Those with something in them: the user may have tmux keep the others.
+async fn open_panes() -> anyhow::Result<String> {
+    tmux(&["list-panes", "-a", "-f", "#{==:#{pane_dead},0}", "-F", "#{pane_id}"]).await
+}
+
+/// Note whether this agent, if it is one, has a reply. When its pane closes without
+/// one, the agent that started it is told.
+pub fn set_replied(replied: bool) {
+    if let (Ok(session), Some(pane)) = (std::env::var(CHILD), pane())
+        && let Some(record) = record::of(&session, &pane)
+    {
+        record.set_replied(replied);
+    }
 }
 
 /// Tell the agent of `host` how each command that its session started in a pane
 /// ended, also one from before a restart. An agent reports itself, unless it is
-/// quit before. tmux is only asked while something runs, and rarely if that is long.
+/// quit before. This only looks while something runs, and rarely if that is long.
 pub(crate) async fn report(host: Host) {
     if pane().is_none() {
         return;
@@ -486,14 +525,19 @@ pub(crate) async fn report(host: Host) {
     let mut since = Instant::now();
     loop {
         let jobs = jobs(&session).await.unwrap_or_default();
-        for (pane, about, code) in jobs.iter().filter_map(|job| Some((&job.pane, &job.about, job.code?))) {
-            let output = screen(pane, false).await.unwrap_or_else(|error| format!("[{error:#}]"));
-            let (kind, task) = about.split_once(' ').unwrap_or((about, ""));
-            let how = if kind == COMMAND { format!("ended with exit code {code}. Its output:") } else { "was quit before it had a reply. Its screen:".into() };
-            host.report(&format!("The {kind} in the pane {pane} ({}) {how}\n\n{}", cut(task), if output.is_empty() { "[No output]" } else { &output }));
-            set_seen(pane).await;
+        for job in &jobs {
+            let (kind, task) = job.about.split_once(' ').unwrap_or((&job.about, ""));
+            let how = match job.end {
+                End::Runs => continue,
+                End::Code(code) => format!("ended with exit code {code}. Its output:"),
+                End::Closed => "was quit before it had a reply. It said:".into(),
+            };
+            let output = job.record.output(false).await.unwrap_or_else(|error| format!("[{error:#}]"));
+            let output = if output.is_empty() { "[No output]" } else { &output };
+            host.report(&format!("The {kind} in the pane {} ({}) {how}\n\n{output}", job.pane, cut(task)));
+            job.record.remove();
         }
-        if jobs.iter().any(|job| job.code.is_none()) {
+        if jobs.iter().any(|job| job.end == End::Runs) {
             let pause = (since.elapsed() / 10).clamp(FIRST_LOOK, RARELY);
             if timeout(pause, host.opened().notified()).await.is_err() {
                 continue;
@@ -510,35 +554,58 @@ fn cut(task: &str) -> String {
     if short.len() < task.len() { short + "…" } else { short }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum End {
+    Runs,
+    Code(i32),
+    /// An agent whose pane closed.
+    Closed,
+}
+
 struct Started {
+    record: Record,
     pane: String,
     about: String,
-    /// `None` while it runs.
-    code: Option<i32>,
+    end: End,
 }
 
 /// What `session` started, and what was not told yet of it.
 async fn jobs(session: &str) -> anyhow::Result<Vec<Started>> {
-    // An agent that has a result reports that.
-    let only = format!("#{{&&:#{{{JOB}}},#{{&&:#{{==:#{{{SEEN}}},}},#{{==:#{{{RESULT}}},}}}}}}");
-    let format = format!("#{{pane_id}}|#{{pane_dead}}|#{{pane_dead_status}}|#{{pane_dead_signal}}|#{{{JOB}}}");
-    let panes = tmux(&["list-panes", "-a", "-f", &only, "-F", &format]).await?;
-    Ok(started(&panes, session))
+    let records = record::all(session);
+    if records.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Before looking for exit codes: a command leaves that first, then its pane closes.
+    let panes = open_panes().await?;
+    Ok(records.into_iter().filter_map(|record| started(record, &panes)).collect())
 }
 
-fn started(panes: &str, session: &str) -> Vec<Started> {
-    let found = panes.lines().filter_map(|line| {
-        let [pane, dead, status, signal, job] = line.splitn(5, '|').collect::<Vec<_>>()[..] else { return None };
-        let (of, about) = job.split_once(' ')?;
-        (of == session).then(|| Started { pane: pane.into(), about: about.into(), code: code(dead, status, signal) })
-    });
-    found.collect()
+/// `None` when there is nothing to tell, now or ever; then the record is removed.
+fn started(record: Record, panes: &str) -> Option<Started> {
+    let about = record.about()?;
+    let pane = record.pane();
+    let is_open = record.is_here() && panes.lines().any(|open| open == pane);
+    let end = match record.code() {
+        Some(code) => End::Code(code),
+        // An agent that has a result reports that.
+        None if record.has_replied() && is_open => return None,
+        None if is_open => End::Runs,
+        // That of another tmux, which may still run.
+        None if !record.is_here() && record.has_server() => return None,
+        // The user closed that of a command. All agents end with a tmux.
+        None if record.has_replied() || !record.is_here() || about.split(' ').next() == Some(COMMAND) => {
+            record.remove();
+            return None;
+        }
+        None => End::Closed,
+    };
+    Some(Started { record, pane, about, end })
 }
 
 /// The commands that `session` started in panes and that still run, a line for each.
 pub(crate) async fn running(session: &str) -> Vec<String> {
     let jobs = jobs(session).await.unwrap_or_default();
-    let commands = jobs.iter().filter(|job| job.code.is_none()).filter_map(|job| Some((&job.pane, job.about.strip_prefix(COMMAND)?)));
+    let commands = jobs.iter().filter(|job| job.end == End::Runs).filter_map(|job| Some((&job.pane, job.about.strip_prefix(COMMAND)?)));
     commands.map(|(pane, command)| format!("Pane {pane}:{}", cut(command))).collect()
 }
 
@@ -681,7 +748,7 @@ impl Agent {
     }
 }
 
-struct Wait;
+struct Wait(Opener);
 
 #[derive(Deserialize)]
 struct WaitArgs {
@@ -735,17 +802,19 @@ impl Tool for Wait {
         if !is_id(&args.pane) {
             return ToolOutput::error(format!("`{}` is not a pane's id, such as %5", args.pane));
         }
-        wait(&args.pane, args.timeout.map(|seconds| seconds.max(1)), ctx)
+        let session = self.0.host.session().map(|(id, _)| id).unwrap_or_default();
+        wait(&session, &args.pane, args.timeout.map(|seconds| seconds.max(1)), ctx)
             .await
             .unwrap_or_else(|error| ToolOutput::error(format!("{error:#}")))
     }
 }
 
-async fn wait(pane: &str, seconds: Option<u64>, ctx: &ToolCtx) -> anyhow::Result<ToolOutput> {
+async fn wait(session: &str, pane: &str, seconds: Option<u64>, ctx: &ToolCtx) -> anyhow::Result<ToolOutput> {
+    let record = record::of(session, pane).context("tmux has no server")?;
     let start = Instant::now();
     let mut pause = FIRST_LOOK;
     let state = loop {
-        let state = state(pane).await?;
+        let state = state(pane, &record).await?;
         if !matches!(state, State::Working) {
             break state;
         }
@@ -753,7 +822,7 @@ async fn wait(pane: &str, seconds: Option<u64>, ctx: &ToolCtx) -> anyhow::Result
         if left == Some(Duration::ZERO) {
             return Ok(ToolOutput::error(format!(
                 "{}\n[Still running in {pane} after {} s]",
-                screen(pane, false).await?,
+                screen(pane).await?,
                 seconds.unwrap_or_default()
             )));
         }
@@ -768,9 +837,10 @@ async fn wait(pane: &str, seconds: Option<u64>, ctx: &ToolCtx) -> anyhow::Result
             Some(("done", path)) => (session::last_reply(Path::new(path))?, 0),
             _ => bail!("the agent {result}"),
         },
-        State::Ended(code) => (screen(pane, ctx.whole).await?, code),
+        State::Ended(code) => (record.output(ctx.whole).await?, code),
         State::Working => unreachable!("the loop goes on"),
     };
+    record.remove();
     set_seen(pane).await;
     Ok(match code {
         _ if ctx.whole => ToolOutput { text, data: None, is_error: code != 0, exit_code: Some(code), timed_out: false, output_path: None, images: Vec::new(), view: None },
@@ -787,42 +857,25 @@ pub(crate) async fn set_seen(pane: &str) {
     }
 }
 
-async fn state(pane: &str) -> anyhow::Result<State> {
-    let format = format!("#{{pane_dead}}|#{{pane_dead_status}}|#{{pane_dead_signal}}|#{{{RESULT}}}");
+async fn state(pane: &str, record: &Record) -> anyhow::Result<State> {
+    let format = format!("#{{pane_dead}}|#{{{RESULT}}}");
     let line = tmux(&["list-panes", "-a", "-f", &format!("#{{==:#{{pane_id}},{pane}}}"), "-F", &format]).await?;
-    let mut fields = line.splitn(4, '|');
-    let mut field = || fields.next().unwrap_or_default();
-    let (dead, status, signal, result) = (field(), field(), field(), field());
-    if line.is_empty() {
-        bail!("the pane {pane} was closed");
+    // After that, as in `jobs`.
+    if let Some(code) = record.code() {
+        return Ok(State::Ended(code));
     }
-    if !result.is_empty() {
-        return Ok(State::Result(result.to_owned()));
-    }
-    Ok(code(dead, status, signal).map_or(State::Working, State::Ended))
-}
-
-/// The exit code of a command, once it ended.
-fn code(dead: &str, status: &str, signal: &str) -> Option<i32> {
-    match (dead, status, signal) {
-        // The pane's end is seen before the command's.
-        ("1", "", "") => None,
-        ("1", "", _) => Some(128),
-        ("1", ..) => status.parse().ok(),
-        _ => None,
+    match line.split_once('|') {
+        Some((_, result)) if !result.is_empty() => Ok(State::Result(result.to_owned())),
+        Some(("0", _)) => Ok(State::Working),
+        _ => bail!("the pane {pane} was closed, or its result was given before"),
     }
 }
 
-/// All that is left of what was printed in the pane, without colors.
-async fn screen(pane: &str, whole: bool) -> anyhow::Result<String> {
+/// What is left of what was printed in the pane, without colors.
+async fn screen(pane: &str) -> anyhow::Result<String> {
     let text = tmux(&["capture-pane", "-p", "-J", "-S", "-", "-t", pane]).await?;
-    let text = text.trim_end();
-    if text.is_empty() {
-        return Ok(String::new());
-    }
-    let mut output = Output::new(if whole { MAX_WHOLE } else { MAX_PRINTED });
-    output.push(text.as_bytes())?;
-    output.push(b"\n")?;
+    let mut output = Output::new(MAX_PRINTED);
+    output.push(text.trim_end().as_bytes())?;
     Ok(output.finish()?)
 }
 
@@ -832,45 +885,36 @@ mod tests {
 
     #[test]
     fn what_is_no_longer_needed_is_closed() {
-        // Id, session, owner, when it was collected, in view, ended, has a reply.
+        // Id, session, owner, when it was collected, in view, has a reply.
         let mut panes = String::from(
-            "%0|$0||||0|\n%1|$0|%0|5|01|1|0\n%2|$0|%0||01|0|0\n%3|$0|%0|5|11|1|0\n%4|$0|%0|5|01|1|1\n\
-             %5|$0|%99|5|01|0|1\n%6|$0|%2|5|01|0|1\n%7|$1|%0|5|01|1|0\n",
+            "%0|$0||||0\n%2|$0|%0||01|0\n%3|$0|%0|5|11|1\n%5|$0|%99|5|01|1\n%6|$0|%2|5|01|1\n%7|$1|%0|5|01|1\n",
         );
-        // A command, an agent that was quit, and one whose parent is gone.
-        assert_eq!(unneeded(&panes, "%0", KEEP), ["%1", "%4", "%5"]);
+        // One whose parent is gone.
+        assert_eq!(unneeded(&panes, "%0", KEEP), ["%5"]);
         // An agent that works again.
-        assert_eq!(unneeded(&format!("{panes}%9|$0|%0|5|01|0|0\n"), "%0", 0), ["%1", "%4", "%5"]);
+        assert_eq!(unneeded(&format!("{panes}%9|$0|%0|5|01|0\n"), "%0", 0), ["%5"]);
         for n in 0..KEEP + 2 {
             // The first one was asked more, last of all.
             let seen = if n == 0 { 9999 } else { 1000 + n };
-            panes += &format!("%{}|$0|%0|{seen}|01|0|1\n", 100 + n);
+            panes += &format!("%{}|$0|%0|{seen}|01|1\n", 100 + n);
         }
-        assert_eq!(unneeded(&panes, "%0", KEEP), ["%1", "%4", "%5", "%102", "%101"]);
-        assert_eq!(unneeded(&panes, "%0", 0).len(), 3 + KEEP + 2);
+        assert_eq!(unneeded(&panes, "%0", KEEP), ["%5", "%102", "%101"]);
+        assert_eq!(unneeded(&panes, "%0", 0).len(), 1 + KEEP + 2);
     }
 
     #[test]
     fn agents_are_shown_while_they_or_theirs_work() {
-        // Id, owner, ended, status, result, collected, kind and task.
-        let panes = "%10|%0|0|working|||agent a | b\n%2|%0|0|done-unseen|done|1|agent waits\n%3|%2|0||||scout starts\n\
-                     %4|%0|0|ready|fail||scout x\n%5|%0|0|ready|done|1|scout collected\n%6|%0|0|ready|||agent stopped\n\
-                     %7|%0|1||done||agent quit\n%8|%9|0|working|||agent of another\n";
+        // Id, owner, status, result, collected, kind and task.
+        let panes = "%10|%0|working|||agent a | b\n%2|%0|done-unseen|done|1|agent waits\n%3|%2||||scout starts\n\
+                     %4|%0|ready|fail||scout x\n%5|%0|ready|done|1|scout collected\n%6|%0|ready|||agent stopped\n\
+                     %8|%9|working|||agent of another\n";
         let (agents, working) = tree(panes, "%0");
         let states: Vec<_> = agents.iter().map(|agent| (agent.pane.as_str(), agent.state)).collect();
         assert_eq!(states, [("%2", AgentState::Idle), ("%4", AgentState::Failed), ("%10", AgentState::Working)]);
         assert!(working);
         assert_eq!((agents[0].agents[0].state, agents[2].task.as_str()), (AgentState::Starting, "a | b"));
-        assert!(!tree("%4|%0|0|ready|done||scout x\n", "%0").1);
+        assert!(!tree("%4|%0|ready|done||scout x\n", "%0").1);
         assert_eq!(about("scout", "find\n it;"), "scout find it");
-    }
-
-    #[test]
-    fn what_a_session_started_is_found() {
-        let panes = "%1|0|||a command make a|b\n%2|1|3||a command false\n%3|1|||a command ends now\n%4|1||9|a agent x\n%5|1|0||b command true\n";
-        let found: Vec<_> = started(panes, "a").into_iter().map(|job| (job.pane, job.about, job.code)).collect();
-        let one = |pane: &str, about: &str, code| (pane.to_owned(), about.to_owned(), code);
-        assert_eq!(found, [one("%1", "command make a|b", None), one("%2", "command false", Some(3)), one("%3", "command ends now", None), one("%4", "agent x", Some(128))]);
     }
 
     #[test]

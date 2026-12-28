@@ -9,6 +9,7 @@ mod jobs;
 pub mod lua;
 pub(crate) mod mcp;
 mod session;
+mod record;
 pub mod tmux;
 pub(crate) mod tree;
 

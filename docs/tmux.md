@@ -9,12 +9,16 @@ tmux pane, the model gets two more tools, `scout` once [set up](mcp.md#scouts), 
   other work or as a new turn. The panes are in a window named `<this window>/jobs`.
   They go on when odle stops or exits, and what ended meanwhile is told when the
   session is open again. You can type into them. Other panes in that window keep
-  their place. If a pane is closed before its command ends, nothing is told.
-- A pane that ended is closed after its result was told, at the end of the turn. If it
-  ended after you quit odle, it stays until the session is open again. Agents that
-  reported are closed too, but for the last 3, and those as well when you quit odle. One
-  is opened again when the model [asks it more](extensions.md). Nothing is closed that you
-  are looking at, nor an agent that you wrote to yourself or that still runs something.
+  their place. A pane closes when its command ends, and what was printed is no longer in
+  it. If you close it before, nothing is told.
+- What a command prints goes to the pane and to a file in `~/.odle/jobs`, with the exit
+  code, until the model is told. If the session is never opened again, that is removed
+  after 30 days, once that tmux is gone. A program that draws on the whole screen
+  leaves little of use there.
+- Agents that reported are closed at the end of the turn, but for the last 3, and those as
+  well when you quit odle. One is opened again when the model [asks it more](extensions.md).
+  Nothing is closed that you are looking at, nor an agent that you wrote to yourself or
+  that still runs something.
 - `agent` gives a task to another odle in a pane, where you can follow and steer it. Its
   last reply reaches its parent [by itself](extensions.md), once the agents that it started are done.
   If something else that it started still runs, the reply says so, and another follows.

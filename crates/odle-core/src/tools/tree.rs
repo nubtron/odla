@@ -55,7 +55,6 @@ fn add(lines: &mut Vec<Line>, agents: &[AgentPane], before: &str) {
             AgentState::Done => ("done", Style::GOOD),
             AgentState::Failed => ("failed", Style::BAD),
             AgentState::Idle => ("idle", Style::DIM),
-            AgentState::Ended => ("ended", Style::DIM),
         };
         let strong = |style: Style| Style { bold: true, ..style };
         lines.push(Line(vec![

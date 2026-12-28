@@ -61,6 +61,7 @@ impl Pane {
     }
 
     pub fn working(&self) {
+        tmux::set_replied(false);
         self.tmux(|id| {
             let mut args = vec!["set", "-p", "-t", id, STATUS, "working"];
             for old in [RESULT, SEEN] {
@@ -78,6 +79,9 @@ impl Pane {
 
     /// The work ended, with a result if there is one for who waits for it.
     pub fn idle(&self, result: Option<&str>) {
+        if result.is_some() {
+            tmux::set_replied(true);
+        }
         // One line, and a last `;` would end the tmux command.
         let result = result.map(|text| text.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches(';').to_owned());
         // Named here too: `if` does not pass its pane on.

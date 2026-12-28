@@ -578,7 +578,7 @@ impl State {
         let pane = tmux::reopen(host, &agent, &me.cwd, message).await.context("could not open it again")?;
         let end = Instant::now() + START;
         while self.look(address).await?.is_none() {
-            // Then its screen says why, which the model gets by itself.
+            // Then it said why, which the model gets by itself.
             ensure!(tmux::runs(&pane).await, "it was opened again in the pane {pane}, but ended at once");
             ensure!(Instant::now() < end, "it was opened again in the pane {pane}, but does not answer");
             sleep(Duration::from_millis(100)).await;
@@ -677,7 +677,7 @@ async fn restart_in(dir: &Path, own: u32, binary: &Path) -> (usize, usize) {
     (told, silent + answers.len() - told)
 }
 
-fn is_alive(pid: u32) -> bool {
+pub(crate) fn is_alive(pid: u32) -> bool {
     let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else { return false };
     !matches!(test_kill_process(pid), Err(rustix::io::Errno::SRCH))
 }
