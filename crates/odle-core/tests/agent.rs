@@ -799,8 +799,10 @@ async fn offered(excluded: &[&str]) -> Vec<String> {
 #[tokio::test]
 async fn excluded_tools_are_not_offered() {
     // A script could write files, but so could a command.
-    assert_eq!(offered(&["write", "edit"]).await, ["lua"]);
-    let all = offered(&["lua"]).await;
+    assert_eq!(offered(&["write", "edit"]).await, ["run_parallel"]);
+    let all = offered(&["run_parallel"]).await;
+    // As it was called before.
+    assert_eq!(offered(&["lua"]).await, all);
     for name in ["bash", "read", "write", "trigger"] {
         assert!(all.iter().any(|other| other == name), "{name}: {all:?}");
     }
@@ -828,12 +830,12 @@ async fn the_model_can_have_the_conversation_summed_up_and_look_it_up() {
     let early = "print(select(2, pcall(compact)))";
     let look = "local all = history('NEEDLE') print(#all, all[1].who, #history(all[1].entry)) print(status().context < 400)";
     let steps = vec![
-        Step::Call("lua", json!({"code": early})),
+        Step::Call("run_parallel", json!({"scripts": [early]})),
         Step::Say("ok"),
         Step::Fill("one", 380),
-        Step::Call("lua", json!({"code": "local s = status() print(compact(), s.model, s.effort, s.limit, s.context > 380)"})),
+        Step::Call("run_parallel", json!({"scripts": ["local s = status() print(compact(), s.model, s.effort, s.limit, s.context > 380)"]})),
         Step::Say("SUMMARY"),
-        Step::Call("lua", json!({"code": look})),
+        Step::Call("run_parallel", json!({"scripts": [look]})),
         Step::Say("done"),
     ];
     let mut t = with_own_tools(steps);
@@ -1255,7 +1257,7 @@ async fn an_extension_can_block_a_call_and_change_a_request() {
 #[tokio::test]
 async fn a_script_is_the_only_tool_and_its_calls_are_shown() {
     let code = "write('f', 'hi') local code = 1 + 1\nlocal both = parallel({read, 'f'}, {bash, 'exit ' .. code}) print(both[1])";
-    let steps = vec![Step::Call("lua", json!({"code": code})), Step::Call("read", json!({"path": "f"})), Step::Say("ok")];
+    let steps = vec![Step::Call("run_parallel", json!({"scripts": [code]})), Step::Call("read", json!({"path": "f"})), Step::Say("ok")];
     let mut t = start_with(ToolMode::Lua, steps, vec![]);
     t.agent.send(Command::Prompt("go".into()));
     let (events, outcome) = t.until_idle().await;
@@ -1269,7 +1271,7 @@ async fn a_script_is_the_only_tool_and_its_calls_are_shown() {
         .collect();
     shown[1..3].sort();
     let names: Vec<&str> = shown.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(names, ["write", "bash", "read", "lua", "read"]);
+    assert_eq!(names, ["write", "bash", "read", "run_parallel", "read"]);
     // Shown calls are told apart by their ids.
     assert_eq!(shown[..4].iter().map(|(_, id)| id).collect::<std::collections::HashSet<_>>().len(), 4);
     let saved = t.saved();
@@ -1281,13 +1283,61 @@ async fn a_script_is_the_only_tool_and_its_calls_are_shown() {
     assert_eq!(calls, [vec![], vec![], vec!["write f".to_owned(), "read f".into(), "line 2: local both = parallel({read, 'f'}, {bash, 'exit ' .. code}) print(both[1]) [exit code 2]".into()], vec![], vec![], vec![]]);
     let requests = t.model.requests.lock().unwrap();
     assert!(!format!("{:?}", requests.last().unwrap().messages).contains("[exit code 2]"));
-    assert_eq!(requests[0].tools.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(), ["lua"]);
+    assert_eq!(requests[0].tools.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(), ["run_parallel"]);
     assert!(requests[0].tools[0].description.contains("- bash(command"));
 }
 
 #[tokio::test]
+async fn scripts_of_a_call_run_together() {
+    // Each waits for the other.
+    let meet = |own: &str, other: &str| format!("write('{own}', '') print(bash('until [ -e {other} ]; do sleep .01; done; echo {own} met').output)");
+    let steps = vec![
+        Step::Call("run_parallel", json!({"scripts": [meet("a", "b"), meet("b", "a"), "error('no')"]})),
+        Step::Call("run_parallel", json!({"scripts": []})),
+        // As in an old session.
+        Step::Call("lua", json!({"code": "print('old')"})),
+        Step::Say("ok"),
+    ];
+    let mut t = start_with(ToolMode::Lua, steps, vec![]);
+    t.agent.send(Command::Prompt("go".into()));
+    let (events, _) = t.until_idle().await;
+    let saved = t.saved();
+    let (text, is_error) = result(&saved[2]);
+    assert!(text.starts_with("[Script 1]\na met\n") && text.contains("\n[Script 2]\nb met\n") && is_error, "{text}");
+    assert!(text.contains("\n[Script 3, which failed]\n[") && text.contains("no"), "{text}");
+    assert!(result(&saved[4]).0.starts_with("Give a list of Lua scripts"));
+    assert_eq!(result(&saved[6]), ("old\n".into(), false));
+    // Calls are told apart, whichever script they are from.
+    let ids: std::collections::HashSet<String> = events.iter().filter_map(|event| match event {
+        Event::ToolEnd { call, .. } => Some(call.id.to_string()).filter(|id| id.contains('/')),
+        _ => None,
+    }).collect();
+    assert_eq!(ids.len(), 4);
+    let mut calls = session::entries(&t.path).unwrap().nth(2).unwrap().unwrap().calls;
+    calls.sort();
+    assert!(calls[0].starts_with("script 1, line 1: ") && calls[1].starts_with("script 2, line 1: "), "{calls:?}");
+    assert_eq!(calls[2..], ["write a", "write b"]);
+}
+
+#[tokio::test]
+async fn a_model_that_makes_one_call_at_a_time_is_reminded() {
+    let call = |code: &str| Step::Call("run_parallel", json!({"scripts": [code]}));
+    let steps = vec![
+        call("bash('echo 1')"), call("bash('echo 2')"), call("bash('echo 3')"), call("bash('echo 4')"),
+        // These do more, or change something.
+        call("bash('echo 5; echo 6')"), call("bash('echo 7')"), call("bash('echo 8')"), call("write('a', '')"),
+        call("bash('echo 9')"), Step::Say("ok"),
+    ];
+    let mut t = start_with(ToolMode::Lua, steps, vec![]);
+    t.agent.send(Command::Prompt("go".into()));
+    t.until_idle().await;
+    let reminded: Vec<bool> = t.saved()[1..].iter().skip(1).step_by(2).take(9).map(|message| result(message).0.contains("Your last 3 replies")).collect();
+    assert_eq!(reminded, [false, false, true, false, false, false, false, false, false]);
+}
+
+#[tokio::test]
 async fn the_model_is_told_once_that_the_globals_are_gone() {
-    let script = |code| Step::Call("lua", json!({"code": code}));
+    let script = |code| Step::Call("run_parallel", json!({"scripts": [code]}));
     let steps = vec![script("x = 1 print(x)"), Step::Say("ok"), script("print(x)"), script("print(2)"), Step::Say("ok")];
     let mut t = start_with(ToolMode::Lua, steps, vec![]);
     t.agent.send(Command::Prompt("go".into()));
@@ -1316,7 +1366,7 @@ impl Extension for NoWrites {
 
 #[tokio::test]
 async fn an_extension_can_block_a_call_in_a_script() {
-    let steps = vec![Step::Call("lua", json!({"code": "write('f', '')"})), Step::Say("ok")];
+    let steps = vec![Step::Call("run_parallel", json!({"scripts": ["write('f', '')"]})), Step::Say("ok")];
     let mut t = start_with(ToolMode::Lua, steps, vec![Arc::new(NoWrites)]);
     t.agent.send(Command::Prompt("go".into()));
     t.until_idle().await;
@@ -1326,7 +1376,7 @@ async fn an_extension_can_block_a_call_in_a_script() {
 
 #[tokio::test]
 async fn abort_stops_a_script() {
-    let mut t = start_with(ToolMode::Lua, vec![Step::Call("lua", json!({"code": "while true do end"}))], vec![]);
+    let mut t = start_with(ToolMode::Lua, vec![Step::Call("run_parallel", json!({"scripts": ["while true do end"]}))], vec![]);
     t.agent.send(Command::Prompt("go".into()));
     while !matches!(t.agent.next().await.unwrap(), Event::ToolStart(_)) {}
     t.agent.send(Command::Abort);
@@ -1589,11 +1639,11 @@ async fn a_message_does_not_wait_for_a_call() {
     for tool_mode in [ToolMode::Separate, ToolMode::Lua] {
         let (name, arguments) = match tool_mode {
             ToolMode::Separate => ("bash", json!({"command": UNTIL_GO})),
-            ToolMode::Lua => ("lua", json!({"code": format!("n = 1 local r = bash('{UNTIL_GO}').output print(r .. n)")})),
+            ToolMode::Lua => ("run_parallel", json!({"scripts": [format!("n = 1 local r = bash('{UNTIL_GO}').output print(r .. n)")]})),
         };
         let mut steps = vec![Step::Call(name, arguments), Step::Say("steered"), Step::Say("later"), Step::Say("got it")];
         if tool_mode == ToolMode::Lua {
-            steps.insert(1, Step::Call("lua", json!({"code": "n = n + 1"})));
+            steps.insert(1, Step::Call("run_parallel", json!({"scripts": ["n = n + 1"]})));
         }
         let (mut t, host) = impatient(tool_mode, LONG, steps);
         t.agent.send(Command::Prompt("go".into()));
@@ -1626,8 +1676,8 @@ async fn the_model_can_choose_not_to_wait() {
                 ("bash", json!({"command": "echo second"})),
             ],
             ToolMode::Lua => vec![
-                ("lua", json!({"code": format!("local r = parallel({{bash, '{UNTIL_GO}', {{background=true}}}}) print(r[1].output)")})),
-                ("lua", json!({"code": "print(bash('echo second').output)"})),
+                ("run_parallel", json!({"scripts": [format!("local r = parallel({{bash, '{UNTIL_GO}', {{background=true}}}}) print(r[1].output)")]})),
+                ("run_parallel", json!({"scripts": ["print(bash('echo second').output)"]})),
             ],
         };
         let in_scripts = tool_mode == ToolMode::Lua;
@@ -1690,7 +1740,7 @@ async fn what_runs_can_be_read_until_it_ends() {
     for tool_mode in [ToolMode::Separate, ToolMode::Lua] {
         let call = match tool_mode {
             ToolMode::Separate => Step::Call("bash", json!({"command": command})),
-            ToolMode::Lua => Step::Call("lua", json!({"code": format!("print(bash('{command}').output)")})),
+            ToolMode::Lua => Step::Call("run_parallel", json!({"scripts": [format!("print(bash('{command}').output)")]})),
         };
         let (mut t, host) = impatient(tool_mode, SHORT, vec![call, Step::Say("meanwhile"), Step::Say("got it")]);
         t.agent.send(Command::Prompt("go".into()));
@@ -1725,7 +1775,7 @@ async fn an_extension_can_stop_any_call() {
     let script = "local ok, why = pcall(bash, 'echo hi; sleep 60') print(ok, why) print(bash('echo on').output)";
     for (tool_mode, patience) in [(ToolMode::Lua, LONG), (ToolMode::Separate, LONG), (ToolMode::Separate, SHORT)] {
         let call = match tool_mode {
-            ToolMode::Lua => Step::Call("lua", json!({"code": script})),
+            ToolMode::Lua => Step::Call("run_parallel", json!({"scripts": [script]})),
             ToolMode::Separate => Step::Call("bash", json!({"command": "echo hi; sleep 60"})),
         };
         let (t, host) = impatient(tool_mode, patience, vec![call, Step::Say("one"), Step::Say("two")]);
@@ -1774,7 +1824,7 @@ async fn a_job_says_what_it_waits_for() {
         let last = "until [ -e end ]; do sleep .01; done";
         let call = match tool_mode {
             ToolMode::Separate => Step::Call("write", json!({"path": "a", "content": "hi"})),
-            ToolMode::Lua => Step::Call("lua", json!({"code": format!("write('a', 'hi') bash('{last}')")})),
+            ToolMode::Lua => Step::Call("run_parallel", json!({"scripts": [format!("write('a', 'hi') bash('{last}')")]})),
         };
         let steps = vec![call, Step::Say("meanwhile"), Step::Say("got it")];
         let (mut t, host) = impatient_with(vec![Arc::new(Elsewhere(there.path().into()))], tool_mode, SHORT, steps);
@@ -1854,7 +1904,7 @@ async fn an_extension_can_ask_about_a_call() {
 
 #[tokio::test]
 async fn dialogs_open_one_after_another_and_close_with_the_work() {
-    let reads = Step::Call("lua", json!({"code": "parallel({read, 'a'}, {read, 'b'})"}));
+    let reads = Step::Call("run_parallel", json!({"scripts": ["parallel({read, 'a'}, {read, 'b'})"]}));
     let (mut t, _host) = impatient_with(vec![Arc::new(Asks)], ToolMode::Lua, LONG, vec![reads]);
     t.agent.send(Command::Prompt("go".into()));
     let first = t.dialog().await;
@@ -1933,7 +1983,7 @@ async fn each_tool_says_how_its_calls_look() {
     assert_eq!(show("read", json!({"path": "a", "offset": 5})), "a:5".into());
     assert_eq!(show("write", json!({"path": "a", "content": "1\n2\n"})), "a (2 lines)".into());
     // Of the other mode, no longer there, and with arguments that make no sense.
-    assert_eq!(show("lua", json!({"code": " print(1)\n"})), View::code("lua", "print(1)"));
+    assert_eq!(show("run_parallel", json!({"scripts": [" print(1)\n"]})), View::code("lua", "print(1)"));
     assert_eq!(show("gone", json!({"a": 1})), r#"{"a":1}"#.into());
     assert_eq!(show("edit", json!({"path": 5})), "".into());
 }
@@ -1965,7 +2015,7 @@ const SHOW_ENV: &str = "echo ${ODLE_VENV-none} ${HOME-none}";
 #[tokio::test]
 async fn an_extension_sets_the_environment_of_all_commands() {
     let code = format!("print(bash('{SHOW_ENV}').output) print(io.popen('{SHOW_ENV}'):read('a')) os.execute('{SHOW_ENV}')");
-    let mut t = start_with(ToolMode::Lua, vec![Step::Call("lua", json!({"code": code})), Step::Say("ok")], vec![Arc::new(Venv)]);
+    let mut t = start_with(ToolMode::Lua, vec![Step::Call("run_parallel", json!({"scripts": [code]})), Step::Say("ok")], vec![Arc::new(Venv)]);
     t.agent.send(Command::Prompt("go".into()));
     t.until_idle().await;
     assert_eq!(result(&t.saved()[2]).0.matches("here none").count(), 3, "{}", result(&t.saved()[2]).0);
@@ -1986,7 +2036,7 @@ async fn an_extension_can_refuse_a_command_of_the_user() {
 #[tokio::test]
 async fn an_extension_sees_the_commands_of_a_script() {
     let code = "print(pcall(os.execute, 'touch a')) print(pcall(io.popen, 'touch b'))";
-    let mut t = start_with(ToolMode::Lua, vec![Step::Call("lua", json!({"code": code})), Step::Say("ok")], vec![Arc::new(NoCommands)]);
+    let mut t = start_with(ToolMode::Lua, vec![Step::Call("run_parallel", json!({"scripts": [code]})), Step::Say("ok")], vec![Arc::new(NoCommands)]);
     t.agent.send(Command::Prompt("go".into()));
     t.until_idle().await;
     assert!(!t.dir.path().join("a").exists() && !t.dir.path().join("b").exists());
@@ -2024,7 +2074,7 @@ impl Extension for Origins {
 #[tokio::test]
 async fn an_extension_knows_where_a_call_comes_from() {
     for (tool_mode, step, expected) in [
-        (ToolMode::Lua, Step::Call("lua", json!({"code": "bash('true')"})), vec![("lua", false), ("bash", true)]),
+        (ToolMode::Lua, Step::Call("run_parallel", json!({"scripts": ["bash('true')"]})), vec![("run_parallel", false), ("bash", true)]),
         (ToolMode::Separate, Step::Call("bash", json!({"command": "true"})), vec![("bash", false)]),
     ] {
         let origins = Arc::new(Origins::default());

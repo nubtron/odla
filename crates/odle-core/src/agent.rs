@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -34,6 +35,8 @@ const GRACE: Duration = Duration::from_secs(1);
 
 /// From this identical call in a row on, the model is told that it repeats itself.
 const REPEATED: u32 = 3;
+/// After how many replies in a row with a single quick call the model is asked to do more at once.
+const SINGLE: u32 = 3;
 /// This one is not run, and ends the turn.
 const STUCK: u32 = 20;
 /// A call that takes so long is taken to wait for something, and does not count.
@@ -292,8 +295,7 @@ impl Agent {
         let (name, arguments) = (call.function.name.as_str(), &call.function.arguments);
         match self.tools.get(name) {
             Some(tool) => tool.show(arguments),
-            None if name == lua::NAME => View::code("lua", tools::argument(arguments, "code").trim()),
-            None => tools::show_arguments(arguments),
+            None => lua::text(name, arguments).map_or_else(|| tools::show_arguments(arguments), |text| View::code("lua", text)),
         }
     }
 
@@ -1033,6 +1035,8 @@ impl Worker {
         let mut idle = self.replied.map(since);
         // The calls of the last reply, and how often they came in a row.
         let (mut last_calls, mut times) = (Vec::new(), 0);
+        // How many replies in a row made only one quick call.
+        let mut single = 0;
         loop {
             if self.cancel.is_cancelled() {
                 return Ok(Outcome::Aborted);
@@ -1133,8 +1137,15 @@ impl Worker {
                 last.text.push_str(&format!("\n[You made this same call {times} times in a row. Do something else, or say what \
                     is in the way. If you wait for something, wait longer in one call.]"));
             }
-            let shown: Vec<String> = results.iter().flat_map(|output| output.images.iter().cloned()).collect();
             let made = std::mem::take(&mut *self.made.lock().unwrap());
+            let looked = matches!(&made[..], [one] if !one.starts_with("write ") && !one.starts_with("edit "));
+            let is_single = matches!(&calls[..], [call] if lua::is_single(&call.function.arguments));
+            single = if looked && is_single && started.elapsed() < WAITS { single + 1 } else { 0 };
+            if single > 0 && single % SINGLE == 0 && let Some(last) = results.last_mut() {
+                last.text.push_str(&format!("\n[Your last {single} replies made one call each, and every reply takes time. If you \
+                    can tell what else you will need, do it all in the next call, each thing in a script of its own.]"));
+            }
+            let shown: Vec<String> = results.iter().flat_map(|output| output.images.iter().cloned()).collect();
             let mut content: Vec<UserContent> = calls
                 .iter()
                 .zip(results)
@@ -1343,7 +1354,7 @@ impl Caller {
             return ToolOutput::error("Not run: the reply hit the output limit. Send a smaller call.");
         }
         let script = self.mode == ToolMode::Lua && !in_script;
-        let is_script = script && call.function.name.as_str() == lua::NAME;
+        let is_script = script && lua::is_name(call.function.name.as_str());
         let tool = if script { None } else { self.tool(call) };
         if tool.is_none() && !is_script {
             return ToolOutput::error(format!("There is no tool named `{}`", call.function.name.as_str()));
@@ -1361,32 +1372,54 @@ impl Caller {
             Err(reason) => return ToolOutput::error(reason),
         };
         let call = changed.as_deref().unwrap_or(call);
-        let Some(tool) = tool else { return self.run_script(call, this).await };
+        let Some(tool) = tool else { return self.run_scripts(call, this).await };
         let ctx = ToolCtx { cwd: self.cwd.clone(), env: self.hooks.host.env(), cancel: stop.clone(), whole: in_script, printed: this.printed.clone() };
         tool.run(call.function.arguments_value(), &ctx).await
     }
 
-    /// Run a script. Its calls are shown, and pass the extensions, like others.
-    fn run_script<'a>(&'a self, script: &'a ToolCall, this: &'a Call) -> BoxFuture<'a, ToolOutput> {
-        let mut count = 0;
-        lua::run(script.function.arguments_value(), &self.tools, &self.cwd, &self.lua, &this.stop, false, move |made| {
-            let before = count;
-            let calls: Vec<ToolCall> = made
-                .iter()
-                .map(|call| {
-                    count += 1;
-                    let name = call.name.as_str().try_into().expect("the name of a tool");
-                    ToolCall::from_wire(format!("{}/{count}", script.id), ToolFunction::new(name, call.arguments.clone()))
-                })
-                .collect();
-            async move {
-                let results = join_all(calls.iter().map(|call| self.run_tool(call, false, self.hooks.host.start_call(call)))).await;
-                for ((call, output), count) in made.iter().zip(&results).zip(before + 1..) {
-                    lua::log(&mut this.made.lock().unwrap(), count, call, output);
+    /// Run the scripts of a call, together. Their calls are shown, and pass the extensions, like others.
+    fn run_scripts<'a>(&'a self, script: &'a ToolCall, this: &'a Call) -> BoxFuture<'a, ToolOutput> {
+        async move {
+            let Some(codes) = lua::scripts(&script.function.arguments) else {
+                return ToolOutput::error("Give a list of Lua scripts: {\"scripts\": [\"print(1)\", ...]}");
+            };
+            let many = codes.len() > 1;
+            // Of the calls of all scripts: how many were made, and how many ended.
+            let (made, ended) = (&AtomicUsize::new(0), &AtomicUsize::new(0));
+            let runs = codes.into_iter().zip(1..).map(|(code, number)| async move {
+                let in_turn = &Mutex::new(lua::InTurn::default());
+                let mut output = lua::run(json!({"code": code}), &self.tools, &self.cwd, &self.lua, &this.stop, false, move |mut calls| async move {
+                    let started = Instant::now();
+                    let shown: Vec<ToolCall> = calls
+                        .iter()
+                        .map(|call| {
+                            let name = call.name.as_str().try_into().expect("the name of a tool");
+                            let count = made.fetch_add(1, Ordering::Relaxed) + 1;
+                            ToolCall::from_wire(format!("{}/{count}", script.id), ToolFunction::new(name, call.arguments.clone()))
+                        })
+                        .collect();
+                    let results = join_all(shown.iter().map(|call| self.run_tool(call, false, self.hooks.host.start_call(call)))).await;
+                    in_turn.lock().unwrap().add(&calls, started.elapsed());
+                    let mut lines = this.made.lock().unwrap();
+                    for (call, output) in calls.iter_mut().zip(&results) {
+                        if many {
+                            call.source = format!("script {number}, {}", call.source);
+                        }
+                        lua::log(&mut lines, ended.fetch_add(1, Ordering::Relaxed) + 1, call, output);
+                    }
+                    drop(lines);
+                    results
+                }).await;
+                if let Some(note) = in_turn.lock().unwrap().note() {
+                    if !output.text.ends_with('\n') {
+                        output.text.push('\n');
+                    }
+                    output.text += &note;
                 }
-                results
-            }
-        })
+                output
+            });
+            lua::joined(join_all(runs).await)
+        }
         .boxed()
     }
 }

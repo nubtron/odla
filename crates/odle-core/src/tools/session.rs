@@ -195,10 +195,8 @@ fn text(message: &Message, calls: &[String]) -> (&'static str, String) {
                     AssistantContent::ToolCall(call) => {
                         let name = call.function.name.as_str();
                         // A script is easier to read, and to find, as it is.
-                        let about = match call.function.arguments.get("code").and_then(Value::as_str) {
-                            Some(code) if name == lua::NAME => format!("\n{code}"),
-                            _ => call.function.arguments_json().to_string(),
-                        };
+                        let about = lua::text(name, &call.function.arguments)
+                            .map_or_else(|| call.function.arguments_json().to_string(), |code| format!("\n{code}"));
                         parts.push(format!("[Tool call] {name} {about}"));
                     }
                     _ => {}

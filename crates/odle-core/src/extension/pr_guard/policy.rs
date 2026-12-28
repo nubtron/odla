@@ -4,6 +4,7 @@
 use serde_json::{Map, Value};
 
 use crate::message::ToolCall;
+use crate::tools::lua;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Attempt {
@@ -22,10 +23,10 @@ pub fn attempt(call: &ToolCall) -> Option<Attempt> {
         "bash" | "tmux_run" => command(text("command")),
         "trigger" => ["run", "wait_for", "watch"].into_iter().find_map(|key| command(text(key))),
         // The tools that a script calls come here themselves. These do not.
-        "lua" => {
-            let code = text("code");
-            if ["execute", "popen"].iter().any(|name| code.contains(name)) { command(code) } else { None }
-        }
+        name if lua::is_name(name) => lua::scripts(arguments)?
+            .into_iter()
+            .filter(|code| ["execute", "popen"].iter().any(|name| code.contains(name)))
+            .find_map(command),
         "mcp" => tool(text("tool"), arguments.get("arguments").and_then(Value::as_object)),
         name => tool(name, Some(arguments)),
     }
@@ -181,6 +182,7 @@ mod tests {
             ("trigger", json!({"name": "x", "at": "+1s", "run": text})),
             ("trigger", json!({"name": "x", "wait_for": text})),
             ("lua", json!({"code": "os.execute('gh pr create')"})),
+            ("run_parallel", json!({"scripts": ["print(1)", "os.execute('gh pr create')"]})),
             ("lua", json!({"code": "print(io.popen[[gh pr create]]:read('a'))"})),
         ] {
             assert_eq!(of(name, arguments.clone()), Some(Attempt::Command), "{name} {arguments}");

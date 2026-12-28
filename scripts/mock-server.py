@@ -19,21 +19,22 @@ class H(http.server.BaseHTTPRequestHandler):
             s.send_response(403);s.send_header('content-type','application/json');s.send_header('content-length',str(len(body)));s.end_headers();s.wfile.write(body);return
         s.send_response(200);s.send_header('content-type','text/event-stream');s.end_headers()
         # Through a script when that is the only tool.
-        lua=[x['function']['name'] for x in q.get('tools',[])]==['lua']
-        def bash(command): return {"name":"lua","arguments":json.dumps({"code":"print(bash([==["+command+"]==]).output)"})} if lua else {"name":"bash","arguments":json.dumps({"command":command})}
+        lua=[x['function']['name'] for x in q.get('tools',[])]==['run_parallel']
+        def script(code): return {"name":"run_parallel","arguments":json.dumps({"scripts":[code]})}
+        def bash(command): return script("print(bash([==["+command+"]==]).output)") if lua else {"name":"bash","arguments":json.dumps({"command":command})}
         # As much as a script may show once it reads a file; `bash` by itself shows less.
-        def big(command): return {"name":"lua","arguments":json.dumps({"code":"read('/dev/null') print(bash([==["+command+"]==]).output)"})} if lua else bash(command)
+        def big(command): return script("read('/dev/null') print(bash([==["+command+"]==]).output)") if lua else bash(command)
         def c(d,f=None,**k):
             s.wfile.write(('data: '+json.dumps({"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":d,"finish_reason":f}],**k})+'\n\n').encode());s.wfile.flush()
         asked=None
         # What it sees of images, or that it sees none.
         seen=[x['image_url']['url'] for x in last['content'] if x.get('type')=='image_url'] if isinstance(last.get('content'),list) else []
         size=lambda url: "%dx%d"%struct.unpack('>II',base64.b64decode(url.split(',')[1])[16:24])
-        if last['role']!='tool' and does.startswith('lua:'): asked={"name":"lua","arguments":json.dumps({"code":does[4:]})}
+        if last['role']!='tool' and does.startswith('lua:'): asked=script(does[4:])
         if last['role']!='tool' and does.startswith('call:'): asked=dict(zip(("name","arguments"),does[5:].split(' ',1)))
         if last['role']=='user' and said.endswith('please reload Odle'):
             if lua and 'reload({quick=})' in q['tools'][0]['function']['description']:
-                asked={"name":"lua","arguments":json.dumps({"code":"print(reload({quick=true}))"})}
+                asked=script("print(reload({quick=true}))")
             elif any(x['function']['name']=='reload' for x in q.get('tools',[])):
                 asked={"name":"reload","arguments":"{\"quick\":true}"}
         try:

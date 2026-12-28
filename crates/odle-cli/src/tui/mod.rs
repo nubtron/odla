@@ -864,7 +864,7 @@ impl App {
 
     fn add_tool(&mut self, call: &ToolCall, dot: Style, output: Output) {
         let about = self.agent.show(call).shortened(LINE_CHARS);
-        self.add(Item::Tool { name: call.function.name.as_str().to_owned(), about, dot, output, by_user: false });
+        self.add(Item::Tool { name: odle_core::tools::lua::shown(call.function.name.as_str()).to_owned(), about, dot, output, by_user: false });
     }
 
     fn add_shell(&mut self, command: &str, tell: bool, dot: Style, output: &str) {
@@ -1016,7 +1016,7 @@ impl App {
             lines.push(Line::default());
         }
         for (call, about) in &self.running {
-            lines.extend(about_lines(call.function.name.as_str(), about, width, Style::new().fg(Color::Yellow)));
+            lines.extend(about_lines(odle_core::tools::lua::shown(call.function.name.as_str()), about, width, Style::new().fg(Color::Yellow)));
         }
         if let Some((command, tell)) = &self.shell {
             lines.extend(about_lines(mark(*tell), &View::code("sh", command.as_str()).shortened(LINE_CHARS), width, Style::new().fg(Color::Yellow)));
