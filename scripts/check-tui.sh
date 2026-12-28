@@ -188,14 +188,18 @@ compact(){
     if [ -n "$mode" ]; then keys -l 'call:bash {"command":"until [ -e go ]; do sleep .1; done; echo compact-over"}'; else keys -l 'lua:print(bash([[until [ -e go ]; do sleep .1; done; echo compact-over]]).output)'; fi
     keys Enter; await 'n "● bash until"' 1
     keys "a draft" C-e
-    ok "Ctrl+E shows only the call that is running" 'n "● bash until" "› a draft" " · compact" "● bash printf" "› usetool" LAST-LINE "  of-the-user"' 1/1/1/0/0/0/0
+    ok "Ctrl+E shows the chat and only the call that is running" 'n "● bash until" "› a draft" " · compact" "● bash printf" "› usetool" LAST-LINE "  of-the-user"' 1/1/1/0/1/1/0
     touch "$T/work/go"; idle 2
-    ok "nor what finished while it was on" 'n "compact-over" LAST-LINE " · compact" "› a draft"' 0/0/1/1
+    ok "the chat stays and what tools gave is hidden" 'n LAST-LINE " · compact" "› a draft"; all | grep -cE "^  compact-over *$"' $'2/1/1\n0'
+    ok "the finished call stays for a while" 'all | grep -cE "^● (bash until|lua print)"' 1
+    LIMIT=15 ok "then it goes" 'all | grep -cE "^● (bash until|lua print)"' 0
     keys C-e
     ok "Ctrl+E off shows all of it again" 'n "● bash printf" "› usetool" LAST-LINE "› a draft" " · compact"' 1/1/2/1/0
     ok "and the call that finished under it" 'all | grep -cE "^  compact-over *$"' $([ -n "$mode" ] && echo 1 || echo 2)
     keys C-e C-c; await 'n "› a draft"' 0; before=$(pid); keys "$reload" Enter
-    LIMIT=$build ok "it stays after a reload" 'resumed "--session $T/home/"; n LAST-LINE' $'1\n0'
+    LIMIT=$build ok "it stays after a reload" 'resumed "--session $T/home/"' 1
+    resize 90 24; resize 80 24
+    ok "the chat is there once and the calls are not" 'n LAST-LINE "● bash printf" " · compact"' 2/0/1
     keys C-e; ok "and off again, with the history" 'n " · compact" LAST-LINE' 0/2
 }
 

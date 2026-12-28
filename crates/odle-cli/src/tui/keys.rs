@@ -37,7 +37,7 @@ const ACTIONS: [(Action, &str, &str); 11] = [
     (Action::PasteImage, "paste-image", "pastes an image, as the path of a file that the model can look at"),
     (Action::ToggleResults, "toggle-results", "hides or shows what tools gave"),
     (Action::ToggleThinking, "toggle-thinking", "shows or hides what the model thinks"),
-    (Action::ToggleCompact, "toggle-compact", "shows only the calls that are running"),
+    (Action::ToggleCompact, "toggle-compact", "shows the chat and the calls that are running"),
     (Action::Exit, "exit", "exits when nothing is typed"),
 ];
 
@@ -255,7 +255,7 @@ mod tests {
         assert_eq!(keys.of(Action::Submit).unwrap(), "Ctrl+Enter or Enter");
         assert!(keys.help().starts_with("Ctrl+Enter or Enter sends or steers; Shift+Enter or Ctrl+J inserts a newline; "));
         assert!(keys.help().contains("; Alt+Shift+G runs !git status"));
-        assert!(keys.help().contains("Ctrl+E shows only the calls that are running"));
+        assert!(keys.help().contains("Ctrl+E shows the chat and the calls that are running"));
     }
 
     #[test]
