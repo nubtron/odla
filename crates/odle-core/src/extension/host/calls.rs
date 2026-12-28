@@ -3,6 +3,7 @@
 
 use std::iter::successors;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 use crate::tools::lua::label;
@@ -34,6 +35,8 @@ pub(crate) struct Call {
     stopped: OnceLock<String>,
     /// What it waits for outside this terminal.
     waits: Mutex<Vec<Arc<str>>>,
+    /// How often it is held up here, by the user or another call; see [`hold`].
+    held: AtomicUsize,
     pub printed: Live,
     /// If it is a script, a line for each call that it made; see [`log`](crate::tools::lua::log).
     pub made: Mutex<Vec<String>>,
@@ -87,6 +90,28 @@ pub(crate) fn go_to_background() {
         let outermost = successors(Some(call), |call| call.script.as_ref()).last();
         outermost.unwrap_or(call).background.cancel();
     });
+}
+
+/// The current call, if any, cannot go on until the result is dropped. This is for the
+/// user to see; what the model is told of is [`Host::waiting`].
+pub(crate) fn hold() -> Held {
+    let call = CALL.try_with(Arc::clone).ok();
+    if let Some(call) = &call {
+        call.held.fetch_add(1, Ordering::Relaxed);
+    }
+    Held(call)
+}
+
+/// From [`hold`].
+#[must_use = "the call goes on once this is dropped"]
+pub(crate) struct Held(Option<Arc<Call>>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(call) = &self.0 {
+            call.held.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// The call runs until this is dropped.
@@ -170,6 +195,7 @@ impl Host {
             script,
             made: Mutex::default(),
             waits: Mutex::default(),
+            held: AtomicUsize::new(0),
             printed: Live::default(),
             job: OnceLock::new(),
         });
@@ -212,6 +238,14 @@ impl Host {
             by: self.name,
             call: Arc::downgrade(call),
         }).collect()
+    }
+
+    /// The ids of the calls that cannot go on now, as they wait for the user, for another
+    /// call that changes the same file, or for what an extension said with [`Self::waiting`].
+    pub fn held_up(&self) -> Vec<String> {
+        let calls = self.shared.calls.lock().unwrap();
+        let is_held = |call: &&Arc<Call>| call.held.load(Ordering::Relaxed) > 0 || !call.waits.lock().unwrap().is_empty();
+        calls.running.iter().filter(is_held).map(|call| call.id.clone()).collect()
     }
 
     /// What still runs in the background, and the last line that each printed.

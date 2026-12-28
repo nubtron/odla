@@ -1867,6 +1867,8 @@ async fn a_job_says_what_it_waits_for() {
         assert!(told.contains("as job 1, after 0 s. It waits for approval in #ops. You get"), "{told}");
         assert!(host.list_jobs().ends_with(", waits for approval in #ops"), "{}", host.list_jobs());
         assert!(!t.dir.path().join("a").exists());
+        // The call itself, not the script that it is in.
+        assert_eq!(host.held_up().len(), 1);
         std::fs::write(there.path().join("go"), "").unwrap();
         if tool_mode == ToolMode::Lua {
             while !t.dir.path().join("a").exists() {
@@ -2000,6 +2002,7 @@ async fn a_call_waits_for_the_user_however_long() {
     let id = t.dialog().await;
     tokio::time::sleep(3 * SHORT).await;
     assert!(!host.has_jobs());
+    assert_eq!(host.held_up().len(), 1);
     t.press(id, Key::Char('y'));
     assert_eq!(t.until_idle().await.1, Outcome::Done);
     assert!(t.dir.path().join("a").exists());

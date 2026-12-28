@@ -526,18 +526,23 @@ struct App {
     quit: bool,
 }
 
-/// How many of the running calls do something themselves: a script that waits for its
-/// calls, which are named after it, does not count.
-fn at_once(ids: &[String]) -> usize {
-    let waits = |id: &str| ids.iter().any(|other| other.strip_prefix(id).is_some_and(|rest| rest.starts_with('/')));
-    ids.iter().filter(|id| !waits(id)).count()
-}
-
-/// One for each call, and one while the model writes.
-fn spinners(frame: &str, calls: usize) -> String {
-    let more = calls.saturating_sub(SPINNERS);
-    let shown = frame.repeat(calls.clamp(1, SPINNERS));
-    if more > 0 { format!("{shown} +{more}") } else { shown }
+/// One for each of the calls with these `ids`, which stands still if it is `held` up, and
+/// one while the model writes. A script that waits for its calls, which are named after
+/// it, has none.
+fn spinners(frame: &'static str, ids: &[String], held: &[String]) -> Vec<Span<'static>> {
+    let is_script = |id: &str| ids.iter().any(|other| other.strip_prefix(id).is_some_and(|rest| rest.starts_with('/')));
+    let calls: Vec<_> = ids.iter().filter(|id| !is_script(id)).collect();
+    let yellow = Style::new().fg(Color::Yellow);
+    if calls.is_empty() {
+        return vec![Span::styled(frame, yellow)];
+    }
+    let mut spans: Vec<_> = calls.iter().take(SPINNERS)
+        .map(|id| if held.contains(id) { Span::styled(SPINNER[0], dim()) } else { Span::styled(frame, yellow) })
+        .collect();
+    if calls.len() > SPINNERS {
+        spans.push(Span::styled(format!(" +{}", calls.len() - SPINNERS), yellow));
+    }
+    spans
 }
 
 fn dim() -> Style {
@@ -1055,7 +1060,8 @@ impl App {
             }
             let yellow = Style::new().fg(Color::Yellow);
             let ids: Vec<String> = self.running.iter().map(|(call, _)| call.id.to_string()).collect();
-            let mut spans = vec![Span::styled(format!("{} {}s", spinners(frame, at_once(&ids)), elapsed.as_secs()), yellow)];
+            let mut spans = spinners(frame, &ids, &self.setup.shared.host.held_up());
+            spans.push(Span::styled(format!(" {}s", elapsed.as_secs()), yellow));
             if let Some(speed) = self.speed.span() {
                 spans.extend([Span::styled(" · ", yellow), speed]);
             }
@@ -2079,12 +2085,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn there_is_a_spinner_for_each_call_that_does_something() {
-        let count = |ids: &[&str]| at_once(&ids.iter().map(|id| id.to_string()).collect::<Vec<_>>());
+    fn there_is_a_spinner_for_each_call_and_it_stops_while_that_waits() {
+        let shown = |ids: &[&str], held: &[&str]| {
+            let [ids, held] = [ids, held].map(|ids| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>());
+            Line::from(spinners("◑", &ids, &held)).to_string()
+        };
+        assert_eq!(shown(&[], &[]), "◑");
         // The script `a` waits for two calls, `ab` has none yet.
-        assert_eq!(count(&["a", "a/1", "a/2", "ab"]), 3);
-        assert_eq!(spinners("◐", count(&[])), "◐");
-        assert_eq!(spinners("◐", 3), "◐◐◐");
-        assert_eq!(spinners("◐", 12), "◐◐◐◐◐◐◐◐ +4");
+        assert_eq!(shown(&["a", "a/1", "a/2", "ab"], &["a/2"]), "◑◐◑");
+        assert_eq!(shown(&["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"], &["9"]), "◑◑◑◑◑◑◑◑ +2");
     }
 }
