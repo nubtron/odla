@@ -17,6 +17,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 
+use super::filter::{OnlyIf, Verdict};
 use super::when::Schedule;
 
 /// Longer files are cut to the last [`KEEP`] lines when they are opened.
@@ -47,10 +48,15 @@ pub enum When {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Spec {
     pub when: When,
-    /// A question about what the script printed. A sure no leaves that out. Without one,
-    /// each time counts.
+    /// A filter for what the script printed. Without one, each time counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub only_if: Option<String>,
+    pub only_if: Option<OnlyIf>,
+    /// Seconds one look can spend filtering. Uses the configured default if omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judging: Option<u64>,
+    /// Events filtered in one look. Uses the configured default if omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judged: Option<usize>,
     /// What the agent is told to do.
     pub prompt: Option<String>,
     /// What is run instead of telling the agent.
@@ -72,7 +78,12 @@ impl Spec {
             }
             When::Watch { every, .. } => ensure!(*every > 0, "`every` has to be 1 or more"),
         }
-        ensure!(self.only_if.as_ref().is_none_or(|question| !question.trim().is_empty()), "`only_if` is empty");
+        check_budget(self.judging, self.judged)?;
+        if let Some(filter) = &self.only_if {
+            filter.check()?;
+        } else {
+            ensure!(self.judging.is_none() && self.judged.is_none(), "`judging` and `judged` need an `only_if` filter");
+        }
         ensure!(self.prompt.is_none() || self.run.is_none(), "give only one of `prompt` and `run`");
         Ok(())
     }
@@ -81,6 +92,12 @@ impl Spec {
     pub fn is_once(&self) -> bool {
         matches!(self.when, When::At(Schedule::Once(_)) | When::WaitFor { again: false, .. })
     }
+}
+
+pub(super) fn check_budget(judging: Option<u64>, judged: Option<usize>) -> anyhow::Result<()> {
+    ensure!(judging.is_none_or(|seconds| (1..=YEAR).contains(&seconds)), "`judging` has to be from 1 second to a year");
+    ensure!(judged != Some(0), "`judged` has to be 1 or more");
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,13 +178,15 @@ pub enum What {
     Seen { lines: Vec<u64> },
     /// What was waited for is not there any more, so it can come again.
     Armed,
-    /// What the decision model said to `only_if` about `text`.
+    /// What the filter did with `text`.
     Judged {
-        question: String,
+        #[serde(flatten)]
+        verdict: Verdict,
         text: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         model: String,
-        /// The probability of yes.
-        yes: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        there_for: Option<i64>,
         left_out: bool,
         /// Of the whole line or output.
         hash: u64,
@@ -364,7 +383,7 @@ mod tests {
     }
 
     fn watch() -> What {
-        What::Created { spec: Spec { when: When::Watch { script: "ls".into(), every: 5, lua: false }, only_if: None, prompt: None, run: None } }
+        What::Created { spec: Spec { when: When::Watch { script: "ls".into(), every: 5, lua: false }, only_if: None, judging: None, judged: None, prompt: None, run: None } }
     }
 
     fn due() -> What {
@@ -426,7 +445,10 @@ mod tests {
         let (mut journal, _) = open(&path);
         journal.write(&record("w", watch())).unwrap();
         for hash in 0..LONG as u64 {
-            let what = What::Judged { question: "q".into(), text: "t".into(), model: "m".into(), yes: 0.1, left_out: true, hash };
+            let what = What::Judged {
+                verdict: Verdict::Cutoff { question: crate::decision::Question::Plain("q".into()), yes: 0.1, sure_no: None },
+                text: "t".into(), model: "m".into(), there_for: None, left_out: true, hash,
+            };
             journal.write(&record("w", what)).unwrap();
         }
         drop(journal);

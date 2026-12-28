@@ -44,7 +44,7 @@ pub struct Endpoint {
 }
 
 /// What is asked. Scripts and models write it in the same form.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Question {
     /// A yes or no question, in short.
@@ -54,19 +54,23 @@ pub enum Question {
 
 /// With `options`, one of them is chosen; with `levels`, a place among them is
 /// found; with neither, the answer is yes or no.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Full {
     pub ask: String,
     /// What the answer means. Both or none.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub yes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub no: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<Options>,
     /// Lowest first.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub levels: Option<Vec<String>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Options {
     Names(Vec<String>),
@@ -105,6 +109,13 @@ enum Kind {
 }
 
 impl Question {
+    pub(crate) fn check_yes_no(&self) -> anyhow::Result<()> {
+        let (ask, kind) = self.parts()?;
+        ensure!(!ask.trim().is_empty(), "the question is empty");
+        ensure!(matches!(kind, Kind::YesNo(_)), "ask a yes/no question");
+        Ok(())
+    }
+
     fn parts(&self) -> anyhow::Result<(&str, Kind)> {
         let full = match self {
             Self::Plain(ask) => return Ok((ask, Kind::YesNo(None))),

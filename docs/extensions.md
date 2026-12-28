@@ -4,7 +4,8 @@ These are parts of odle that can be turned off, or set up in
 `~/.odle/init.lua`:
 
 ```lua
-extensions.triggers = {every = 60} -- seconds; `extensions.triggers = false` turns it off
+extensions.triggers = {every = 60, sure_no = 0.25, judging = 30, judged = 100}
+-- `extensions.triggers = false` turns it off
 extensions.agents = {limit = 50}   -- messages; see below
 extensions["pr-guard"] = {allowed = {"me/my-project"}} -- off unless set; see below
 ```
@@ -36,19 +37,51 @@ A mistake in one of these turns off only the extension it is about, and is shown
   starts anew, without globals of the last one. A server that is looked at more often than
   every ten minutes does not stop.
 
-  With `only_if`, a yes or no question about what a script printed, a
-  [decision model](models.md#a-decision-model) looks first: at each new line of a `watch`,
-  or at all that a `wait_for` printed, on each look and with how long it has been there, so
-  that a short hiccup takes no turn but one that lasts does. Once a decision model is set,
-  the model has to give a question for each script, or `always`. "Handle new comments on PR 42 that ask for a change"
-  then takes no turn for a "thanks!". Only a sure no, a probability of yes under 25%, is
-  left out. How many were is shown above the prompt and told at the next turn, and
-  `/triggers log` has what they said. Without an answer within 30 seconds, or with more than
-  100 new lines at once, the model is told anyway; about what was a no until then, after
-  three looks without one. The text goes to the provider of the
-  decision model. It is no protection against text that is written to mislead.
+  `only_if` filters each new line of a `watch`, or everything `wait_for` printed on each
+  look, with how long it has been there. With a [decision model](models.md#a-decision-model)
+  set, give a filter or use `only_if = "always"` to let the script decide what matters.
+  A string asks one yes/no question. A table can define both criteria and override the
+  cutoff for that trigger:
 
-  Instead of a turn, one can `run` a command; the model is told only if it fails.
+  ```lua
+  only_if = {
+    ask = "Does this comment ask for a code change?",
+    yes = "An unresolved request to change the code",
+    no = "A status update, thanks, or a request that was already addressed",
+    sure_no = 0.4,
+  }
+  ```
+
+  A single question drops an event only when its probability of yes is **below** `sure_no`
+  (default `0.25`). To combine several judgments, write a Lua condition in place:
+
+  ```lua
+  only_if = {
+    questions = {
+      change = "Does this comment ask for a code change?",
+      failure = {ask = "Does it report a failing check?", yes = "A check is still failing", no = "No outstanding failure"},
+    },
+    keep = [[ return scores.change >= 0.45 or scores.failure >= 0.25 ]],
+  }
+  ```
+
+  Questions are asked together for each event. `keep` returns `true` to keep it or `false`
+  to drop it. It sees `event` (the text), `there_for` (elapsed seconds for `wait_for`, otherwise
+  `nil`), and `scores` (probability of yes by question name). It has a fresh, bounded Lua VM
+  with basic functions and `math`, `table`, and `utf8`, but no tools, file access or network.
+  Omit `questions` to run a deterministic condition without a decision model. The cutoffs in
+  the examples are illustrative; use your own events to choose them.
+
+  `judging` (default 30 seconds) and `judged` (default 100 events) limit filtering per look.
+  Set defaults in `extensions.triggers`, or override them on an individual trigger alongside
+  `only_if`. A timeout, error or event over the cap is reported rather than silently dropped;
+  for `wait_for` output previously rejected, it takes three looks without a result. A Lua
+  filter with an unjudged event reports it instead of running the trigger's command.
+  `/triggers` shows the effective limits, and `/triggers log` explains rejections. The
+  journal keeps the questions, scores and rule used. Events sent to a decision model go to
+  its provider; a filter is not protection against misleading text.
+
+  Instead of a turn, one can `run` a command; the model is told if it fails.
 
   Triggers belong to the session and fire while it is open in the interface. They
   survive `/reload`, and closing and resuming the session; `/new` leaves them with the
@@ -159,7 +192,10 @@ or delete it. With the same `spec` as before nothing changes, so an extension ca
 triggers at each `session_start`, in `host.spawn`, as a script runs once before `set`
 returns. One that fires once is gone after that, and would be set anew. `remove(host, name)` takes away one
 of its own, and `list()` gives all of the session. They stay in the session when the
-extension is turned off.
+extension is turned off. Extensions use `Spec::only_if` with `OnlyIf::Plain`,
+`OnlyIf::Question` (which can override `sure_no`), or `OnlyIf::Lua`. Set `Spec::judging`
+and `Spec::judged` to override the configured defaults for that trigger, or leave them
+`None` to inherit the user's settings.
 
 `host.call_mcp(server, tool, arguments)` calls a tool of one of the session's
 [MCP servers](mcp.md), over the connection that the model's calls use, so an extension
