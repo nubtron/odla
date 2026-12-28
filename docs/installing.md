@@ -16,17 +16,42 @@ the installed binary.
 
 ## In a larger repository
 
-odle can be in any directory of another repository. With `git subtree` it keeps its
-history, so you can merge its updates; a plain copy works too, without those:
+odle can be in any directory of another repository. Add it with `git subtree`, from the
+root of that repository, so that it can get updates; a plain copy works too, without those:
 
 ```sh
-git subtree add --prefix tools/odle https://github.com/nubtron/odle.git main
-git subtree pull --prefix tools/odle https://github.com/nubtron/odle.git main   # later
+git subtree add --squash --prefix tools/odle https://github.com/nubtron/odle.git main
 ```
 
-Run all commands of these pages in that directory. `/reload` finds it by itself. A slot of
-`scripts/slot.sh` is a worktree of the whole repository, and `take` prints the path of odle
-in it. If the main branch is not `main`, run `git config odle.main <branch>`.
+Then run all commands of these pages in that directory:
+
+```sh
+scripts/subtree.sh pull                 # merge the updates of odle
+scripts/subtree.sh push fix/something   # push your changes to it, to open a pull request
+```
+
+With `--squash`, each update is one commit and a merge. Without it, the repository gets all
+of odle's history too; `pull` goes on in the way that you added it.
+
+`push` sends only the commits that change odle, and of those only that part, but with their
+whole messages and authors.
+
+To exchange changes with a fork of odle instead, name it in a file `.odle-subtrees` at the
+root of the repository, and commit that. Each copy of odle can have its own:
+
+```ini
+[subtree "tools/odle"]
+    remote = https://github.com/me/odle.git
+```
+
+- **Merge updates with a merge commit.** Git finds the last update by its commits, so if a
+  pull request with one is squashed or rebased, a later `pull` can fail or conflict.
+- **Mention it in the `AGENTS.md` at the root**, such as "Before changing `tools/odle`, read
+  `tools/odle/AGENTS.md`": agents started at the root do not load that one.
+
+`/reload` finds the directory by itself. A slot of `scripts/slot.sh` is a worktree of the
+whole repository, and `take` prints the path of odle in it. If the main branch is not `main`,
+run `git config odle.main <branch>`.
 
 If a `Cargo.toml` above it has a `[workspace]` whose `members` match directories of odle,
 add odle's to its `exclude`: odle is a workspace of its own.
