@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 
 use odla_core::view::View;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::{VIEW_ROWS, BAND, about_lines, approval, cut, dim, markdown, prompt_lines, thought_lines, text::{clean, wrap}, view};
@@ -34,8 +34,9 @@ pub struct Shows {
     pub results: bool,
     pub thinking: bool,
     /// The chat, with only the calls that are running: no other finished
-    /// item is shown. Those calls are not printed items, so they are drawn
-    /// live instead.
+    /// item is shown, other than a call that failed and a note that warns
+    /// or reports an error. Those calls are not printed items, so they are
+    /// drawn live instead.
     pub compact: bool,
 }
 
@@ -61,14 +62,20 @@ pub enum Item {
     List(Vec<Line<'static>>),
     /// Settings to approve, all of which has to be seen.
     Changes(Vec<Line<'static>>),
-    Tool { name: String, about: View, dot: Style, output: Output, by_user: bool },
+    /// Whether what it gave is an error: shown also in compact view.
+    Tool { name: String, about: View, dot: Style, output: Output, by_user: bool, error: bool },
 }
 
 impl Item {
     fn is_shown(&self, shows: Shows) -> bool {
-        // In compact view the chat stays; calls, thinking and notes do not.
+        // In compact view the chat stays; calls, thinking and notes do not,
+        // other than what went wrong: a failed call, and a note in yellow or
+        // red, which is a warning or an error (the dim ones are the interface
+        // talking about itself). Errors are not hidden there.
         if shows.compact {
-            return matches!(self, Self::Prompt(_) | Self::Reply { .. } | Self::Separator(_));
+            return matches!(self, Self::Prompt(_) | Self::Reply { .. } | Self::Separator(_))
+                || matches!(self, Self::Tool { error: true, .. })
+                || matches!(self, Self::Note(_, style) if loud(*style));
         }
         shows.thinking || !matches!(self, Self::Thought(_))
     }
@@ -106,10 +113,12 @@ impl Item {
                 wrap(line, width, &[Span::raw(" ".repeat(indent))])
             }).collect(),
             Self::Changes(lines) => approval::wrapped(lines, width),
-            Self::Tool { name, about, dot, output, by_user } => {
+            Self::Tool { name, about, dot, output, by_user, error } => {
                 let mut lines = about_lines(name, about, width, *dot, shows.results);
-                // The user ran a command to see what it says.
-                if !shows.results && !by_user {
+                // The user ran a command to see what it says. A failed call
+                // shows what it gave in compact view, where results are hidden:
+                // what it gave is the error.
+                if !shows.results && !by_user && !(*error && shows.compact) {
                     return lines;
                 }
                 match output {
@@ -149,6 +158,11 @@ impl Item {
                 }
             }
     }
+}
+
+/// Whether a note warns or reports an error, by its color: yellow or red.
+fn loud(style: Style) -> bool {
+    matches!(style.fg, Some(Color::Red | Color::LightRed | Color::Yellow | Color::LightYellow))
 }
 
 #[derive(Default)]
@@ -241,7 +255,7 @@ mod tests {
 
     fn tool(output: &str) -> Item {
         let row = |wraps| Row { line: Line::from(format!("  {output}")), wraps };
-        Item::Tool { name: "bash".into(), about: "ls".into(), dot: Style::new(), output: Output::Rows(vec![row(true), row(false)]), by_user: false }
+        Item::Tool { name: "bash".into(), about: "ls".into(), dot: Style::new(), output: Output::Rows(vec![row(true), row(false)]), by_user: false, error: false }
     }
 
     #[test]
@@ -271,7 +285,7 @@ mod tests {
     #[test]
     fn a_tool_can_show_a_call_and_its_result_in_its_own_way() {
         use odla_core::view::Style as Look;
-        let item = |about: View, output| Item::Tool { name: "deploy".into(), about, dot: Style::new(), output, by_user: false };
+        let item = |about: View, output| Item::Tool { name: "deploy".into(), about, dot: Style::new(), output, by_user: false, error: false };
         let drawing = || View::drawing(vec!["┌─────────┐".into(), "└─────────┘".into()]);
         let shown = item(View::from("to production"), Output::View(View::text("done\nin 3 s", Look::GOOD)));
         assert_eq!(text(&shown.lines(14, SHOWN)), ["● deploy to", "  production", "  done", "  in 3 s"]);
@@ -290,6 +304,7 @@ mod tests {
             dot: Style::new(),
             output: Output::View(View::from("out")),
             by_user,
+            error: false,
         };
         let mut hidden = printed.add(item("bash", false), 40, HIDDEN);
         hidden.extend(printed.add(item("!", true), 40, HIDDEN));
@@ -301,7 +316,7 @@ mod tests {
 
     #[test]
     fn a_hidden_result_hides_even_the_ellipsis_of_a_long_call() {
-        let item = Item::Tool { name: "bash".into(), about: View::from("x\n".repeat(50)), dot: Style::new(), output: Output::Rows(vec![]), by_user: false };
+        let item = Item::Tool { name: "bash".into(), about: View::from("x\n".repeat(50)), dot: Style::new(), output: Output::Rows(vec![]), by_user: false, error: false };
         assert_eq!(text(&item.lines(20, SHOWN)).last().unwrap(), "  …");
         assert_ne!(text(&item.lines(20, HIDDEN)).last().unwrap(), "  …");
     }
@@ -323,6 +338,32 @@ mod tests {
         let lines = text(&printed.lines(40, SHOWN));
         assert!(lines[0].starts_with("Earlier output"));
         assert_eq!(lines[2..], ["done", "", "› hi", "", "● bash ls", "  x", "  x", "", "noted"]);
+    }
+
+    #[test]
+    fn compact_shows_errors_but_not_the_rest() {
+        // Compact, with results hidden, as it starts.
+        let compact = Shows { results: false, thinking: false, compact: true };
+        let failed = |output: &str| Item::Tool {
+            name: "bash".into(),
+            about: "false".into(),
+            dot: Style::new(),
+            output: Output::Rows(vec![Row { line: Line::from(format!("  {output}")), wraps: false }]),
+            by_user: false,
+            error: true,
+        };
+        let mut printed = Printed::default();
+        // What a failed call gave is the error, so it is shown there too.
+        assert_eq!(text(&printed.add(failed("exit status: 1"), 40, compact)), ["● bash false", "  exit status: 1"]);
+        // A warning or an error is a yellow or red note; a dim one is not shown.
+        assert_eq!(text(&printed.add(Item::Note("could not sum up".into(), Style::new().fg(Color::Red)), 40, compact)), ["", "could not sum up"]);
+        assert!(printed.add(Item::Note("summed up".into(), Style::new().fg(Color::DarkGray)), 40, compact).is_empty());
+        assert!(!printed.add(Item::Note("trying again".into(), Style::new().fg(Color::Yellow)), 40, compact).is_empty());
+        // A call that did not fail stays hidden, with what it gave.
+        assert!(printed.add(tool("x"), 40, compact).is_empty());
+        let lines = text(&printed.lines(40, compact));
+        assert!(lines.contains(&"● bash false".to_string()) && lines.contains(&"  exit status: 1".to_string()));
+        assert!(lines.contains(&"could not sum up".to_string()) && !lines.contains(&"summed up".to_string()));
     }
 
     #[test]
