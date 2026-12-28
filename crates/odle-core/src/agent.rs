@@ -20,6 +20,7 @@ use crate::cache::CacheMiss;
 use crate::compaction::{self, Job, Judge, KEEP, Log, PATIENT, Pending, Saved, Told, TooSlow, WORTH_IT, cut_point, estimate, since};
 use crate::decision::DecisionModel;
 use crate::dialog::{Input, Step};
+use crate::duration;
 use crate::extension::{self, Call, CommandSpec, Extension, Hooks, Host, Loaded, Running, State};
 use crate::images;
 use crate::message::{Message, ToolCall, ToolFunction, ToolResultContent, UserContent};
@@ -1242,7 +1243,7 @@ impl Worker {
         let why = match away {
             Away::Asked => "as you asked".into(),
             Away::News => "as a message came in, which follows".into(),
-            Away::Long => format!("after {} s", started.elapsed().as_secs()),
+            Away::Long => format!("after {}", duration::human(started.elapsed())),
         };
         let waits = host.waits(&this).map(|about| format!(" It waits for {about}.")).unwrap_or_default();
         let output = ToolOutput::ok(format!(

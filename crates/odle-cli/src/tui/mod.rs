@@ -44,6 +44,7 @@ use odle_core::model::{Delta, Effort};
 use odle_core::config::{Config, ModelConfig};
 use odle_core::context;
 use odle_core::dialog::{Input as DialogInput, Step};
+use odle_core::duration;
 use odle_core::extension::{JOBS, restart_others, woken};
 use odle_core::session::{InUse, Session, TreeNode, branch_message, branch_summary, is_summary, ran};
 use odle_core::settings::Settings;
@@ -1135,14 +1136,14 @@ impl App {
             let elapsed = since.elapsed();
             let frame = SPINNER[(elapsed.as_millis() / SPIN.as_millis()) as usize % SPINNER.len()];
             if self.building.is_some() {
-                let text = format!("{frame} Reloading Odle · {}s", elapsed.as_secs());
+                let text = format!("{frame} Reloading Odle · {}", duration::human(elapsed));
                 lines.push(cut(Line::styled(text, Style::new().fg(Color::Yellow)), width));
                 return lines;
             }
             let yellow = Style::new().fg(Color::Yellow);
             let ids: Vec<String> = self.running.iter().map(|(call, _)| call.id.to_string()).collect();
             let mut spans = spinners(frame, &ids, &self.setup.shared.host.held_up());
-            spans.push(Span::styled(format!(" {}s", elapsed.as_secs()), yellow));
+            spans.push(Span::styled(format!(" {}", duration::human(elapsed)), yellow));
             if let Some(speed) = self.speed.span() {
                 spans.extend([Span::styled(" · ", yellow), speed]);
             }

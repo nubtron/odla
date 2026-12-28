@@ -494,7 +494,7 @@ async fn judged_by_a_mock(one: &One) -> Arc<AtomicU64> {
             count.fetch_add(1, Ordering::SeqCst);
             let event = body["state"]["event"].as_str().unwrap();
             // As a model would that is told how long it has been there.
-            let lasts = event == "lasting" && body["state"]["there_for"].as_str().unwrap() != "0 s";
+            let lasts = event == "lasting" && body["state"]["there_for"].as_str().unwrap() != "0s";
             let (status, answer) = if event.contains("broken") {
                 ("400 Bad Request", json!({"error": {"message": "out of order"}}))
             } else {

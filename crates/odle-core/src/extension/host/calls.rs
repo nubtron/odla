@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
+use crate::duration::human;
 use crate::tools::lua::label;
 use crate::tools::{Live, Printed};
 
@@ -220,7 +221,7 @@ impl Host {
     pub(crate) fn job_ended(&self, call: &Call, output: ToolOutput) {
         let Some(job) = call.job.get().filter(|job| !job.left.is_cancelled()) else { return };
         let how = if output.is_error { "failed" } else { "ended" };
-        let text = format!("Job {} ({}) {how} after {}. Its result:\n\n{}", job.number, call.about, lasted(call.since.elapsed()), output.text);
+        let text = format!("Job {} ({}) {how} after {}. Its result:\n\n{}", job.number, call.about, human(call.since.elapsed()), output.text);
         self.command(Command::JobEnded { text: from(JOBS, &text), images: output.images, calls: call.take_made() });
     }
 
@@ -256,7 +257,7 @@ impl Host {
             // A script can run several commands at once.
             let printed = calls.parts(call).filter_map(|part| part.printed.read()).max_by_key(|printed| printed.last);
             let printed = printed.map(|printed| format!("\n  {}", last_line(&printed))).unwrap_or_default();
-            format!("Job {} ({}) for {}{waits}{printed}", job.number, call.about, lasted(call.since.elapsed()))
+            format!("Job {} ({}) for {}{waits}{printed}", job.number, call.about, human(call.since.elapsed()))
         };
         let lines: Vec<_> = calls.jobs().map(line).collect();
         if lines.is_empty() { "No jobs are running.".into() } else { lines.join("\n") }
@@ -329,15 +330,7 @@ fn last_line(printed: &Printed) -> String {
     // A progress bar goes back to the start of its line.
     let line = printed.tail.split(['\n', '\r']).map(str::trim).rfind(|line| !line.is_empty());
     match line {
-        Some(line) => format!("printed {} ago: {}", lasted(printed.last.elapsed()), line.chars().take(200).collect::<String>()),
+        Some(line) => format!("printed {} ago: {}", human(printed.last.elapsed()), line.chars().take(200).collect::<String>()),
         None => "printed nothing so far".into(),
-    }
-}
-
-fn lasted(time: Duration) -> String {
-    match time.as_secs() {
-        seconds @ ..120 => format!("{seconds} s"),
-        seconds @ ..7200 => format!("{} min", seconds / 60),
-        seconds => format!("{} h {} min", seconds / 3600, seconds % 3600 / 60),
     }
 }

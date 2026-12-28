@@ -1632,7 +1632,7 @@ async fn a_long_call_goes_on_and_its_result_starts_a_turn() {
     t.agent.send(Command::Prompt("go".into()));
     assert_eq!(t.until_idle().await.1, Outcome::Done);
     let (told, is_error) = result(&t.saved()[2]);
-    assert!(told.contains("as job 1, after 0 s") && !is_error, "{told}");
+    assert!(told.contains("as job 1, after 0s") && !is_error, "{told}");
     assert!(host.has_jobs() && host.is_busy() && host.list_jobs().starts_with("Job 1 (bash until"));
     std::fs::write(t.dir.path().join("go"), "").unwrap();
     assert_eq!(t.until_idle().await.1, Outcome::Done);
@@ -1793,7 +1793,7 @@ async fn what_runs_can_be_read_until_it_ends() {
         let output = bash.output.as_ref().unwrap();
         assert!(bash.tool == "bash" && bash.about.starts_with("bash echo Open the link") && output.last > bash.since);
         assert_eq!((output.tail.as_str(), output.bytes), ("Open the link\n", 14));
-        assert!(host.list_jobs().ends_with("\n  printed 0 s ago: Open the link"), "{}", host.list_jobs());
+        assert!(host.list_jobs().ends_with("\n  printed 0s ago: Open the link"), "{}", host.list_jobs());
         std::fs::write(t.dir.path().join("go"), "").unwrap();
         let (events, outcome) = t.until_idle().await;
         assert_eq!(outcome, Outcome::Done);
@@ -1864,7 +1864,7 @@ async fn a_job_says_what_it_waits_for() {
         t.agent.send(Command::Prompt("go".into()));
         assert_eq!(t.until_idle().await.1, Outcome::Done);
         let told = result(&t.saved()[2]).0;
-        assert!(told.contains("as job 1, after 0 s. It waits for approval in #ops. You get"), "{told}");
+        assert!(told.contains("as job 1, after 0s. It waits for approval in #ops. You get"), "{told}");
         assert!(host.list_jobs().ends_with(", waits for approval in #ops"), "{}", host.list_jobs());
         assert!(!t.dir.path().join("a").exists());
         // The call itself, not the script that it is in.

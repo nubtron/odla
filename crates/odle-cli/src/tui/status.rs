@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use odle_core::cache::CacheMiss;
+use odle_core::duration;
 use odle_core::model::{Effort, Usage};
 
 use super::dim;
@@ -133,11 +134,10 @@ pub fn cached(usage: &Usage) -> Option<u64> {
 }
 
 pub fn missed(miss: &CacheMiss) -> String {
-    let minutes = miss.idle.as_secs() / 60;
     let why = if miss.model_changed {
         " after a change of model".into()
-    } else if minutes >= FORGOTTEN {
-        format!(" after {minutes}m idle")
+    } else if miss.idle.as_secs() >= FORGOTTEN * 60 {
+        format!(" after {} idle", duration::human(miss.idle))
     } else {
         String::new()
     };

@@ -800,10 +800,7 @@ fn message(name: &str, spec: &Spec, due: &Due, left_out: usize) -> String {
 
 /// How long something was there, for the decision model, which is bad at calculating.
 fn lasted(time: SignedDuration) -> String {
-    match time.as_secs().max(0) {
-        seconds @ ..120 => format!("{seconds} s"),
-        seconds => format!("{} min", seconds / 60),
-    }
+    crate::duration::human(Duration::from_secs(time.as_secs().max(0) as u64))
 }
 
 /// The task of one trigger.
