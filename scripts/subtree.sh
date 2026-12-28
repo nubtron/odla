@@ -3,16 +3,16 @@
 # Usage: scripts/subtree.sh pull [ref]      merge the changes of odla, from main or [ref]
 #        scripts/subtree.sh push <branch>   push the commits here that change odla, as a
 #                                           branch of odla's repository, with their messages
-# That repository is github.com/nubtron/odle, or another, such as a fork, that the file
+# That repository is github.com/nubtron/odla, or another, such as a fork, that the file
 # .odle-subtrees at the root of this one names for the directory. Commit it, for all to have:
 #        [subtree "tools/odle"]
-#            remote = https://github.com/me/odle.git
+#            remote = https://github.com/me/odla.git
 die(){ echo "$*" >&2; exit 1; }
 cd "$(dirname "$0")/.." || exit 1
 prefix=$(git rev-parse --show-prefix) && top=$(git rev-parse --show-toplevel) || exit 1
 prefix=${prefix%/}; [ -n "$prefix" ] || die "odla is at the root of this repository: use git pull and git push."
 cd "$top" || exit 1
-remote=https://github.com/nubtron/odle.git
+remote=https://github.com/nubtron/odla.git
 if [ -e .odle-subtrees ]; then
     set=$(git config -f .odle-subtrees "subtree.$prefix.remote")
     # 1 is for one that is not set; do not go to the wrong repository after a mistake.

@@ -40,7 +40,7 @@ odla can be in any directory of another repository. Add it with `git subtree`, f
 root of that repository, so that it can get updates; a plain copy works too, without those:
 
 ```sh
-git subtree add --squash --prefix tools/odle https://github.com/nubtron/odle.git main
+git subtree add --squash --prefix tools/odle https://github.com/nubtron/odla.git main
 ```
 
 Then run all commands of these pages in that directory:
@@ -61,7 +61,7 @@ root of the repository, and commit that. Each copy of odla can have its own:
 
 ```ini
 [subtree "tools/odle"]
-    remote = https://github.com/me/odle.git
+    remote = https://github.com/me/odla.git
 ```
 
 - **Merge updates with a merge commit.** Git finds the last update by its commits, so if a
