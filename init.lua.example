@@ -1,13 +1,13 @@
--- Settings of odla. Copy this file to ~/.odle/init.lua and edit it there:
+-- Settings of odla. Copy this file to ~/.odla/init.lua and edit it there:
 --
--- mkdir -p ~/.odle && cp -n init.lua.example ~/.odle/init.lua
+-- mkdir -p ~/.odle && cp -n init.lua.example ~/.odla/init.lua
 --
 -- All settings are commented out, so the copy changes nothing at first. Remove the `--`
 -- right before a setting to use it, up to its closing brace if it has several lines.
 --
 -- This is a Lua script. What it assigns is a setting, and a name that odla does not
 -- know is an error, so use `local` for your own. docs/models.md, docs/extensions.md and
--- docs/usage.md (for keys) say more. MCP servers go in ~/.odle/mcp.json instead; see
+-- docs/usage.md (for keys) say more. MCP servers go in ~/.odla/mcp.json instead; see
 -- docs/mcp.md.
 
 -- Models ---------------------------------------------------------------------------
@@ -117,7 +117,7 @@
 -- Reloading ------------------------------------------------------------------------
 
 -- How /reload gets a new odla; see docs/installing.md.
---reload.from = "~/repos/odle" -- the checkout, if not the one that built this odla
+--reload.from = "~/repos/odla" -- the checkout, if not the one that built this odla
 --reload.command = "scripts/my-build.sh" -- run there instead of Cargo; prints the path of the new odla last
 
 -- Sign-ins -------------------------------------------------------------------------

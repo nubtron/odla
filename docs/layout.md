@@ -1,6 +1,6 @@
 # Layout of the code
 
-- `crates/odle-core`: the agent, without any user interface
+- `crates/odla-core`: the agent, without any user interface
   - `agent`: the loop; front ends use only its `Command` and `Event`
   - `model`: what the agent needs from a model
   - `provider`: that, on top of [rig](https://github.com/0xPlaygrounds/rig):
@@ -23,7 +23,7 @@
   - `secrets`: encrypting sign-ins, with a key in the system's keychain
   - `session`: conversations as JSON lines
   - `sleep`: the open files that an idle odla leaves to `odla-ghost` and gets back
-- `crates/odle-cli`: the `odla` command, and in `tui` its terminal interface,
+- `crates/odla-cli`: the `odla` command, and in `tui` its terminal interface,
   which prints finished lines to the terminal's own scrollback, and all of them again
   when the width changes. On Linux with glibc the interface asks the allocator
   to return unused heap pages when the session goes idle.

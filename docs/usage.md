@@ -11,7 +11,7 @@ In the interactive prompt, where you can [change the keys](#keys):
 - **Ctrl+V** pastes an image from the clipboard, as the path of a file. You can also drag one into the terminal, or name it. See [Images](scripts.md#images).
 - **Ctrl+S** stashes what you typed, so you can send something else first, such as `/model`. It comes back after that, or with **Ctrl+S** in the empty editor or **`/unstash`**.
 - **Ctrl+O** hides what tools gave and shows only the calls, or shows it again. The dot of a call that failed is red. What your own `!` commands print stays. Results start hidden, unless `show_results = true`
-in `~/.odle/init.lua`. See [What is shown](#what-is-shown).
+in `~/.odla/init.lua`. See [What is shown](#what-is-shown).
 - **Ctrl+T** shows what the model thinks, dim and in italics, or hides it again, as at the start. See [What is shown](#what-is-shown).
 - **Ctrl+E** toggles compact view, the default: it shows the chat with only the tool calls that are running — Lua, bash and the like — and no finished calls or what they gave, as a view kept to the conversation and the current call while a long one runs. A call that just finished stays, grey, for ten seconds after it ends, until another runs. It is not `/compact`, which sums up the conversation. See [What is shown](#what-is-shown).
 - **`!git status`** runs a command and shows the model its output, with your next prompt or during the current turn. **`!!git status`** keeps it from the model. It runs at once, also while the agent works, for as long as it takes; **Esc** stops it. A prompt sent meanwhile to an idle agent waits for the output of a `!` command.
@@ -152,7 +152,7 @@ in a moment and is not lost, and so does a message from another agent or `/reloa
 Meanwhile no other odla can open the session, and `/agents` still lists it.
 
 That happens after 30 minutes without anything happening, and `/sleep` does it at once.
-For another time, set this in `~/.odle/init.lua`:
+For another time, set this in `~/.odla/init.lua`:
 
 ```lua
 sleep_after = 10 -- minutes; 0 is never
@@ -168,7 +168,7 @@ new size, and odla sleeps again unless a key or a message came meanwhile.
 
 ## Keys
 
-`keys` in `~/.odle/init.lua` says what a key does in the prompt:
+`keys` in `~/.odla/init.lua` says what a key does in the prompt:
 
 ```lua
 keys["f2"] = "/diff"             -- a command, also of an extension, or a skill

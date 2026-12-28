@@ -11,12 +11,12 @@ you change it.
   long-lived structs. rig's catalog takes 8 MB, so a second process reads it.
 - **Small.** Prefer less code and few dependencies. Say why when adding one.
 - **No rebuild for settings.** What differs per model belongs in `models.lua`, and
-  the settings of the user and of extensions in `~/.odle/init.lua`.
-- **Extensions for what not everyone needs.** See `crates/odle-core/src/extension`.
+  the settings of the user and of extensions in `~/.odla/init.lua`.
+- **Extensions for what not everyone needs.** See `crates/odla-core/src/extension`.
   They run on the thread of the interface, so they must never block it.
 - **Let the model use what it knows.** In Lua scripts, standard Lua should work as
   usual; explain in the tool's description only what is ours.
-- `odle-core` has no user interface: front ends use only `Command` and `Event`.
+- `odla-core` has no user interface: front ends use only `Command` and `Event`.
 
 ## How pi does it
 
@@ -44,8 +44,8 @@ scripts/slot.sh                       # which are taken, and by what
 
 Free a slot when you are done: a build takes about 2 GB, and a free slot none.
 To keep the slots on another drive, create a folder there and, before the first `take`,
-run `git config odle.slots <folder>`; it holds for that clone only. So does
-`git config odle.slotCount <number>`, for another number of slots than 5.
+run `git config odla.slots <folder>`; it holds for that clone only. So does
+`git config odla.slotCount <number>`, for another number of slots than 5.
 When none is free, say so rather than add a worktree or free someone else's.
 `/reload` builds the checkout that the running binary came from, and a slot soon
 has another branch: install only from the main checkout.

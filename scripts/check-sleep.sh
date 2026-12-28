@@ -9,8 +9,8 @@ if [ $# = 1 ]; then
     wait; cat "$out"/*; rm -r "$out"; exit
 fi
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir -p "$T/one" "$T/two" "$T/home"
-unset TMUX TMUX_PANE ODLE_CHILD
-X(){ tmux -L "odlesleep-$$" -f /dev/null "$@"; }
+unset TMUX TMUX_PANE ODLA_CHILD
+X(){ tmux -L "odlasleep-$$" -f /dev/null "$@"; }
 python3 -I "$here/mock-server.py" "$T/port" & mock=$!; disown
 trap 'X kill-server 2>/dev/null; kill $mock; rm -rf "$T"' EXIT
 until [ -s "$T/port" ]; do sleep .1; done
@@ -28,11 +28,11 @@ if [ "$2" = migration ]; then
 echo '{"reason":"compiler-artifact","target":{"name":"odla"},"executable":"$B"}'
 EOF
     chmod +x "$T/bin/cargo"
-    export HOME=$T PATH=$T/bin:$PATH ODLE_RELOAD_FROM=$T
-    unset ODLE_HOME
+    export HOME=$T PATH=$T/bin:$PATH ODLA_RELOAD_FROM=$T
+    unset ODLA_HOME ODLE_HOME
     state=$T/.odle
 else
-    export ODLE_HOME=$state
+    export ODLA_HOME=$state
 fi
 echo '{"/": true}' > "$state/trust.json"
 echo 'default_model = "openrouter/z-ai/glm-5.3-flash" show_results = true' > "$state/init.lua"
@@ -56,13 +56,13 @@ X new-session -d -x 150 -y 50 -c "$T/one" "bash --norc"
 
 case $2 in
 migration)
-owned(){ X list-panes -a -f '#{==:#{@odle_owner},%0}' -F '#{pane_id}'; }
-marker(){ X show-options -pqv -t "$1" @odle_session_resurrect_v1; }
+owned(){ X list-panes -a -f "#{==:#{@$1_owner},%0}" -F '#{pane_id}'; }
+marker(){ X show-options -pqv -t "$2" "@$1_session_resurrect_v1"; }
 command_in(){ X display -p -t "$1" '#{pane_current_command}'; }
 say %0 "'$old' --hide-compact"; until_is 5 ready status %0 > /dev/null
 hello %0
 say %0 "lua:trigger('rename-check', {at = '+1h', run = 'true'}); agent('legacy child', {cwd = '$T/two'})"
-child=$(until_is 5 %1 owned)
+child=$(until_is 5 %1 owned odle)
 ok "Odle started a child" "$child" %1
 [ "$child" = %1 ] || exit 1
 until_is 8 1 shown "$child" LAST-LINE > /dev/null
@@ -70,24 +70,33 @@ until_is 5 ready status "$child" > /dev/null
 until_is 5 ready status %0 > /dev/null
 say "$child" /sleep
 ok "the old child sleeps" "$(until_is 5 odle-ghost command_in "$child")" odle-ghost
-parent_before=$(marker %0); child_before=$(marker "$child"); parent_pid=$(pid %0)
+parent_before=$(marker odle %0); child_before=$(marker odle "$child"); parent_pid=$(pid %0)
 ok "both old sessions were saved in the legacy home" "$(find "$state/sessions" -name '*.jsonl' | wc -l | tr -d ' ')" 2
 X new-window -d -c "$T/two" "bash --norc"; open %2
 say %2 '/reload-quick all'
 ok "Odla hands off both peers" "$(until_is 10 1 shown %2 '2 other sessions reload once they are free.')" 1
 ok "the old parent becomes Odla in place" "$(until_is 10 1 shown %0 'Reloaded Odla.')/$(runs %0)/$(pid %0)" "1/odla/$parent_pid"
 ok "the old ghost wakes and becomes Odla" "$(until_is 10 1 shown "$child" 'Reloaded Odla.')/$(command_in "$child")" 1/odla
-ok "the same session files are open" "$(marker %0)/$(marker "$child")" "$parent_before/$child_before"
+ok "the same session files are open" "$(marker odla %0)/$(marker odla "$child")" "$parent_before/$child_before"
 ok "both session markers are present" "$([ -n "$parent_before" ] && [ -n "$child_before" ] && echo yes)" yes
-ok "the child still belongs to the parent" "$(owned)" "$child"
+ok "the child still belongs to the parent" "$(owned odla)" "$child"
 say %0 /triggers
 ok "the old trigger is loaded" "$(until_is 5 1 shown %0 'rename-check · once')" 1
 say %0 "lua:agent_send('$child', 'after the rename')"
 ok "the parent can still send to the child" "$(until_is 5 1 shown "$child" 'after the rename')" 1
 until_is 5 ready status %0 > /dev/null
 say %0 /quit; until_is 5 "" pid %0 > /dev/null
-X new-window -d -c "$T/one" "bash --norc"; say %3 "'$old' --continue --hide-compact"
-ok "Odle can still reopen the session for rollback" "$(until_is 5 "$parent_before" marker %3)" "$parent_before"
+# No running process should still hold or write state when the directory moves.
+say %2 /quit; until_is 5 "" pid %2 > /dev/null
+X kill-pane -t "$child" 2>/dev/null || :
+mv "$T/.odle" "$T/.odla"
+X new-window -d -c "$T/one" "bash --norc"; say %3 "'$B' --continue --hide-compact"
+ok "the conversation reopens from the new home" "$(until_is 5 1 shown %3 '› hello')" 1
+id(){ printf '%s' "$1" | python3 -I -c 'import base64,json,sys; s=sys.stdin.read(); print(json.loads(base64.urlsafe_b64decode(s+"="*(-len(s)%4)))["sessionId"])'; }
+ok "it is the same conversation" "$(id "$(marker odla %3)")" "$(id "$parent_before")"
+say %3 /triggers
+ok "its trigger moved with it" "$(until_is 5 1 shown %3 'rename-check · once')" 1
+ok "nothing recreated the old home" "$([ ! -e "$T/.odle" ] && echo yes)" yes
 ;;
 key)
 say %0 /sleep; ok "not without a session" "$(until_is 5 1 shown %0 'Not now: ')/$(runs %0)" 1/odla
@@ -166,9 +175,9 @@ X kill-pane -t %0 2>/dev/null; sleep .3; ok "it ends with its pane" "$(pgrep -f 
 missing)
 # As after a reload of an odla from before the ghost, which installs only odla.
 hello %0; X send-keys -t %0 C-d; until_is 5 "" pid %0 > /dev/null
-mkdir -p "$T/new" "$T/bin" "$T/from/crates/odle-cli/src/bin"; cp "$B" "$T/new/odla"; touch "$T/from/crates/odle-cli/src/bin/odla-ghost.rs"
+mkdir -p "$T/new" "$T/bin" "$T/from/crates/odla-cli/src/bin"; cp "$B" "$T/new/odla"; touch "$T/from/crates/odla-cli/src/bin/odla-ghost.rs"
 printf '#!/bin/sh\necho x >> "%s/builds"; cp "%s" "%s/new/"\necho '"'"'{"reason":"compiler-artifact","target":{"name":"odla"},"executable":"%s/new/odla"}'"'"'\n' "$T" "$(dirname "$B")/odla-ghost" "$T" "$T" > "$T/bin/cargo"; chmod +x "$T/bin/cargo"
-say %0 "clear; PATH=$T/bin:\$PATH ODLE_RELOAD_FROM=$T/from $T/new/odla -c --reloaded --hide-compact"
+say %0 "clear; PATH=$T/bin:\$PATH ODLA_RELOAD_FROM=$T/from $T/new/odla -c --reloaded --hide-compact"
 ok "a missing ghost is installed after a reload" "$(until_is 8 1 shown %0 'Building and installing')/$(until_is 5 yes sh -c "[ -x $T/new/odla-ghost ] && echo yes")" 1/yes
 sleep 1.5; ok "once, without another reload" "$(wc -l < "$T/builds" | tr -d ' ')/$(shown %0 'Reloaded Odla.')" 1/1; asleep %0
 ;;

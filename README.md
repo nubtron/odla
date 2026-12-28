@@ -8,7 +8,7 @@ It uses code mode: instead of calling tools one by one, the model writes
 what it needs ends up in the context.
 
 It is meant to be forked: keep your own [extensions](docs/extensions.md), in Rust, in
-`crates/odle-core/src/extension/local`. odla itself never changes that directory, so you
+`crates/odla-core/src/extension/local`. odla itself never changes that directory, so you
 can merge its updates without conflicts there.
 
 ```sh
@@ -29,9 +29,9 @@ In the interactive prompt, **Enter** sends, also to steer the agent while it wor
 and **Alt+Enter** queues a follow-up. **Esc** stops the work, **Ctrl+L** picks a
 model, **Shift+Tab** changes how much it thinks, and `/help` lists the commands.
 
-Settings are in `~/.odle/init.lua`: copy [`init.lua.example`](init.lua.example) there to
-start with. MCP servers are in `~/.odle/mcp.json`. Sessions and sign-ins are kept in
-`~/.odle`, too. If you have Odle installed, see [upgrading from Odle](docs/installing.md#upgrading-from-odle).
+Settings are in `~/.odla/init.lua`: copy [`init.lua.example`](init.lua.example) there to
+start with. MCP servers are in `~/.odla/mcp.json`. Sessions and sign-ins are kept in
+`~/.odla`, too. If you have Odle installed, see [upgrading from Odle](docs/installing.md#upgrading-from-odle).
 
 ## Documentation
 

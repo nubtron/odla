@@ -1,2 +1,2 @@
 [alias]
-publish-local = ["install", "--path", "crates/odle-cli", "--locked", "--force"]
+publish-local = ["install", "--path", "crates/odla-cli", "--locked", "--force"]

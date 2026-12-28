@@ -13,7 +13,7 @@ settings bad <<< "decision_model = 'openrouter/typesafe/jev-1.16' providers.open
 settings apart <<< "decision_model = 'box/typesafe/jev-1.16' providers.box = {api_key_command = 'echo the-key', $decisions} defaults.tools = 'separate'"
 settings off < /dev/null
 # say <home> <prompt>: what the last tool call returned. The chat model has a gateway of its own.
-say(){ ODLE_HOME=$T/$1 GATE_API_KEY=x GATE_BASE_URL=$url "$B" -m gate/z-ai/glm-5.3-flash "$2" > "$T/out" 2>&1 || cat "$T/out"; python3 -c '
+say(){ ODLA_HOME=$T/$1 GATE_API_KEY=x GATE_BASE_URL=$url "$B" -m gate/z-ai/glm-5.3-flash "$2" > "$T/out" 2>&1 || cat "$T/out"; python3 -c '
 import glob,json,os,sys
 last=max(glob.glob(sys.argv[1]+"/sessions/*/*.jsonl"),key=os.path.getmtime)
 for line in open(last):

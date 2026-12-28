@@ -11,7 +11,7 @@ tmux pane, the model gets two more tools, `scout` once [set up](mcp.md#scouts), 
   session is open again. You can type into them. Other panes in that window keep
   their place. A pane closes when its command ends, and what was printed is no longer in
   it. If you close it before, nothing is told.
-- What a command prints goes to the pane and to a file in `~/.odle/jobs`, with the exit
+- What a command prints goes to the pane and to a file in `~/.odla/jobs`, with the exit
   code, until the model is told. If the session is never opened again, that is removed
   after 30 days, once that tmux is gone. A program that draws on the whole screen
   leaves little of use there.
@@ -54,5 +54,5 @@ For status bars, sidebars and tmux-resurrect, odla sets options on its pane:
 
 - `@pi_agent_status`: `ready`, `working`, or `done-unseen` when it finished out of
   view. The name is that of pi's extension, so that the same tools show both.
-- `@odle_result`: `done <session file>` or `failed <error>` after each turn
-- `@odle_session_resurrect_v1`: the session to reopen, in base64url of JSON
+- `@odla_result`: `done <session file>` or `failed <error>` after each turn
+- `@odla_session_resurrect_v1`: the session to reopen, in base64url of JSON

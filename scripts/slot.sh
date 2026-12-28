@@ -4,29 +4,30 @@
 #        scripts/slot.sh take <branch>   check out a branch, new from main, in a free slot
 #        scripts/slot.sh free <slot>     give a slot back once its branch is in main
 # They are next to the main checkout, or in the folder that this names, which must exist:
-#        git config odle.slots /mnt/fast/odle.worktrees
+#        git config odla.slots /mnt/fast/odla.worktrees
 # There are up to 5, made when needed. To have another number:
-#        git config odle.slotCount 3
+#        git config odla.slotCount 3
 # odla may be in a directory of a larger repository: a slot is then a worktree of all of
 # it, and `take` prints where odla is in there. The main branch is that of `origin`, or else
 # `main`. To name another:
-#        git config odle.main master
+#        git config odla.main master
 # A slot with a branch is taken; a free one is clean and detached at a commit of main.
 # A free one has no `target`: that of the last one freed is kept, and a slot that is
 # taken starts with a clone of it, which takes no room on the disk until it changes.
 die(){ echo "$*" >&2; exit 1; }
 common=$(git -C "$(dirname "$0")" rev-parse --path-format=absolute --git-common-dir) || exit 1
-# Where odla is in the repository, such as `tools/odle/`: empty at the root.
+# Where odla is in the repository, such as `tools/odla/`: empty at the root.
 prefix=$(git -C "$(dirname "$0")/.." rev-parse --show-prefix) || exit 1
-main=$(git -C "$common" config odle.main || git -C "$common" symbolic-ref -q --short refs/remotes/origin/HEAD || echo main)
+setting(){ git -C "$common" config "$@"; }
+main=$(setting odla.main || setting odle.main || git -C "$common" symbolic-ref -q --short refs/remotes/origin/HEAD || echo main)
 main=${main#origin/}
-git -C "$common" show-ref -q --verify "refs/heads/$main" || die "There is no branch $main. Name the main one with: git config odle.main <branch>"
-count=$(git -C "$common" config odle.slotCount || echo 5)
-[[ $count =~ ^[1-9][0-9]?$ ]] || die "odle.slotCount must be a number from 1 to 99, not '$count'."
-if dir=$(git -C "$common" config --type=path odle.slots); then
-    [[ $dir == /* ]] || die "odle.slots must be an absolute path, not '$dir'."
+git -C "$common" show-ref -q --verify "refs/heads/$main" || die "There is no branch $main. Name the main one with: git config odla.main <branch>"
+count=$(setting odla.slotCount || setting odle.slotCount || echo 5)
+[[ $count =~ ^[1-9][0-9]?$ ]] || die "odla.slotCount must be a number from 1 to 99, not '$count'."
+if dir=$(setting --type=path odla.slots || setting --type=path odle.slots); then
+    [[ $dir == /* ]] || die "odla.slots must be an absolute path, not '$dir'."
     # Made here, it could end up in the mount point of a drive that is not mounted.
-    [ -d "$dir" ] || die "$dir, set as odle.slots, does not exist. Mount its drive, or create it."
+    [ -d "$dir" ] || die "$dir, set as odla.slots, does not exist. Mount its drive, or create it."
 else
     dir=${common%/.git}.worktrees
 fi
@@ -54,7 +55,8 @@ keep(){
     [ -e "$1/target" ] || return 0
     # Only the dependencies: our own crates differ per branch, and build in seconds.
     # What old versions of dependencies leave adds up, so start anew at times.
-    if (cd "$1" && for profile in dev quick; do cargo clean -q --offline --target-dir target --profile $profile -p odla -p odle-core || exit; done) &&
+    local core=odla-core; [ ! -d "$1/crates/odle-core" ] || core=odle-core
+    if (cd "$1" && for profile in dev quick; do cargo clean -q --offline --target-dir target --profile $profile -p odla -p "$core" || exit; done) &&
         [ "$(du -sm "$1/target" | cut -f1)" -lt 4000 ]; then
         rm -rf "$cache"; mv "$1/target" "$cache"
     else

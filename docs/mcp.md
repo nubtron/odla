@@ -2,7 +2,7 @@
 
 ## MCP servers
 
-They go in `~/.odle/mcp.json`, in the format of other clients, so entries can be
+They go in `~/.odla/mcp.json`, in the format of other clients, so entries can be
 copied. Odla reads only that file, never one in a project, as an entry can run
 any program.
 
@@ -43,7 +43,7 @@ runs, or shows its details, including why its last start failed; `/mcp <server>`
 opens the same for one server, and
 `/mcp login <server>` signs in without the list, also within a session. If the browser is on
 another computer, paste the address that it ends at. Sign-ins are kept
-[encrypted](sessions.md#secrets) in `~/.odle/mcp-auth`, are shared by all odlas, and renew
+[encrypted](sessions.md#secrets) in `~/.odla/mcp-auth`, are shared by all odlas, and renew
 themselves.
 
 Do not write keys into `mcp.json`. `${NAME}` stands for an environment variable, and a

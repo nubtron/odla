@@ -3,11 +3,11 @@
 # Usage: scripts/check-mcp.sh path/to/odla
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir "$T/work" "$T/home" "$T/apart" "$T/tools" "$T/many"; cd "$T/work" || exit
 # Keeps odla from opening the browser.
-export SSH_CONNECTION=test ODLE_HOME=$T/home; unset TMUX
+export SSH_CONNECTION=test ODLA_HOME=$T/home; unset TMUX
 python3 -I "$here/mock-server.py" "$T/port" & model=$!; python3 -I "$here/mock-mcp.py" http "$T/mcp" & mcp=$!; disown -a
-X="tmux -L odlemcp-$$ -f /dev/null"; trap 'kill $model $mcp; $X kill-server 2>/dev/null; rm -rf "$T"' EXIT
+X="tmux -L odlamcp-$$ -f /dev/null"; trap 'kill $model $mcp; $X kill-server 2>/dev/null; rm -rf "$T"' EXIT
 until [ -s "$T/port" ] && [ -s "$T/mcp" ]; do sleep .1; done; url=http://127.0.0.1:$(cat "$T/mcp"); : > "$T/mcp.log"
-export OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") ODLE_MODEL=openrouter/z-ai/glm-5.3-flash
+export OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") ODLA_MODEL=openrouter/z-ai/glm-5.3-flash
 ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; fi; }
 # Stands in for the keychain, which has to keep the user's own. It gives up while $T/locked is there.
 mkdir "$T/bin"; cat > "$T/bin/security" <<END
@@ -52,9 +52,9 @@ for path in glob.glob(sys.argv[1]+"/sessions/*/*.jsonl"):
     for line in lines.splitlines():
         for part in (json.loads(line).get("message") or {}).get("content") or []:
             if isinstance(part.get("content"),list): text="".join(x.get("text","") for x in part["content"])
-print(text.strip())' "$ODLE_HOME" "$d"; }
+print(text.strip())' "$ODLA_HOME" "$d"; }
 
-calling(){ export ODLE_HOME=$T/tools
+calling(){ export ODLA_HOME=$T/tools
 ok "a word finds tools" "$(say 'lua:print(mcp.help("my-jira", "issues"))')" "search-issues{text=, [fields=], [limit=]}: Search issues by text."
 ok "all about one tool" "$(say 'lua:print(mcp.help("my_jira", "search_issues"))' | grep -cE '^(More about it.|Arguments: .*"limit")')" 2
 ok "a hidden tool is not there" "$(say 'lua:print(mcp.help("my-jira"):find("delete"), pcall(mcp.my_jira.delete_all))' | head -1)" "nil	false	mcp: \`my-jira\` has no tool \`delete_all\`. It has:"
@@ -69,8 +69,8 @@ ok "a key in a header" "$(say 'lua:print(mcp.fixed.search_issues{text = "b"}.dat
 echo Bearer old > "$T/token"
 ok "a key that expired is read again" "$(say "lua:mcp.keyed.search_issues{text = 'a'} bash('echo Bearer fixed > $T/token') print(mcp.expiring.search_issues{text = 'b'}.data.found[1])")" "b"
 ok "an unknown server" "$(say 'lua:print(pcall(mcp.nope.x))' | grep -c 'no MCP server `nope`; there is atlassian, broken')" 1
-ok "as a separate tool" "$(ODLE_HOME=$T/apart say 'call:mcp {"server":"open","tool":"search-issues","arguments":{"text":"c"}}')" '{"found": ["c"], "given": {"text": "c"}}'
-export ODLE_HOME=$T/many; decisions the-key; slow='"why is it slow, looking at the page"'
+ok "as a separate tool" "$(ODLA_HOME=$T/apart say 'call:mcp {"server":"open","tool":"search-issues","arguments":{"text":"c"}}')" '{"found": ["c"], "given": {"text": "c"}}'
+export ODLA_HOME=$T/many; decisions the-key; slow='"why is it slow, looking at the page"'
 ok "many tools are not all listed" "$(say 'lua:print(mcp.help("many"))' | tail -1 | sed 's/ Ask.*each:/ .../')" "It has 50 tools. ... logs (3)"
 ok "a word finds some of many" "$(say 'lua:print(mcp.help("many", "logs"))' | cut -d'{' -f1 | tr '\n' ' ')" "list_logs search_logs clear_logs "
 ok "a decision model finds those for a task" "$(say "lua:print(mcp.help('many', $slow))" | sed -n '1p;2p;$=' | tr '\n' ' ')" "Those that fit best, of 50: start_trace{}: Records what the page does 11 "
@@ -111,9 +111,9 @@ $X new-session -d -x 200 -y 40 "$B --hide-compact"; sleep 1; shot(){ $X capture-
 ok "servers at the start" "$(shot | grep -c 'atlassian, broken')" 1
 $X send-keys "/mcp" Enter; sleep .4; ok "/mcp" "$(shot | grep -cE '^(→ |  )(●|○) (slack .*own/mcp · signed in|atlassian .*dcr/mcp( · needs sign-in)?)$')" 2
 ok "/mcp shows those for other agents" "$(shot | grep -cE '^(→ |  )(●|○) looker .*stdio · not for main$')" 1
-ok "a scout has them as its own" "$($X new-session -d -x 200 -y 40 -s scout "$B --agent scout --model $ODLE_MODEL --hide-compact"; sleep 1; $X send-keys -t scout /mcp Enter; sleep .4; $X capture-pane -p -t scout | grep -cE '^(→ |  )(●|○) looker .*stdio$'; $X kill-session -t scout)" 1
+ok "a scout has them as its own" "$($X new-session -d -x 200 -y 40 -s scout "$B --agent scout --model $ODLA_MODEL --hide-compact"; sleep 1; $X send-keys -t scout /mcp Enter; sleep .4; $X capture-pane -p -t scout | grep -cE '^(→ |  )(●|○) looker .*stdio$'; $X kill-session -t scout)" 1
 mkdir "$T/only"; echo '{"mcpServers": {"looker": {"command": "x", "scout": true}}}' > "$T/only/mcp.json"
-ok "a server only for other agents is not none" "$($X new-session -d -x 200 -y 40 -s only "ODLE_HOME=$T/only $B --hide-compact"; sleep 1; $X send-keys -t only /mcp Enter; sleep .4; $X capture-pane -p -t only | grep -cE '^(→ |  )(●|○) looker  x · not for main$'; $X kill-session -t only)" 1
+ok "a server only for other agents is not none" "$($X new-session -d -x 200 -y 40 -s only "ODLA_HOME=$T/only $B --hide-compact"; sleep 1; $X send-keys -t only /mcp Enter; sleep .4; $X capture-pane -p -t only | grep -cE '^(→ |  )(●|○) looker  x · not for main$'; $X kill-session -t only)" 1
 $X send-keys Escape; sleep .4; $X send-keys "/mcp" Enter; sleep .4; $X send-keys "jira"; sleep .4; ok "/mcp searches what servers are for" "$(shot | grep -cE 'MCP servers  › jira|Issues of the team')" 2
 $X send-keys Escape; sleep .4; $X send-keys "/mcp" Enter Enter; sleep .4; ok "Enter on a server opens what can be done with it" "$(shot | grep -c '^→ Sign in$')" 1
 $X send-keys Escape; sleep .4; $X send-keys "/mcp slack" Enter; sleep .4; ok "/mcp <server> opens it" "$(shot | grep -c '^→ Sign out$')" 1

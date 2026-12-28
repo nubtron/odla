@@ -115,7 +115,7 @@ A [scout](mcp.md#scouts) has only `history`.
 
 `read` shows the model an image: PNG, JPEG, GIF or WebP. One with more than 2000
 pixels on a side, or larger than 3.5 MB, is first made smaller, with `sips` on macOS
-and ImageMagick elsewhere. Copies are kept in `~/.odle/images`, which sessions
+and ImageMagick elsewhere. Copies are kept in `~/.odla/images`, which sessions
 refer to: without them, an old conversation goes on without its images. A model that
 does not see images gets a note in their place. The interface does not draw them.
 

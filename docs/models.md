@@ -1,7 +1,7 @@
 # Models
 
 Most models need no settings: their limits come from rig's catalog, and one it
-does not list is taken to have a 1M context. `~/.odle/init.lua` changes that
+does not list is taken to have a 1M context. `~/.odla/init.lua` changes that
 without a rebuild. It is read at each start and by `/model`. To start with one, copy
 [`init.lua.example`](../init.lua.example) there, which has the common settings commented
 out. It may look like this:
@@ -77,7 +77,7 @@ between machines, but no files, commands, `print` or `pcall`, and has to end wit
 This is against accidents and is not a sandbox: `api_key_command` runs in your shell.
 Odla never reads such a file from a project.
 
-The entries that come with odla are in `crates/odle-core/models.lua`.
+The entries that come with odla are in `crates/odla-core/models.lua`.
 Whatever the provider, the system prompt goes before the conversation, so that it is
 read from the provider's cache.
 The built-in picker offers one Codex model per OpenAI family: Sol, Astra, Terra,
@@ -213,7 +213,7 @@ shows in the cost only when the provider reports what a call cost.
 
 By default, automatic compaction, `/compact` and summaries of branches use the active
 model and effort.
-To use a different model for summaries, add this to `~/.odle/init.lua`:
+To use a different model for summaries, add this to `~/.odla/init.lua`:
 
 ```lua
 compaction_model = "codex/gpt-6.1-terra"

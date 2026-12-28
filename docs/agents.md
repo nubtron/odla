@@ -2,7 +2,7 @@
 
 The model can start other agents in [tmux](tmux.md). `agent` is one like itself. Others
 have a type, with a prompt, a model and tools of their own. `scout` is built in; set up
-more in `~/.odle/init.lua`:
+more in `~/.odla/init.lua`:
 
 ```lua
 agents.reviewer = {

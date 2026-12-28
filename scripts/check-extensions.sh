@@ -9,10 +9,10 @@ if [ $# != 1 ]; then
   for section in $sections; do cat "$out/$section"; done; exit
 fi
 T=$(realpath "$(mktemp -d)"); mkdir "$T/work" "$T/home"; cd "$T/work" || exit
-X(){ tmux -L "odleext-$$" -f /dev/null "$@"; }
+X(){ tmux -L "odlaext-$$" -f /dev/null "$@"; }
 python3 -I "$here/mock-server.py" "$T/port" & mock=$!; disown; trap 'kill $mock; X kill-server 2>/dev/null; rm -rf "$T"' EXIT
 until [ -s "$T/port" ]; do sleep .1; done; unset TMUX
-export ODLE_HOME=$T/home OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") ODLE_RELOAD_FROM=$T/none
+export ODLA_HOME=$T/home OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") ODLA_RELOAD_FROM=$T/none
 # set_up <what to set besides the models>
 set_up(){ echo "default_model = 'openrouter/z-ai/glm-5.3-flash' roles.flash = 'openrouter/z-ai/small' show_results = true $1" > "$T/home/init.lua"; rm -f "$T/home/approved.json"; }; set_up
 ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; shot; fi; }

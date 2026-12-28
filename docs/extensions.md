@@ -1,7 +1,7 @@
 # Extensions
 
 These are parts of odla that can be turned off, or set up in
-`~/.odle/init.lua`:
+`~/.odla/init.lua`:
 
 ```lua
 extensions.triggers = {every = 60, sure_no = 0.25, judging = 30, judged = 100}
@@ -112,8 +112,8 @@ A mistake in one of these turns off only the extension it is about, and is shown
   each turn. The model can send 20 messages (`limit`) until you say something, so that
   two agents do not go on for ever. Messages are not kept: one that waits is lost when
   its receiver ends, changes the session or is stopped with Esc. They go through a
-  socket for each odla in `~/.odle/run`, which only you can use. It works on macOS and
-  Linux, WSL included, between odlas with the same `ODLE_HOME`. The list shows when
+  socket for each odla in `~/.odla/run`, which only you can use. It works on macOS and
+  Linux, WSL included, between odlas with the same `ODLA_HOME`. The list shows when
   an odla is waiting for its user. It shows the kind of prompt, not its contents.
   During startup trust or settings approval it can be listed, but cannot take messages yet.
 
@@ -125,7 +125,7 @@ A mistake in one of these turns off only the extension it is about, and is shown
   refuses all pull requests. It goes by the text of a call, against accidents: a
   command put together from pieces, or in a file that is run, gets past it. What you run with `!` is up to you.
 
-To add one, implement `Extension` in a module of `crates/odle-core/src/extension`
+To add one, implement `Extension` in a module of `crates/odla-core/src/extension`
 and add it to the list there. In a fork, use the directory `local` there, which odla
 itself never changes, so that merges have no conflicts. It is made by a function that gets a
 `Loader`: its settings, whether the session goes on between prompts, and with `agent` the
@@ -149,7 +149,7 @@ With `keys` it can suggest a key for a command, as `("alt+r", "/recap")`, in the
 off, and choose another for the command. If odla or an extension before it uses the key
 already, that stays.
 
-What it shows is data, a `View` of `crates/odle-core/src/view.rs`: styled lines, code
+What it shows is data, a `View` of `crates/odla-core/src/view.rs`: styled lines, code
 and Markdown. The interface draws it, so an extension needs no change there.
 `host.panel(key, place, view)` keeps one above or below the prompt until
 `close_panel(key)`, such as a summary or the state of a monitor. Spinners and the
@@ -240,7 +240,7 @@ must be quick.
 `host.ask(view, choices)` asks the user for one of some choices. For anything else,
 `host.dialog()` gives an extension the place of the prompt and all keys, until it
 drops it: it shows a `View`, waits for the next input, and shows another. In
-`crates/odle-core/src/dialog.rs` are buttons, lists, a text field and a canvas for
+`crates/odla-core/src/dialog.rs` are buttons, lists, a text field and a canvas for
 diagrams to use there. Ctrl+C always closes a dialog, and `odla "..."` has nobody to
 ask, so an extension must know what to do without an answer. Use `host.dialog_for(reason)`
 to report a more specific reason to other odlas, such as `WaitReason::Approval`. Keys count only after a

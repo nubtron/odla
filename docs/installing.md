@@ -16,23 +16,25 @@ the installed binary.
 
 ## Upgrading from Odle
 
-Odla uses the same `~/.odle` (or `ODLE_HOME`), including your settings,
-sessions, triggers and sign-ins. There is no data to move. The two sets of
-binaries install alongside each other as `odle` and `odle-ghost`, and `odla`
-and `odla-ghost`.
+Odla keeps its settings, sessions, triggers and sign-ins in `~/.odla`. If only
+`~/.odle` exists, Odla uses it until you move it. `ODLA_HOME` overrides the
+location; the old `ODLE_HOME` also works if `ODLA_HOME` is unset.
 
-1. Install Odla from a trusted checkout as above. If you have an auto-installer
-   or `reload.command`, update it to install both `odla` and `odla-ghost` and
-   print the path to `odla` last if it is used for reloads.
-2. Start `odla` in a fresh terminal pane with the same `ODLE_HOME` as the old
-   agents. Run `/reload-quick all` **from Odla**, not from Odle: the old builder
-   looks for the old binary name. The old sessions restart in the same panes
-   when idle, including sessions that were sleeping.
-3. Check `/agents`. Close any open lists and stash unsent drafts with Ctrl+S
-   so those panes can reload. For a session the reload missed, reopen it with
-   `odla --session <id>` in its original directory after it has closed. Keep
-   the old binaries until no pane needs them to wake up and you no longer need
-   to roll back.
+1. Install `odla` and `odla-ghost` from a trusted checkout as above. Update any
+   scripts and custom `reload.command` to use the new commands and paths.
+2. Let work finish, record the session IDs shown by `/agents`, and quit every
+   open Odle or Odla session, including sleeping ones. Back up `~/.odle`, then
+   move it to `~/.odla` if the destination does not already exist. Don't merge
+   two state directories blindly. Update any absolute paths in settings or
+   trigger scripts that refer to the old location.
+3. From each session's working directory, use `odla --session <id>` to open the
+   exact conversation, or `odla --resume` to pick one. The key for existing sign-ins is
+   copied to the new keychain entry when needed; no sign-in files are rewritten.
+   Remove the old binaries only after verifying that your sessions work.
+
+If you only want to switch binaries, first leave the old state in place. Start
+Odla with the same state directory and run `/reload-quick all` from it. Avoid
+running `/reload all` from Odle: its builder looks for the old executable name.
 
 ## In a larger repository
 
@@ -40,7 +42,7 @@ odla can be in any directory of another repository. Add it with `git subtree`, f
 root of that repository, so that it can get updates; a plain copy works too, without those:
 
 ```sh
-git subtree add --squash --prefix tools/odle https://github.com/nubtron/odla.git main
+git subtree add --squash --prefix tools/odla https://github.com/nubtron/odla.git main
 ```
 
 Then run all commands of these pages in that directory:
@@ -56,23 +58,23 @@ of odla's history too; `pull` goes on in the way that you added it.
 `push` sends only the commits that change odla, and of those only that part, but with their
 whole messages and authors.
 
-To exchange changes with a fork of odla instead, name it in a file `.odle-subtrees` at the
+To exchange changes with a fork of odla instead, name it in a file `.odla-subtrees` at the
 root of the repository, and commit that. Each copy of odla can have its own:
 
 ```ini
-[subtree "tools/odle"]
+[subtree "tools/odla"]
     remote = https://github.com/me/odla.git
 ```
 
 - **Merge updates with a merge commit.** Git finds the last update by its commits, so if a
   pull request with one is squashed or rebased, a later `pull` can fail or conflict.
-- **Mention it in the `AGENTS.md` at the root**, such as "Before changing `tools/odle`, read
-  `tools/odle/AGENTS.md`": agents started at the root do not load that one.
+- **Mention it in the `AGENTS.md` at the root**, such as "Before changing `tools/odla`, read
+  `tools/odla/AGENTS.md`": agents started at the root do not load that one.
 
 `/reload` finds the directory by itself. A slot of `scripts/slot.sh` is a worktree of the
 whole repository, and `take` prints the path of odla in it. The main branch is that of
-`origin`, or the one set with `git config odle.main <branch>`. If five worktrees are too many, run
-`git config odle.slotCount <number>`. Such settings are only for your clone.
+`origin`, or the one set with `git config odla.main <branch>`. If five worktrees are too many, run
+`git config odla.slotCount <number>`. Such settings are only for your clone.
 
 If a `Cargo.toml` above it has a `[workspace]` whose `members` match directories of odla,
 add odla's to its `exclude`: odla is a workspace of its own.
@@ -125,7 +127,7 @@ Ctrl+S and type `/reload`: it is there again after.
 
 ### Another checkout or build
 
-`reload` in `~/.odle/init.lua` changes where the new odla comes from. It is read at each
+`reload` in `~/.odla/init.lua` changes where the new odla comes from. It is read at each
 reload, so a change needs no restart:
 
 ```lua
@@ -133,12 +135,12 @@ reload.from = "~/repos/my-odla"
 reload.command = "git pull --ff-only >&2 && scripts/my-build.sh"
 ```
 
-- `from` is the directory of odla to use, as when the original one was moved. `ODLE_RELOAD_FROM`,
+- `from` is the directory of odla to use, as when the original one was moved. `ODLA_RELOAD_FROM`,
   set before launching Odla, goes before it. Only point them at code you trust: Cargo can
   run build scripts from that checkout.
 - `command` runs in a shell in that directory instead of Cargo, for all of the above. The
   last line it prints has to be the path of the new `odla`, from that directory or
-  absolute. `ODLE_RELOAD` is `quick` for `/reload-quick`, else `release`. If it fails, Odla
+  absolute. `ODLA_RELOAD` is `quick` for `/reload-quick`, else `release`. If it fails, Odla
   shows what it wrote to stderr, or else to stdout, and stays open. It cannot ask you
   anything, and Esc stops all that it started. It also has to put `odla-ghost` beside
   `odla`, or sessions cannot sleep.

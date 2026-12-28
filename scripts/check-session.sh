@@ -10,7 +10,7 @@ rest="default_model = 'gate/z-ai/glm-5.3-flash' roles.flash = 'gate/odla-ask-tes
 echo "$rest show_results = true providers.gate = {vendor = 'openrouter', models = {['z-ai/glm-5.3-flash'] = {context_window = 60000}}}" > "$T/on/init.lua"
 echo "$rest show_results = true providers.gate = {vendor = 'openrouter'} defaults.tools = 'separate'" > "$T/apart/init.lua"
 # say <home> <prompts, a line for each>: what the last tool call returned
-say(){ ODLE_HOME=$T/$1 GATE_API_KEY=x GATE_BASE_URL=$url "$B" <<< "$2" > "$T/out" 2>&1 || cat "$T/out"; python3 -c '
+say(){ ODLA_HOME=$T/$1 GATE_API_KEY=x GATE_BASE_URL=$url "$B" <<< "$2" > "$T/out" 2>&1 || cat "$T/out"; python3 -c '
 import glob,json,os,sys
 last=max(glob.glob(sys.argv[1]+"/sessions/*/*.jsonl"),key=os.path.getmtime)
 text=""

@@ -8,14 +8,14 @@ if [ $# = 1 ]; then
     wait; cat "$out"/*; rm -r "$out"; exit
 fi
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir -p "$T/one" "$T/two" "$T/home" "$T/bin"
-unset TMUX TMUX_PANE ODLE_CHILD
-X(){ tmux -L "odleagents-$$" -f /dev/null "$@"; }
+unset TMUX TMUX_PANE ODLA_CHILD
+X(){ tmux -L "odlaagents-$$" -f /dev/null "$@"; }
 python3 -I "$here/mock-server.py" "$T/port" & mock=$!; disown
 trap 'X kill-server 2>/dev/null; kill $mock; rm -rf "$T"' EXIT
 until [ -s "$T/port" ]; do sleep .1; done
 # Reloads into the same binary, without building.
-printf '#!/bin/sh\necho "$@" >> "$ODLE_HOME/builds"\necho '"'"'{"reason":"compiler-artifact","target":{"name":"odla"},"executable":"%s"}'"'"'\n' "$B" > "$T/bin/cargo"; chmod +x "$T/bin/cargo"
-export ODLE_HOME=$T/home OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") ODLE_RELOAD_FROM=$T PATH=$T/bin:$PATH
+printf '#!/bin/sh\necho "$@" >> "$ODLA_HOME/builds"\necho '"'"'{"reason":"compiler-artifact","target":{"name":"odla"},"executable":"%s"}'"'"'\n' "$B" > "$T/bin/cargo"; chmod +x "$T/bin/cargo"
+export ODLA_HOME=$T/home OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") ODLA_RELOAD_FROM=$T PATH=$T/bin:$PATH
 echo 'default_model = "openrouter/z-ai/glm-5.3-flash" show_results = true' > "$T/home/init.lua"
 [ "$2" != off ] || echo 'extensions.agents = false' >> "$T/home/init.lua"
 ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; for p in $(X list-panes -a -F '#{pane_id}'); do echo "--- $p"; X capture-pane -p -J -t "$p" -S -; done; fi; }
@@ -122,15 +122,15 @@ say %0 "/reload all"; ok "or a full one" "$(until_is 5 1 grep -c -- "--profile r
 child)
 say %0 'lua:print(agent("say hello"))'
 ok "a child's reply wakes its parent" "$(until_is 10 1 shown %0 'The agent you started (pane %1, session ')/$(until_is 5 3 shown %0 LAST-LINE)" 1/3
-ok "and counts as collected" "$(X show-options -pqv -t %1 @odle_seen | grep -c .)" 1
-until_is 5 ready status %0 > /dev/null; result=$(X show-options -pqv -t %1 @odle_result); say %1 /reload; until_is 10 2 shown %1 '› say hello' > /dev/null  # shown again by the new process
-ok "a reload leaves its result" "$(X show-options -pqv -t %1 @odle_result)" "${result:-a result}"
+ok "and counts as collected" "$(X show-options -pqv -t %1 @odla_seen | grep -c .)" 1
+until_is 5 ready status %0 > /dev/null; result=$(X show-options -pqv -t %1 @odla_result); say %1 /reload; until_is 10 2 shown %1 '› say hello' > /dev/null  # shown again by the new process
+ok "a reload leaves its result" "$(X show-options -pqv -t %1 @odla_result)" "${result:-a result}"
 say %1 'lua:print(agent_send("parent", "a question"))'
 ok "a child can ask" "$(until_is 5 1 shown %0 'a question')" 1
 until_is 8 2 shown %0 'The agent you started (pane %1' > /dev/null; sleep .5; until_is 5 ready status %0 > /dev/null
 ;;
 more)
-panes(){ X list-panes -a -f '#{@odle_owner}' -F '#{pane_id}' | sort -t% -k2 -n | tr '\n' ' '; }
+panes(){ X list-panes -a -f '#{@odla_owner}' -F '#{pane_id}' | sort -t% -k2 -n | tr '\n' ' '; }
 count(){ panes | wc -w | tr -d ' '; }
 say %0 'lua:agent("say hello")'; until_is 10 1 shown %0 'The agent you started (pane %1' > /dev/null
 say %0 'lua:agent_send("%1", "a follow-up")'

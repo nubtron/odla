@@ -7,7 +7,7 @@ here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1") || exit 1; shift
 mode=; [ "$1" != separate ] || { mode=separate; shift; }
 sections=${*:-basics results thinking compact shell jobs images stash keymap reply models compaction reload reload-tool reload-late retry tree fork}
 for s in $sections; do case $s in basics|results|thinking|compact|shell|jobs|images|stash|keymap|reply|models|compaction|reload|reload-tool|reload-late|retry|tree|fork) ;; *) echo "FAIL no section $s"; exit 1;; esac; done
-unset ODLE_RELOAD_FROM
+unset ODLA_RELOAD_FROM
 reload=/reload-quick; [[ $B != */release/* ]] || reload=/reload
 
 all(){ $X capture-pane -p -S - -J; }
@@ -40,7 +40,7 @@ leave(){ before=$(pid); keys C-c C-c; ok "exits" 'ps -p ${before:-0} -o pid= | w
 installed(){ cksum < "$T/install/bin/odla"; }
 
 setup(){
-    T=$(mktemp -d); X="tmux -L odletest-$$-$1 -f /dev/null"
+    T=$(mktemp -d); X="tmux -L odlatest-$$-$1 -f /dev/null"
     trap '$X kill-server 2>/dev/null; kill $mock; rm -rf "$T"' EXIT; trap 'exit 1' INT TERM HUP
     mkdir -p $T/work/.agents/skills/try-{me,too} $T/home $T/install/bin $T/bin
     printf -- '---\ndescription: Tries it.\n---\nSKILL-BODY\n' > $T/work/.agents/skills/try-me/SKILL.md
@@ -56,7 +56,7 @@ setup(){
     build=120; if [[ $B != */release/* && $B != */quick/* ]]; then build=10
         cat > $T/bin/cargo <<EOF
 #!/bin/sh
-[ -f crates/odle-cli/Cargo.toml ] || exec "$(command -v cargo)" "\$@"
+[ -f crates/odla-cli/Cargo.toml ] || exec "$(command -v cargo)" "\$@"
 [ ! -f "$T/hold-build" ] || exec sleep 15
 [ ! -f "$T/slow-build" ] || sleep 4
 install -m 755 "$B" "$T/install/bin/odla"
@@ -65,7 +65,7 @@ EOF
         chmod +x $T/bin/cargo
     fi
     python3 -I "$here/mock-server.py" $T/port & mock=$!; while [ ! -s $T/port ]; do sleep .05; done
-    run="cd $T/work; TMPDIR=$T PATH=$T/bin:\$PATH CARGO_INSTALL_ROOT=$T/install CARGO_NET_OFFLINE=true ODLE_HOME=$T/home OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat $T/port) $B -m openrouter/z-ai/glm-5.3-flash --hide-compact"
+    run="cd $T/work; TMPDIR=$T PATH=$T/bin:\$PATH CARGO_INSTALL_ROOT=$T/install CARGO_NET_OFFLINE=true ODLA_HOME=$T/home OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat $T/port) $B -m openrouter/z-ai/glm-5.3-flash --hide-compact"
     $X new-session -d -x 80 -y 24 "sh"; $X set -s extended-keys on; $X set -s extended-keys-format csi-u
     tty=$($X display-message -p '#{pane_tty}' | sed 's#/dev/##')
     start
@@ -79,7 +79,7 @@ selectable_models = {
   "openrouter/z-ai/glm-5.3-flash",
   "openrouter/picker-alpha",
   "openrouter/picker-beta",
-  "odle-picker-unconfigured/unknown",
+  "odla-picker-unconfigured/unknown",
 }
 providers.openrouter = {models = {["picker-alpha"] = {context_window = 257000}, ["picker-beta"] = {default_effort = "high"}}}
 EOF
@@ -235,7 +235,7 @@ look(){ if [ -n "$mode" ]; then keys -l "call:read {\"path\":\"$1\"}"; else keys
 images(){
     png $T/work/small.png 30 20; png $T/work/large.png 3000 1500; png "$T/work/Screenshot at 1.02.03"$'\xe2\x80\xaf'"PM.png" 40 40
     look small.png; idle 1; ok "the model is shown an image" 'n "SAW 30x20"' 1
-    ok "the session has only its name" 'log | grep -c "odle:[0-9a-f-]*.png"; logged iVBOR' $'1\n0'
+    ok "the session has only its name" 'log | grep -c "odla:[0-9a-f-]*.png"; logged iVBOR' $'1\n0'
     look small.png; idle 2; ok "and one copy is kept" 'ls $T/home/images | wc -l | tr -d " "' 1
     look 'Screenshot at 1.02.03 PM.png'; idle 3; ok "a screenshot is found by its plain name" 'n "SAW 40x40"' 1
     if command -v sips magick convert > /dev/null; then look large.png; idle 4; ok "a large one is made smaller" 'n "SAW 2000x1000"' 1; else look small.png; idle 4; fi
@@ -246,7 +246,7 @@ images(){
     fi
     printf '#!/bin/sh\n[ ! -e "%s/work/copied" ] || cp "%s/work/small.png" "$2"\n' "$T" "$T" > $T/bin/osascript; chmod +x $T/bin/osascript
     keys C-v; ok "there may be none to paste" 'n "There is no image in the clipboard"' 1
-    touch $T/work/copied; keys "see " C-v; ok "Ctrl+V pastes one as a file" 'all | tr -d "\n " | grep -c "›see/.*odle-paste-.*\.png"' 1
+    touch $T/work/copied; keys "see " C-v; ok "Ctrl+V pastes one as a file" 'all | tr -d "\n " | grep -c "›see/.*odla-paste-.*\.png"' 1
     keys C-c; await 'n "› see"' 0; leave
     echo "show_results = true defaults = {images = false${mode:+, tools = 'separate'}}" > $T/home/init.lua; $X clear-history; start "" -c; look small.png
     ok "a model without eyes gets a note" 'n "SAW NOTHING"' 1
@@ -313,7 +313,7 @@ models(){
     ok "model switch keeps the conversation" 'grep -l "after model switch" "$T"/home/sessions/*/*.jsonl | xargs grep -l usetool | wc -l | tr -d " "' 1
     keys '/model openrouter/not-in-picker' Enter; ok "explicit model can be outside the picker" 'n "not-in-picker 1M M ·"' 1
     keys C-l 'unconfigured' Enter
-    ok "an unusable model leaves the active model unchanged" 'n "set ODLE_PICKER_UNCONFIGURED_API_KEY" "not-in-picker 1M M ·"' 1/1
+    ok "an unusable model leaves the active model unchanged" 'n "set ODLA_PICKER_UNCONFIGURED_API_KEY" "not-in-picker 1M M ·"' 1/1
     keys '/effort low' Enter 'with another model' Enter; idle 3; leave
     keys "clear; ${run% -m *} -c --hide-compact" Enter; ok "a session goes on with its model and effort" 'n "not-in-picker 1M L ·"' 1; await raw 1
     ok "and its context and cost" 'all | grep -cE "^ +2% \\\$0.75 .*not-in-picker 1M L · .* · 20.1k *$"' 1
@@ -322,8 +322,8 @@ models(){
     start "" "-e max -c"; ok "what is asked for comes first" 'n "glm-5.3-flash 1M Max ·"' 1; leave
     keys "clear; ${run% -m *} -m openrouter/picker-alpha -r --hide-compact" Enter; await 'n "Resume a session"' 1; keys Enter
     ok "also for a session that is picked" 'n "picker-alpha 257k M ·"' 1; leave
-    sed -i.bak 's/not-in-picker/x/; s#"openrouter/x"#"odle-picker-unconfigured/x"#' "$T"/home/sessions/*/*.jsonl; echo 'default_model = "openrouter/picker-beta"' >> "$T/home/init.lua"
-    keys "clear; ${run% -m *} -c --hide-compact" Enter; ok "without its key, the default is used" 'n "Could not go on with odle-picker-unconfigured/x" "picker-beta 1M H ·"' 1/1
+    sed -i.bak 's/not-in-picker/x/; s#"openrouter/x"#"odla-picker-unconfigured/x"#' "$T"/home/sessions/*/*.jsonl; echo 'default_model = "openrouter/picker-beta"' >> "$T/home/init.lua"
+    keys "clear; ${run% -m *} -c --hide-compact" Enter; ok "without its key, the default is used" 'n "Could not go on with odla-picker-unconfigured/x" "picker-beta 1M H ·"' 1/1
 }
 
 keymap(){
@@ -406,7 +406,7 @@ reload(){
     keys "after reload" Enter; idle 3
     ok "reloaded Odla accepts prompts in the same session" 'grep -l "after reload" "$T"/home/sessions/*/*.jsonl | xargs grep -l usetool | wc -l | tr -d " "' 1
     ok "reload preserves thinking effort" '$X capture-pane -p | grep -cF "glm-5.3-flash 1M H ·"' 1
-    leave; $X clear-history; start "export ODLE_RELOAD_FROM='$T/work'; " -c
+    leave; $X clear-history; start "export ODLA_RELOAD_FROM='$T/work'; " -c
     keys "/reload" Enter; ok "failed reload shows diagnostics" 'n "Cargo install failed"' 1
     ok "failed reload leaves installed Odla unchanged" installed "$was"
     keys "/help" Enter; ok "failed reload leaves Odla usable" 'n "Enter sends or steers"' 1
@@ -416,7 +416,7 @@ reload(){
     keys 'please reload Odla' Enter; ok "the reload tool uses the same Cargo error path" 'n "Cargo install failed"' 2
     ok "a failed tool-triggered reload leaves the installed Odla unchanged" installed "$was"
     # The settings are read at each reload.
-    leave; $X clear-history; start "unset ODLE_RELOAD_FROM; " -c
+    leave; $X clear-history; start "unset ODLA_RELOAD_FROM; " -c
     set_reload(){ configure; printf 'reload = {from = "%s", command = [[%s]]}\n' "$T/install" "$1" >> "$T/home/init.lua"; }
     set_reload 'echo MY-BUILD broke >&2; exit 3'; agree; keys "/reload" Enter
     ok "a failed reload.command shows what it said" 'n "reload.command failed" "MY-BUILD broke"' 1/1
@@ -424,7 +424,7 @@ reload(){
     ok "and so does one without a new odla" 'n "reload.command has to print the path"' 1
     set_reload '(sleep 4; touch late) & wait'; agree; keys "/reload" Enter; await 'n "Reloading Odla ·"' 1; keys Escape
     ok "Esc stops all of it" 'n "Reload cancelled."; sleep 5; ls "$T/install" | grep -c late' $'1\n0'
-    set_reload "pwd > '$T/ran'; echo \$ODLE_RELOAD >> '$T/ran'; ln -sf '$B' bin/mine; echo bin/mine"; agree
+    set_reload "pwd > '$T/ran'; echo \$ODLA_RELOAD >> '$T/ran'; ln -sf '$B' bin/mine; echo bin/mine"; agree
     before=$(pid); keys "/reload-quick" Enter
     LIMIT=20 ok "reload.command says which odla to go on with" 'resumed "$T/install/bin/mine "' 1
     ok "it ran in reload.from and knows which build" 'tail -1 "$T/ran"; head -1 "$T/ran" | grep -c "/install$"' $'quick\n1'

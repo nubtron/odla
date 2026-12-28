@@ -13,14 +13,14 @@ for repo in one two; do
     printf -- '---\ndescription: From the project.\n---\nSKILL-BODY\n' > "$T/repos/$repo/.agents/skills/theirs/SKILL.md"
 done
 mkdir -p "$T/repos/plain" "$T/home" "$T/user"
-unset TMUX TMUX_PANE ODLE_CHILD
-X(){ tmux -L "odletrust-$$" "$@"; }
+unset TMUX TMUX_PANE ODLA_CHILD
+X(){ tmux -L "odlatrust-$$" "$@"; }
 python3 -I "$here/mock-server.py" "$T/port" & mock=$!; disown
 trap 'X kill-server 2>/dev/null; kill $mock; rm -rf "$T"' EXIT
 until [ -s "$T/port" ]; do sleep .1; done
 # The user's own instructions and skills would be counted too.
 echo 'show_results = true' > "$T/home/init.lua"
-export HOME=$T/user ODLE_HOME=$T/home OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") ODLE_MODEL=openrouter/z-ai/glm-5.3-flash
+export HOME=$T/user ODLA_HOME=$T/home OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") ODLA_MODEL=openrouter/z-ai/glm-5.3-flash
 X -f /dev/null new-session -d -x 150 -y 40 sh
 ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; X capture-pane -p; fi; }
 n(){ X capture-pane -p -S - | grep -cF -- "$1"; }
@@ -70,16 +70,16 @@ ok "not both" "$("$B" --approve --no-approve x 2>&1 | grep -c 'cannot be used wi
 agent)
 open one; sees 'Do you trust' > /dev/null; keys Down Down Enter; sees 'Instructions:' > /dev/null
 keys -l 'lua:print(tmux_wait(agent("hi"), {timeout = 8}))'; X send-keys Enter; sleep 3
-child=$(X list-panes -a -f '#{@odle_owner}' -F '#{pane_id}')
+child=$(X list-panes -a -f '#{@odla_owner}' -F '#{pane_id}')
 ok "an agent gets the answer" "$(X capture-pane -p -t "$child" -S - | grep -cE 'Instructions:|Do you trust')/$(saved)" 1/
 ;;
 elsewhere)
 # worker <directory> <text>: what a worker there shows, and whether its system prompt has the text
-newest(){ X list-panes -a -f '#{@odle_owner}' -F '#{pane_id}' | sort -t% -k2 -n | tail -1; }
+newest(){ X list-panes -a -f '#{@odla_owner}' -F '#{pane_id}' | sort -t% -k2 -n | tail -1; }
 worker(){
     local last child text; last=$(newest)
     keys -l "lua:print(tmux_wait(agent('system:$2', {cwd = '$1'}), {timeout = 8}).output)"; X send-keys Enter
-    for _ in $(seq 100); do child=$(newest); [ "$child" = "$last" ] || [ -z "$(X show-options -pqv -t "$child" @odle_seen)" ] || break; sleep .1; done
+    for _ in $(seq 100); do child=$(newest); [ "$child" = "$last" ] || [ -z "$(X show-options -pqv -t "$child" @odla_seen)" ] || break; sleep .1; done
     text=$(X capture-pane -p -J -t "$child" -S -)
     echo "$(X display-message -p -t "$child" '#{pane_current_path}' | sed "s|^$T||") $(grep -c 'Instructions:' <<< "$text")$(grep -c 'Do you trust' <<< "$text") $(grep -oE 'SYSTEM-(YES|NO)' <<< "$text")"
     for _ in $(seq 60); do [ "$(X show-options -pqv @pi_agent_status)" = working ] || break; sleep .1; done

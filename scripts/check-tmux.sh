@@ -11,15 +11,15 @@ fi
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir -p "$T/work" "$T/home"
 git -C "$T/work" init -q; echo old > "$T/work/file"; git -C "$T/work" add .
 git -C "$T/work" -c user.name=x -c user.email=x@x -c commit.gpgsign=false commit -qm one; echo changed > "$T/work/file"
-unset TMUX TMUX_PANE ODLE_CHILD
-X(){ tmux -L "odletmux-$$" "$@"; }
-O(){ tmux -L "odleouter-$$" "$@"; }
+unset TMUX TMUX_PANE ODLA_CHILD
+X(){ tmux -L "odlatmux-$$" "$@"; }
+O(){ tmux -L "odlaouter-$$" "$@"; }
 MOCK_REQUESTS=$T/requests python3 -I "$here/mock-server.py" "$T/port" & mock=$!; disown
 trap '{ O kill-server; X kill-server; } 2>/dev/null; kill $mock; rm -rf "$T"; :' EXIT
 until [ -s "$T/port" ]; do sleep .1; done
-run="ODLE_HOME=$T/home OPENROUTER_API_KEY=x ONLY_HERE=\"it's here\" OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") $B -m openrouter/z-ai/glm-5.3-flash --hide-compact"
+run="ODLA_HOME=$T/home OPENROUTER_API_KEY=x ONLY_HERE=\"it's here\" OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") $B -m openrouter/z-ai/glm-5.3-flash --hide-compact"
 X -f /dev/null new-session -d -x 120 -y 40 -c "$T/work" -n main sh; X new-window -d -n other sh
-O -f /dev/null new-session -d -x 122 -y 42 "TMUX= tmux -L odletmux-$$ attach"
+O -f /dev/null new-session -d -x 122 -y 42 "TMUX= tmux -L odlatmux-$$ attach"
 ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; X capture-pane -p -t %0 -S -30; X list-panes -a; fi; }
 # until_is <seconds> <want> <command...>: what the command prints, once it is that or time is up.
 until_is(){ local end=$((SECONDS+$1)) want=$2 got; shift 2; while got=$("$@"); [ "$got" != "$want" ] && [ $SECONDS -lt $end ]; do sleep .1; done; echo "$got"; }
@@ -27,7 +27,7 @@ opt(){ X show-options -pqv -t "$1" "$2"; }
 status(){ opt %0 @pi_agent_status; }
 say(){ X send-keys -t %0 -l "$1"; X send-keys -t %0 Enter; }
 shown(){ X capture-pane -p -J -t %0 -S - | grep -cF -- "$1"; }
-jobs_(){ X list-panes -a -f '#{==:#{@odle_owner},%0}' -F '#{pane_id}' | tr '\n' ' '; }
+jobs_(){ X list-panes -a -f '#{==:#{@odla_owner},%0}' -F '#{pane_id}' | tr '\n' ' '; }
 # How often a text is in the sessions, in JSON.
 logged(){ cat "$T"/home/sessions/*/*.jsonl 2>/dev/null | grep -cF -- "$1"; }
 # once <prompt>: what `odla "..."` does, in another pane.
@@ -49,7 +49,7 @@ if [ "$2" = scout ]; then
     echo "{\"mcpServers\": {\"web\": {$server, \"excludeAgents\": [\"main\"], \"description\": \"Finds pages\", \"env\": {\"KEY\": \"!echo x >> $T/asked; echo k\"}}, \"own\": {$server, \"excludeAgents\": [\"scout\"]}}}" > "$T/home/mcp.json"
     echo 'roles.scout = "openrouter/z-ai/small" show_results = true' > "$T/home/init.lua"
     # The model of a scout is not that of the environment.
-    run="ODLE_MODEL=openrouter/z-ai/glm-5.3-flash $run"
+    run="ODLA_MODEL=openrouter/z-ai/glm-5.3-flash $run"
     # Notes what each pane says of itself, in order.
     mkdir "$T/bin"; printf '#!/bin/sh\necho "$TMUX_PANE $*" >> %s\nexec %s "$@"\n' "$T/calls" "$(command -v tmux)" > "$T/bin/tmux"; chmod +x "$T/bin/tmux"
     run="PATH=$T/bin:\$PATH $run"
@@ -60,16 +60,16 @@ case $2 in
 status)
 ok "ready at the start" "$(until_is 5 ready status)" ready
 X select-window -t other; say "hello"; ok "done out of view" "$(until_is 5 done-unseen status)" done-unseen
-ok "the result names the session" "$(opt %0 @odle_result)" "done $(ls "$T"/home/sessions/*/*.jsonl)"
-marker=$(opt %0 @odle_session_resurrect_v1 | python3 -c 'import base64,json,sys; t=sys.stdin.read().strip(); m=json.loads(base64.urlsafe_b64decode(t+"="*(-len(t)%4))); h=json.loads(open(m["sessionFile"]).readline()); print(m["version"], m["sessionId"]==h["id"], m["cwd"]==h["cwd"])')
+ok "the result names the session" "$(opt %0 @odla_result)" "done $(ls "$T"/home/sessions/*/*.jsonl)"
+marker=$(opt %0 @odla_session_resurrect_v1 | python3 -c 'import base64,json,sys; t=sys.stdin.read().strip(); m=json.loads(base64.urlsafe_b64decode(t+"="*(-len(t)%4))); h=json.loads(open(m["sessionFile"]).readline()); print(m["version"], m["sessionId"]==h["id"], m["cwd"]==h["cwd"])')
 ok "the marker matches the session" "$marker" "1 True True"
 X select-window -t main
 
 say "slow one"; ok "working" "$(until_is 5 working status)" working
 X send-keys -t %0 Escape; ok "ready after a stop" "$(until_is 5 ready status)" ready
-ok "a stop is no result" "$(opt %0 @odle_result)" ""
+ok "a stop is no result" "$(opt %0 @odla_result)" ""
 X send-keys -t %0 C-c; X send-keys -t %0 C-c; sleep .5
-ok "the pane is cleared at the end" "$(X show-options -p -t %0 | grep -cE 'odle|agent')" 0
+ok "the pane is cleared at the end" "$(X show-options -p -t %0 | grep -cE 'odl[ae]|agent')" 0
 ;;
 resurrect)
 say "hello"; until_is 5 1 shown LAST-LINE >/dev/null; until_is 5 ready status >/dev/null
@@ -84,8 +84,8 @@ for _ in $(seq 100); do [ "$(raw)" = 1 ] && break; sleep .1; done
 say "again"; until_is 8 1 logged '"again"' >/dev/null; until_is 8 ready status >/dev/null
 ok "a killed odla's pane goes on in its session" "$(ls "$T"/home/sessions/*/*.jsonl | wc -l | tr -d ' ')/$(logged '"hello"')/$(logged '"again"')" "$one/1/1"
 X send-keys -t %0 C-c; X send-keys -t %0 C-c
-until_is 8 "" opt %0 @odle_session_resurrect_v1 >/dev/null
-ok "an exited odla clears the marker" "$(opt %0 @odle_session_resurrect_v1)" ""
+until_is 8 "" opt %0 @odla_session_resurrect_v1 >/dev/null
+ok "an exited odla clears the marker" "$(opt %0 @odla_session_resurrect_v1)" ""
 X clear-history -t %0; X send-keys -t %0 "$run" Enter
 for _ in $(seq 100); do [ "$(raw)" = 1 ] && break; sleep .1; done
 say "hello"; until_is 8 $((one + 1)) files >/dev/null
@@ -120,13 +120,13 @@ ok "nothing is told of a pane that the user closed" "$(until_is 12 0 records)/$(
 
 say 'lua:tmux_run("sleep 20") bash("sleep 20")'; until_is 5 1 shown '● bash sleep 20' >/dev/null; sleep .5; X send-keys -t %0 Escape
 ok "a stop ends the call" "$(until_is 5 ready status)" ready
-ok "but not the command" "$(X list-panes -a -f '#{==:#{@odle_owner},%0}' -F '#{pane_dead}' | tr '\n' ' ')" "0 "
+ok "but not the command" "$(X list-panes -a -f '#{==:#{@odla_owner},%0}' -F '#{pane_dead}' | tr '\n' ' ')" "0 "
 
 once 'lua:local a, b = table.unpack(parallel({tmux_run, "sleep 30"}, {tmux_run, "echo second"})) print("two", tmux_wait(b).output) print(pcall(tmux_wait, a, {timeout = 1})) bash("tmux kill-pane -t " .. a) print(pcall(tmux_wait, a))'
 ok "without a session that goes on, one waits" "$(logged 'two\tsecond')" 1
 ok "for as long as one says" "$(logged '[Still running in %')" 1
 ok "and hears of a pane that is closed" "$(logged 'was closed')" 1
-ok "no scripts are left" "$(grep -ls "$T" "${TMPDIR:-/tmp}"/odle-pane-* | wc -l | tr -d ' ')" 0
+ok "no scripts are left" "$(grep -ls "$T" "${TMPDIR:-/tmp}"/odla-pane-* | wc -l | tr -d ' ')" 0
 
 side=$(X split-window -d -h -f -l 20 -P -F '#{pane_id}' -t "$(jobs_ | tr -d ' ')" 'sleep 60')
 place(){ X display-message -p -t "$side" '#{pane_left} #{pane_top} #{pane_width} #{pane_height}'; }
@@ -145,17 +145,17 @@ agent)
 say 'lua:agent("it'"'"'s your turn")'
 ok "an agent replies" "$(until_is 10 1 shown 'The agent you started')" 1
 ok "with its last message" "$(logged 'is done. Its reply:\n\n# Plan')" 1
-child=$(X list-panes -a -f '#{&&:#{==:#{@odle_owner},%0},#{@odle_result}}' -F '#{pane_id}')
+child=$(X list-panes -a -f '#{&&:#{==:#{@odla_owner},%0},#{@odla_result}}' -F '#{pane_id}')
 first=${child#%}
-ok "its reply was collected" "$(opt "$child" @odle_seen | grep -c .)" 1
+ok "its reply was collected" "$(opt "$child" @odla_seen | grep -c .)" 1
 ok "it stays open, with its task" "$(X capture-pane -p -t "$child" -S - | grep -c "› it's your turn")" 1
 X send-keys -t "$child" -l 'lua:print("no", agent, tmux_run ~= nil)'; X send-keys -t "$child" Enter; sleep 1
-ok "new work makes it unseen again" "$(opt "$child" @odle_seen)" ""
+ok "new work makes it unseen again" "$(opt "$child" @odla_seen)" ""
 ok "an agent starts no others" "$(X capture-pane -p -t "$child" -S - | grep -cE '^ *no\s+nil\s+true')" 1
 until_is 5 ready status >/dev/null; say 'lua:agent("slow one")'; until_is 5 1 shown '● agent slow one' >/dev/null; sleep 1.5
-child=$(X list-panes -a -f '#{m:agent slow*,#{@odle_agent}}' -F '#{pane_id}'); kill "$(X display -p -t "$child" '#{pane_pid}')"
+child=$(X list-panes -a -f '#{m:agent slow*,#{@odla_agent}}' -F '#{pane_id}'); kill "$(X display -p -t "$child" '#{pane_pid}')"
 ok "one that is quit is told too" "$(until_is 10 1 shown "The agent in the pane $child (slow one) was quit before it had a reply")" 1
-until_is 5 ready status >/dev/null; say 'lua:agent("hello again")'; known(){ X list-panes -a -f '#{&&:#{==:#{@odle_agent},agent hello again},#{@odle_seen}}' -F '#{pane_id}'; }; seen(){ known | grep -c .; }
+until_is 5 ready status >/dev/null; say 'lua:agent("hello again")'; known(){ X list-panes -a -f '#{&&:#{==:#{@odla_agent},agent hello again},#{@odla_seen}}' -F '#{pane_id}'; }; seen(){ known | grep -c .; }
 until_is 10 1 seen >/dev/null; until_is 5 ready status >/dev/null; X kill-pane -t "$(known)"; say 'lua:tmux_run("sleep 1; echo then")'
 # The first one is still open.
 ok "but not one that had" "$(until_is 8 1 logged 'Its output:\n\nthen')/$(shown 'was quit before')/$(until_is 5 1 records)$(ls "$T/home/jobs" | grep -c "\.$first\$")" 1/1/11
@@ -166,7 +166,7 @@ fork)
 say "remember the marmot"; until_is 5 1 shown LAST-LINE >/dev/null; until_is 5 ready status >/dev/null
 say 'lua:print(agent("look again", {fork = true}))'
 ok "an agent with the conversation replies" "$(until_is 10 1 shown 'The agent you started')" 1; until_is 5 ready status >/dev/null
-child=$(X list-panes -a -f '#{==:#{@odle_owner},%0}' -F '#{pane_id}')
+child=$(X list-panes -a -f '#{==:#{@odla_owner},%0}' -F '#{pane_id}')
 its(){ X capture-pane -p -J -t "$child" -S - | grep -cF -- "$1"; }
 ok "it shows that, who it is and its task" "$(its '› remember the marmot')/$(its 'You are another agent now')/$(its '› look again')" 1/1/1
 # Its first request against the one before in which the parent asked for it.
@@ -184,13 +184,13 @@ ok "its request starts like its parent's, for the cache" "$same" "True True True
 X send-keys -t "$child" -l 'lua:pcall(agent, "more")'; X send-keys -t "$child" Enter
 ok "it starts no others" "$(until_is 5 1 its 'you cannot start agents. Do the work')" 1
 until_is 5 ready opt "$child" @pi_agent_status >/dev/null
-X send-keys -t "$child" -l 'lua:tmux_run("echo fork=${ODLE_FORK-none}; sleep 20")'; X send-keys -t "$child" Enter
+X send-keys -t "$child" -l 'lua:tmux_run("echo fork=${ODLA_FORK-none}; sleep 20")'; X send-keys -t "$child" Enter
 all(){ for p in $(X list-panes -a -F '#{pane_id}'); do X capture-pane -p -t "$p"; done | grep -c '^fork=none'; }
 ok "what it starts is not taken for one" "$(until_is 5 1 all)" 1
 until_is 5 ready opt "$child" @pi_agent_status >/dev/null; until_is 5 ready status >/dev/null
 id=$(X capture-pane -p -J -t %0 -S - | sed -n "s/.*(pane $child, session \([0-9a-f-]*\),.*/\1/p" | head -1); X kill-pane -t "$child"
-say "lua:agent_send('$id', 'back again')"; reopened(){ X list-panes -a -f '#{==:#{@odle_agent},agent back again}' -F '#{pane_id}' | grep -c .; }
-until_is 10 1 reopened >/dev/null; child=$(X list-panes -a -f '#{==:#{@odle_agent},agent back again}' -F '#{pane_id}')
+say "lua:agent_send('$id', 'back again')"; reopened(){ X list-panes -a -f '#{==:#{@odla_agent},agent back again}' -F '#{pane_id}' | grep -c .; }
+until_is 10 1 reopened >/dev/null; child=$(X list-panes -a -f '#{==:#{@odla_agent},agent back again}' -F '#{pane_id}')
 until_is 10 1 its 'back again' >/dev/null; until_is 5 ready opt "$child" @pi_agent_status >/dev/null
 before=$(its 'you cannot start agents. Do the work')
 X send-keys -t "$child" -l 'lua:pcall(agent, "more")'; X send-keys -t "$child" Enter
@@ -203,17 +203,17 @@ ok "scouts and others have the servers that do not exclude them" "$(until_is 8 1
 until_is 5 ready status >/dev/null
 say 'lua:scout([[lua:print("found", mcp.web.search_issues{text = "b"}.data.found[1], write, edit, tmux_run, scout, pcall(mcp.own.fail))]])'
 ok "a scout reports" "$(until_is 15 1 shown 'The agent you started')" 1; until_is 5 ready status >/dev/null
-child=$(X list-panes -a -f '#{&&:#{==:#{@odle_owner},%0},#{@odle_result}}' -F '#{pane_id}')
+child=$(X list-panes -a -f '#{&&:#{==:#{@odla_owner},%0},#{@odla_result}}' -F '#{pane_id}')
 seen(){ X capture-pane -p -J -t "$child" -S - | grep -cE "$1"; }
 ok "it has only its own servers, and does not edit or start others" "$(seen 'found\s+b\s+nil\s+nil\s+nil\s+nil\s+false.*there is web')" 1
 # Its parent would take one that is ready, without a reply, to have nothing to do.
 ok "it works from its start" "$(grep "^$child " "$T/calls" | grep -oE '@pi_agent_status [a-z]+' | head -1)" "@pi_agent_status working"
 ok "its model is the one with that role" "$(grep -l 'z-ai/small' "$T"/home/sessions/*/*.jsonl | wc -l | tr -d ' ')" 1
-until_is 5 ready status >/dev/null; id=$(basename "$(opt "$child" @odle_result | cut -d' ' -f2)" .jsonl); X kill-pane -t "$child"
+until_is 5 ready status >/dev/null; id=$(basename "$(opt "$child" @odla_result | cut -d' ' -f2)" .jsonl); X kill-pane -t "$child"
 say "lua:agent_send('$id', 'back again')"
 told(){ X capture-pane -p -J -t %0 -S - | grep -c "The agent you started .*$id"; }
 ok "one that was closed reports again" "$(until_is 15 2 told)" 2; until_is 5 ready status >/dev/null
-child=$(X list-panes -a -f '#{&&:#{==:#{@odle_owner},%0},#{@odle_result}}' -F '#{pane_id}')
+child=$(X list-panes -a -f '#{&&:#{==:#{@odla_owner},%0},#{@odla_result}}' -F '#{pane_id}')
 ok "with its model" "$(X capture-pane -p -t "$child" | grep -c ' small ')" 1
 X send-keys -t "$child" -l 'lua:print("again", mcp.web.search_issues{text = "d"}.data.found[1], write)'; X send-keys -t "$child" Enter
 ok "as a scout" "$(until_is 8 1 seen '^ *again\s+d\s+nil')" 1
@@ -224,7 +224,7 @@ until_is 10 ready status >/dev/null
 say 'lua:agent([==[lua:print("worker", agent, scout([[lua:bash("sleep 3")]]))]==])'
 ok "an agent goes on after its scouts, and only then reports" "$(until_is 25 $((before + 3)) shown 'The agent you started')" $((before + 3))
 until_is 5 ready status >/dev/null
-worker=$(jobs_ | tr ' ' '\n' | sort -t% -k2 -n | tail -1); its(){ X list-panes -a -f "#{==:#{@odle_owner},$worker}" -F '#{pane_id}' | wc -l | tr -d ' '; }
+worker=$(jobs_ | tr ' ' '\n' | sort -t% -k2 -n | tail -1); its(){ X list-panes -a -f "#{==:#{@odla_owner},$worker}" -F '#{pane_id}' | wc -l | tr -d ' '; }
 ok "it had their report" "$(X capture-pane -p -J -t "$worker" -S - | grep -c 'The agent you started')" 1
 ok "an agent starts scouts, but no agents" "$(X capture-pane -p -J -t "$worker" -S - | grep -cE '^ *worker +nil +%')/$(its)" 1/1
 say "lua:bash('tmux kill-pane -t $worker') tmux_run('sleep 20')"; until_is 5 working status >/dev/null; until_is 10 ready status >/dev/null
@@ -263,7 +263,7 @@ new=$(X display -p -t main '#{pane_id}'); its(){ X capture-pane -p -J -t "$new" 
 ok "with the conversation" "$(until_is 5 1 its 'This session is a copy of')/$(its '› remember the marmot')" 1/1
 ok "and the keys go there" "$([ "$new" != %0 ] && echo yes)" yes
 ok "the work goes on here" "$(status)" working
-ok "it is no agent of this one" "$(jobs_)$(opt "$new" @odle_agent)" ""
+ok "it is no agent of this one" "$(jobs_)$(opt "$new" @odla_agent)" ""
 X send-keys -t "$new" -l "in the copy"; X send-keys -t "$new" Enter
 ok "it answers" "$(until_is 5 working opt "$new" @pi_agent_status)" working; X send-keys -t "$new" Escape
 ok "in a session of its own" "$(grep -lF 'in the copy' "$T"/home/sessions/*/*.jsonl | wc -l | tr -d ' ')/$(ls "$T"/home/sessions/*/*.jsonl | wc -l | tr -d ' ')/$(shown 'in the copy')" 1/2/0

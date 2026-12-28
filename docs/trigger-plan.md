@@ -1,6 +1,6 @@
 # Triggers
 
-- Status: steps 1 and 2 are built, in `crates/odle-core/src/extension/triggers`. 2026-12-27.
+- Status: steps 1 and 2 are built, in `crates/odla-core/src/extension/triggers`. 2026-12-27.
 - It replaced the extension `monitor`.
 
 A trigger is "when X, if Y, do Z", attached to a session. It lets odla react to a

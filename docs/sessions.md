@@ -1,7 +1,7 @@
 # Sessions and instructions
 
 A session goes on with the model and effort of its last message, also when it is
-opened with `/resume`. `--model`, `ODLE_MODEL` and `--effort` come first. When that
+opened with `/resume`. `--model`, `ODLA_MODEL` and `--effort` come first. When that
 model cannot be used, such as without its key, odla says so and uses the default,
 or for `/resume` the current one.
 
@@ -25,7 +25,7 @@ prompt you gave it, so not before there is one.
 An [extension](extensions.md) can name a session. `/resume` then shows the name in place of
 the first prompt, also for forks made after that.
 
-Odla reads both `AGENTS.md` and `CLAUDE.md` in `~/.odle`, `~/.agents` and
+Odla reads both `AGENTS.md` and `CLAUDE.md` in `~/.odla`, `~/.agents` and
 `~/.claude`. In a trusted project it then reads both in each directory from the
 repository's root down to the current one, followed in each by `.claude/CLAUDE.md`
 and `CLAUDE.local.md`. An `AGENTS.override.md` replaces that directory's `AGENTS.md`.
@@ -36,7 +36,7 @@ Links and identical instructions count once. A line like `@AGENTS.md` or
 
 Skills are directories with a `SKILL.md`. Odla looks in `.agents/skills` then
 `.claude/skills` from the current directory up to the trusted repository's root,
-then in `~/.odle/skills`, `~/.agents/skills` and `~/.claude/skills`. The first
+then in `~/.odla/skills`, `~/.agents/skills` and `~/.claude/skills`. The first
 skill with a given name wins, and links to the same file count once. The model sees their names and descriptions
 and reads one when a task calls for it. `/<skill> <what to do>` uses one directly;
 Tab completes its name, and `/skills` lists them. One with
@@ -95,7 +95,7 @@ five messages, the end of the reply and the start of the last 20 tool calls, and
 a summary at hand, also your next prompt, which waits up to 1.5 seconds for it.
 `compact_at_checkpoints = false` in `init.lua` turns this off.
 
-`~/.odle/compactions.jsonl` notes each judgment with its probabilities, what was
+`~/.odla/compactions.jsonl` notes each judgment with its probabilities, what was
 done, and how much the provider still knew after a break. It names messages of the
 session files and does not repeat them, and is there to tune this by.
 
@@ -110,7 +110,7 @@ instructions and skills. The answer is for the whole repository, or for the
 current directory outside one, and you can give it for all of the directory
 above. `/trust` changes it.
 
-Answers are kept in `~/.odle/trust.json`; the closest directory's counts. With a
+Answers are kept in `~/.odla/trust.json`; the closest directory's counts. With a
 prompt as argument or on stdin, odla cannot ask, and leaves those files out
 unless there is an answer. `--approve` and `--no-approve` decide for one run. An
 agent that odla starts in the same project gets the same answer. In another one,
@@ -121,7 +121,7 @@ your repositories covered, answer once for the directory above them.
 This is not a sandbox: the model can still read such a file by itself, and what
 its tools do is not limited.
 
-The login and sessions are kept in `~/.odle` (`ODLE_HOME` changes that).
+The login and sessions are kept in `~/.odla` (`ODLA_HOME` changes that).
 
 ## Changed settings
 
@@ -137,7 +137,7 @@ To remove a command, or to set a limit where there was none, needs no question. 
 time, what is there counts as approved. Where odla cannot ask, as with `odla "..."` or in an
 agent that another one started, it says what is not used.
 
-**This is a warning, not a boundary.** The answers are in `~/.odle/approved.json`, with a copy
+**This is a warning, not a boundary.** The answers are in `~/.odla/approved.json`, with a copy
 of these settings. A program that runs as you, and so the model, can write that file too, or
 your `~/.zshrc`. It catches changes made by accident or without thinking of this.
 
@@ -152,7 +152,7 @@ libsecret) uses. So a program that searches your files for tokens finds none. On
 runs as you can still ask the keychain for the key. Sessions are not encrypted.
 
 Over SSH the keychain may be locked; `security unlock-keychain` opens it. Where there is
-none, set this in `~/.odle/init.lua` and sign in again. Sign-ins are then in files
+none, set this in `~/.odla/init.lua` and sign in again. Sign-ins are then in files
 that only you can read:
 
 ```lua
