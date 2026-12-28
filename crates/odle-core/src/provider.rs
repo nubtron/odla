@@ -16,7 +16,7 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use rig_core::catalog::{Catalog, ModelFacts, ModelSpec, ReasoningSupport};
-use rig_core::completion::options::{CacheRetention, Effort as RigEffort, GenerationOptions, Reasoning, Verbosity as RigVerbosity};
+use rig_core::completion::options::{CacheRetention, Effort as RigEffort, GenerationOptions, Reasoning, ServiceTier as RigServiceTier, Verbosity as RigVerbosity};
 use rig_core::completion::{CompletionRequest, FinishReason, ToolDefinition};
 use rig_core::driver::DynModel;
 use rig_core::error::{ErrorKind, ErrorReport, ProviderError};
@@ -36,7 +36,7 @@ pub use rig_core::providers::registry::Format as Protocol;
 
 use crate::config::{Limits, ModelConfig, variable};
 use crate::images;
-use crate::model::{Delta, Effort, ModelClient, ModelError, Pricing, Request, Retry, Turn, Usage, Verbosity, compaction_limit};
+use crate::model::{Delta, Effort, ModelClient, ModelError, Pricing, Request, Retry, ServiceTier, Turn, Usage, Verbosity, compaction_limit};
 use crate::paths;
 use crate::secrets::SealedStore;
 
@@ -502,6 +502,14 @@ fn to_rig(name: &str, request: Request, limits: &Limits, info: Option<&ModelInfo
     }
     if limits.reasoning != Some(false) && let Some(reasoning) = reasoning(request.effort, info) {
         out.options = out.options.reasoning(reasoning);
+    }
+    if let Some(tier) = limits.service_tier {
+        out.options = out.options.service_tier(match tier {
+            ServiceTier::Auto => RigServiceTier::Auto,
+            ServiceTier::Default => RigServiceTier::Default,
+            ServiceTier::Flex => RigServiceTier::Flex,
+            ServiceTier::Priority => RigServiceTier::Priority,
+        });
     }
     if let Some(verbosity) = limits.verbosity {
         out.options = out.options.verbosity(match verbosity {

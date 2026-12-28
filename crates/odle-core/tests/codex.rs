@@ -8,7 +8,7 @@ use odle_core::config::{Config, ModelConfig, Price};
 use odle_core::decision::DecisionModel;
 use odle_core::extension::Host;
 use odle_core::message::Message;
-use odle_core::model::{Delta, Effort, ModelClient, Request, Retry, Verbosity};
+use odle_core::model::{Delta, Effort, ModelClient, Request, Retry, ServiceTier, Verbosity};
 use odle_core::provider::{self, Auth, Endpoint, ModelInfo, RigClient};
 use odle_core::tools;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -188,6 +188,29 @@ async fn openrouter_uses_chat_completions() {
     let (url, served) = serve_once("200 OK", body).await;
     client("openrouter", "anthropic/claude-sonnet-4.5", url).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap();
     assert_eq!(served.await.unwrap().1["cache_control"], json!({"type": "ephemeral"}));
+}
+
+#[tokio::test]
+async fn a_service_tier_reaches_the_request() {
+    let text = json!({"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+        "content": [{"type": "output_text", "text": "Hello", "annotations": []}]});
+    let response = |status: &str, output: Value| json!({"id": "resp_1", "object": "response", "created_at": 1,
+        "model": "m", "status": status, "output": output,
+        "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}});
+    let body = sse(&[
+        json!({"type": "response.created", "sequence_number": 0, "response": response("in_progress", json!([]))}),
+        json!({"type": "response.output_item.done", "sequence_number": 1, "output_index": 0, "item": text}),
+        json!({"type": "response.completed", "sequence_number": 2, "response": response("completed", json!([]))}),
+    ]);
+    let (url, served) = serve_once("200 OK", body).await;
+    let mut model = Config::built_in().model("gateway/someone/new-model").unwrap();
+    model.vendor = "openai".into();
+    model.base_url = Some(url);
+    model.api_key_command = Some("echo key".into());
+    model.limits.max_output_tokens = Some(5000);
+    model.limits.service_tier = Some(ServiceTier::Flex);
+    configured(&model).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap();
+    assert_eq!(served.await.unwrap().1["service_tier"], "flex");
 }
 
 #[tokio::test]

@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 
 use crate::decision::Endpoint;
 use crate::init;
-use crate::model::{Effort, Verbosity};
+use crate::model::{Effort, ServiceTier, Verbosity};
 use crate::provider::Protocol;
 use crate::tools::{self, ToolMode};
 
@@ -202,6 +202,8 @@ pub struct Limits {
     pub reasoning: Option<bool>,
     /// How long its answers are; up to the model when not set. Not all have this.
     pub verbosity: Option<Verbosity>,
+    /// The service tier to ask for, where the provider has tiers; see [`ServiceTier`].
+    pub service_tier: Option<ServiceTier>,
     /// Whether it sees images, where the catalog is wrong or does not say.
     pub images: Option<bool>,
     /// For when the provider does not say what a call cost, instead of the catalog's.
@@ -226,6 +228,7 @@ impl Limits {
         }
         self.reasoning = over.reasoning.or(self.reasoning);
         self.verbosity = over.verbosity.or(self.verbosity);
+        self.service_tier = over.service_tier.or(self.service_tier);
         self.images = over.images.or(self.images);
         self.price = over.price.or(self.price);
         if over.request.is_some() {
@@ -589,6 +592,16 @@ mod tests {
         for effort in Effort::ALL {
             assert_eq!(serde_json::to_value(effort).unwrap(), effort.name());
         }
+    }
+
+    #[test]
+    fn a_service_tier_is_a_word() {
+        let cfg = config("providers.a = {defaults = {service_tier = 'flex'}, models = {b = {service_tier = 'priority'}}}")
+            .unwrap();
+        assert_eq!(cfg.model("a/b").unwrap().limits.service_tier, Some(ServiceTier::Priority));
+        let cfg = config("providers.a = {models = {b = {service_tier = 'flex'}}}").unwrap();
+        assert_eq!(cfg.model("a/b").unwrap().limits.service_tier, Some(ServiceTier::Flex));
+        assert!(config("providers.a = {models = {b = {service_tier = 'fastest'}}").is_err());
     }
 
     #[test]
