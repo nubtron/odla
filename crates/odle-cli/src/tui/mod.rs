@@ -19,6 +19,7 @@ mod shell;
 mod sleep;
 mod status;
 mod text;
+mod tip;
 mod trust;
 mod view;
 
@@ -67,6 +68,7 @@ pub use sleep::Woken;
 use sleep::Seen;
 use status::Speed;
 use text::{clean, wrap};
+use tip::Tip;
 use approval::Approval;
 use trust::{Answer, Question};
 use view::Panels;
@@ -253,7 +255,8 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     let mut drawn = Instant::now();
     let mut dirty = false;
     while !app.quit {
-        // Nothing wakes an idle session.
+        let idle = app.is_free() && app.leaving.is_none();
+        app.tip.wait(idle, Instant::now());
         let wait = if dirty { Some(FRAME) } else { app.working.map(|_| SPIN).or_else(|| app.moves()) };
         let next = wait.map(|wait| drawn + wait).into_iter().chain(app.reflow_at).chain(app.recent_at()).min();
         // All that happens is drawn.
@@ -272,6 +275,12 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                 app.draw(&mut screen)?;
                 drawn = Instant::now();
                 dirty = false;
+                continue;
+            }
+            () = until(app.tip.at()), if !dirty => {
+                app.tip.show(&app.keys);
+                // Showing a tip is not activity for the sleep timer.
+                app.draw(&mut screen)?;
                 continue;
             }
             () = until(sleep) => app.sleepy = Some(false),
@@ -492,6 +501,7 @@ struct App {
     sleepy: Option<bool>,
     asleep: bool,
     editor: Editor,
+    tip: Tip,
     /// A prompt put aside while something else is sent first.
     stash: Option<String>,
     picker: Option<Picker>,
@@ -618,6 +628,7 @@ impl App {
             sleepy: None,
             asleep: false,
             editor: Editor::new(),
+            tip: Tip::default(),
             stash: None,
             picker: None,
             answers: None,
@@ -1180,6 +1191,9 @@ impl App {
         for (at, line) in self.editor.lines(room as u16).into_iter().enumerate() {
             let mut spans = vec![Span::styled(if at == 0 { "› " } else { "  " }, Style::new().fg(Color::Cyan))];
             spans.extend(line.spans);
+            if at == 0 && self.editor.is_empty() {
+                spans.extend(self.tip.span());
+            }
             lines.push(cut(Line::from(spans), width).style(BAND));
         }
         if let Some(menu) = &self.menu {
@@ -1436,6 +1450,7 @@ impl App {
     fn input(&mut self, input: Input) -> anyhow::Result<()> {
         match input {
             Input::Key(key) if key.kind != KeyEventKind::Release => {
+                self.tip = Tip::default();
                 let previous_escape = self.last_escape.take();
                 let last_key = self.last_key.replace(Instant::now());
                 let control = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -1515,6 +1530,7 @@ impl App {
                 self.update_menu();
             }
             Input::Paste(text) => {
+                self.tip = Tip::default();
                 self.last_escape = None;
                 if let Some(open) = &self.dialog {
                     self.agent.send(Command::Dialog { id: open.id, input: DialogInput::Paste(text) });

@@ -24,6 +24,9 @@ in `~/.odle/init.lua`. See [What is shown](#what-is-shown).
 - **Esc** stops the work, but not [jobs](#long-calls); `/help` lists the commands.
 - **Esc Esc** with an empty editor or **`/tree`** opens the current session's tree when idle.
 
+After five minutes idle with an empty prompt, odle shows a random grey 💡 tip in the
+input bar. It disappears when you press a key or paste; shortcut tips use your key bindings.
+
 At the start, after `/new` and after `/trust`, odle lists under bold headings the
 instruction files it uses (one indented line for each), how many skills it found, and
 its MCP servers.
