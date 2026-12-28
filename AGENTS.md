@@ -44,7 +44,8 @@ scripts/slot.sh                       # which are taken, and by what
 
 Free a slot when you are done: a build takes about 2 GB, and a free slot none.
 To keep the slots on another drive, create a folder there and, before the first `take`,
-run `git config odle.slots <folder>`; it holds for that clone only.
+run `git config odle.slots <folder>`; it holds for that clone only. So does
+`git config odle.slotCount <number>`, for another number of slots than 5.
 When none is free, say so rather than add a worktree or free someone else's.
 `/reload` builds the checkout that the running binary came from, and a slot soon
 has another branch: install only from the main checkout.
