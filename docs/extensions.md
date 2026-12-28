@@ -192,11 +192,19 @@ before sending, not whether the user has since answered.
 that an extension that wakes the model at a time or for something outside needs no journal,
 limit or list of its own. It is called `extension:name`, and is otherwise like one that the
 model set: it can only prompt the model or run a command, and you and the model can pause
-or delete it. With the same `spec` as before nothing changes, so an extension can set its
-triggers at each `session_start`, in `host.spawn`, as a script runs once before `set`
-returns. One that fires once is gone after that, and would be set anew. `remove(host, name)` takes away one
-of its own, and `list()` gives all of the session. They stay in the session when the
-extension is turned off. Extensions use `Spec::only_if` with `OnlyIf::Plain`,
+or delete it. Set triggers at `session_start` in `host.spawn`, since `set` checks the
+script before returning. It returns `Some(Outset)` for a new or replaced trigger: a
+watch's initial line count, a wait's first-look summary, or a time trigger's next
+scheduled time. With the same `spec`, it returns `None` and does not run the script
+again. A one-shot trigger that already fired is gone and is set anew.
+
+`remove(host, name)` takes away one of the extension's own triggers. `list()` gives all
+of the session's triggers, with `Info::looked` holding the optional timestamp and brief
+summary from `/triggers`. This is the latest background look, separate from the first
+look returned by `set`. It is not persisted and is cleared when the trigger is paused
+or replaced. The trigger itself stays in the session when its extension is turned off.
+
+Extensions use `Spec::only_if` with `OnlyIf::Plain`,
 `OnlyIf::Question` (which can override `sure_no`), or `OnlyIf::Lua`. Set `Spec::judging`
 and `Spec::judged` to override the configured defaults for that trigger, or leave them
 `None` to inherit the user's settings.
