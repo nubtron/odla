@@ -185,6 +185,30 @@ providers.codex = {defaults = {verbosity = "low"}}
 It also applies to the summaries that the model writes. A request to a model or
 provider without this setting, such as Claude, fails and says so.
 
+## Service tiers
+
+`service_tier` asks a provider for cheaper, slower processing (`"flex"`), or for
+dearer, sooner (`"priority"`), besides `"auto"` and `"default"`. Odle sends none
+unless you set it, per model or for all models of a provider, here through Datadog
+AI Gateway, whose base URL follows its site:
+
+```lua
+providers.datadog = {
+  vendor = "openai",
+  base_url = "https://ai-gateway.datadoghq.com/ai/v1",
+  api_key_env = "DD_AI_GATEWAY_TOKEN",
+  defaults = {service_tier = "flex"},
+  models = {
+    ["openai/gpt-5.5"] = {max_output_tokens = 64000},
+  },
+}
+```
+
+How a tier is spelled, and which models have one, is the provider's: OpenAI has flex
+only on some models, and a gateway may refuse a tier its upstream does not take,
+as it would any unsupported setting. Prices here are list prices, so a cheaper tier
+shows in the cost only when the provider reports what a call cost.
+
 ## A compaction model
 
 By default, automatic compaction, `/compact` and summaries of branches use the active

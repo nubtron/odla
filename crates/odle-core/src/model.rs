@@ -21,6 +21,23 @@ pub enum Verbosity {
     High,
 }
 
+/// How fast, and at what price, a provider serves a request: cheaper and slower, or
+/// dearer and sooner. Which of these a provider takes, and how it spells them, is
+/// the provider's (rig's translation where it has one); a provider that takes none
+/// of them refuses the request instead of ignoring the setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceTier {
+    /// The provider chooses.
+    Auto,
+    /// The standard tier.
+    Default,
+    /// Cheaper, slower processing.
+    Flex,
+    /// Faster, dearer processing.
+    Priority,
+}
+
 /// How much a model thinks, least first. Which of these a model takes is in
 /// [`crate::provider::efforts`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
