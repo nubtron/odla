@@ -696,23 +696,34 @@ impl App {
         Setup::new(model, config, effort, self.setup.cwd.clone(), self.setup.shared.clone(), self.setup.trust)
     }
 
-    /// Say which instruction files and skills are in use.
+    /// Say which instruction files and skills are in use, under headings.
     fn show_context(&mut self) {
-        let mut about = Vec::new();
-        let files: Vec<String> = context::load(&self.setup.cwd, self.setup.trusted()).iter().map(|file| home_relative(&file.path)).collect();
-        if !files.is_empty() {
-            about.push(format!("Instructions: {}", files.join(", ")));
+        fn section(lines: &mut Vec<Line<'static>>, title: &str, body: Vec<Line<'static>>) {
+            if body.is_empty() {
+                return;
+            }
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            lines.push(Line::styled(title.to_owned(), Style::new().add_modifier(Modifier::BOLD)));
+            lines.extend(body);
         }
+
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let files: Vec<Line<'static>> = context::load(&self.setup.cwd, self.setup.trusted()).iter().map(|file| Line::raw(format!("  {}", clean(&home_relative(&file.path))))).collect();
+        section(&mut lines, "Instructions:", files);
         let skills = skills::load(&self.setup.cwd, self.setup.trusted());
         if !skills.found.is_empty() {
-            about.push(format!("Skills: {} (/skills lists them)", skills.found.len()));
+            let body = vec![Line::from(vec![Span::raw(format!("  {}", skills.found.len())), Span::styled(" (/skills lists them)", dim())])];
+            section(&mut lines, "Skills:", body);
         }
         let servers: Vec<&str> = self.setup.shared.mcp.iter().map(|server| server.name.as_str()).collect();
         if !servers.is_empty() {
-            about.push(format!("MCP servers: {} (/mcp shows them)", servers.join(", ")));
+            let body = vec![Line::from(vec![Span::raw(format!("  {}", clean(&servers.join(", ")))), Span::styled(" (/mcp shows them)", dim())])];
+            section(&mut lines, "MCP servers:", body);
         }
-        if !about.is_empty() {
-            self.note(&about.join("\n"), dim());
+        if !lines.is_empty() {
+            self.add(Item::List(lines));
         }
         self.show_problems(&skills.problems);
         let left_out = trust::files(&self.setup);
@@ -1721,7 +1732,7 @@ impl App {
             "quit" | "exit" => self.quit = true,
             "new" => {
                 self.open(Self::agent_config(&self.setup)?, self.setup.new_session(), Vec::new());
-                self.note("New session.", dim());
+                self.note("New session.", Style::new().add_modifier(Modifier::BOLD));
                 self.show_context();
             }
             "skills" => self.list_skills(),
