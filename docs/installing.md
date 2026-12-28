@@ -2,7 +2,7 @@
 
 ## Installing the current checkout
 
-From the repository root, run:
+In the directory of odle, the one with `crates`, run:
 
 ```sh
 cargo publish-local
@@ -13,6 +13,23 @@ This builds the current checkout in release mode and replaces the installed
 your `PATH`; `command -v odle` shows what your shell will run. This is a local
 install, not a crates.io publish. Plain `cargo build --release` does not replace
 the installed binary.
+
+## In a larger repository
+
+odle can be in any directory of another repository. With `git subtree` it keeps its
+history, so you can merge its updates; a plain copy works too, without those:
+
+```sh
+git subtree add --prefix tools/odle https://github.com/nubtron/odle.git main
+git subtree pull --prefix tools/odle https://github.com/nubtron/odle.git main   # later
+```
+
+Run all commands of these pages in that directory. `/reload` finds it by itself. A slot of
+`scripts/slot.sh` is a worktree of the whole repository, and `take` prints the path of odle
+in it. If the main branch is not `main`, run `git config odle.main <branch>`.
+
+If a `Cargo.toml` above it has a `[workspace]` whose `members` match directories of odle,
+add odle's to its `exclude`: odle is a workspace of its own.
 
 ## Reloading while developing Odle
 
@@ -70,7 +87,7 @@ reload.from = "~/repos/my-odle"
 reload.command = "git pull --ff-only >&2 && scripts/my-build.sh"
 ```
 
-- `from` is the checkout to use, as when the original one was moved. `ODLE_RELOAD_FROM`,
+- `from` is the directory of odle to use, as when the original one was moved. `ODLE_RELOAD_FROM`,
   set before launching Odle, goes before it. Only point them at code you trust: Cargo can
   run build scripts from that checkout.
 - `command` runs in a shell in that directory instead of Cargo, for all of the above. The

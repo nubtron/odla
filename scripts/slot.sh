@@ -5,12 +5,19 @@
 #        scripts/slot.sh free <slot>     give a slot back once its branch is in main
 # They are next to the main checkout, or in the folder that this names, which must exist:
 #        git config odle.slots /mnt/fast/odle.worktrees
+# odle may be in a directory of a larger repository: a slot is then a worktree of all of
+# it, and `take` prints where odle is in there. If the main branch is not `main`:
+#        git config odle.main master
 # A slot with a branch is taken; a free one is clean and detached at a commit of main.
 # A free one has no `target`: that of the last one freed is kept, and a slot that is
 # taken starts with a clone of it, which takes no room on the disk until it changes.
 SLOTS=5
 die(){ echo "$*" >&2; exit 1; }
 common=$(git -C "$(dirname "$0")" rev-parse --path-format=absolute --git-common-dir) || exit 1
+# Where odle is in the repository, such as `tools/odle/`: empty at the root.
+prefix=$(git -C "$(dirname "$0")/.." rev-parse --show-prefix) || exit 1
+main=$(git -C "$common" config odle.main || echo main)
+git -C "$common" show-ref -q --verify "refs/heads/$main" || die "There is no branch $main. Name the main one with: git config odle.main <branch>"
 if dir=$(git -C "$common" config --type=path odle.slots); then
     [[ $dir == /* ]] || die "odle.slots must be an absolute path, not '$dir'."
     # Made here, it could end up in the mount point of a drive that is not mounted.
@@ -21,17 +28,18 @@ fi
 cache=$dir/target
 branch(){ git -C "$1" symbolic-ref -q --short HEAD; }
 dirty(){ [ -n "$(git -C "$1" status --porcelain)" ]; }
-merged(){ git -C "$1" merge-base --is-ancestor HEAD main; }
+merged(){ git -C "$1" merge-base --is-ancestor HEAD "$main"; }
 state(){
     if [ ! -e "$1" ]; then echo "not made yet"; return; fi
     local is; is=$(branch "$1") || is=free
     ! dirty "$1" || is="$is, uncommitted changes"
-    merged "$1" || is="$is, not in main"
+    merged "$1" || is="$is, not in $main"
     echo "$is"
 }
 list(){ for i in $(seq $SLOTS); do echo "slot-$i: $(state "$dir/slot-$i")"; done; }
 warm(){
-    [ ! -e "$1/target" ] && [ -e "$cache" ] || return 0
+    # A branch from before odle was copied into the repository does not have it.
+    [ -d "$1" ] && [ ! -e "$1/target" ] && [ -e "$cache" ] || return 0
     local clone=(-Rp --reflink=always); [ "$(uname)" != Darwin ] || clone=(-Rpc)
     # Where files cannot be cloned, the first to come has it.
     cp "${clone[@]}" "$cache" "$1/target" 2>/dev/null || { rm -rf "$1/target"; mv "$cache" "$1/target"; }
@@ -65,21 +73,21 @@ take)
     for i in $(seq $SLOTS); do
         slot=$dir/slot-$i
         case $(state "$slot") in
-        "not made yet") git -C "$common" worktree add -q --detach "$slot" main || exit 1 ;;
+        "not made yet") git -C "$common" worktree add -q --detach "$slot" "$main" || exit 1 ;;
         free) ;;
         *) continue ;;
         esac
-        if [ -n "$new" ]; then git -C "$slot" checkout -q --no-track -b "$2" main; else git -C "$slot" checkout -q "$2"; fi || exit 1
-        warm "$slot"; echo "$slot"; exit
+        if [ -n "$new" ]; then git -C "$slot" checkout -q --no-track -b "$2" "$main"; else git -C "$slot" checkout -q "$2"; fi || exit 1
+        warm "$slot/$prefix"; echo "$slot${prefix:+/${prefix%/}}"; exit
     done
     list >&2; die "No slot is free." ;;
 free)
     slot=$dir/$2; [[ $2 == slot-[0-9]* && -e $slot ]] || die "Name the slot, such as slot-1."
     lock
     ! dirty "$slot" || die "$2 has uncommitted changes."
-    merged "$slot" || die "$2 has commits that are not in main."
-    was=$(branch "$slot"); git -C "$slot" checkout -q --detach main || exit 1
+    merged "$slot" || die "$2 has commits that are not in $main."
+    was=$(branch "$slot"); git -C "$slot" checkout -q --detach "$main" || exit 1
     [ -z "$was" ] || git -C "$slot" branch -q -d "$was"
-    keep "$slot" ;;
+    keep "$slot/$prefix" ;;
 *) die "Usage: scripts/slot.sh [take <branch> | free <slot>]" ;;
 esac

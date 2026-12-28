@@ -32,7 +32,8 @@ Take the behaviour, not the size: see "What matters".
 
 ## Where to work
 
-Several sessions work here at once, so make changes in a slot, a worktree that is
+Paths and commands here are from the directory of this file, which may be inside a larger
+repository. Several sessions work here at once, so make changes in a slot, a worktree that is
 kept between tasks, not in the main checkout. It starts with the dependencies built:
 
 ```sh
