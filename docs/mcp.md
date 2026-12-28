@@ -35,8 +35,12 @@ When a server is new or changed, odle [asks](sessions.md#changed-settings) befor
 `odle mcp` tries them all. `odle mcp login <server>` signs in, in the browser.
 `/mcp` (or `/mc` then Tab or Enter) lists them, to search as you type, like /model:
 what each is for, where it is, and whether it needs a sign-in or is running, those
-that need a sign-in first. Enter on one signs in or out, lists its tools while it
-runs, or shows its details; `/mcp <server>` opens the same for one server, and
+that need a sign-in first. A coloured dot at the left of each says how it stands
+in this session: green filled when it is running, yellow filled when it waits for
+a sign-in, red filled when its last start failed, and empty when it has not
+started yet. Enter on one signs in or out, lists its tools while it
+runs, or shows its details, including why its last start failed; `/mcp <server>`
+opens the same for one server, and
 `/mcp login <server>` signs in without the list, also within a session. If the browser is on
 another computer, paste the address that it ends at. Sign-ins are kept
 [encrypted](sessions.md#secrets) in `~/.odle/mcp-auth`, are shared by all odles, and renew

@@ -69,12 +69,21 @@ pub struct Server {
     connection: Mutex<Option<Connection>>,
     /// The last of what the program wrote to stderr.
     complaints: Arc<std::sync::Mutex<Vec<u8>>>,
+    /// Why its last start failed, if it has not run since.
+    last_error: std::sync::Mutex<Option<String>>,
 }
 
 struct Connection {
     client: Arc<Client>,
     tools: Arc<Vec<Tool>>,
     used: Instant,
+}
+
+impl Connection {
+    /// Whether the server is still there to talk to.
+    fn alive(&self) -> bool {
+        !self.client.is_closed() && !self.client.is_transport_closed()
+    }
 }
 
 /// A server that is running, for one call.
@@ -88,7 +97,7 @@ impl Servers {
     pub fn load(cwd: &Path) -> Self {
         let (servers, problems) = config::load(&paths::mcp());
         let server = |(name, config): (String, ServerConfig)| {
-            (name.clone(), Arc::new(Server { name, config, cwd: cwd.to_owned(), connection: Mutex::default(), complaints: Arc::default() }))
+            (name.clone(), Arc::new(Server { name, config, cwd: cwd.to_owned(), connection: Mutex::default(), complaints: Arc::default(), last_error: std::sync::Mutex::default() }))
         };
         Self { servers: servers.into_iter().map(server).collect(), problems }
     }
@@ -168,11 +177,16 @@ impl Server {
         self.config.url.is_some() && !self.config.has_key() && !self.is_signed_in()
     }
 
+    /// Why its last start failed, if it has not run since.
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().unwrap().clone()
+    }
+
     /// The names and first lines of their descriptions of the tools it offers,
     /// if it is running.
     pub fn tool_list(&self) -> Option<Vec<(String, String)>> {
         let held = self.connection.try_lock().ok()?;
-        let connection = held.as_ref()?;
+        let connection = held.as_ref().filter(|connection| connection.alive())?;
         Some(connection.tools.iter().map(|tool| {
             let about = tool.description.as_deref().or(tool.title.as_deref()).unwrap_or_default();
             (tool.name.to_string(), about.split_whitespace().collect::<Vec<_>>().join(" "))
@@ -181,7 +195,7 @@ impl Server {
 
     /// How many tools it has, if it runs.
     pub fn running(&self) -> Option<usize> {
-        Some(self.connection.try_lock().ok()?.as_ref()?.tools.len())
+        Some(self.connection.try_lock().ok()?.as_ref().filter(|connection| connection.alive())?.tools.len())
     }
 
     /// Sign in, in the browser. See [`auth::login`].
@@ -207,6 +221,7 @@ impl Server {
     }
 
     async fn close(&self) {
+        *self.last_error.lock().unwrap() = None;
         if let Some(connection) = self.connection.lock().await.take() {
             stop(connection.client).await;
         }
@@ -219,7 +234,7 @@ impl Server {
 
     async fn connected(self: &Arc<Self>) -> anyhow::Result<Connected> {
         let mut held = self.connection.lock().await;
-        if held.as_ref().is_some_and(|connection| connection.client.is_closed() || connection.client.is_transport_closed()) {
+        if held.as_ref().is_some_and(|connection| !connection.alive()) {
             *held = None;
         }
         if held.is_none() {
@@ -227,9 +242,19 @@ impl Server {
             if matches!(started, Ok(Err(_))) && self.config.doubt_keys() {
                 started = timeout(STARTING, self.start()).await;
             }
-            let (client, tools) = started
+            let started = started
                 .unwrap_or_else(|_| Err(anyhow!("it was not ready within {} s", STARTING.as_secs())))
-                .with_context(|| format!("connecting to `{}`", self.name))?;
+                .with_context(|| format!("connecting to `{}`", self.name));
+            let (client, tools) = match started {
+                Ok(started) => {
+                    *self.last_error.lock().unwrap() = None;
+                    started
+                }
+                Err(error) => {
+                    *self.last_error.lock().unwrap() = Some(format!("{error:#}"));
+                    return Err(error);
+                }
+            };
             let client = Arc::new(client);
             tokio::spawn(stop_when_idle(Arc::downgrade(self), Arc::downgrade(&client)));
             *held = Some(Connection { client, tools: Arc::new(tools), used: Instant::now() });
