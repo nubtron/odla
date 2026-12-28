@@ -16,7 +16,7 @@
   - `trust`: which projects may bring instructions and skills
   - `images`: those that the model is shown
   - `tools`: read, write, edit, glob, bash, `tmux`, `decide`, `ask`, `mcp`,
-    those about the session, and `lua` to call them from a script
+    those about the session, and `run_parallel` to call them from scripts
   - `extension`: what extensions can do, and those there are; all are compiled in
   - `settings`: the rest of `init.lua`
   - `secrets`: encrypting sign-ins, with a key in the system's keychain

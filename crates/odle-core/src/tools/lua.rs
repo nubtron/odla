@@ -1,4 +1,6 @@
-//! One tool in place of the others: a Lua script that calls them as functions.
+//! One tool in place of the others: Lua scripts that call them as functions. It takes
+//! a list, whose scripts run at the same time, so that a model that writes a call thinks
+//! of what else it could do meanwhile. A mere function for that was rarely used.
 //!
 //! Scripts run on a thread of their own and ask for each call through a channel,
 //! so the calls run where all others do, and a script that never ends cannot
@@ -28,7 +30,13 @@ use super::{MAX_BYTES, MAX_PRINTED, MAX_WHOLE, Tool, ToolOutput, ToolSpec, parse
 use crate::message::{Message as Said, UserContent};
 use crate::session::is_summary;
 
-pub const NAME: &str = "lua";
+pub const NAME: &str = "run_parallel";
+/// What it was called when it took one script, as `code`. Old sessions have such calls,
+/// and a model that goes on with one may make more of them.
+const OLD_NAME: &str = "lua";
+/// From when on a call counts as slow in [`InTurn`], and how much time is worth a note.
+const SLOW: Duration = Duration::from_secs(3);
+const WORTH_SAVING: Duration = Duration::from_secs(10);
 /// The longest a script may compute between two calls.
 const MAX_COMPUTING: Duration = Duration::from_secs(30);
 /// How often to look whether it does.
@@ -56,21 +64,121 @@ struct Args {
     code: String,
 }
 
+/// Whether a tool of this name runs scripts.
+pub fn is_name(name: &str) -> bool {
+    [NAME, OLD_NAME].contains(&name)
+}
+
+/// The name of a tool as the user sees it. What runs scripts is short, as they are most calls.
+pub fn shown(name: &str) -> &str {
+    if is_name(name) { "lua" } else { name }
+}
+
+/// The scripts of a call. `None` if it has none, or something else among them.
+pub(crate) fn scripts(arguments: &Map<String, Value>) -> Option<Vec<&str>> {
+    let scripts: Vec<&str> = match arguments.get("scripts").or_else(|| arguments.get("code"))? {
+        Value::Array(scripts) => scripts.iter().map(Value::as_str).collect::<Option<_>>()?,
+        script => vec![script.as_str()?],
+    };
+    (!scripts.is_empty()).then_some(scripts)
+}
+
+/// The scripts of a call as one text to read. `None` if it is not a call with scripts.
+pub fn text(name: &str, arguments: &Map<String, Value>) -> Option<String> {
+    let scripts = scripts(arguments).filter(|_| is_name(name))?;
+    if let [script] = scripts[..] {
+        return Some(script.trim().to_owned());
+    }
+    let parts: Vec<String> = scripts.iter().zip(1..).map(|(script, number)| format!("-- Script {number}\n{}", script.trim())).collect();
+    Some(parts.join("\n"))
+}
+
+/// Whether a call has one script that seems to do one thing, going by its text.
+pub(crate) fn is_single(arguments: &Map<String, Value>) -> bool {
+    // A command may well have several in it.
+    matches!(scripts(arguments).as_deref(), Some([script]) if !script.contains(';') && !script.contains("&&"))
+}
+
+/// One result of those of the scripts of a call, in their order.
+pub(crate) fn joined(mut outputs: Vec<ToolOutput>) -> ToolOutput {
+    if outputs.len() == 1 {
+        return outputs.remove(0);
+    }
+    let mut all = ToolOutput::ok("");
+    for (output, number) in outputs.into_iter().zip(1..) {
+        if !all.text.is_empty() && !all.text.ends_with('\n') {
+            all.text.push('\n');
+        }
+        let failed = if output.is_error { ", which failed" } else { "" };
+        all.text += &format!("[Script {number}{failed}]\n{}", output.text);
+        all.is_error |= output.is_error;
+        for image in output.images {
+            if !all.images.contains(&image) {
+                all.images.push(image);
+            }
+        }
+    }
+    all
+}
+
+/// Slow calls of a script that ran one after another, to tell the model what that took.
+#[derive(Default)]
+pub(crate) struct InTurn {
+    slow: Vec<Duration>,
+    /// The slow ones up to the last change of a file.
+    before: Vec<Duration>,
+}
+
+impl InTurn {
+    /// Calls that ran together, and for how long.
+    pub(crate) fn add(&mut self, calls: &[Call], took: Duration) {
+        if calls.iter().any(|call| ["write", "edit"].contains(&call.name.as_str())) {
+            // What comes after a change probably needs it.
+            let slow = std::mem::take(&mut self.slow);
+            if saved(&slow) > saved(&self.before) {
+                self.before = slow;
+            }
+        } else if took >= SLOW {
+            self.slow.push(took);
+        }
+    }
+
+    /// What to tell the model, if running them together could save much.
+    pub(crate) fn note(&self) -> Option<String> {
+        let slow = if saved(&self.slow) > saved(&self.before) { &self.slow } else { &self.before };
+        (saved(slow) >= WORTH_SAVING).then(|| format!(
+            "[{} slow calls in this script ran one after another, for {} s in all. If they do not need each other's results, run \
+             such calls at the same time, as scripts of their own: that would take about {} s]",
+            slow.len(),
+            slow.iter().sum::<Duration>().as_secs(),
+            slow.iter().max().map_or(0, Duration::as_secs),
+        ))
+    }
+}
+
+/// What running these at the same time would save, at best.
+fn saved(slow: &[Duration]) -> Duration {
+    slow.iter().sum::<Duration>() - slow.iter().max().copied().unwrap_or_default()
+}
+
 /// The one tool the model sees, which offers `tools` as functions.
 pub fn spec(tools: &[ToolSpec]) -> ToolSpec {
     let functions: Vec<String> = tools.iter().map(describe).collect();
     ToolSpec {
         name: NAME.into(),
         description: format!(
-            "Run Lua 5.4. Combine calls and filter results here; print or return only what you need. \
+            "Run Lua 5.4 scripts at the same time, and get the output of each. Every call takes a turn, so before you make one, \
+             think of all that you can already do: each file to read, search and command that needs no result of another. \
+             Give each a script of its own. What depends on something else goes after it in the same script, such as \
+             checks after an edit, or later steps on what a search finds. Give a single script only when nothing else can \
+             be done yet. Combine calls and filter results in scripts; print or return only what you need. \
              Prefer file functions to shell commands for reads and edits.\n\n{}\n\
-             - parallel({{bash, \"make\", {{cwd=\"a\"}}}}, {{read, \"b\"}}, ...): run calls at the same time. Use it whenever \
-             calls do not need each other's results, above all for searches and slow commands. Batch such calls in one \
-             script rather than one per reply. Keep edits, and what depends on them, in order. Also takes one list of \
-             calls. Returns a list of what each returns. With {{errors=true}} as the last argument, a call that failed gives \
+             - parallel({{bash, \"make\", {{cwd=\"a\"}}}}, {{read, \"b\"}}, ...): run calls at the same time within a script, such as one for each \
+             file that it found. Also takes one list of calls. Returns a list of what each returns. With {{errors=true}} as the last argument, a call that failed gives \
              {{error=}} in its place, instead of raising an error that loses the others.\n\
              - workspace(dir): returns read, write, edit, glob and bash scoped to dir, e.g. workspace(dir).read(\"a\").\n\
              - Lua globals (including functions and tables) persist across calls in this live session, not after reload or resume. \
+             Scripts that run together share them, in no set order. \
              Use local for scratch data. Retaining over 8 MiB resets Lua.\n\
              - inspect(...): show yourself values, one a line, with all that is in them: tables also where print has no \
              JSON for them, and images.\n\
@@ -82,8 +190,8 @@ pub fn spec(tools: &[ToolSpec]) -> ToolSpec {
         ),
         parameters: json!({
             "type": "object",
-            "properties": {"code": {"type": "string", "description": "The script"}},
-            "required": ["code"]
+            "properties": {"scripts": {"type": "array", "items": {"type": "string"}, "description": "All that can run now, a script for each independent thing"}},
+            "required": ["scripts"]
         }),
     }
 }
@@ -109,7 +217,7 @@ fn describe(tool: &ToolSpec) -> String {
                    Nonzero exit and timeout raise only with check=true.{}",
             if background.is_some() { ", background=" } else { "" },
             tool.parameters["properties"]["timeout"]["description"].as_str().unwrap_or_default(),
-            background.map(|about| format!(" background, of the whole script: {about}.")).unwrap_or_default()
+            background.map(|about| format!(" background, of all scripts of the call: {about}.")).unwrap_or_default()
         ),
         "decide" => format!(
             "- decide(state, questions, {{each=}}): {} state is a text or a table. questions has, by names of your \
@@ -264,7 +372,7 @@ impl Runtime {
     /// For an agent that goes on with these messages.
     pub(crate) fn after(messages: &[Said]) -> Self {
         let lost = messages.iter().any(|message| match message {
-            Said::Assistant(reply) => reply.tool_calls().any(|call| call.function.name.as_str() == NAME),
+            Said::Assistant(reply) => reply.tool_calls().any(|call| is_name(call.function.name.as_str())),
             // It may tell of globals.
             Said::User { content } => matches!(content.first(), Some(UserContent::Text(text)) if is_summary(&text.text)),
             Said::System { .. } => false,
@@ -312,7 +420,7 @@ fn start(tools: Vec<ToolSpec>, cwd: PathBuf) -> std::io::Result<Engine> {
     let (messages, inbox) = blocking::channel();
     let computing = Computing::default();
     let engine = Engine { messages, computing: Arc::clone(&computing) };
-    std::thread::Builder::new().name(NAME.into()).spawn(move || {
+    std::thread::Builder::new().name("lua".into()).spawn(move || {
         let scripts = Rc::new(Scripts {
             tools,
             inbox,
@@ -539,6 +647,7 @@ pub(crate) fn log(lines: &mut Vec<String>, count: usize, call: &Call, output: &T
 /// The argument that says best what a call does.
 fn about(arguments: &Value) -> Option<&str> {
     ["path", "pattern", "command", "pane", "task", "tool", "prompt", "code"].iter().find_map(|key| arguments[*key].as_str())
+        .or_else(|| arguments["scripts"][0].as_str())
 }
 
 /// A short name for a call: the tool and its first argument.
@@ -547,7 +656,11 @@ pub(crate) fn label(name: &str, arguments: &Value) -> String {
     let line = about.lines().next().unwrap_or_default();
     let short: String = line.chars().take(60).collect();
     let dots = if short.len() < about.len() { "…" } else { "" };
-    format!("{name} {short}{dots}").trim_end().to_owned()
+    let more = match arguments["scripts"].as_array().map_or(0, Vec::len) {
+        0 | 1 => String::new(),
+        scripts => format!(" and {} more", scripts - 1),
+    };
+    format!("{} {short}{dots}{more}", shown(name)).trim_end().to_owned()
 }
 
 /// The error without mlua's own words and the stack.
@@ -1090,6 +1203,41 @@ mod tests {
             print(read("d/new/b"))
         "#;
         assert_eq!(ok(dir.path(), code).await, "40\ntwo\n");
+    }
+
+    #[test]
+    fn scripts_of_calls_now_and_before() {
+        let of = |arguments: Value| scripts(arguments.as_object().unwrap()).map(|scripts| scripts.join("|"));
+        assert_eq!(of(json!({"scripts": ["a", "b"]})).unwrap(), "a|b");
+        assert_eq!(of(json!({"scripts": "a"})).unwrap(), "a");
+        assert_eq!(of(json!({"code": "a"})).unwrap(), "a");
+        for none in [json!({}), json!({"scripts": []}), json!({"scripts": ["a", 1]})] {
+            assert_eq!(of(none), None);
+        }
+        let arguments = json!({"scripts": ["a\n", "b"]});
+        assert_eq!(text(NAME, arguments.as_object().unwrap()).unwrap(), "-- Script 1\na\n-- Script 2\nb");
+        assert_eq!(text("other", arguments.as_object().unwrap()), None);
+        assert_eq!(label(NAME, &arguments), "lua a… and 1 more");
+        let single = |script: &str| is_single(json!({"scripts": [script]}).as_object().unwrap());
+        assert!(single("print(read('a'))") && !single("bash('ls; pwd')") && !single("bash('a && b')"));
+    }
+
+    #[test]
+    fn slow_calls_one_after_another_are_told_of() {
+        let call = |name: &str| [Call { name: name.into(), arguments: json!({}), source: String::new() }];
+        let mut turn = InTurn::default();
+        let mut add = |name: &str, seconds| {
+            turn.add(&call(name), Duration::from_secs(seconds));
+            turn.note()
+        };
+        assert_eq!(add("bash", 40), None);
+        assert_eq!(add("read", 0), None);
+        // It may need the change.
+        assert_eq!(add("edit", 0), None);
+        assert_eq!(add("bash", 30), None);
+        let note = add("bash", 12).unwrap();
+        assert!(note.contains("2 slow calls") && note.contains("42 s in all") && note.contains("about 30 s"), "{note}");
+        assert_eq!(add("write", 0).unwrap(), note);
     }
 
     #[tokio::test]

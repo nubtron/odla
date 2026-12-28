@@ -2,13 +2,23 @@
 
 ## Scripts instead of tools
 
-The model gets one tool, which runs a Lua 5.4 script. It can combine calls and
+The model gets one tool, `run_parallel`, which runs a list of Lua 5.4 scripts at the
+same time and returns the output of each. Taking a list makes the model think of all
+that it can already do, rather than do one thing per reply. What depends on something
+else goes after it in the same script. A script can combine calls and
 filter their results before printing or returning just what it needs. Each tool
 call in a script is shown and passes the extensions, like any other. The script
 is shown in colour, as are shell commands, and `lua` and `bash` code blocks in
 replies. Lua's standard library is there too, and `os.execute`
 and `io.popen` count as calls of `bash`; files changed through `io` and `os` are
 not shown and do not pass the extensions.
+
+The result reminds the model when it could do more at once: after every third reply in
+a row that made only one quick call, and when slow calls in a script ran one after another
+with no change of a file between them, and running them together could save 10 seconds or more.
+
+The interface shows such a call as `lua`. That was the name of the tool when it took one script,
+as `code`. Old sessions have such calls, and they still work.
 
 `workspace(dir)` gives the script `read`, `write`, `edit`, `glob` and `bash`
 relative to that directory, without changing where other calls run:
@@ -31,7 +41,7 @@ one a line: also tables that JSON cannot hold, such as with functions or with th
 them, and [images](#images). Only what a script prints, inspects or returns reaches the model,
 within the limits below.
 
-`parallel({read, "a"}, {bash, "make"}, ...)` runs calls at the same time. Options go in a
+`parallel({read, "a"}, {bash, "make"}, ...)` runs calls at the same time within a script. Options go in a
 table, as in a normal call, or in the job itself: `{bash, "make", cwd = "a"}`. Calls of `write`
 and `edit` for the same file still run one after another, in that order, so none is lost.
 A call that fails raises an error, and the results of the others are gone. With
@@ -39,7 +49,7 @@ A call that fails raises an error, and the results of the others are gone. With
 
 A command can return up to 16 MiB to Lua. If the output is longer, `result.truncated`
 is true and `result.path` names a temporary file with the whole output. The script's
-own output to the model is limited to 12 KiB, or 50 KiB if it reads a file that is not an image,
+own output to the model is limited to 12 KiB for each script, or 50 KiB if it reads a file that is not an image,
 and to 2,000 lines. Of longer output, either kind, the start and the end are kept, a third and two
 thirds of the limit. A line between them says how much was cut, from which line on, and
 which file has all of it. Of a line that was printed over with `\r`, as progress bars do,
@@ -83,7 +93,7 @@ compact()
   not branches that were left. An entry with the result of a script also has a line for each
   call that it made, up to 200, and whether it failed. For `read`, `write`, `edit` and `glob`
   that is the file or pattern: `read src/main.rs`. For others it is the line of the script, as in
-  `line 2: bash("curl -H " .. token) [exit code 22]`, so what is in a variable does not get into
+  `line 2: bash("curl -H " .. token) [exit code 22]`, after `script 2, ` if the call had several, so what is in a variable does not get into
   the session's file by that. The model gets those lines only by `history`, which reads that file
   each time and holds nothing.
 - `ask` gets one reply from the model with the [role](models.md#roles) `flash`, or with
@@ -106,7 +116,7 @@ refer to: without them, an old conversation goes on without its images. A model 
 does not see images gets a note in their place. The interface does not draw them.
 
 In a script, `read` returns an image as a value with its `path`. The model sees only those
-that the script inspects, prints or returns, 20 at most, so it can go through many and look at
+that the script inspects, prints or returns, 20 at most for each script, so it can go through many and look at
 one. `[Image path]` in the output stands for each; where the output is cut, they are listed
 after it. `inspect` also finds them within tables:
 

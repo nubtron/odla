@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use serde_json::Value;
 use odle_core::approval;
 use odle_core::agent::{Agent, Command, CompactionModel, Config, Event, Outcome};
 use odle_core::message::{AssistantContent, Message, UserContent};
@@ -332,7 +331,9 @@ impl Setup {
             "You are odle, a coding agent working in the user's terminal. Use the tools to inspect and change \
              files and to run commands. Read a file before you edit it. Check your work when you can. Be concise.",
         );
-        let mut system = format!("{task}\n\nWorking directory: {}", self.cwd.display());
+        let mut system = format!("{task}\n\nEach round of calls costs time. Before one, think of everything you can already do that does \
+             not need another result, such as files to read, searches, commands and checks, and do it all at once.\n\n\
+             Working directory: {}", self.cwd.display());
         for file in context::load(&self.cwd, self.trusted()) {
             system += &format!("\n\n# Instructions from {}\n\n{}", file.path.display(), file.text.trim());
         }
@@ -682,10 +683,8 @@ fn log(session: &Path) -> anyhow::Result<()> {
                         AssistantContent::ToolCall(call) => {
                             let name = call.function.name.as_str();
                             // A script is easier to read as it is.
-                            let about = match call.function.arguments.get("code").and_then(Value::as_str) {
-                                Some(code) if name == tools::lua::NAME => format!("\n{}", code.trim_end()),
-                                _ => call.function.arguments_json(),
-                            };
+                            let about = tools::lua::text(name, &call.function.arguments)
+                                .map_or_else(|| call.function.arguments_json().to_string(), |code| format!("\n{code}"));
                             writeln!(out, "\x1b[33m● {name} {about}\x1b[0m")?;
                         }
                         _ => {}

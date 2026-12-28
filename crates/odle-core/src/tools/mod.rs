@@ -44,7 +44,7 @@ pub const MAX_PRINTED: usize = 12 * 1024;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ToolMode {
-    /// As functions in a script, which is the only tool.
+    /// As functions in scripts, which the only tool runs.
     #[default]
     Lua,
     /// Each one by itself.
@@ -226,9 +226,9 @@ pub fn builtin(patient: bool) -> Vec<Arc<dyn Tool>> {
 /// All that odle can have, also those that only some have: outside tmux, say, there
 /// is no `tmux_run`. Types of agents are tools as well, and extensions of the user's own
 /// can have more.
-pub const NAMES: [&str; 23] = [
+pub const NAMES: [&str; 24] = [
     "agent", "agent_send", "agents", "ask", "bash", "compact", "create_pull_request", "decide", "edit", "glob", "history", "jobs", "lua", "mcp",
-    "read", "reload", "status", "tmux_run", "tmux_wait", "trigger", "trigger_delete", "triggers", "write",
+    "read", "reload", "run_parallel", "status", "tmux_run", "tmux_wait", "trigger", "trigger_delete", "triggers", "write",
 ];
 
 /// Leave out the `excluded` of the `tools`, and what would do the same: without `bash`,
@@ -246,7 +246,7 @@ pub(crate) fn without(excluded: &[String], tools: &mut Vec<Arc<dyn Tool>>, mode:
         };
         !is_out(&name) && !is_same
     });
-    if no_commands || is_out(lua::NAME) { ToolMode::Separate } else { mode }
+    if no_commands || excluded.iter().any(|name| lua::is_name(name)) { ToolMode::Separate } else { mode }
 }
 
 /// Cut `text` as other output is, unless it is for a script.
