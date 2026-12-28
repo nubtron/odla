@@ -161,6 +161,13 @@ fn saved(slow: &[Duration]) -> Duration {
     slow.iter().sum::<Duration>() - slow.iter().max().copied().unwrap_or_default()
 }
 
+/// Different kinds of work, as models copy examples closely, and a step that needs another in the same script.
+const EXAMPLE: &str = r#"{"scripts": [
+  "print(read('src/client.rs'))",
+  "print(bash('git log --oneline -10 -- src/client.rs').output)",
+  "for _, f in ipairs(glob('tests/*retry*.rs')) do print(f, read(f)) end"
+]}"#;
+
 /// The one tool the model sees, which offers `tools` as functions.
 pub fn spec(tools: &[ToolSpec]) -> ToolSpec {
     let functions: Vec<String> = tools.iter().map(describe).collect();
@@ -172,7 +179,8 @@ pub fn spec(tools: &[ToolSpec]) -> ToolSpec {
              Give each a script of its own. What depends on something else goes after it in the same script, such as \
              checks after an edit, or later steps on what a search finds. Give a single script only when nothing else can \
              be done yet. Combine calls and filter results in scripts; print or return only what you need. \
-             Prefer file functions to shell commands for reads and edits.\n\n{}\n\
+             Prefer file functions to shell commands for reads and edits.\n\n\
+             For example, to start on a bug in retries:\n{EXAMPLE}\n\n{}\n\
              - parallel({{bash, \"make\", {{cwd=\"a\"}}}}, {{read, \"b\"}}, ...): run calls at the same time within a script, such as one for each \
              file that it found. Also takes one list of calls. Returns a list of what each returns. With {{errors=true}} as the last argument, a call that failed gives \
              {{error=}} in its place, instead of raising an error that loses the others.\n\
@@ -1461,6 +1469,24 @@ mod tests {
             // Nothing is left of where a tail call was made.
             "bash",
         ]);
+    }
+
+    #[tokio::test]
+    async fn the_example_of_the_description_works() {
+        assert!(spec(&[]).description.contains(EXAMPLE));
+        let dir = tempfile::tempdir().unwrap();
+        for (file, text) in [("src/client.rs", "the client"), ("tests/a_retry.rs", "a test")] {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let example: Map<String, Value> = serde_json::from_str(EXAMPLE).unwrap();
+        let example = scripts(&example).unwrap();
+        assert_eq!(example.len(), 3);
+        assert_eq!(ok(dir.path(), example[0]).await, "the client\n");
+        // There is no repository, so git only complains.
+        ok(dir.path(), example[1]).await;
+        assert_eq!(ok(dir.path(), example[2]).await, "tests/a_retry.rs\ta test\n");
     }
 
     #[test]
