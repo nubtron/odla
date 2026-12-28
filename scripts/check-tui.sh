@@ -207,6 +207,7 @@ compact(){
     resize 90 24; resize 80 24
     ok "the chat is there once and the calls are not" 'n LAST-LINE "● bash printf" " · compact"' 3/0/1
     keys C-e; ok "and off again, with the history" 'n " · compact" LAST-LINE' 0/3
+    keys C-e '/clear' Enter; ok "/clear leaves a separator, also in compact view" 'n "New session. ─" " · compact"' 1/1
 }
 shell(){
     keys '!echo to-the-model; exit 3' Enter; ok "! runs a command" 'n "● ! echo to-the-model" "  to-the-model" "exit status: 3" "  Running"' 1/1/1/0
