@@ -169,7 +169,9 @@ own, so another can be added; the journal records decisions; `within` is a predi
    comment ask for a change to the code?" gave 0.03 to 0.12 for the first and 0.47 to 0.99 for
    the others; lowest were a bug that was only reported or hinted at. With "or report a problem
    with the code" added, those got 0.85 and more, but 4 of the updates got 0.76 to 0.95, as
-   they told of problems that were fixed, and only 2 were left out. To do: look at real events in the journal.
+   they told of problems that were fixed, and only 2 were left out. Use real events in the
+   journal to choose a cutoff; it now records the rule used as well as the scores. See
+   [Extensions](extensions.md) for criteria, inline Lua filters, and per-trigger limits.
 3. **`listen`, and missions,** each when there is a use for it.
 
 Checks: `cargo test triggers`, and `scripts/check-extensions.sh` in the interface.

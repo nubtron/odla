@@ -4,6 +4,7 @@
 //! Each has a task that waits, looks with a script, and hands over what it
 //! found. The agent gets it with its next request, or as a turn.
 
+mod filter;
 mod journal;
 mod when;
 
@@ -29,10 +30,12 @@ use tokio_util::sync::CancellationToken;
 use super::host::until;
 use super::{CommandSpec, Extension, Host, Loader, woken};
 use crate::agent::{Event, Outcome, PromptKind};
-use crate::decision::{Answer, DecisionModel, Question, Questions};
+use crate::decision::DecisionModel;
 use crate::tools::{Bash, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, lua, mcp};
 use crate::view::{Line, Place, Span, Style, View};
-use journal::{All, Journal, Opened, Record, Trigger, What, YEAR, apply, hash};
+pub use filter::OnlyIf;
+use filter::{Verdict, check_cutoff};
+use journal::{All, Journal, Opened, Record, Trigger, What, YEAR, apply, check_budget, hash};
 pub use journal::{Due, Kind, Phase, Spec, When};
 pub use when::Schedule;
 
@@ -52,14 +55,7 @@ const SECOND: u64 = if cfg!(test) { 50 } else { 1000 };
 const AGAIN: [u64; 3] = if cfg!(test) { [4; 3] } else { [60, 5 * 60, 15 * 60] };
 /// How long setting a `wait_for` waits for its first look.
 const FIRST: Duration = Duration::from_secs(5);
-/// Below this probability of yes, `only_if` is a sure no. To wake the agent for
-/// nothing costs a turn, but what is left out by mistake may never be noticed.
-const SURE_NO: f64 = 0.25;
-/// How many lines of one look are judged. More are told as they are.
-const JUDGED: usize = 100;
 const AT_ONCE: usize = 16;
-/// How long that may take. What has no answer by then is told.
-const JUDGING: Duration = Duration::from_secs(30);
 /// As `only_if`: tell the agent each time, without a question.
 const ALWAYS: &str = "always";
 const HOUR: SignedDuration = SignedDuration::from_hours(1);
@@ -78,11 +74,17 @@ struct Settings {
     /// How often triggers may tell the agent something in an hour, as one can set
     /// itself off.
     limit: usize,
+    /// Below this probability of yes, a single-question filter drops the event.
+    sure_no: f64,
+    /// Seconds one look may spend filtering its events.
+    judging: u64,
+    /// How many events of one look may be filtered.
+    judged: usize,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { every: 30, check_timeout: 60, run_timeout: 3600, limit: 20 }
+        Self { every: 30, check_timeout: 60, run_timeout: 3600, limit: 20, sure_no: 0.25, judging: 30, judged: 100 }
     }
 }
 
@@ -208,8 +210,10 @@ fn one_word(name: &str) -> anyhow::Result<String> {
 
 pub fn load(loader: &Loader) -> anyhow::Result<Option<Arc<dyn Extension>>> {
     let settings: Settings = loader.settings()?;
-    let Settings { every, check_timeout, run_timeout, limit } = settings;
+    let Settings { every, check_timeout, run_timeout, limit, sure_no, judging, judged } = settings;
     ensure!(every > 0 && check_timeout > 0 && run_timeout > 0 && limit > 0, "the numbers have to be 1 or more");
+    check_cutoff(sure_no)?;
+    check_budget(Some(judging), Some(judged))?;
     // Without a session that goes on, there is nobody to wake.
     Ok(loader.interactive.then(|| Arc::new(Triggers(State::new(settings))) as _))
 }
@@ -367,8 +371,11 @@ impl State {
     async fn set(self: &Arc<Self>, name: &str, spec: &Spec, cwd: &Path, host: &Host) -> anyhow::Result<Outset> {
         spec.check()?;
         let path = self.now.lock().unwrap().path.clone();
-        if spec.only_if.is_some() {
-            self.judge(host).await.context("`only_if` needs a decision model")?;
+        if let Some(filter) = &spec.only_if {
+            filter.check_lua()?;
+            if filter.needs_model() {
+                self.judge(host).await.context("`only_if` needs a decision model")?;
+            }
         }
         let (mut seen, mut found) = (None, String::new());
         // A mistake in the script shows at once, and what is there now is known.
@@ -482,7 +489,12 @@ impl State {
             return "There are no triggers in this session.".into();
         }
         let line = |(name, trigger): (&String, &Trigger)| {
-            let mut parts = vec![name.clone(), describe(&trigger.spec)];
+            let mut parts = vec![name.clone(), describe(&trigger.spec, Some(self.settings.sure_no))];
+            if trigger.spec.only_if.is_some() {
+                let judging = trigger.spec.judging.unwrap_or(self.settings.judging);
+                let judged = trigger.spec.judged.unwrap_or(self.settings.judged);
+                parts.push(format!("filters up to {judged} in {judging} s"));
+            }
             match &trigger.phase {
                 Phase::Waiting => parts.extend(coming(trigger).map(|time| format!("next {time}"))),
                 Phase::Due(due) => {
@@ -646,7 +658,7 @@ fn line(name: &str, trigger: &Trigger, got: &str) -> Line {
 }
 
 /// One line about what a trigger waits for and does.
-fn describe(spec: &Spec) -> String {
+fn describe(spec: &Spec, cutoff: Option<f64>) -> String {
     let when = match &spec.when {
         When::At(Schedule::Once(_)) => "once".into(),
         When::At(Schedule::Cron(cron)) => format!("at {cron}"),
@@ -654,7 +666,7 @@ fn describe(spec: &Spec) -> String {
         When::WaitFor { script, every, .. } => format!("waits for `{script}` every {every} s"),
         When::Watch { script, every, .. } => format!("watches `{script}` every {every} s"),
     };
-    let when = spec.only_if.as_ref().map_or(when.clone(), |question| format!("{when} · only if: {question}"));
+    let when = spec.only_if.as_ref().map_or(when.clone(), |filter| format!("{when} · only if: {}", filter.describe(cutoff)));
     match (&spec.run, &spec.prompt) {
         (Some(run), _) => format!("{when} · runs `{run}`"),
         (_, Some(prompt)) => format!("{when} · {prompt}"),
@@ -665,7 +677,7 @@ fn describe(spec: &Spec) -> String {
 /// What the log says of a record, if it is of interest.
 fn said(what: &What) -> Option<String> {
     Some(match what {
-        What::Created { spec } => format!("created: {}", describe(spec)),
+        What::Created { spec } => format!("created: {}", describe(spec, None)),
         What::Due(due) => format!("fired: {}", due.why),
         What::Failed { why } => format!("failed: {why}"),
         What::Started { .. } => "started".into(),
@@ -676,9 +688,15 @@ fn said(what: &What) -> Option<String> {
         What::Paused => "paused".into(),
         What::Resumed => "resumed".into(),
         What::Ended => "ended".into(),
-        What::Judged { text, yes, left_out: true, .. } => {
+        What::Judged { text, verdict, left_out: true, .. } => {
             let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect();
-            format!("left out, as a yes is {:.0}% likely: {text}", yes * 100.0)
+            match verdict {
+                Verdict::Cutoff { yes, sure_no, .. } => {
+                    let cutoff = sure_no.map(|cutoff| format!(" (cutoff {:.0}%)", cutoff * 100.0)).unwrap_or_default();
+                    format!("left out, as a yes is {:.0}% likely{cutoff}: {text}", yes * 100.0)
+                }
+                Verdict::Lua { scores, .. } => format!("left out by Lua with {scores:?}: {text}"),
+            }
         }
         What::Judged { .. } | What::Kept { .. } | What::Seen { .. } | What::Armed => return None,
     })
@@ -798,14 +816,6 @@ fn message(name: &str, spec: &Spec, due: &Due, left_out: usize) -> String {
     text.trim().into()
 }
 
-/// How long something was there, for the decision model, which is bad at calculating.
-fn lasted(time: SignedDuration) -> String {
-    match time.as_secs().max(0) {
-        seconds @ ..120 => format!("{seconds} s"),
-        seconds => format!("{} min", seconds / 60),
-    }
-}
-
 /// The task of one trigger.
 struct Tend {
     state: Arc<State>,
@@ -884,31 +894,38 @@ impl Tend {
     /// What a `WaitFor` printed is asked about on each look, also when it is the same:
     /// what is nothing at first may be a problem once it lasts.
     async fn judge(&mut self, trigger: &Trigger, due: Due, events: Vec<String>, before: Option<&Due>) -> anyhow::Result<Option<Due>> {
-        let Some(question) = &trigger.spec.only_if else { return Ok(Some(due)) };
+        let Some(filter) = &trigger.spec.only_if else { return Ok(Some(due)) };
         let lines = matches!(trigger.spec.when, When::Watch { .. });
         let known = self.trigger().and_then(|trigger| trigger.known).unwrap_or_default();
         // What is due already was not a no.
         let left_out_before = !lines && before.is_none() && !known.is_empty();
-        let there_for = self.there.filter(|_| !lines).map(|since| lasted(Timestamp::now().duration_since(since)));
-        let there_for = &there_for;
+        let there_for = self.there.filter(|_| !lines).map(|since| Timestamp::now().duration_since(since).as_secs().max(0));
         let is_judged = |event: &String| before.is_some_and(|before| if lines { before.seen.contains(&hash(event)) } else { before.text == *event });
-        let until = Instant::now() + JUDGING;
-        let questions = Questions::from([("yes".into(), Question::Plain(question.clone()))]);
-        let model = timeout_at(until, self.state.judge(&self.host)).await.unwrap_or_else(|_| bail!("getting its key took too long"));
-        let (model, questions) = (&model, &questions);
+        let settings = self.state.settings;
+        let judging = trigger.spec.judging.unwrap_or(settings.judging);
+        let judged_cap = trigger.spec.judged.unwrap_or(settings.judged);
+        let until = Instant::now() + Duration::from_secs(judging);
+        let prepared = &filter.prepare(settings.sure_no);
+        let model = &if filter.needs_model() {
+            timeout_at(until, self.state.judge(&self.host)).await
+                .map_err(|_| format!("getting the decision model took longer than {judging} s"))
+                .and_then(|model| model.map(Some).map_err(|error| format!("{error:#}")))
+        } else {
+            Ok(None)
+        };
         // Boxed, as the compiler cannot tell that it is Send otherwise.
-        let asked: Vec<_> = events.iter().filter(|event| !is_judged(event) && !event.is_empty()).take(JUDGED).map(|event| async move {
-            let model = model.as_ref().map_err(|error| format!("{error:#}"))?;
-            let text: String = event.chars().take(TAIL).collect();
-            let mut state = json!({"event": text});
-            if let Some(there_for) = there_for {
-                state["there_for"] = there_for.as_str().into();
+        let asked: Vec<_> = events.iter().filter(|event| !is_judged(event) && !event.is_empty()).take(judged_cap).map(|event| async move {
+            let model = *model.as_ref().map_err(Clone::clone)?;
+            if Instant::now() >= until {
+                return Err(format!("no filter result within {judging} s"));
             }
-            let answers = timeout_at(until, model.ask(&state, questions)).await
-                .map_err(|_| format!("no answer within {} s", JUDGING.as_secs()))?.map_err(|error| format!("{error:#}"))?;
-            let Some(Answer::YesNo(yes)) = answers.get("yes") else { return Err("no answer".to_owned()) };
-            Ok((hash(event), What::Judged {
-                question: question.clone(), text, model: model.name().into(), yes: *yes, left_out: *yes < SURE_NO, hash: hash(event),
+            let text: String = event.chars().take(TAIL).collect();
+            let (verdict, left_out) = timeout_at(until, prepared.judge(model, &text, there_for)).await
+                .map_err(|_| format!("no filter result within {judging} s"))?.map_err(|error| format!("{error:#}"))?;
+            let hash = hash(event);
+            Ok((hash, What::Judged {
+                verdict, text, model: model.map_or_else(String::new, |model| model.name().into()),
+                there_for, left_out, hash,
             }))
         }.boxed()).collect();
         let (mut out, mut judged, mut failure) = (Vec::new(), Vec::new(), None);
@@ -943,8 +960,11 @@ impl Tend {
         }
         let mut due = if lines { new_lines(&kept) } else { due };
         if unsure > 0 {
-            let why = failure.unwrap_or_else(|| if lines { format!("more than {JUDGED} at once") } else { "nothing was printed".into() });
+            let why = failure.unwrap_or_else(|| if lines { format!("more than {judged_cap} at once") } else { "nothing was printed".into() });
             due.why += &format!(", but `only_if` was not judged for {unsure} of {} ({why})", kept.len());
+            if matches!(filter, OnlyIf::Lua { .. }) && trigger.spec.run.is_some() {
+                due.kind = Kind::Report;
+            }
         }
         Ok(Some(due))
     }
@@ -1025,7 +1045,6 @@ impl Tend {
             }
             sleep(left.unsigned_abs().min(NAP)).await;
         }
-        let command = trigger.spec.run.as_ref().filter(|_| due.kind != Kind::Report);
         if due.kind == Kind::Look && !fresh {
             match self.look(trigger).await {
                 Look::Yes(newer, events) => match self.judge(trigger, newer, events, Some(&due)).await? {
@@ -1037,7 +1056,7 @@ impl Tend {
                 Look::Failed { .. } => {}
             }
         }
-        if let Some(command) = command {
+        if let Some(command) = trigger.spec.run.as_ref().filter(|_| due.kind != Kind::Report) {
             return self.run_command(command, due).await;
         }
         self.tell(&trigger.spec, due)
@@ -1112,7 +1131,9 @@ struct Args {
     every: Option<u64>,
     within: Option<u64>,
     again: Option<bool>,
-    only_if: Option<String>,
+    only_if: Option<OnlyIf>,
+    judging: Option<u64>,
+    judged: Option<usize>,
     prompt: Option<String>,
     run: Option<String>,
 }
@@ -1140,8 +1161,8 @@ impl Args {
         ensure!(self.wait_for.is_some() || (self.within.is_none() && self.again.is_none()), "`within` and `again` are for `wait_for`");
         ensure!(self.at.is_some() || self.tz.is_none(), "`tz` is for `at`");
         ensure!(self.watch.is_some() || !self.lua, "`lua` is for `watch`");
-        let only_if = self.only_if.clone().filter(|question| question.trim() != ALWAYS);
-        let spec = Spec { when, only_if, prompt: self.prompt.clone(), run: self.run.clone() };
+        let only_if = self.only_if.clone().filter(|filter| !matches!(filter, OnlyIf::Plain(ask) if ask.trim() == ALWAYS));
+        let spec = Spec { when, only_if, judging: self.judging, judged: self.judged, prompt: self.prompt.clone(), run: self.run.clone() };
         spec.check()?;
         Ok(spec)
     }
@@ -1173,6 +1194,45 @@ impl Create {
             if spec.run.is_some() { " only if the command fails" } else { "" }
         ))
     }
+}
+
+fn filter_schema() -> Value {
+    let question = json!({
+        "type": "object", "required": ["ask"], "additionalProperties": false,
+        "properties": {
+            "ask": {"type": "string", "description": "A yes/no question"},
+            "yes": {"type": "string", "description": "What counts as yes; give both criteria or neither"},
+            "no": {"type": "string", "description": "What counts as no"}
+        }
+    });
+    let mut single = question.clone();
+    single["properties"]["sure_no"] = json!({
+        "type": "number", "minimum": 0, "maximum": 1,
+        "description": "Ignore an event if its probability of yes is below this cutoff. If omitted, use the user's default cutoff."
+    });
+    json!({
+        "description": "With `watch` or `wait_for`, required if a decision model is set. Filters each new line of a `watch`, \
+                        or everything `wait_for` printed, with how long it has been there. Give `always` if the script decides, \
+                        a yes/no question to drop sure no answers, or a Lua condition to combine scores. Print the evidence \
+                        the decision model needs; it does not see the conversation.",
+        "anyOf": [
+            {"type": "string"},
+            single,
+            {
+                "type": "object", "required": ["keep"], "additionalProperties": false,
+                "properties": {
+                    "questions": {"type": "object", "additionalProperties": {"anyOf": [{"type": "string"}, question]}},
+                    "keep": {
+                        "type": "string",
+                        "description": "Lua returning true to keep or false to drop. `event` is the text, `there_for` is \
+                                        the elapsed seconds or nil, and `scores` maps question names to probabilities of yes. \
+                                        For example `return scores.actionable >= 0.4 or scores.failure >= 0.25`. \
+                                        No tools or I/O; no decision model is needed if `questions` is omitted."
+                    }
+                }
+            }
+        ]
+    })
 }
 
 #[async_trait]
@@ -1215,18 +1275,14 @@ impl Tool for Create {
                     },
                     "within": {"type": "integer", "minimum": 1, "description": "With `wait_for`: seconds after which to give up and tell you"},
                     "again": {"type": "boolean", "description": "With `wait_for`: go on, and fire each time it is there again"},
-                    "only_if": {
-                        "type": "string",
-                        "description": "With `watch` or `wait_for`, and needed there if the user has set a decision model: a yes \
-                                        or no question that this small, fast model answers before you are told, about each \
-                                        new line, or about all that `wait_for` printed. It costs next to nothing. Let the \
-                                        script find all that may matter, and leave it to the question what does, rather than \
-                                        code rules for each case: you will not foresee them all. Ask about what you want, such \
-                                        as `Does this comment ask for a change to the code?` or `Is this a problem that needs \
-                                        someone, not a short hiccup?` It fires unless the answer is surely no. What `wait_for` \
-                                        printed is asked about on each look, with how long it has been there. The model sees \
-                                        nothing else, so print what it needs. It cannot calculate or compare: let the script \
-                                        do that. `always` is for when each time is worth a turn, such as CI that ended"
+                    "only_if": filter_schema(),
+                    "judging": {
+                        "type": "integer", "minimum": 1, "maximum": YEAR,
+                        "description": format!("With `only_if`: seconds to filter one look (default {})", self.0.settings.judging)
+                    },
+                    "judged": {
+                        "type": "integer", "minimum": 1,
+                        "description": format!("With `only_if`: at most this many events filtered per look (default {})", self.0.settings.judged)
                     },
                     "prompt": {"type": "string", "description": "What to tell you to do then"},
                     "run": {

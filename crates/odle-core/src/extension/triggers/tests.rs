@@ -495,14 +495,28 @@ async fn judged_by_a_mock(one: &One) -> Arc<AtomicU64> {
             let event = body["state"]["event"].as_str().unwrap();
             // As a model would that is told how long it has been there.
             let lasts = event == "lasting" && body["state"]["there_for"].as_str().unwrap() != "0 s";
+            if event == "slow" {
+                sleep(Duration::from_secs(2)).await;
+            }
             let (status, answer) = if event.contains("broken") {
                 ("400 Bad Request", json!({"error": {"message": "out of order"}}))
             } else {
-                ("200 OK", json!({"answers": {"yes": {"noul": if event.contains("yes") || lasts { 0.9 } else { 0.1 }}}}))
+                let answers = body["questions"].as_object().unwrap().iter().map(|(key, question)| {
+                    let yes = match key.as_str() {
+                        "change" => {
+                            assert_eq!(question["criteria"], json!({"true": "Unresolved request", "false": "Status update"}));
+                            event.contains("change")
+                        }
+                        "failure" => event.contains("failure"),
+                        _ => event.contains("yes") || lasts,
+                    };
+                    (key.clone(), json!({"noul": if yes { 0.9 } else { 0.1 }}))
+                }).collect::<Map<_, _>>();
+                ("200 OK", json!({"answers": answers}))
             };
             let answer = answer.to_string();
             let reply = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len());
-            stream.write_all(reply.as_bytes()).await.unwrap();
+            let _ = stream.write_all(reply.as_bytes()).await;
         }
     });
     asked
@@ -522,8 +536,8 @@ async fn lines_that_are_surely_not_meant_are_left_out() {
     // Each is asked about once.
     one.looks("list").await;
     assert_eq!(asked.load(Ordering::SeqCst), 2);
-    assert!(one.command("").await.contains("only if: Is it? · Do it") && one.command("").await.ends_with(" · 2 left out"));
-    assert!(one.command("log").await.contains("left out, as a yes is 10% likely: no 1"));
+    assert!(one.command("").await.contains("only if: Is it? (cutoff 0.25) · Do it") && one.command("").await.ends_with(" · 2 left out"));
+    assert!(one.command("log").await.contains("left out, as a yes is 10% likely (cutoff 25%): no 1"));
     assert_eq!(panel(&mut one).unwrap(), ["• list  watching · 2 left out · Do it"]);
 
     fs::write(&list, "old yes\nno 1\nno 2\nno 3\nyes 4\n").unwrap();
@@ -537,6 +551,90 @@ async fn lines_that_are_surely_not_meant_are_left_out() {
     let text = one.turn().await;
     assert!(text.contains("`only_if` was not judged for 1 of 1 (") && text.contains("out of order"), "{text}");
     assert!(text.contains("instructions:\nbroken 7\n\n[1 event was left out"), "{text}");
+}
+
+#[tokio::test]
+async fn inline_lua_combines_questions_about_each_new_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("list");
+    fs::write(&list, "old change\n").unwrap();
+    let mut one = one(dir.path());
+    let asked = judged_by_a_mock(&one).await;
+    let set = one.set(json!({"name": "review", "watch": "cat list", "only_if": {
+        "questions": {
+            "change": {"ask": "Is this a request?", "yes": "Unresolved request", "no": "Status update"},
+            "failure": "Is a check failing?"
+        },
+        "keep": "return scores.change >= 0.45 or scores.failure >= 0.25"
+    }})).await;
+    assert!(!set.is_error, "{}", set.text);
+    fs::write(&list, "old change\nupdate\nnew failure\n").unwrap();
+    let text = one.turn().await;
+    assert!(text.contains("instructions:\nnew failure\n\n[1 event"), "{text}");
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    let log = one.command("log").await;
+    assert!(log.contains("left out by Lua with {\"change\": 0.1, \"failure\": 0.1}: update"), "{log}");
+    let path = journal::beside(&dir.path().join("s.jsonl"));
+    let (records, all) = journal::read(&path, 30).unwrap();
+    assert!(matches!(all["review"].spec.only_if, Some(OnlyIf::Lua { .. })));
+    assert_eq!(records.iter().filter(|record| matches!(record.what, What::Judged { .. })).count(), 2);
+}
+
+#[tokio::test]
+async fn an_extension_can_override_the_filter_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("list");
+    fs::write(&list, "").unwrap();
+    let mut one = one_without_session(dir.path());
+    Arc::get_mut(&mut one.triggers.0).unwrap().settings = Settings { every: 1, sure_no: 0.05, judging: 5, judged: 3, ..Settings::default() };
+    one.triggers.session_start("s", dir.path(), &one.host);
+    let asked = judged_by_a_mock(&one).await;
+    let set = one.set(json!({"name": "default", "watch": "cat list", "only_if": "Is it?"})).await;
+    assert!(!set.is_error, "{}", set.text);
+    let shown = one.command("").await;
+    assert!(shown.contains("cutoff 0.05") && shown.contains("filters up to 3 in 5 s"), "{shown}");
+    fs::write(&list, "no but above the default cutoff\n").unwrap();
+    assert!(one.turn().await.contains("instructions:\nno but above the default cutoff"));
+    one.command("delete default").await;
+
+    let host = one.host.named("review");
+    let spec = Spec {
+        only_if: Some(OnlyIf::Question { ask: "Is it?".into(), yes: None, no: None, sure_no: Some(0.5) }),
+        judging: Some(1),
+        judged: Some(1),
+        ..script(When::Watch { script: "cat list".into(), every: 1, lua: false }, "Review")
+    };
+    one.triggers.set(&host, "checks", spec).await.unwrap();
+    let shown = one.command("").await;
+    assert!(shown.contains("cutoff 0.5") && shown.contains("filters up to 1 in 1 s"), "{shown}");
+    fs::write(&list, "no below the cutoff\nover the cap\n").unwrap();
+    let text = one.turn().await;
+    assert!(text.contains("more than 1 at once") && text.contains("instructions:\nover the cap\n\n[1 event"), "{text}");
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+
+    fs::write(&list, "slow\n").unwrap();
+    let text = one.turn().await;
+    assert!(text.contains("within 1 s") && text.contains("instructions:\nslow"), "{text}");
+}
+
+#[tokio::test]
+async fn a_lua_filter_without_questions_does_not_need_a_decision_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut one = one(dir.path());
+    fs::write(dir.path().join("list"), "").unwrap();
+    let set = one.set(json!({"name": "list", "watch": "cat list", "only_if": {"keep": "return event == 'keep'"}})).await;
+    assert!(!set.is_error, "{}", set.text);
+    fs::write(dir.path().join("list"), "drop\nkeep\n").unwrap();
+    let text = one.turn().await;
+    assert!(text.contains("instructions:\nkeep\n\n[1 event"), "{text}");
+
+    let bad = one.set(json!({"name": "bad", "wait_for": "echo yes", "only_if": {"keep": "return )"}})).await;
+    assert!(bad.is_error && bad.text.contains("`only_if.keep`"), "{}", bad.text);
+    let set = one.set(json!({"name": "bad", "wait_for": "echo yes", "run": "touch ran", "only_if": {"keep": "return 1"}})).await;
+    assert!(!set.is_error, "{}", set.text);
+    let text = one.turn().await;
+    assert!(text.contains("About the trigger `bad`") && text.contains("must return true or false"), "{text}");
+    assert!(!dir.path().join("ran").exists());
 }
 
 #[tokio::test]
@@ -715,7 +813,7 @@ async fn a_lua_script_that_takes_too_long_is_stopped() {
 }
 
 fn script(when: When, prompt: &str) -> Spec {
-    Spec { when, only_if: None, prompt: Some(prompt.into()), run: None }
+    Spec { when, only_if: None, judging: None, judged: None, prompt: Some(prompt.into()), run: None }
 }
 
 #[tokio::test]

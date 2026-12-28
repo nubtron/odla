@@ -91,13 +91,21 @@ judge(){
 quick; touch list; open
 key 'lua:print(pcall(trigger, "x", {watch = "cat list", only_if = "Is it?"}))' Enter; ok "without a decision model it is refused" "$(until_ 5 'needs a decision model: no `decision_model` is set' > /dev/null; sleep .1; n '• x ')" 0
 ok "and says so" "$([ "$(n 'needs a decision model: no `decision_model` is set')" -gt 0 ] && echo yes)" yes
-set_up "extensions.triggers = {every = 1} decision_model = 'jev/typesafe/jev-1.16' providers.jev = {api_key_command = 'echo the-key', decisions = {url = '$OPENROUTER_BASE_URL/decisions', format = 'system_one'}}"; open
+set_up "extensions.triggers = {every = 1, sure_no = 0.2, judging = 5, judged = 4} decision_model = 'jev/typesafe/jev-1.16' providers.jev = {api_key_command = 'echo the-key', decisions = {url = '$OPENROUTER_BASE_URL/decisions', format = 'system_one'}}"; open
 key 'lua:print(pcall(trigger, "x", {watch = "cat list"}))' Enter; ok "with one a question is asked for" "$(until_ 5 'add `only_if`, a question' > /dev/null; sleep .1; n '• x ')/$([ "$(n 'add `only_if`, a question')" -gt 0 ] && echo yes)" 0/yes; until_ 5 LAST-LINE > /dev/null; sleep .3
 key 'lua:trigger("list", {watch = "cat list", only_if = "Is it?", prompt = "Do it"})' Enter; until_ 5 '• list  watching' > /dev/null; until_ 5 LAST-LINE > /dev/null
 echo "nope 1" >> list; ok "a sure no is left out, and counted" "$(until_ 5 '• list  watching · 1 left out')/$(n 'fired')" 1/0
 echo "yes 2" >> list; ok "another wakes the agent" "$(until_ 5 'The trigger `list` fired: there is a new line.')" 1
 ok "with what was left out before" "$(until_ 3 '[1 event was left out')/$(shot | grep -c '^nope 1')" 1/0
 ok "the journal has both answers" "$(journal '"event":"judged"')" 2
+ok "the configured cutoff is recorded" "$(journal '"sure_no":0\.2[,]')" 2
+key '/triggers delete list' Enter; gone 5 '• list  watching' > /dev/null
+key 'lua:trigger("review", {watch = "cat list", judging = 2, judged = 3, only_if = {questions = {change = {ask = "Does it request exact details?", yes = "A request", no = "An update"}, failure = "Does it report a failure?"}, keep = "return scores.change >= 0.45 or scores.failure >= 0.25"}})' Enter
+ok "an agent can set an inline condition" "$(until_ 5 '• review  watching')" 1
+key /triggers Enter; ok "per-trigger limits are shown" "$(until_ 5 'filters up to 3 in 2 s')" 1
+echo 'nope 3' >> list; ok "the inline condition can drop an event" "$(until_ 5 '• review  watching · 1 left out')" 1
+echo 'yes 4' >> list; ok "it can keep an event" "$(until_ 5 'The trigger `review` fired: there is a new line.')" 1
+ok "the journal has the named scores" "$(journal '"scores":{"change":0\.1,"failure":0\.9}')" 1
 }
 
 # With a `gh` that only notes what it is asked.
