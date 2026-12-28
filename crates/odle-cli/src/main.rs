@@ -332,7 +332,8 @@ impl Setup {
              files and to run commands. Read a file before you edit it. Check your work when you can. Be concise.",
         );
         let mut system = format!("{task}\n\nEach round of calls costs time. Before one, think of everything you can already do that does \
-             not need another result, such as files to read, searches, commands and checks, and do it all at once.\n\n\
+             not need another result, such as files to read, searches, commands and checks, and do it all at once. \
+             Tool calls of one reply run at the same time, so make one that needs another only once you have its result.\n\n\
              Working directory: {}", self.cwd.display());
         for file in context::load(&self.cwd, self.trusted()) {
             system += &format!("\n\n# Instructions from {}\n\n{}", file.path.display(), file.text.trim());

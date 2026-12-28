@@ -180,7 +180,7 @@ impl ToolCtx {
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
 
-    /// Calls that only read may run at the same time as each other.
+    /// A script that fails does not list calls that only read among what it did.
     fn read_only(&self) -> bool {
         false
     }

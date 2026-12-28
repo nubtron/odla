@@ -1192,31 +1192,14 @@ impl Worker {
         }
     }
 
-    /// Results in the order of `calls`. Calls run together when all of them
-    /// only read, else one after another.
+    /// Run the calls of a reply together, as pi does. Results are in the order of `calls`.
     async fn run_tools(&self, calls: &[ToolCall], truncated: bool) -> Vec<ToolOutput> {
-        let read_only = calls.iter().all(|call| self.caller.tool(call).is_some_and(|tool| tool.read_only()));
-        if read_only {
-            return join_all(calls.iter().map(|call| async { self.run_call(call, truncated).await.0 })).await;
-        }
-        let mut results = Vec::with_capacity(calls.len());
-        let mut goes_on = false;
-        for call in calls {
-            // It may need what the one before does.
-            results.push(if goes_on {
-                ToolOutput::error("[Not run, as the call before it still runs. Make this call again if it does not depend on that one]")
-            } else {
-                let (output, left) = self.run_call(call, truncated).await;
-                goes_on = left;
-                output
-            });
-        }
-        results
+        join_all(calls.iter().map(|call| self.run_call(call, truncated))).await
     }
 
-    /// Run a call of the model, for as long as it is worth waiting. Says whether
-    /// it goes on in the background, as a job of [`Host`], without having been asked to.
-    async fn run_call(&self, call: &ToolCall, truncated: bool) -> (ToolOutput, bool) {
+    /// Run a call of the model, for as long as it is worth waiting. After that
+    /// it goes on in the background, as a job of [`Host`].
+    async fn run_call(&self, call: &ToolCall, truncated: bool) -> ToolOutput {
         let host = &self.config.host;
         let started = Instant::now();
         let running = host.start_call(call);
@@ -1237,7 +1220,7 @@ impl Worker {
         let crashed = |_| ToolOutput::error("[The call crashed]");
         let done = |output| {
             self.made.lock().unwrap().extend(this.take_made());
-            (output, false)
+            output
         };
         let away = tokio::select! {
             biased;
@@ -1268,7 +1251,7 @@ impl Worker {
              Do what does not depend on it, or end your turn. jobs with stop={job} stops it.]"
         ));
         self.emit(Event::BecameJob { call: call.clone(), job, output: output.clone() });
-        (output, away != Away::Asked)
+        output
     }
 
     /// Wait until there is something better to do than to wait for `call`.
@@ -1302,7 +1285,6 @@ impl Worker {
 }
 
 /// Why the model no longer waits for a call.
-#[derive(Clone, Copy, PartialEq)]
 enum Away {
     Asked,
     News,
