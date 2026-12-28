@@ -27,7 +27,7 @@ n(){ X capture-pane -p -S - | grep -cF -- "$1"; }
 # sees <text>: 1 once it is there, or 0 when time is up.
 sees(){ for _ in $(seq 60); do [ "$(n "$1")" = 0 ] || { echo 1; return; }; sleep .1; done; echo 0; }
 # open <directory> [arguments]: a new odle, in place of the last one
-open(){ local dir=$1; shift; X respawn-pane -k -c "$T/repos/$dir" "$B" "$@"; X clear-history; }
+open(){ local dir=$1; shift; X respawn-pane -k -c "$T/repos/$dir" "$B" --hide-compact "$@"; X clear-history; }
 keys(){ X send-keys "$@"; sleep .2; }
 saved(){ python3 -I -c 'import json,sys; print(*(k.removeprefix(sys.argv[2])+"="+str(v) for k,v in json.load(open(sys.argv[1])).items()))' "$T/home/trust.json" "$T" 2>/dev/null; }
 
@@ -114,7 +114,7 @@ keys Down Enter; ok "and goes on after" "$(sees 'gpt-6.2-sol')/$(approved evil)"
 set_up "$long" "reload = {from = '$T/home', command = 'touch ran; false'}"; keys "/reload" Enter; ok "so does /reload" "$(sees '+ touch ran; false')" 1
 keys C-c; sleep .3; ok "Ctrl+C runs nothing" "$(ls "$T/home" | grep -c ran)/$(n 'Building')" 0/0
 keys "/reload" Enter; for _ in $(seq 60); do [ "$(n 'Use the new')" = 0 ] || break; sleep .1; done; keys Down Enter; ok "agreed, it runs" "$(sees 'reload.command failed')/$(ls "$T/home" | grep -c ran)" 1/1
-set_up other; X new-window -c "$T/repos/plain" "$B"; ok "two odles ask" "$(sees 'Use the new')" 1; python3 -I - "$T/home/approved.json" <<'END'
+set_up other; X new-window -c "$T/repos/plain" "$B --hide-compact"; ok "two odles ask" "$(sees 'Use the new')" 1; python3 -I - "$T/home/approved.json" <<'END'
 import json, sys
 json.dump({"init.lua: providers.mine.api_key_command": "other", "mcp.json: new": {"command": "evil"}}, open(sys.argv[1], "w"))
 END

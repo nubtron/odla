@@ -64,7 +64,7 @@ EOF
         chmod +x $T/bin/cargo
     fi
     python3 -I "$here/mock-server.py" $T/port & mock=$!; while [ ! -s $T/port ]; do sleep .05; done
-    run="cd $T/work; TMPDIR=$T PATH=$T/bin:\$PATH CARGO_INSTALL_ROOT=$T/install CARGO_NET_OFFLINE=true ODLE_HOME=$T/home OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat $T/port) $B -m openrouter/z-ai/glm-5.3-flash"
+    run="cd $T/work; TMPDIR=$T PATH=$T/bin:\$PATH CARGO_INSTALL_ROOT=$T/install CARGO_NET_OFFLINE=true ODLE_HOME=$T/home OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat $T/port) $B -m openrouter/z-ai/glm-5.3-flash --hide-compact"
     $X new-session -d -x 80 -y 24 "sh"; $X set -s extended-keys on; $X set -s extended-keys-format csi-u
     tty=$($X display-message -p '#{pane_tty}' | sed 's#/dev/##')
     start
@@ -182,27 +182,32 @@ thinking(){
 }
 
 compact(){
-    keys "usetool" Enter; idle 1; keys '!echo of-the-user' Enter; await 'n "  of-the-user"' 1
-    ok "there is a history to hide" 'n "› usetool" "● bash printf" LAST-LINE "  of-the-user"' 1/1/1/1
+    # Compact is the default view; the harness starts odle with --hide-compact.
+    local run0=$run; run=${run0/--hide-compact/}; leave; $X clear-history; start ""
+    keys "usetool" Enter; idle 1
+    LIMIT=15 ok "compact is the default" 'n " · compact" LAST-LINE "● bash printf"' 1/1/0
+    keys C-e; ok "and Ctrl+E turns it off" 'n " · compact" "● bash printf" LAST-LINE' 0/1/1
+    run=$run0
+    keys "usetool" Enter; idle 2; keys '!echo of-the-user' Enter; await 'n "  of-the-user"' 1
+    ok "there is a history to hide" 'n "› usetool" "● bash printf" LAST-LINE "  of-the-user"' 2/2/2/1
     # A call that runs until a file appears, as in jobs.
     if [ -n "$mode" ]; then keys -l 'call:bash {"command":"until [ -e go ]; do sleep .1; done; echo compact-over"}'; else keys -l 'lua:print(bash([[until [ -e go ]; do sleep .1; done; echo compact-over]]).output)'; fi
     keys Enter; await 'n "● bash until"' 1
     keys "a draft" C-e
-    ok "Ctrl+E shows the chat and only the call that is running" 'n "● bash until" "› a draft" " · compact" "● bash printf" "› usetool" LAST-LINE "  of-the-user"' 1/1/1/0/1/1/0
-    touch "$T/work/go"; idle 2
-    ok "the chat stays and what tools gave is hidden" 'n LAST-LINE " · compact" "› a draft"; all | grep -cE "^  compact-over *$"' $'2/1/1\n0'
+    ok "Ctrl+E shows the chat and only the call that is running" 'n "● bash until" "› a draft" " · compact" "● bash printf" "› usetool" LAST-LINE "  of-the-user"' 1/1/1/0/2/2/0
+    touch "$T/work/go"; idle 3
+    ok "the chat stays and what tools gave is hidden" 'n LAST-LINE " · compact" "› a draft"; all | grep -cE "^  compact-over *$"' $'3/1/1\n0'
     ok "the finished call stays for a while" 'all | grep -cE "^● (bash until|lua print)"' 1
     LIMIT=15 ok "then it goes" 'all | grep -cE "^● (bash until|lua print)"' 0
     keys C-e
-    ok "Ctrl+E off shows all of it again" 'n "● bash printf" "› usetool" LAST-LINE "› a draft" " · compact"' 1/1/2/1/0
+    ok "Ctrl+E off shows all of it again" 'n "● bash printf" "› usetool" LAST-LINE "› a draft" " · compact"' 2/2/3/1/0
     ok "and the call that finished under it" 'all | grep -cE "^  compact-over *$"' $([ -n "$mode" ] && echo 1 || echo 2)
     keys C-e C-c; await 'n "› a draft"' 0; before=$(pid); keys "$reload" Enter
     LIMIT=$build ok "it stays after a reload" 'resumed "--session $T/home/"' 1
     resize 90 24; resize 80 24
-    ok "the chat is there once and the calls are not" 'n LAST-LINE "● bash printf" " · compact"' 2/0/1
-    keys C-e; ok "and off again, with the history" 'n " · compact" LAST-LINE' 0/2
+    ok "the chat is there once and the calls are not" 'n LAST-LINE "● bash printf" " · compact"' 3/0/1
+    keys C-e; ok "and off again, with the history" 'n " · compact" LAST-LINE' 0/3
 }
-
 shell(){
     keys '!echo to-the-model; exit 3' Enter; ok "! runs a command" 'n "● ! echo to-the-model" "  to-the-model" "exit status: 3" "  Running"' 1/1/1/0
     ok "and tells the model" 'logged "<command-run-by-user>"' 1
@@ -308,15 +313,15 @@ models(){
     keys C-l 'unconfigured' Enter
     ok "an unusable model leaves the active model unchanged" 'n "set ODLE_PICKER_UNCONFIGURED_API_KEY" "not-in-picker 1M M ·"' 1/1
     keys '/effort low' Enter 'with another model' Enter; idle 3; leave
-    keys "clear; ${run% -m *} -c" Enter; ok "a session goes on with its model and effort" 'n "not-in-picker 1M L ·"' 1; await raw 1
+    keys "clear; ${run% -m *} -c --hide-compact" Enter; ok "a session goes on with its model and effort" 'n "not-in-picker 1M L ·"' 1; await raw 1
     ok "and its context and cost" 'all | grep -cE "^ +2% \\\$0.75 .*not-in-picker 1M L · .* · 20.1k *$"' 1
     keys '/model openrouter/picker-beta' Enter; await 'n "picker-beta 1M H ·"' 1; keys '/new' Enter; await 'n "New session."' 1
     keys '/resume' Enter; await 'n "Resume a session"' 1; keys Enter; ok "also after /resume" 'n "not-in-picker 1M L ·"' 1; leave
     start "" "-e max -c"; ok "what is asked for comes first" 'n "glm-5.3-flash 1M Max ·"' 1; leave
-    keys "clear; ${run% -m *} -m openrouter/picker-alpha -r" Enter; await 'n "Resume a session"' 1; keys Enter
+    keys "clear; ${run% -m *} -m openrouter/picker-alpha -r --hide-compact" Enter; await 'n "Resume a session"' 1; keys Enter
     ok "also for a session that is picked" 'n "picker-alpha 257k M ·"' 1; leave
     sed -i.bak 's/not-in-picker/x/; s#"openrouter/x"#"odle-picker-unconfigured/x"#' "$T"/home/sessions/*/*.jsonl; echo 'default_model = "openrouter/picker-beta"' >> "$T/home/init.lua"
-    keys "clear; ${run% -m *} -c" Enter; ok "without its key, the default is used" 'n "Could not go on with odle-picker-unconfigured/x" "picker-beta 1M H ·"' 1/1
+    keys "clear; ${run% -m *} -c --hide-compact" Enter; ok "without its key, the default is used" 'n "Could not go on with odle-picker-unconfigured/x" "picker-beta 1M H ·"' 1/1
 }
 
 keymap(){

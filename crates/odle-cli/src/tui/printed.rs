@@ -28,7 +28,7 @@ pub enum Output {
 }
 
 /// What is shown of the work, besides the calls.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Shows {
     /// What the model's calls gave.
     pub results: bool,
@@ -37,6 +37,13 @@ pub struct Shows {
     /// item is shown. Those calls are not printed items, so they are drawn
     /// live instead.
     pub compact: bool,
+}
+
+impl Default for Shows {
+    fn default() -> Self {
+        // Compact view is the default: the chat, and only the calls that run.
+        Self { results: false, thinking: false, compact: true }
+    }
 }
 
 

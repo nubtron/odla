@@ -25,12 +25,12 @@ shown(){ X capture-pane -p -J -t "$1" -S - | grep -cF -- "$2"; }
 status(){ X show-options -pqv -t "$1" @pi_agent_status | sed 's/done-unseen/ready/'; }
 say(){ X send-keys -t "$1" -l "$2"; X send-keys -t "$1" Enter; }
 sockets(){ ls "$T/home/run" 2>/dev/null | wc -l | tr -d ' '; }
-X new-session -d -x 180 -y 50 -c "$T/one" "$B"; until_is 5 ready status %0 > /dev/null
+X new-session -d -x 180 -y 50 -c "$T/one" "$B --hide-compact"; until_is 5 ready status %0 > /dev/null
 
 # The result of a call in a script is shown twice: for the call, and as printed.
 case $2 in
 messages)
-X new-window -d -c "$T/two" "$B"; until_is 5 ready status %1 > /dev/null
+X new-window -d -c "$T/two" "$B --hide-compact"; until_is 5 ready status %1 > /dev/null
 ok "each listens" "$(until_is 5 2 sockets)" 2
 ok "only for this user" "$(ls -ld "$T/home/run" | cut -c1-10)" drwx------
 say %1 "hello there"; until_is 5 1 shown %1 LAST-LINE > /dev/null; until_is 5 ready status %1 > /dev/null
@@ -52,7 +52,7 @@ ok "a wrong address" "$(until_is 5 2 shown %0 'no open agent has the address `%7
 until_is 5 ready status %1 > /dev/null; X send-keys -t %1 C-d; ok "it is gone at the exit" "$(until_is 5 1 sockets)" 1
 ;;
 reload)
-X new-window -d -c "$T/two" "$B"; until_is 5 2 sockets > /dev/null
+X new-window -d -c "$T/two" "$B --hide-compact"; until_is 5 2 sockets > /dev/null
 before=$(ls "$T/home/run"); say %1 hello; until_is 5 1 shown %1 LAST-LINE > /dev/null; until_is 5 ready status %1 > /dev/null
 say %1 /reload; say %0 'lua:for i = 1, 5 do print(agent_send("%1", "during " .. i)) bash("sleep 0.2") end'
 until_is 10 1 shown %1 'Reloading this session' > /dev/null; until_is 10 ready status %0 > /dev/null
@@ -60,7 +60,7 @@ say %0 'lua:print(agent_send("%1", "after it"))'; ok "it is reached after a relo
 ok "at the same address" "$(ls "$T/home/run")" "$before"
 ;;
 all)
-for p in 1 2 3 4 5; do X new-window -d -c "$T/two" "$B"; done; until_is 5 6 sockets > /dev/null
+for p in 1 2 3 4 5; do X new-window -d -c "$T/two" "$B --hide-compact"; done; until_is 5 6 sockets > /dev/null
 for p in 1 2 3 4 5; do until_is 5 ready status %$p > /dev/null; done
 # Only a reload passes the model as an argument.
 again(){ for p in 0 1 2 3 4 5; do ps -o args= -p "$(X display -p -t %$p '#{pane_pid}')" | grep -c -- --effort; done | tr -d '\n'; }

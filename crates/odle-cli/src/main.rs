@@ -95,8 +95,11 @@ struct Cli {
     #[arg(long, hide = true)]
     show_thinking: bool,
     /// Start showing only the calls that are running, likewise
-    #[arg(long, hide = true)]
+    #[arg(long, hide = true, conflicts_with = "hide_compact")]
     compact: bool,
+    /// Start with the chat and all calls shown, against the compact default
+    #[arg(long, hide = true)]
+    hide_compact: bool,
     /// What the odle left that slept in this process
     #[arg(long, hide = true, value_parser = |text: &str| serde_json::from_str::<tui::Woken>(text))]
     woken: Option<tui::Woken>,
@@ -557,7 +560,8 @@ async fn odle() -> anyhow::Result<()> {
         }),
     };
     let mut shared = Shared::new(&cwd, interactive, types, agent, cli.exclude_tools)?;
-    shared.shows = tui::Shows { results: cli.show_results || (!cli.hide_results && config.show_results()), thinking: cli.show_thinking, compact: cli.compact };
+    shared.shows = tui::Shows { results: cli.show_results || (!cli.hide_results && config.show_results()), thinking: cli.show_thinking, compact: cli.compact || !cli.hide_compact };
+    shared.host.set_compact_view(shared.shows.compact);
     let (mcp, host) = (Arc::clone(&shared.mcp), shared.host.clone());
     let setup = Setup::new(model, &config, effort, cwd, shared, trust)?;
     let before = match cli.woken {

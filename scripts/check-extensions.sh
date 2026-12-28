@@ -25,7 +25,7 @@ until_(){ local end=$((SECONDS+$1)); while [ "$(n "$2")" = 0 ] && [ $SECONDS -lt
 left(){ local end=$((SECONDS+5)); while pgrep -f "sleep $1" > /dev/null && [ $SECONDS -lt $end ]; do sleep .1; done; pgrep -f "sleep $1" | wc -l | tr -d ' '; }
 gone(){ local end=$((SECONDS+$1)); while [ "$(n "$2")" != 0 ] && [ $SECONDS -lt $end ]; do sleep .1; done; n "$2"; }
 # The server stays when its last session ends: a new one could reach it while it exits.
-open(){ X kill-session -t s 2>/dev/null; X new-session -d -s s -x 150 -y 50 "$B" "$@" \; set -g exit-empty off; until_ 5 'glm-5.3-flash 1M ' > /dev/null; }
+open(){ X kill-session -t s 2>/dev/null; X new-session -d -s s -x 150 -y 50 "$B" --hide-compact "$@" \; set -g exit-empty off; until_ 5 'glm-5.3-flash 1M ' > /dev/null; }
 
 quick(){ set_up 'extensions.triggers = {every = 1}'; }
 journal(){ cat "$T"/home/sessions/*/*.triggers | grep -c "$1"; }
@@ -63,7 +63,7 @@ ok "a new session leaves them" "$(gone 3 '• list  watching')$(n '• old  wait
 echo b >> list; sleep 1.5; ok "nothing fires there" "$(journal '"event":"due"')" 0
 S=$(ls "$T"/home/sessions/*/*.jsonl); open --session "$S"
 ok "they go on in their session" "$(until_ 5 'The trigger `list` fired: there is a new line.')" 1; until_ 5 '• old  waiting' > /dev/null
-X new-session -d -s two -x 150 -y 50 "'$B' --session '$S'; sleep 60"; for _ in $(seq 50); do X capture-pane -p -t two | grep -q 'Another odle has' && break; sleep .1; done
+X new-session -d -s two -x 150 -y 50 "'$B' --session '$S' --hide-compact; sleep 60"; for _ in $(seq 50); do X capture-pane -p -t two | grep -q 'Another odle has' && break; sleep .1; done
 ok "but in one odle at a time" "$(X capture-pane -p -J -t two | grep -c 'Another odle has this session open')" 1; X kill-session -t two
 key /reload Enter; sleep .5; echo c >> list; ok "and after a reload that fails" "$(until_ 8 'printed, which' > /dev/null; sleep 2; journal '"event":"started"')" 2
 key "/triggers pause" Enter; ok "they can be paused" "$(until_ 3 '• old  paused')$(n '• list  paused')" 11; echo d >> list; sleep 1.5; ok "and are quiet then" "$(journal '"event":"started"')" 2

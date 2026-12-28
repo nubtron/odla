@@ -95,6 +95,8 @@ struct Link {
     state: State,
     /// The model wants older messages summed up.
     compact: bool,
+    /// Whether the front end shows compact view, for the panes it starts.
+    compact_view: bool,
     /// How many replies it asked other models for since the user's last prompt.
     asked: usize,
     /// Of each extension that set some.
@@ -490,6 +492,16 @@ impl Host {
         if Session::set_name(path, name.as_deref()).unwrap_or(false) {
             link.unsaved_name = None;
         }
+    }
+
+    /// Whether the front end shows compact view. Panes started for agents
+    /// get the same view.
+    pub fn set_compact_view(&self, compact: bool) {
+        self.shared.link.lock().unwrap().compact_view = compact;
+    }
+
+    pub(crate) fn compact_view(&self) -> bool {
+        self.shared.link.lock().unwrap().compact_view
     }
 
     /// Change the environment of each command from now on, until the session is left:

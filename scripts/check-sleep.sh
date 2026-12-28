@@ -28,7 +28,7 @@ pid(){ pgrep -P "$(X display -p -t "$1" '#{pane_pid}')"; }
 runs(){ basename "$(ps -o comm= -p "$(pid "$1")")"; }
 say(){ X send-keys -t "$1" -l "$2"; X send-keys -t "$1" Enter; }
 prompts(){ cat "$T"/home/sessions/*/*.jsonl | grep -c '"role":"user"'; }
-open(){ say "$1" "$B"; until_is 5 ready status "$1" > /dev/null; }
+open(){ say "$1" "$B --hide-compact"; until_is 5 ready status "$1" > /dev/null; }
 hello(){ say "$1" hello; until_is 5 1 shown "$1" LAST-LINE > /dev/null; until_is 5 ready status "$1" > /dev/null; }
 asleep(){ say "$1" /sleep; ok "it sleeps" "$(until_is 5 odle-ghost runs "$1")/$(shown "$1" ' · asleep')" odle-ghost/1; }
 X new-session -d -x 150 -y 50 -c "$T/one" "bash --norc"; open %0
@@ -88,11 +88,11 @@ ok "it reloads with the others" "$(until_is 6 1 shown %0 'Reloaded Odle.')" 1
 ;;
 lock)
 hello %0; asleep %0; id=$(basename "$T"/home/sessions/*/*.jsonl .jsonl)
-X new-window -d -c "$T/one" "bash --norc"; say %1 "$B --session $id"
+X new-window -d -c "$T/one" "bash --norc"; say %1 "$B --session $id --hide-compact"
 ok "nobody else can open the session" "$(until_is 5 1 shown %1 'Another odle has this session open')" 1
-X send-keys -t %0 x; until_is 5 1 shown %0 '› x' > /dev/null; say %1 "clear; $B --session $id"
+X send-keys -t %0 x; until_is 5 1 shown %0 '› x' > /dev/null; say %1 "clear; $B --session $id --hide-compact"
 ok "also not after it" "$(until_is 5 1 shown %1 'Another odle has this session open')" 1
-X send-keys -t %0 BSpace C-d; until_is 5 "" pid %0 > /dev/null; say %1 "clear; $B --session $id"
+X send-keys -t %0 BSpace C-d; until_is 5 "" pid %0 > /dev/null; say %1 "clear; $B --session $id --hide-compact"
 ok "until it ends" "$(until_is 5 1 shown %1 'glm-5.3-flash 1M')" 1
 ;;
 timer)
@@ -113,7 +113,7 @@ missing)
 hello %0; X send-keys -t %0 C-d; until_is 5 "" pid %0 > /dev/null
 mkdir -p "$T/new" "$T/bin" "$T/from/crates/odle-cli/src/bin"; cp "$B" "$T/new/odle"; touch "$T/from/crates/odle-cli/src/bin/odle-ghost.rs"
 printf '#!/bin/sh\necho x >> "%s/builds"; cp "%s" "%s/new/"\necho '"'"'{"reason":"compiler-artifact","target":{"name":"odle"},"executable":"%s/new/odle"}'"'"'\n' "$T" "$(dirname "$B")/odle-ghost" "$T" "$T" > "$T/bin/cargo"; chmod +x "$T/bin/cargo"
-say %0 "clear; PATH=$T/bin:\$PATH ODLE_RELOAD_FROM=$T/from $T/new/odle -c --reloaded"
+say %0 "clear; PATH=$T/bin:\$PATH ODLE_RELOAD_FROM=$T/from $T/new/odle -c --reloaded --hide-compact"
 ok "a missing ghost is installed after a reload" "$(until_is 8 1 shown %0 'Building and installing')/$(until_is 5 yes sh -c "[ -x $T/new/odle-ghost ] && echo yes")" 1/yes
 sleep 1.5; ok "once, without another reload" "$(wc -l < "$T/builds" | tr -d ' ')/$(shown %0 'Reloaded Odle.')" 1/1; asleep %0
 ;;
