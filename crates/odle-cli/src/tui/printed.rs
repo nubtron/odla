@@ -33,8 +33,9 @@ pub struct Shows {
     /// What the model's calls gave.
     pub results: bool,
     pub thinking: bool,
-    /// Only the calls that are running: nothing finished is shown. Those are
-    /// not printed items, so they are drawn live instead.
+    /// The chat, with only the calls that are running: no other finished
+    /// item is shown. Those calls are not printed items, so they are drawn
+    /// live instead.
     pub compact: bool,
 }
 
@@ -55,7 +56,11 @@ pub enum Item {
 
 impl Item {
     fn is_shown(&self, shows: Shows) -> bool {
-        !shows.compact && (shows.thinking || !matches!(self, Self::Thought(_)))
+        // In compact view the chat stays; calls, thinking and notes do not.
+        if shows.compact {
+            return matches!(self, Self::Prompt(_) | Self::Reply { .. });
+        }
+        shows.thinking || !matches!(self, Self::Thought(_))
     }
 
     fn lines(&self, width: usize, shows: Shows) -> Vec<Line<'static>> {
@@ -276,19 +281,22 @@ mod tests {
     }
 
     #[test]
-    fn compact_shows_nothing_finished_but_keeps_it() {
+    fn compact_shows_the_chat_but_no_finished_calls() {
         let compact = Shows { compact: true, ..SHOWN };
         let mut printed = Printed::default();
-        assert!(printed.add(reply("done"), 40, compact).is_empty());
+        // The chat is shown, as it streams and finished.
+        assert_eq!(text(&printed.add(reply("done"), 40, compact)), ["done"]);
+        assert_eq!(text(&printed.add(Item::Prompt("hi".into()), 40, compact)), ["", "› hi"]);
         assert!(printed.add(tool("x"), 40, compact).is_empty());
         assert!(printed.add(Item::Thought("soon".into()), 40, compact).is_empty());
+        assert!(printed.add(Item::Note("noted".into(), Style::new()), 40, compact).is_empty());
         // Not even the note that earlier output is gone.
         printed.dropped = true;
-        assert!(printed.lines(40, compact).is_empty());
-        // They are still there, once compact is off.
+        assert_eq!(text(&printed.lines(40, compact)), ["done", "", "› hi"]);
+        // The rest is still there, once compact is off.
         let lines = text(&printed.lines(40, SHOWN));
         assert!(lines[0].starts_with("Earlier output"));
-        assert_eq!(lines[2..], ["done", "", "\u{25cf} bash ls", "  x", "  x"]);
+        assert_eq!(lines[2..], ["done", "", "› hi", "", "● bash ls", "  x", "  x", "", "noted"]);
     }
 
     #[test]

@@ -82,6 +82,9 @@ const QUIET: Duration = Duration::from_secs(1);
 const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
 /// How many of them show calls that run at the same time; more are a number.
 const SPINNERS: usize = 8;
+/// How long the last finished call stays in compact view, grey, when no
+/// other call is running.
+const RECENT: Duration = Duration::from_secs(10);
 const OUTPUT_ROWS: usize = 5;
 /// Of a command that the user ran, to see what it says.
 const SHELL_ROWS: usize = 50;
@@ -252,7 +255,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     while !app.quit {
         // Nothing wakes an idle session.
         let wait = if dirty { Some(FRAME) } else { app.working.map(|_| SPIN).or_else(|| app.moves()) };
-        let next = wait.map(|wait| drawn + wait).into_iter().chain(app.reflow_at).min();
+        let next = wait.map(|wait| drawn + wait).into_iter().chain(app.reflow_at).chain(app.recent_at()).min();
         // All that happens is drawn.
         let sleep = app.setup.sleep_after.filter(|_| !dirty && app.can_sleep()).map(|after| drawn + after);
         tokio::select! {
@@ -524,6 +527,9 @@ struct App {
     doing: Option<&'static str>,
     /// Each with what is shown of it.
     running: Vec<(ToolCall, View)>,
+    /// The last call that finished, with its name and when: shown grey in
+    /// compact view while no other call runs, for RECENT.
+    recent: Option<(String, View, Instant)>,
     /// The command that the user runs, and whether the model is told.
     shell: Option<(String, bool)>,
     /// Prompts sent that the agent has not taken up yet.
@@ -564,6 +570,16 @@ fn spinners(frame: &'static str, ids: &[String], held: &[String]) -> Vec<Span<'s
 
 fn dim() -> Style {
     Style::new().fg(Color::DarkGray)
+}
+
+/// A finished call, grey all over.
+fn grey(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+    lines.into_iter().map(|mut line| {
+        for span in &mut line.spans {
+            span.style = span.style.patch(dim());
+        }
+        line
+    }).collect()
 }
 
 /// Sets apart what the user types. The text has a fixed color too, to be readable on it in
@@ -621,6 +637,7 @@ impl App {
             thought: String::new(),
             doing: None,
             running: Vec::new(),
+            recent: None,
             shell: None,
             pending: Vec::new(),
             working: None,
@@ -913,11 +930,14 @@ impl App {
 
     fn add_tool(&mut self, call: &ToolCall, dot: Style, output: Output) {
         let about = self.agent.show(call).shortened(LINE_CHARS);
-        self.add(Item::Tool { name: odle_core::tools::lua::shown(call.function.name.as_str()).to_owned(), about, dot, output, by_user: false });
+        let name = odle_core::tools::lua::shown(call.function.name.as_str()).to_owned();
+        self.recent = Some((name.clone(), about.clone(), Instant::now()));
+        self.add(Item::Tool { name, about, dot, output, by_user: false });
     }
 
     fn add_shell(&mut self, command: &str, tell: bool, dot: Style, output: &str) {
         let about = View::code("sh", command).shortened(LINE_CHARS);
+        self.recent = Some((mark(tell).into(), about.clone(), Instant::now()));
         self.add(Item::Tool { name: mark(tell).into(), about, dot, output: Output::Rows(text_rows(output, SHELL_ROWS)), by_user: true });
     }
 
@@ -1049,14 +1069,27 @@ impl App {
         statuses.chain(self.panels.moves()).chain(dialog).min()
     }
 
+    /// The last finished call, while compact view still shows it: for RECENT
+    /// after it ended, and only while no other call runs.
+    fn recent_call(&self) -> Option<&(String, View, Instant)> {
+        let recent = self.recent.as_ref()?;
+        let shown = self.setup.shared.shows.compact && self.running.is_empty() && self.shell.is_none() && recent.2.elapsed() < RECENT;
+        shown.then_some(recent)
+    }
+
+    /// When the last finished call stops being shown, to wake the loop then.
+    fn recent_at(&self) -> Option<Instant> {
+        self.recent_call().map(|recent| recent.2 + RECENT)
+    }
+
     /// The rows below what is printed for good.
     fn live(&self, width: usize, height: usize) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         let compact = self.setup.shared.shows.compact;
-        if !compact && !self.printed.is_empty() {
+        if !self.printed.is_empty() {
             lines.push(Line::default());
         }
-        if !compact && !self.reply.is_empty() {
+        if !self.reply.is_empty() {
             lines.extend(markdown::render(&self.reply, width));
             lines.push(Line::default());
         }
@@ -1071,6 +1104,10 @@ impl App {
         if let Some((command, tell)) = &self.shell {
             lines.extend(about_lines(mark(*tell), &View::code("sh", command.as_str()).shortened(LINE_CHARS), width, Style::new().fg(Color::Yellow), self.setup.shared.shows.results));
             lines.push(Line::styled("  Running", dim()));
+        }
+        if let Some((name, about, _)) = self.recent_call() {
+            // Grey, as it is finished: the calls that run are yellow.
+            lines.extend(grey(about_lines(name, about, width, dim(), self.setup.shared.shows.results)));
         }
         for (kind, prompt) in &self.pending {
             let label = match kind {
@@ -2122,6 +2159,17 @@ fn home_relative(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finished_call_is_grey() {
+        let lines = grey(vec![Line::from(vec![
+            Span::styled("● bash", Style::new().add_modifier(Modifier::BOLD)),
+            Span::styled("ls", Style::new().fg(Color::Cyan)),
+        ])]);
+        let foregrounds: Vec<_> = lines[0].spans.iter().map(|span| span.style.fg).collect();
+        assert_eq!(foregrounds, [Some(Color::DarkGray), Some(Color::DarkGray)]);
+        assert!(lines[0].spans[0].style.add_modifier.contains(Modifier::BOLD));
+    }
 
     #[test]
     fn there_is_a_spinner_for_each_call_and_it_stops_while_that_waits() {

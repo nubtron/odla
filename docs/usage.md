@@ -13,7 +13,7 @@ In the interactive prompt, where you can [change the keys](#keys):
 - **Ctrl+O** hides what tools gave and shows only the calls, or shows it again. The dot of a call that failed is red. What your own `!` commands print stays. Results start hidden, unless `show_results = true`
 in `~/.odle/init.lua`. See [What is shown](#what-is-shown).
 - **Ctrl+T** shows what the model thinks, dim and in italics, or hides it again, as at the start. See [What is shown](#what-is-shown).
-- **Ctrl+E** shows only the tool calls that are running — Lua, bash and the like — and nothing finished, as a view kept to the current call while a long one runs. It is not `/compact`, which sums up the conversation. See [What is shown](#what-is-shown).
+- **Ctrl+E** shows the chat with only the tool calls that are running — Lua, bash and the like — and no finished calls or what they gave, as a view kept to the conversation and the current call while a long one runs. A call that just finished stays, grey, for ten seconds after it ends, until another runs. It is not `/compact`, which sums up the conversation. See [What is shown](#what-is-shown).
 - **`!git status`** runs a command and shows the model its output, with your next prompt or during the current turn. **`!!git status`** keeps it from the model. It runs at once, also while the agent works, for as long as it takes; **Esc** stops it. A prompt sent meanwhile to an idle agent waits for the output of a `!` command.
 - **`/reply`** answers the last reply part by part, also while the agent works. It shows the paragraphs and list items of that reply: type below the marked one, and go to others with ↑/↓, Tab or Page Up/Down. **Enter** sends all answers as one prompt, each below a quote of its part, and **Alt+Enter** queues them. **Esc** moves them to the prompt, to add to them there; Ctrl+C drops them.
 - **`/new`** or **`/clear`** starts a new session when idle. Use `/resume` to return to a previous session.
@@ -107,11 +107,13 @@ While Ctrl+O hides the results of tools, the status bar says `results hidden`, a
 even the `…` that ends a call too long to show whole is printed. The model gets them
 all the same. While Ctrl+T shows the thinking, it says `thinking shown`; else
 only its last line is next to the spinner. While Ctrl+E is on, the status bar says
-`compact`, and nothing finished is shown at all: no prompt, reply or call that is
-done, and not the reply being written. What is drawn is what is running — the calls
-of the model, a `!` command of yours, the spinner, anything waiting for an answer
-and the prompt — so a long call has the screen to itself. Turning Ctrl+E off shows
-all that happened meanwhile, kept as usual. All three stay that way after `/new`,
+`compact`. The chat stays — prompts and replies, including the one being written —
+but nothing else finished is shown: no thinking, no call that is done, and nothing
+tools gave. What is drawn of the work is what is running — the calls of the model,
+a `!` command of yours — next to the spinner, anything waiting for an answer and
+the prompt. When no call is running, the one that finished last stays, grey, for
+ten seconds after it ended, so it does not vanish the moment it ends. Turning
+Ctrl+E off shows all that happened meanwhile, kept as usual. All three stay that way after `/new`,
 `/reload` and sleeping, and each new odle starts without results, without thinking
 and without compact, unless `show_results = true` is set.
 
@@ -178,7 +180,7 @@ The actions, with the keys they have unless you set those to something else:
 | `paste-image` | `ctrl+v` | paste an image |
 | `toggle-results` | `ctrl+o` | hide or show what tools gave |
 | `toggle-thinking` | `ctrl+t` | show or hide what the model thinks |
-| `toggle-compact` | `ctrl+e` | show only the calls that are running, or everything again |
+| `toggle-compact` | `ctrl+e` | show the chat and the calls that are running, or everything again |
 | `exit` | `ctrl+d` | exit, if nothing is typed |
 
 `ctrl+l` runs `/model`. Setting another key for something keeps the one it had: turn that
