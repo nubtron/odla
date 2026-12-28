@@ -1052,14 +1052,15 @@ impl App {
     /// The rows below what is printed for good.
     fn live(&self, width: usize, height: usize) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
-        if !self.printed.is_empty() {
+        let compact = self.setup.shared.shows.compact;
+        if !compact && !self.printed.is_empty() {
             lines.push(Line::default());
         }
-        if !self.reply.is_empty() {
+        if !compact && !self.reply.is_empty() {
             lines.extend(markdown::render(&self.reply, width));
             lines.push(Line::default());
         }
-        let thinks = self.setup.shared.shows.thinking;
+        let thinks = self.setup.shared.shows.thinking && !compact;
         if thinks && !self.thought.trim().is_empty() {
             lines.extend(thought_lines(&self.thought, width));
             lines.push(Line::default());
@@ -1095,7 +1096,7 @@ impl App {
             }
             // It is not needed twice.
             let thought = self.thought.lines().rev().find(|line| !thinks && !line.trim().is_empty());
-            if let Some(thought) = self.doing.or(thought) {
+            if let Some(thought) = self.doing.or(thought).filter(|_| !compact) {
                 spans.push(Span::styled(format!(" · {}", thought.trim().trim_matches('*')), yellow));
             }
             lines.push(cut(Line::from(spans), width));
@@ -1172,6 +1173,9 @@ impl App {
         }
         if self.setup.shared.shows.thinking {
             parts.push(vec![Span::styled("thinking shown", dim())]);
+        }
+        if self.setup.shared.shows.compact {
+            parts.push(vec![Span::styled("compact", dim())]);
         }
         parts.extend(self.speed.span().map(|span| vec![span]));
         parts.extend(self.context.map(|(used, _)| vec![Span::styled(status::tokens(used), dim())]));
@@ -1502,6 +1506,10 @@ impl App {
             }
             Action::ToggleThinking => {
                 self.setup.shared.shows.thinking ^= true;
+                self.reflow_at = Some(Instant::now());
+            }
+            Action::ToggleCompact => {
+                self.setup.shared.shows.compact ^= true;
                 self.reflow_at = Some(Instant::now());
             }
             Action::Exit => self.quit = true,

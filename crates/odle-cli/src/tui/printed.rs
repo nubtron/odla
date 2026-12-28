@@ -33,6 +33,9 @@ pub struct Shows {
     /// What the model's calls gave.
     pub results: bool,
     pub thinking: bool,
+    /// Only the calls that are running: nothing finished is shown. Those are
+    /// not printed items, so they are drawn live instead.
+    pub compact: bool,
 }
 
 
@@ -52,7 +55,7 @@ pub enum Item {
 
 impl Item {
     fn is_shown(&self, shows: Shows) -> bool {
-        shows.thinking || !matches!(self, Self::Thought(_))
+        !shows.compact && (shows.thinking || !matches!(self, Self::Thought(_)))
     }
 
     fn lines(&self, width: usize, shows: Shows) -> Vec<Line<'static>> {
@@ -167,7 +170,7 @@ impl Printed {
     /// Everything kept, for another width or with other things shown.
     pub fn lines(&self, width: usize, shows: Shows) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
-        if self.dropped {
+        if self.dropped && !shows.compact {
             lines.push(cut(Line::styled("Earlier output is not shown. /log has the whole session.", dim()), width));
             lines.push(Line::default());
         }
@@ -194,8 +197,8 @@ fn spaced(before: Option<&Item>, item: &Item, width: usize, shows: Shows) -> Vec
 mod tests {
     use super::*;
 
-    const HIDDEN: Shows = Shows { results: false, thinking: false };
-    const SHOWN: Shows = Shows { results: true, thinking: false };
+    const HIDDEN: Shows = Shows { results: false, thinking: false, compact: false };
+    const SHOWN: Shows = Shows { results: true, thinking: false, compact: false };
 
     fn text(lines: &[Line]) -> Vec<String> {
         lines.iter().map(Line::to_string).collect()
@@ -273,8 +276,24 @@ mod tests {
     }
 
     #[test]
+    fn compact_shows_nothing_finished_but_keeps_it() {
+        let compact = Shows { compact: true, ..SHOWN };
+        let mut printed = Printed::default();
+        assert!(printed.add(reply("done"), 40, compact).is_empty());
+        assert!(printed.add(tool("x"), 40, compact).is_empty());
+        assert!(printed.add(Item::Thought("soon".into()), 40, compact).is_empty());
+        // Not even the note that earlier output is gone.
+        printed.dropped = true;
+        assert!(printed.lines(40, compact).is_empty());
+        // They are still there, once compact is off.
+        let lines = text(&printed.lines(40, SHOWN));
+        assert!(lines[0].starts_with("Earlier output"));
+        assert_eq!(lines[2..], ["done", "", "\u{25cf} bash ls", "  x", "  x"]);
+    }
+
+    #[test]
     fn thinking_is_kept_while_it_is_hidden() {
-        let all = Shows { results: true, thinking: true };
+        let all = Shows { results: true, thinking: true, compact: false };
         let thought = |text: &str| Item::Thought(text.into());
         let mut printed = Printed::default();
         printed.add(tool("x"), 40, SHOWN);

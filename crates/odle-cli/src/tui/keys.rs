@@ -22,11 +22,12 @@ pub enum Action {
     PasteImage,
     ToggleResults,
     ToggleThinking,
+    ToggleCompact,
     Exit,
 }
 
 /// Each with its name in `init.lua`, and what /help says that its key does.
-const ACTIONS: [(Action, &str, &str); 10] = [
+const ACTIONS: [(Action, &str, &str); 11] = [
     (Action::Submit, "submit", "sends or steers"),
     (Action::Newline, "newline", "inserts a newline"),
     (Action::FollowUp, "follow-up", "queues a follow-up"),
@@ -36,10 +37,11 @@ const ACTIONS: [(Action, &str, &str); 10] = [
     (Action::PasteImage, "paste-image", "pastes an image, as the path of a file that the model can look at"),
     (Action::ToggleResults, "toggle-results", "hides or shows what tools gave"),
     (Action::ToggleThinking, "toggle-thinking", "shows or hides what the model thinks"),
+    (Action::ToggleCompact, "toggle-compact", "shows only the calls that are running"),
     (Action::Exit, "exit", "exits when nothing is typed"),
 ];
 
-const DEFAULTS: [(&str, &str); 13] = [
+const DEFAULTS: [(&str, &str); 14] = [
     ("enter", "submit"),
     ("shift+enter", "newline"),
     // For terminals that do not tell Shift+Enter from Enter.
@@ -53,6 +55,7 @@ const DEFAULTS: [(&str, &str); 13] = [
     ("ctrl+v", "paste-image"),
     ("ctrl+o", "toggle-results"),
     ("ctrl+t", "toggle-thinking"),
+    ("ctrl+e", "toggle-compact"),
     ("ctrl+d", "exit"),
     ("ctrl+l", "/model"),
 ];
@@ -252,6 +255,7 @@ mod tests {
         assert_eq!(keys.of(Action::Submit).unwrap(), "Ctrl+Enter or Enter");
         assert!(keys.help().starts_with("Ctrl+Enter or Enter sends or steers; Shift+Enter or Ctrl+J inserts a newline; "));
         assert!(keys.help().contains("; Alt+Shift+G runs !git status"));
+        assert!(keys.help().contains("Ctrl+E shows only the calls that are running"));
     }
 
     #[test]
@@ -274,6 +278,7 @@ mod tests {
         let (keys, problems) = keys(json!({"alt+x": false, "f2": "/diff"}), &suggested);
         assert_eq!(found(&keys, KeyCode::Char('r'), ALT), run("/recap"));
         assert_eq!(found(&keys, KeyCode::Char('l'), CTRL), run("/model"));
+        assert_eq!(found(&keys, KeyCode::Char('e'), CTRL), Some(Binding::Action(Action::ToggleCompact)));
         assert_eq!(found(&keys, KeyCode::Char('x'), ALT), None);
         assert_eq!(found(&keys, KeyCode::F(2), NONE), run("/diff"));
         assert!(problems.len() == 1 && problems[0].contains("the key r: this types something"), "{problems:?}");
