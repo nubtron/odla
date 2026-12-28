@@ -200,6 +200,11 @@ compact(){
     ok "the chat stays and what tools gave is hidden" 'n LAST-LINE " · compact" "› a draft"; all | grep -cE "^  compact-over *$"' $'3/1/1\n0'
     ok "the finished call stays for a while" 'all | grep -cE "^● (bash until|lua print)"' 1
     LIMIT=15 ok "then it goes" 'all | grep -cE "^● (bash until|lua print)"' 0
+    # Errors are not hidden in compact view: a failed command stays, with what it gave.
+    keys C-c; await 'n "› a draft"' 0
+    keys '!!echo compact-error; exit 3' Enter; await 'n "  compact-error" "exit status: 3"' 1/1
+    ok "a failed call stays in compact view, with what it gave" 'n " · compact" "● !! echo compact-error"' 1/1
+    keys "a draft"
     keys C-e
     ok "Ctrl+E off shows all of it again" 'n "● bash printf" "› usetool" LAST-LINE "› a draft" " · compact"' 2/2/3/1/0
     ok "and the call that finished under it" 'all | grep -cE "^  compact-over *$"' $([ -n "$mode" ] && echo 1 || echo 2)

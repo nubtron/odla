@@ -951,17 +951,20 @@ impl App {
         self.add(Item::Separator(text.to_owned()));
     }
 
-    fn add_tool(&mut self, call: &ToolCall, dot: Style, output: Output) {
+    fn add_tool(&mut self, call: &ToolCall, dot: Style, output: Output, error: bool) {
         let about = self.agent.show(call).shortened(LINE_CHARS);
         let name = odla_core::tools::lua::shown(call.function.name.as_str()).to_owned();
-        self.recent = Some((name.clone(), about.clone(), Instant::now()));
-        self.add(Item::Tool { name, about, dot, output, by_user: false });
+        // A failed call stays in compact view, so the grey of the last finished
+        // call is not needed for it, and would only show it twice.
+        self.recent = if error { None } else { Some((name.clone(), about.clone(), Instant::now())) };
+        self.add(Item::Tool { name, about, dot, output, by_user: false, error });
     }
 
-    fn add_shell(&mut self, command: &str, tell: bool, dot: Style, output: &str) {
+    fn add_shell(&mut self, command: &str, tell: bool, dot: Style, output: &str, error: bool) {
         let about = View::code("sh", command).shortened(LINE_CHARS);
-        self.recent = Some((mark(tell).into(), about.clone(), Instant::now()));
-        self.add(Item::Tool { name: mark(tell).into(), about, dot, output: Output::Rows(text_rows(output, SHELL_ROWS)), by_user: true });
+        // As in add_tool: a failed command stays in compact view by itself.
+        self.recent = if error { None } else { Some((mark(tell).into(), about.clone(), Instant::now())) };
+        self.add(Item::Tool { name: mark(tell).into(), about, dot, output: Output::Rows(text_rows(output, SHELL_ROWS)), by_user: true, error });
     }
 
     fn print_prompt(&mut self, prompt: &str) {
@@ -992,6 +995,14 @@ impl App {
     }
 
     fn replay(&mut self, history: &[Message]) {
+        // Calls that failed, from their results: they stay shown in compact view.
+        let failed: Vec<String> = history.iter().flat_map(|message| match message {
+            Message::User { content } => content.iter().filter_map(|part| match part {
+                UserContent::ToolResult(result) if result.is_error => Some(result.call.to_string()),
+                _ => None,
+            }).collect::<Vec<_>>(),
+            _ => Vec::new(),
+        }).collect();
         let skipped = history.len().saturating_sub(REPLAYED);
         if skipped > 0 {
             self.note(&format!("{skipped} earlier messages are not shown."), dim());
@@ -1019,7 +1030,8 @@ impl App {
                             if let Some((command, output)) = ran(&text.text) {
                                 self.editor.remember(&format!("!{command}"));
                                 if at >= skipped {
-                                    self.add_shell(command, true, Style::new(), output);
+                                    // Whether it failed is not in what was saved of it.
+                                    self.add_shell(command, true, Style::new(), output, false);
                                 }
                                 continue;
                             }
@@ -1043,7 +1055,9 @@ impl App {
                                 self.print_thought(true);
                             }
                             AssistantContent::ToolCall(call) => {
-                                self.add_tool(call, Style::new(), Output::Rows(Vec::new()));
+                                let error = failed.iter().any(|id| *id == call.id.to_string());
+                                let dot = if error { Style::new().fg(Color::Red) } else { Style::new() };
+                                self.add_tool(call, dot, Output::Rows(Vec::new()), error);
                             }
                             _ => {}
                         }
@@ -1329,7 +1343,9 @@ impl App {
             }
             Event::BecameJob { call, output, .. } => {
                 self.running.retain(|(running, _)| running.id != call.id);
-                self.add_tool(&call, Style::new().fg(Color::Green), shown(output));
+                let error = output.is_error;
+                let color = if error { Color::Red } else { Color::Green };
+                self.add_tool(&call, Style::new().fg(color), shown(output), error);
             }
             Event::ToolEnd { call, output } => {
                 if call.function.name.as_str() == reload::TOOL_NAME && !output.is_error {
@@ -1343,14 +1359,16 @@ impl App {
                 }
                 self.running.retain(|(running, _)| running.id != call.id);
                 self.branch = status::branch(&self.setup.cwd);
-                let color = if output.is_error { Color::Red } else { Color::Green };
-                self.add_tool(&call, Style::new().fg(color), shown(output));
+                let error = output.is_error;
+                let color = if error { Color::Red } else { Color::Green };
+                self.add_tool(&call, Style::new().fg(color), shown(output), error);
             }
             Event::ShellEnd { command, tell, output } => {
                 self.shell = None;
                 self.branch = status::branch(&self.setup.cwd);
-                let color = if output.is_error { Color::Red } else { Color::Green };
-                self.add_shell(&command, tell, Style::new().fg(color), &output.text);
+                let error = output.is_error;
+                let color = if error { Color::Red } else { Color::Green };
+                self.add_shell(&command, tell, Style::new().fg(color), &output.text, error);
                 self.try_model();
             }
             Event::Retry { attempt, wait, error } => {
