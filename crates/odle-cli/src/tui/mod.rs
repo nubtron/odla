@@ -80,6 +80,8 @@ const SPIN: Duration = Duration::from_millis(120);
 const QUIET: Duration = Duration::from_secs(1);
 /// The o of odle, rolling.
 const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
+/// How many of them show calls that run at the same time; more are a number.
+const SPINNERS: usize = 8;
 const OUTPUT_ROWS: usize = 5;
 /// Of a command that the user ran, to see what it says.
 const SHELL_ROWS: usize = 50;
@@ -539,6 +541,25 @@ struct App {
     panels: Panels,
     quit_asked: bool,
     quit: bool,
+}
+
+/// One for each of the calls with these `ids`, which stands still if it is `held` up, and
+/// one while the model writes. A script that waits for its calls, which are named after
+/// it, has none.
+fn spinners(frame: &'static str, ids: &[String], held: &[String]) -> Vec<Span<'static>> {
+    let is_script = |id: &str| ids.iter().any(|other| other.strip_prefix(id).is_some_and(|rest| rest.starts_with('/')));
+    let calls: Vec<_> = ids.iter().filter(|id| !is_script(id)).collect();
+    let yellow = Style::new().fg(Color::Yellow);
+    if calls.is_empty() {
+        return vec![Span::styled(frame, yellow)];
+    }
+    let mut spans: Vec<_> = calls.iter().take(SPINNERS)
+        .map(|id| if held.contains(id) { Span::styled(SPINNER[0], dim()) } else { Span::styled(frame, yellow) })
+        .collect();
+    if calls.len() > SPINNERS {
+        spans.push(Span::styled(format!(" +{}", calls.len() - SPINNERS), yellow));
+    }
+    spans
 }
 
 fn dim() -> Style {
@@ -1055,7 +1076,9 @@ impl App {
                 return lines;
             }
             let yellow = Style::new().fg(Color::Yellow);
-            let mut spans = vec![Span::styled(format!("{frame} {}s", elapsed.as_secs()), yellow)];
+            let ids: Vec<String> = self.running.iter().map(|(call, _)| call.id.to_string()).collect();
+            let mut spans = spinners(frame, &ids, &self.setup.shared.host.held_up());
+            spans.push(Span::styled(format!(" {}s", elapsed.as_secs()), yellow));
             if let Some(speed) = self.speed.span() {
                 spans.extend([Span::styled(" · ", yellow), speed]);
             }
@@ -2071,5 +2094,22 @@ fn home_relative(path: &Path) -> String {
         Some(rest) if rest.as_os_str().is_empty() => "~".into(),
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn there_is_a_spinner_for_each_call_and_it_stops_while_that_waits() {
+        let shown = |ids: &[&str], held: &[&str]| {
+            let [ids, held] = [ids, held].map(|ids| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>());
+            Line::from(spinners("◑", &ids, &held)).to_string()
+        };
+        assert_eq!(shown(&[], &[]), "◑");
+        // The script `a` waits for two calls, `ab` has none yet.
+        assert_eq!(shown(&["a", "a/1", "a/2", "ab"], &["a/2"]), "◑◐◑");
+        assert_eq!(shown(&["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"], &["9"]), "◑◑◑◑◑◑◑◑ +2");
     }
 }

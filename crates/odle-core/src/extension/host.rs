@@ -34,7 +34,7 @@ use crate::tools::{Env, Mcp, Tool, ToolCtx, ToolOutput, mcp, tmux};
 use crate::view::{Line, Panel, Place, View};
 
 pub use calls::{JOBS, RunningCall, Waiting};
-pub(crate) use calls::{Call, Running, go_to_background};
+pub(crate) use calls::{Call, Held, Running, go_to_background, hold};
 use calls::Calls;
 
 /// How an extension acts on the session that is open, from anywhere and at any

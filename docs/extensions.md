@@ -205,7 +205,7 @@ yourself, such as `/model`, is not a dialog.
 When a call waits for something outside the terminal, such as an approval in a chat
 channel, hold `host.waiting("approval in #ops")` meanwhile, in `tool_call` or a tool.
 The call still becomes a [job](usage.md#long-calls), so that you and the model can go on,
-but the model and `/jobs` are told what it waits for.
+but the model and `/jobs` are told what it waits for, and its spinner stands still.
 
 `host.calls()` lists the calls that run now, those in a script and jobs included: what each
 is, since when, the number of its job, and for `bash` the last 8 KiB that it printed, how

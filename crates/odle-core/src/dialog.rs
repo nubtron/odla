@@ -6,7 +6,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{OwnedMutexGuard, watch};
 use unicode_width::UnicodeWidthChar;
 
-use crate::extension::Host;
+use crate::extension::{Held, Host, hold};
 use crate::view::{Line, Span, Style, View};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,15 +80,16 @@ pub struct Dialog {
     /// The next one waits for this.
     _turn: OwnedMutexGuard<()>,
     _asking: Asking,
+    _held: Held,
 }
 
 impl Dialog {
     /// `None` when there is nobody to ask.
     pub(crate) async fn open(host: &Host) -> Option<Self> {
-        let asking = Asking::new(host.asking());
+        let (asking, held) = (Asking::new(host.asking()), hold());
         let turn = host.dialog_turn().lock_owned().await;
         let (id, inputs) = host.open_dialog();
-        let mut dialog = Self { host: host.clone(), id, area: Area::default(), inputs, closed: false, _turn: turn, _asking: asking };
+        let mut dialog = Self { host: host.clone(), id, area: Area::default(), inputs, closed: false, _turn: turn, _asking: asking, _held: held };
         loop {
             match dialog.next().await {
                 Input::Resize(_) => return Some(dialog),

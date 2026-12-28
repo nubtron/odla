@@ -8,6 +8,7 @@ use tokio::fs;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::OwnedMutexGuard;
 
+use crate::extension::hold;
 use crate::images;
 
 use super::{MAX_BYTES, MAX_LINES, MAX_WHOLE, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, in_cwd};
@@ -258,6 +259,7 @@ async fn alone(path: &Path) -> OwnedMutexGuard<()> {
             turn
         })
     };
+    let _held = hold();
     turn.lock_owned().await
 }
 
@@ -451,6 +453,22 @@ mod tests {
         assert!(apply("aaa", &[edit("aa", "b")]).unwrap_err().contains("more than once"));
         assert!(apply("x", &[edit("y", "z")]).unwrap_err().contains("not found"));
         assert!(apply("abc", &[edit("ab", ""), edit("bc", "")]).unwrap_err().contains("overlap"));
+    }
+
+    #[tokio::test]
+    async fn a_call_is_held_up_by_another_that_changes_the_file() {
+        use crate::{extension::Host, message::{ToolCall, ToolFunction}};
+        let (dir, host) = (tempfile::tempdir().unwrap(), Host::new(|_| None));
+        let path = dir.path().join("a");
+        let first = alone(&path).await;
+        let running = host.start_call(&ToolCall::from_wire("1", ToolFunction::new("edit".try_into().unwrap(), json!({}))));
+        let second = running.during(alone(&path));
+        tokio::pin!(second);
+        assert!(futures::poll!(&mut second).is_pending());
+        assert_eq!(host.held_up(), ["1"]);
+        drop(first);
+        let _turn = second.await;
+        assert!(host.held_up().is_empty());
     }
 
     #[test]

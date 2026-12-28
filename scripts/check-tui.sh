@@ -14,7 +14,7 @@ all(){ $X capture-pane -p -S - -J; }
 # How many lines have each text, as 1/0/2, all from one look at the screen.
 n(){ local screen out= text; screen=$(all); for text; do out=$out/$(grep -cF -- "$text" <<<"$screen"); done; echo "${out#/}"; }
 # How many lines show work going on: the spinner and the seconds it has run.
-spin(){ all | grep -cE '^[◐◓◑◒] [0-9]+s'; }
+spin(){ all | grep -cE '^[◐◓◑◒]+ [0-9]+s'; }
 keys(){ $X send-keys "$@"; }
 # Run an expression until it gives what is wanted, for LIMIT seconds (10). What
 # is already so before a key takes effect proves nothing: wait for a change first.
@@ -143,6 +143,11 @@ jobs(){
     rm $T/work/go; call "until [ -e go ]; do sleep .1; done"; await spin 1; keys "and this" Enter; idle 3
     keys "/reload" Enter; ok "a reload waits for jobs" 'n "Reloads when this session is free"' 1; keys Escape; await 'n "Reloads when"' 0
     keys "/jobs stop 2" Enter; idle 4; ok "a job can be stopped" 'logged "failed after"' 1
+    if [ -z "$mode" ]; then
+        keys -l 'lua:local wait = "until [ -e both ]; do sleep .1; done" parallel({bash, wait}, {bash, wait}, {bash, wait})'; keys Enter
+        ok "a spinner for each call that runs" 'all | grep -cE "^[◐◓◑◒]{3} [0-9]+s"' 1
+        touch $T/work/both; idle 5
+    fi
 }
 
 results(){
