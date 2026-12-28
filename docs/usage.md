@@ -23,6 +23,10 @@ in `~/.odle/init.lua`. See [What is shown](#what-is-shown).
 - **Esc** stops the work, but not [jobs](#long-calls); `/help` lists the commands.
 - **Esc Esc** with an empty editor or **`/tree`** opens the current session's tree when idle.
 
+At the start, after `/new` and after `/trust`, odle lists under bold headings the
+instruction files it uses (one indented line for each), how many skills it found, and
+its MCP servers.
+
 The bar at the bottom shows how full the context is and, inside it, what the models
 cost in this session, at list prices, also with a ChatGPT plan. Both are there again
 after `/reload` and `/resume`. The cost is that of all branches, but a fork starts

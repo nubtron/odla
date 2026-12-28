@@ -108,7 +108,7 @@ ok "sign out" "$("$B" mcp logout atlassian; "$B" mcp logout atlassian)" "Signed 
 There was no sign-in."
 
 $X new-session -d -x 200 -y 40 "$B"; sleep 1; shot(){ $X capture-pane -p -S - ; }
-ok "servers at the start" "$(shot | grep -c 'MCP servers: atlassian, broken')" 1
+ok "servers at the start" "$(shot | grep -c 'atlassian, broken')" 1
 $X send-keys "/mcp" Enter; sleep .4; ok "/mcp" "$(shot | grep -cE '^(→ |  )(●|○) (slack .*own/mcp · signed in|atlassian .*dcr/mcp( · needs sign-in)?)$')" 2
 ok "/mcp shows those for other agents" "$(shot | grep -cE '^(→ |  )(●|○) looker .*stdio · not for main$')" 1
 ok "a scout has them as its own" "$($X new-session -d -x 200 -y 40 -s scout "$B --agent scout --model $ODLE_MODEL"; sleep 1; $X send-keys -t scout /mcp Enter; sleep .4; $X capture-pane -p -t scout | grep -cE '^(→ |  )(●|○) looker .*stdio$'; $X kill-session -t scout)" 1

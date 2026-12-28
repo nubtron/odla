@@ -39,7 +39,7 @@ ok "says what there is" "$(n 'It has AGENTS.md, .agents/skills.')" 1
 keys x Escape; ok "Esc leaves the files out" "$(sees 'Not used, as you')/$(n 'Instructions:')/$(saved)" 1/0/
 open one; sees 'Do you trust' > /dev/null; keys C-c; sleep .3; ok "Ctrl+C exits" "$(X list-panes 2>/dev/null | grep -vc dead)" 0
 X -f /dev/null new-session -d -x 150 -y 40 sh
-open one/sub; sees 'Do you trust' > /dev/null; keys Enter; ok "trusted" "$(sees 'Instructions:')/$(n 'Skills: 1')/$(n 'Not used')" 1/1/0
+open one/sub; sees 'Do you trust' > /dev/null; keys Enter; ok "trusted" "$(sees 'Instructions:')/$(n 'Skills:')/$(n 'Not used')" 1/1/0
 ok "for the repository" "$(saved)" "/repos/one=True"
 open one; ok "asks once" "$(sees 'Instructions:')/$(n 'Do you trust')" 1/0
 open two; ok "but again elsewhere" "$(sees 'Do you trust')" 1

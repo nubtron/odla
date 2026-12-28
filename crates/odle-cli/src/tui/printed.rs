@@ -67,7 +67,11 @@ impl Item {
             Self::Note(text, style) => {
                 clean(text).lines().flat_map(|line| wrap(&Line::styled(line.to_owned(), *style), width, &[])).collect()
             }
-            Self::List(lines) => lines.iter().map(|line| cut(line.clone(), width)).collect(),
+            // A wrapped row goes on under the indent the row starts with.
+            Self::List(lines) => lines.iter().flat_map(|line| {
+                let indent = line.to_string().chars().take_while(|c| *c == ' ').count();
+                wrap(line, width, &[Span::raw(" ".repeat(indent))])
+            }).collect(),
             Self::Changes(lines) => approval::wrapped(lines, width),
             Self::Tool { name, about, dot, output, by_user } => {
                 let mut lines = about_lines(name, about, width, *dot, shows.results);
@@ -218,6 +222,16 @@ mod tests {
             ["• one two", "  three", "", "● bash ls", "  aaa bbb", "  ccc ddd", "  aaa bb…", "● bash ls", "  x", "  x"]
         );
         assert_eq!(text(&printed.lines(40, SHOWN)), text(&wide));
+    }
+
+    #[test]
+    fn a_list_wraps_under_its_indent() {
+        let item = Item::List(vec![
+            Line::styled("Skills:", Style::new().add_modifier(Modifier::BOLD)),
+            Line::raw("  one two three four"),
+            Line::raw("  abcdefghij"),
+        ]);
+        assert_eq!(text(&item.lines(9, SHOWN)), ["Skills:", "  one two", "  three", "  four", "  abcdefg", "  hij"]);
     }
 
     #[test]
