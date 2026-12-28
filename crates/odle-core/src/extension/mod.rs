@@ -18,12 +18,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
-pub use agents::{Agents, Delivery, Peer, restart_others};
+pub use agents::{Agents, Delivery, Peer, restart_others, startup_wait};
 pub(crate) use host::{Held, hold};
 pub use host::{Host, JOBS, ModelCall, RoleModel, RunningCall, State as SessionState, Waiting, woken};
 pub(crate) use host::{Call, Running, State, from, go_to_background};
 
 use crate::agent::Event;
+use crate::dialog::WaitReason;
 use crate::message::ToolCall;
 use crate::model::{Effort, ModelError, Request, Turn};
 use crate::settings::Settings;
@@ -242,6 +243,10 @@ impl Hooks {
 
     pub fn set_effort(&self, effort: Effort) {
         self.host.change_state(&self.events, |state| state.effort = effort);
+    }
+
+    pub fn front_end_wait(&self, reason: Option<WaitReason>) {
+        self.host.front_end_wait(&self.events, reason);
     }
 
     pub fn tools(&self) -> impl Iterator<Item = Arc<dyn Tool>> {

@@ -4,7 +4,7 @@
 # Its parts do not depend on each other, so they run at the same time.
 if [ $# = 1 ]; then
     out=$(mktemp -d)
-    for part in messages reload all child more off; do "$0" "$1" $part > "$out/$part" 2>&1 & done
+    for part in messages waiting reload all child more off; do "$0" "$1" $part > "$out/$part" 2>&1 & done
     wait; cat "$out"/*; rm -r "$out"; exit
 fi
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir -p "$T/one" "$T/two" "$T/home" "$T/bin"
@@ -50,6 +50,43 @@ ok "in a turn of its own" "$(until_is 20 1 shown %1 'after that')" 1
 until_is 5 ready status %0 > /dev/null; say %0 'lua:print(pcall(agent_send, "%77", "x"))'
 ok "a wrong address" "$(until_is 5 2 shown %0 'no open agent has the address `%77`')" 2
 until_is 5 ready status %1 > /dev/null; X send-keys -t %1 C-d; ok "it is gone at the exit" "$(until_is 5 1 sockets)" 1
+;;
+waiting)
+# The most recent listing for this pane, not a count of earlier listings in scrollback.
+peer_status(){ X capture-pane -p -J -t %0 -S - | awk -F ' · ' -v pane="$1" '$1 == pane {status = $3} END {print status}'; }
+echo 'Project instructions.' > "$T/two/AGENTS.md"
+X new-window -d -c "$T/two" "$B --hide-compact"
+until_is 5 1 shown %1 'Do you trust' > /dev/null
+say %0 /agents; ok "startup trust is visible" "$(until_is 5 "waiting for a trust decision" peer_status %1)" "waiting for a trust decision"
+say %0 'lua:print(pcall(agent_send, "%1", "not yet"))'
+ok "cannot send to a starting peer" "$(until_is 5 2 shown %0 'it is starting and waiting for a trust decision')" 2
+X send-keys -t %1 Escape; until_is 5 ready status %1 > /dev/null
+say %0 /agents; ok "the peer becomes idle after startup trust" "$(until_is 5 idle peer_status %1)" idle
+say %1 /trust; until_is 5 1 shown %1 'Do you trust' > /dev/null
+say %0 /agents; ok "the trust command is visible too" "$(until_is 5 "waiting for a trust decision" peer_status %1)" "waiting for a trust decision"
+X send-keys -t %1 C-c; until_is 5 0 shown %1 'Do you trust' > /dev/null
+say %0 /agents; ok "interrupt clears the trust wait" "$(until_is 5 idle peer_status %1)" idle
+say %1 'lua:print(ask_user("Which color?"))'; ok "the model can ask a question" "$(until_is 5 1 shown %1 'Answer:')" 1
+say %0 /agents; ok "the question is visible to peers as a status" "$(until_is 5 "waiting for an answer" peer_status %1)" "waiting for an answer"
+# The dialog ignores keys that could have been meant for a prompt just sent.
+sleep .7; say %1 tangerine
+ok "the answer goes back to the model" "$(until_is 5 2 shown %1 tangerine)/$(until_is 5 1 shown %1 LAST-LINE)" 2/1
+until_is 5 ready status %1 > /dev/null
+say %0 /agents; ok "answering clears the wait" "$(until_is 5 idle peer_status %1)" idle
+say %1 'lua:print(pcall(ask_user, "One last thing?"))'; until_is 5 1 shown %1 'Answer:' > /dev/null
+sleep .7; X send-keys -t %1 Escape
+ok "the model is told when a question is dismissed" "$(until_is 5 2 shown %1 'The user dismissed the question')" 2
+# Adding a command after the first start asks for approval, but does not run it.
+echo 'providers.mine = {vendor="openrouter", api_key_command="echo should-not-run"}' >> "$T/home/init.lua"
+X new-window -d -c "$T/two" "$B --hide-compact --no-approve"
+until_is 5 1 shown %2 'Use the new ones' > /dev/null
+say %0 /agents; ok "startup approval is visible" "$(until_is 5 "waiting for approval" peer_status %2)" "waiting for approval"
+X send-keys -t %2 Enter; until_is 5 ready status %2 > /dev/null
+say %0 /agents; ok "startup approval clears" "$(until_is 5 idle peer_status %2)" idle
+say %1 /model; until_is 5 1 shown %1 'Use the new ones' > /dev/null
+say %0 /agents; ok "later settings approval is visible too" "$(until_is 5 "waiting for approval" peer_status %1)" "waiting for approval"
+X send-keys -t %1 C-c; until_is 5 0 shown %1 'Use the new ones' > /dev/null
+say %0 /agents; ok "interrupt clears the approval wait" "$(until_is 5 idle peer_status %1)" idle
 ;;
 reload)
 X new-window -d -c "$T/two" "$B --hide-compact"; until_is 5 2 sockets > /dev/null

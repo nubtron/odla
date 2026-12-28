@@ -1,6 +1,7 @@
 //! The tool interface and the built-in tools.
 
 mod ask;
+mod ask_user;
 mod background;
 mod bash;
 mod decide;
@@ -27,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 use crate::view::View;
 
 pub use ask::Ask;
+pub use ask_user::AskUser;
 pub use bash::Bash;
 pub use decide::Decide;
 pub use mcp::Mcp;
@@ -227,8 +229,8 @@ pub fn builtin(patient: bool) -> Vec<Arc<dyn Tool>> {
 /// All that odle can have, also those that only some have: outside tmux, say, there
 /// is no `tmux_run`. Types of agents are tools as well, and extensions of the user's own
 /// can have more.
-pub const NAMES: [&str; 24] = [
-    "agent", "agent_send", "agents", "ask", "bash", "compact", "create_pull_request", "decide", "edit", "glob", "history", "jobs", "lua", "mcp",
+pub const NAMES: [&str; 25] = [
+    "agent", "agent_send", "agents", "ask", "ask_user", "bash", "compact", "create_pull_request", "decide", "edit", "glob", "history", "jobs", "lua", "mcp",
     "read", "reload", "run_parallel", "status", "tmux_run", "tmux_wait", "trigger", "trigger_delete", "triggers", "write",
 ];
 

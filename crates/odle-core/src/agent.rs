@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::cache::CacheMiss;
 use crate::compaction::{self, Job, Judge, KEEP, Log, PATIENT, Pending, Saved, Told, TooSlow, WORTH_IT, cut_point, estimate, since};
 use crate::decision::DecisionModel;
-use crate::dialog::{Input, Step};
+use crate::dialog::{Input, Step, WaitReason};
 use crate::extension::{self, Call, CommandSpec, Extension, Hooks, Host, Loaded, Running, State};
 use crate::images;
 use crate::message::{Message, ToolCall, ToolFunction, ToolResultContent, UserContent};
@@ -71,6 +71,8 @@ pub enum Command {
     StopShell,
     /// What the user did in the dialog `id`.
     Dialog { id: u64, input: Input },
+    /// A front-end prompt waiting for the user, or `None` when it is closed.
+    UserWait(Option<WaitReason>),
     /// Set the thinking level for new model requests.
     SetEffort(Effort),
     /// Sum up the conversation to free context. Ignored during other work.
@@ -396,6 +398,7 @@ impl Inbox {
             }
             Command::Run { name, arguments } => hooks.command(name, arguments),
             Command::Dialog { id, input } => hooks.host.dialog_input(id, input),
+            Command::UserWait(reason) => hooks.front_end_wait(reason),
             Command::CancelSteering => self.cancel(false, hooks),
             Command::SetEffort(effort) => {
                 self.effort = effort;

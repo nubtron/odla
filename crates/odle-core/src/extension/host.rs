@@ -23,7 +23,7 @@ use tokio_util::task::task_tracker::TaskTrackerToken;
 use crate::agent::{CallKind, Command, Event};
 use crate::config::{Config, ModelConfig};
 use crate::decision::DecisionModel;
-use crate::dialog::{Choices, Dialog, Input, Step};
+use crate::dialog::{Choices, Dialog, Input, Step, WaitReason};
 use crate::extension::{Extension, LOOKING, Loaded};
 use crate::mcp::Servers;
 use crate::message::{ToolCall, ToolFunction};
@@ -69,7 +69,13 @@ struct Shared {
 #[derive(Default)]
 struct Dialogs {
     last: u64,
-    open: Option<(u64, UnboundedSender<Input>)>,
+    open: Option<OpenDialog>,
+}
+
+struct OpenDialog {
+    id: u64,
+    inputs: UnboundedSender<Input>,
+    waiting: Option<WaitReason>,
 }
 
 /// How long [`Host::when_left`] may take.
@@ -93,6 +99,8 @@ struct Link {
     /// The id of the one that extensions were told of, until it is left.
     started: Option<String>,
     state: State,
+    /// A prompt owned by the front end, rather than an extension.
+    front_end_wait: Option<WaitReason>,
     /// The model wants older messages summed up.
     compact: bool,
     /// Whether the front end shows compact view, for the panes it starts.
@@ -217,6 +225,7 @@ impl Host {
         link.session = Some((session_id.into(), file.into()));
         link.cwd = Some(cwd.into());
         (link.state, link.compact) = (State { cost, ..State::default() }, false);
+        link.front_end_wait = None;
     }
 
     /// What the session cost before it was opened, unless that is part of the cost.
@@ -338,7 +347,9 @@ impl Host {
 
     /// Stop what extensions do in the background, as the session is left.
     pub fn stop(&self) {
+        self.shared.dialogs.lock().unwrap().open = None;
         let mut link = self.shared.link.lock().unwrap();
+        link.front_end_wait = None;
         link.env.clear();
         link.started = None;
         std::mem::take(&mut link.cancel).cancel();
@@ -534,7 +545,12 @@ impl Host {
     /// go on in the background while the user is asked. Do not open a second one
     /// while you hold the first: it would wait for that.
     pub async fn dialog(&self) -> Option<Dialog> {
-        Dialog::open(self).await
+        self.dialog_for(WaitReason::Dialog).await
+    }
+
+    /// Like [`Self::dialog`], with a reason reported to other Odles.
+    pub async fn dialog_for(&self, reason: WaitReason) -> Option<Dialog> {
+        Dialog::open(self, reason).await
     }
 
     /// Ask for one of `choices`, below `about`. `None` when the user closes this, or
@@ -568,15 +584,34 @@ impl Host {
         let id = {
             let mut dialogs = self.shared.dialogs.lock().unwrap();
             dialogs.last += 1;
-            dialogs.open = Some((dialogs.last, tx));
+            dialogs.open = Some(OpenDialog { id: dialogs.last, inputs: tx, waiting: None });
             dialogs.last
         };
         self.step(id, Step::Open);
         (id, inputs)
     }
 
+    pub(crate) fn dialog_ready(&self, id: u64, reason: WaitReason) {
+        if let Some(open) = self.shared.dialogs.lock().unwrap().open.as_mut().filter(|open| open.id == id) {
+            open.waiting = Some(reason);
+        }
+    }
+
+    pub(super) fn front_end_wait(&self, from: &UnboundedSender<Event>, reason: Option<WaitReason>) {
+        let mut link = self.shared.link.lock().unwrap();
+        let events = link.agent.as_ref().and_then(|(_, events)| events.upgrade());
+        if events.is_some_and(|events| events.same_channel(from)) {
+            link.front_end_wait = reason;
+        }
+    }
+
+    pub(crate) fn user_wait(&self) -> Option<WaitReason> {
+        let waiting = self.shared.dialogs.lock().unwrap().open.as_ref().and_then(|open| open.waiting);
+        waiting.or_else(|| self.shared.link.lock().unwrap().front_end_wait)
+    }
+
     pub(crate) fn close_dialog(&self, id: u64) {
-        self.shared.dialogs.lock().unwrap().open.take_if(|(open, _)| *open == id);
+        self.shared.dialogs.lock().unwrap().open.take_if(|open| open.id == id);
         self.step(id, Step::Close);
     }
 
@@ -586,8 +621,14 @@ impl Host {
 
     /// What the user did in a dialog, unless it is closed by now.
     pub(crate) fn dialog_input(&self, id: u64, input: Input) {
-        if let Some((_, inputs)) = self.shared.dialogs.lock().unwrap().open.as_ref().filter(|(open, _)| *open == id) {
-            let _ = inputs.send(input);
+        let mut dialogs = self.shared.dialogs.lock().unwrap();
+        if input == Input::Closed {
+            // No longer shown, even if the extension still holds it.
+            if let Some(open) = dialogs.open.take_if(|open| open.id == id) {
+                let _ = open.inputs.send(input);
+            }
+        } else if let Some(open) = dialogs.open.as_ref().filter(|open| open.id == id) {
+            let _ = open.inputs.send(input);
         }
     }
 

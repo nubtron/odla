@@ -406,6 +406,7 @@ impl Setup {
         tools.push(Arc::new(tools::History(host())));
         if self.shared.interactive {
             tools.push(Arc::new(tools::Jobs(host())));
+            tools.push(Arc::new(tools::AskUser(host())));
         }
         tools.push(Arc::new(tools::Status(host())));
         tools.push(Arc::new(tools::Ask(host())));
@@ -535,7 +536,8 @@ async fn odle() -> anyhow::Result<()> {
     anyhow::ensure!(terminal || !cli.interactive, "--interactive needs a terminal");
     let interactive = terminal && (cli.prompt.is_none() || cli.interactive);
     // Nobody may be there when another agent, or a message to one that slept, started it.
-    if interactive && !is_child() && cli.woken.is_none() && !tui::approval::at_start()? {
+    let session = opened.as_ref().map(|(session, _)| session.id.as_str());
+    if interactive && !is_child() && cli.woken.is_none() && !tui::approval::at_start(Some((&cwd, session))).await? {
         return Ok(());
     }
     let config = config::Config::load()?;
@@ -623,7 +625,7 @@ async fn start(
 
 async fn mcp(action: Option<McpAction>) -> anyhow::Result<()> {
     let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    if terminal && !is_child() && !tui::approval::at_start()? {
+    if terminal && !is_child() && !tui::approval::at_start(None).await? {
         return Ok(());
     }
     let servers = Servers::load(&std::env::current_dir()?);

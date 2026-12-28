@@ -80,7 +80,9 @@ A mistake in one of these turns off only the extension it is about, and is shown
   two agents do not go on for ever. Messages are not kept: one that waits is lost when
   its receiver ends, changes the session or is stopped with Esc. They go through a
   socket for each odle in `~/.odle/run`, which only you can use. It works on macOS and
-  Linux, WSL included, between odles with the same `ODLE_HOME`.
+  Linux, WSL included, between odles with the same `ODLE_HOME`. The list shows when
+  an odle is waiting for its user. It shows the kind of prompt, not its contents.
+  During startup trust or settings approval it can be listed, but cannot take messages yet.
 
 - `pr-guard` keeps pull requests to the repositories in `allowed`. The model opens them
   with `create_pull_request`, which runs `gh`. For any other repository, a dialog shows
@@ -149,7 +151,9 @@ session takes a while.
 agent that the session started and that was closed. The other is told which extension it
 is from. The model's `limit` does not count these: an extension can send 1000 messages an
 hour, which only stops one that is in a loop. `peers()` asks each odle, so do not call it
-all the time.
+all the time. `Peer::waiting` is the kind of open user prompt, if any, independent of
+`Peer::working`: a tool can be waiting mid-turn. `send` reports the status seen just
+before sending, not whether the user has since answered.
 
 `Triggers`, in `extension::triggers`, is another: `set(host, name, spec)` sets a trigger, so
 that an extension that wakes the model at a time or for something outside needs no journal,
@@ -194,7 +198,8 @@ must be quick.
 drops it: it shows a `View`, waits for the next input, and shows another. In
 `crates/odle-core/src/dialog.rs` are buttons, lists, a text field and a canvas for
 diagrams to use there. Ctrl+C always closes a dialog, and `odle "..."` has nobody to
-ask, so an extension must know what to do without an answer. Keys count only after a
+ask, so an extension must know what to do without an answer. Use `host.dialog_for(reason)`
+to report a more specific reason to other odles, such as `WaitReason::Approval`. Keys count only after a
 short pause in typing, so that what is meant for the prompt does not answer.
 
 Every extension sees in `on_event` when a dialog opens and closes, whichever asked:

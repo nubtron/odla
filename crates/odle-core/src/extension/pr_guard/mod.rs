@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use tokio::process::Command;
 
 use super::{Decision, Extension, Host, Loader};
-use crate::dialog::{self, Canvas, Choices, Dialog, Input, Key, TextField};
+use crate::dialog::{self, Canvas, Choices, Dialog, Input, Key, TextField, WaitReason};
 use crate::message::ToolCall;
 use crate::tools::{Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument};
 use crate::view::{Line, Span, Style, View};
@@ -90,7 +90,7 @@ impl Extension for Guard {
         if allowed.contains(&to) {
             return Decision::Allow;
         }
-        let Some(dialog) = host.dialog().await else {
+        let Some(dialog) = host.dialog_for(WaitReason::Approval).await else {
             return Decision::Block(format!("The user allows no pull requests to {to}, and is not there to ask."));
         };
         // The arguments of an MCP tool are one level down.
