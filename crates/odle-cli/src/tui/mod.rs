@@ -1112,7 +1112,7 @@ impl App {
         for (kind, prompt) in &self.pending {
             let label = match kind {
                 PromptKind::Steering => "⎈",
-                PromptKind::FollowUp | PromptKind::Wake => "[queued]",
+                PromptKind::FollowUp | PromptKind::Wake => "⏳",
             };
             lines.extend(prompt_lines(&format!("{label} {prompt}"), width, dim()));
         }

@@ -108,8 +108,8 @@ basics(){
     keys "/ry-m" Tab "now" Enter; idle 3; ok "a skill is sent as typed" 'n "› /try-me now" SKILL-BODY' 1/0
     ok "the skill's text is in the session" 'logged SKILL-BODY' 1
     keys "slow one" Enter; await 'n "word0 "' 1; keys "queued next" M-Enter "steer now" Enter
-    ok "follow-up and steering are pending" 'n "[queued] queued next" "⎈ steer now"' 1/1
-    keys M-Up; ok "Alt+Up recalls only steering" 'n "› steer now" "⎈ steer now" "[queued] queued next"' 1/0/1
+    ok "follow-up and steering are pending" 'n "⏳ queued next" "⎈ steer now"' 1/1
+    keys M-Up; ok "Alt+Up recalls only steering" 'n "› steer now" "⎈ steer now" "⏳ queued next"' 1/0/1
     keys C-c S-Tab; ok "Shift+Tab changes thinking while working" 'n "glm-5.3-flash 1M H ·"' 1
     keys S-Tab S-Tab; ok "and reaches the highest level" 'n "glm-5.3-flash 1M Max ·"' 1
     keys S-Tab S-Tab; ok "thinking wraps around" 'n "glm-5.3-flash 1M L ·"' 1
@@ -263,7 +263,7 @@ reply(){
     ok "Enter sends them below quotes" 'n "› > - first item" "  first answer" "  > - second" "  second answer" "Enter sends all"' 1/1/1/1/0
     ok "in one prompt" 'logged "narrow pane\\n\\nfirst answer\\n\\n> - second\\n\\nsecond answer"' 1; idle 2
     keys "slow one" Enter; await 'n "word0 "' 1; keys "/reply" Enter; await 'n "▌ Plan"' 1; keys "meanwhile" M-Enter
-    ok "it works during a turn" 'n "[queued] > # Plan" "  meanwhile"' 1/1; keys Escape; await 'n Stopped.' 1
+    ok "it works during a turn" 'n "⏳ > # Plan" "  meanwhile"' 1/1; keys Escape; await 'n Stopped.' 1
 }
 
 stash(){
