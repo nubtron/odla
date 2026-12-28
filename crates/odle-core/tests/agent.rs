@@ -12,7 +12,7 @@ use odle_core::decision::DecisionModel;
 use odle_core::dialog::{Area, Choices, Input, Key, Step as DialogStep};
 use odle_core::extension::{CommandSpec, Decision, Extension, Host, ModelCall, RunningCall, SessionState, woken};
 use odle_core::message::{AssistantContent, AssistantMessage, Message, ToolCall, UserContent};
-use odle_core::model::{Delta, Effort, ModelClient, ModelError, Pricing, Request, Retry, Turn, Usage};
+use odle_core::model::{Delta, Effort, ModelClient, ModelError, Pricing, ReplyTime, Request, Retry, Turn, Usage};
 use odle_core::session::{self, Session};
 use odle_core::tools::{self, ToolMode};
 use odle_core::view::View;
@@ -85,7 +85,7 @@ impl ModelClient for Script {
                     AssistantContent::ToolCall(ToolCall::from_wire(format!("call_{at}"), function))
                 });
                 let message = Message::Assistant(AssistantMessage::new(calls.collect()));
-                return Ok(Turn { message, usage, time: Duration::ZERO, truncated: false });
+                return Ok(Turn { message, usage, time: ReplyTime::Streamed(Duration::ZERO), truncated: false });
             }
             Step::Fail(retry) => return Err(ModelError { retry, ..ModelError::fatal("boom") }),
             Step::Quick => return Err(ModelError { retry: Retry::Soon, quick: true, ..ModelError::fatal("boom") }),
@@ -109,7 +109,7 @@ impl ModelClient for Script {
             }
         };
         let message = Message::Assistant(AssistantMessage::new(vec![content]));
-        Ok(Turn { message, usage, time: Duration::ZERO, truncated: false })
+        Ok(Turn { message, usage, time: ReplyTime::Streamed(Duration::ZERO), truncated: false })
     }
 }
 

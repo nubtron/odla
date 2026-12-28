@@ -855,7 +855,7 @@ mod tests {
             if self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 return Err(ModelError { usage: Some(Box::new(usage)), ..ModelError::fatal("empty") });
             }
-            Ok(Turn { message: crate::message::Message::assistant("hi"), usage, time: Duration::ZERO, truncated: false })
+            Ok(Turn { message: crate::message::Message::assistant("hi"), usage, time: crate::model::ReplyTime::Streamed(Duration::ZERO), truncated: false })
         }
     }
 

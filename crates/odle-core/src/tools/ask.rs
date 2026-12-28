@@ -170,7 +170,7 @@ mod tests {
 
     use super::*;
     use crate::agent::Event;
-    use crate::model::{Delta, Effort, ModelClient, ModelError, Turn, Usage};
+    use crate::model::{Delta, Effort, ModelClient, ModelError, ReplyTime, Turn, Usage};
 
     /// Says the text again, later for the first ones, and fails on "bad".
     #[derive(Default)]
@@ -195,7 +195,7 @@ mod tests {
             if text.text == "bad" {
                 return Err(ModelError::fatal("boom"));
             }
-            Ok(Turn { message: Message::assistant(text.text.clone()), usage: Usage::new(), time: Duration::ZERO, truncated: false })
+            Ok(Turn { message: Message::assistant(text.text.clone()), usage: Usage::new(), time: ReplyTime::Streamed(Duration::ZERO), truncated: false })
         }
     }
 

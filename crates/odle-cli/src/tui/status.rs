@@ -7,56 +7,90 @@ use std::time::{Duration, Instant};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use odle_core::cache::CacheMiss;
-use odle_core::model::{Effort, Usage};
+use odle_core::model::{Effort, ReplyTime, Usage};
 
 use super::dim;
 
 const BAR: usize = 16;
-/// Rates over a shorter time say more about the network than the model.
-const SHORTEST: Duration = Duration::from_millis(100);
 /// Minutes after which a cache may be gone, as in pi.
 const FORGOTTEN: u64 = 5;
 const LIVE_AFTER: Duration = Duration::from_millis(500);
+const LIVE_GAP: Duration = Duration::from_secs(1);
+
+struct Sample {
+    first: Instant,
+    last: Instant,
+    characters: usize,
+}
 
 /// Output tokens per second: a guess during a reply, then what was reported.
 #[derive(Default)]
 pub struct Speed {
-    since: Option<Instant>,
+    live: Option<Sample>,
     characters: usize,
-    last: Option<f64>,
+    last: Option<(f64, bool)>,
 }
 
 impl Speed {
     pub fn delta(&mut self, text: &str) {
-        self.since.get_or_insert_with(Instant::now);
-        self.characters += text.chars().count();
+        self.delta_at(text, Instant::now());
+    }
+
+    fn delta_at(&mut self, text: &str, now: Instant) {
+        if text.is_empty() {
+            return;
+        }
+        let characters = text.chars().count();
+        self.characters += characters;
+        if let Some(sample) = self.live.as_mut().filter(|sample| now - sample.last < LIVE_GAP) {
+            sample.last = now;
+            sample.characters += characters;
+        } else {
+            // The first chunk arrived before any of the time we can measure.
+            self.live = Some(Sample { first: now, last: now, characters: 0 });
+        }
     }
 
     /// Forget the reply so far, which failed or was stopped.
     pub fn drop_reply(&mut self) {
-        self.since = None;
+        self.live = None;
         self.characters = 0;
     }
 
-    pub fn reply(&mut self, usage: &Usage, time: Duration) {
-        let tokens = usage.output_tokens.filter(|tokens| *tokens > 0).map_or(self.guess(), |tokens| tokens as f64);
-        if tokens > 0.0 && time >= SHORTEST {
-            self.last = Some(tokens / time.as_secs_f64());
+    pub fn reply(&mut self, usage: &Usage, time: ReplyTime) {
+        let tokens = usage.output_tokens.filter(|tokens| *tokens > 0).map_or(guess(self.characters), |tokens| tokens as f64);
+        let (time, average) = match time {
+            ReplyTime::Streamed(time) => (time, false),
+            ReplyTime::EndToEnd(time) => (time, true),
+        };
+        if tokens > 0.0 && time >= ReplyTime::MIN_SAMPLE {
+            self.last = Some((tokens / time.as_secs_f64(), average));
         }
         self.drop_reply();
     }
 
-    /// About four characters are a token, as in pi.
-    fn guess(&self) -> f64 {
-        self.characters as f64 / 4.0
+    pub fn span(&self) -> Option<Span<'static>> {
+        self.span_at(Instant::now())
     }
 
-    pub fn span(&self) -> Option<Span<'static>> {
-        let live = self.since.map(|since| since.elapsed()).filter(|time| *time >= LIVE_AFTER);
-        let live = live.map(|time| self.guess() / time.as_secs_f64());
-        let style = if live.is_some() { Style::new().fg(Color::Green) } else { dim() };
-        live.or(self.last).map(|rate| Span::styled(format!("{rate:.0} tok/s"), style))
+    fn span_at(&self, now: Instant) -> Option<Span<'static>> {
+        if let Some(sample) = &self.live {
+            let time = sample.last - sample.first;
+            if time >= LIVE_AFTER && now - sample.last < LIVE_GAP {
+                let rate = guess(sample.characters) / time.as_secs_f64();
+                return Some(Span::styled(format!("{rate:.0} tok/s"), Style::new().fg(Color::Green)));
+            }
+        }
+        self.last.map(|(rate, average)| {
+            let label = if average { " tok/s avg" } else { " tok/s" };
+            Span::styled(format!("{rate:.0}{label}"), dim())
+        })
     }
+}
+
+/// About four characters are a token, as in pi.
+fn guess(characters: usize) -> f64 {
+    characters as f64 / 4.0
 }
 
 /// A bar that fills up with the context, with its label inside.
@@ -236,13 +270,37 @@ mod tests {
         let mut speed = Speed::default();
         assert!(speed.span().is_none());
         speed.delta("12345678");
-        speed.reply(&Usage::new().output_tokens(100), Duration::from_secs(2));
+        speed.reply(&Usage::new().output_tokens(100), ReplyTime::Streamed(Duration::from_secs(2)));
         assert_eq!(speed.span().unwrap().content, "50 tok/s");
         // Too short to tell, so the last one stays.
-        speed.reply(&Usage::new().output_tokens(100), Duration::from_millis(1));
+        speed.reply(&Usage::new().output_tokens(4_400), ReplyTime::EndToEnd(Duration::from_millis(99)));
         assert_eq!(speed.span().unwrap().content, "50 tok/s");
         speed.delta("12345678");
-        speed.reply(&Usage::new(), Duration::from_secs(1));
+        speed.reply(&Usage::new(), ReplyTime::Streamed(Duration::from_secs(1)));
         assert_eq!(speed.span().unwrap().content, "2 tok/s");
+        speed.reply(&Usage::new().output_tokens(4_400), ReplyTime::EndToEnd(Duration::from_secs(20)));
+        assert_eq!(speed.span().unwrap().content, "220 tok/s avg");
+    }
+
+    #[test]
+    fn live_speed_does_not_count_waiting_as_streaming() {
+        let mut speed = Speed::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let chunk = "abcd".repeat(10);
+        speed.delta_at("12345678", at(0));
+        assert!(speed.span_at(at(600)).is_none());
+        speed.delta_at(&chunk, at(600));
+        assert_eq!(speed.span_at(at(600)).unwrap().content, "17 tok/s");
+        assert_eq!(speed.span_at(at(1200)).unwrap().content, "17 tok/s");
+        // The old meter showed 3 tok/s here, with no new output since 600 ms.
+        speed.delta_at("", at(3900));
+        assert!(speed.span_at(at(4000)).is_none());
+        speed.delta_at(&chunk, at(4000));
+        assert!(speed.span_at(at(4000)).is_none());
+        speed.delta_at(&chunk, at(4500));
+        assert_eq!(speed.span_at(at(4500)).unwrap().content, "20 tok/s");
+        speed.drop_reply();
+        assert!(speed.span_at(at(4500)).is_none());
     }
 }

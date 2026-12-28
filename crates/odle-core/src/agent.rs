@@ -23,7 +23,7 @@ use crate::dialog::{Input, Step, WaitReason};
 use crate::extension::{self, Call, CommandSpec, Extension, Hooks, Host, Loaded, Running, State};
 use crate::images;
 use crate::message::{Message, ToolCall, ToolFunction, ToolResultContent, UserContent};
-use crate::model::{Delta, Effort, ModelClient, ModelError, Request, Turn, Usage, compaction_limit};
+use crate::model::{Delta, Effort, ModelClient, ModelError, ReplyTime, Request, Turn, Usage, compaction_limit};
 use crate::session::{Session, TreeNode, Used, ran_message};
 use crate::skills;
 use crate::view::{Line, Panel, View};
@@ -103,8 +103,8 @@ pub enum Event {
     /// Pending prompts removed without sending them to the model.
     PromptsCancelled(Vec<(PromptKind, String)>),
     Delta(Delta),
-    /// A model reply is complete; `time` is what the model took to write it.
-    Reply { usage: Usage, time: Duration, miss: Option<CacheMiss> },
+    /// A model reply is complete, with its output timing.
+    Reply { usage: Usage, time: ReplyTime, miss: Option<CacheMiss> },
     /// A model was called, for the conversation or anything else. All that is spent
     /// is told here, once; what the provider does not report is missing in `usage`.
     Used { kind: CallKind, model: String, usage: Usage },
