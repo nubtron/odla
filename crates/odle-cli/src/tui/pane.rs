@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::Context;
@@ -126,6 +126,32 @@ impl Pane {
     }
 }
 
+/// The session this pane's last odle was in, when it ended without clearing the
+/// marker and that session is in `cwd` and not in use elsewhere: it was
+/// replaced by a reload, killed, or tmux is restoring its panes.
+pub fn left(cwd: &Path) -> Option<PathBuf> {
+    let pane = tmux::pane()?;
+    let out = Command::new("tmux").args(["display", "-p", "-t", &pane, &format!("#{{{RESUME}}}")]).output().ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    let file = marker(&text, cwd)?;
+    (file.exists() && !Session::in_use(&file)).then_some(file)
+}
+
+/// The session file a marker names, if it is for `cwd`.
+fn marker(text: &str, cwd: &Path) -> Option<PathBuf> {
+    let decoded = BASE64_URL_SAFE_NO_PAD.decode(text.trim()).ok()?;
+    let marker: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    if marker["version"].as_u64() != Some(1) {
+        return None;
+    }
+    let theirs = Path::new(marker["cwd"].as_str()?);
+    let same = match (theirs.canonicalize(), cwd.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => theirs == cwd,
+    };
+    same.then(|| marker["sessionFile"].as_str().map(PathBuf::from)).flatten()
+}
+
 impl Drop for Pane {
     fn drop(&mut self) {
         self.tmux(|id| {
@@ -141,4 +167,23 @@ impl Drop for Pane {
 
 fn quiet(command: &mut Command) -> &mut Command {
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encoded(version: u64, cwd: &str, file: &str) -> String {
+        BASE64_URL_SAFE_NO_PAD.encode(json!({"version": version, "sessionId": "x", "sessionFile": file, "cwd": cwd}).to_string())
+    }
+
+    #[test]
+    fn a_marker_is_for_its_directory() {
+        let good = encoded(1, "/p", "/sessions/x.jsonl");
+        assert_eq!(marker(&good, Path::new("/p")), Some(PathBuf::from("/sessions/x.jsonl")));
+        assert_eq!(marker(&good, Path::new("/q")), None);
+        assert_eq!(marker(&encoded(2, "/p", "/sessions/x.jsonl"), Path::new("/p")), None);
+        assert_eq!(marker("@{not base64}", Path::new("/p")), None);
+        assert_eq!(marker("", Path::new("/p")), None);
+    }
 }

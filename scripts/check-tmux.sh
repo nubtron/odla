@@ -5,7 +5,7 @@
 # Its parts do not depend on each other, so they run at the same time.
 if [ $# = 1 ]; then
     out=$(mktemp -d)
-    for part in status jobs agent fork fork-tmux scout types popups separate; do "$0" "$1" $part > "$out/$part" 2>&1 & done
+    for part in status jobs agent fork fork-tmux scout types popups separate resurrect; do "$0" "$1" $part > "$out/$part" 2>&1 & done
     wait; cat "$out"/*; rm -r "$out"; exit
 fi
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir -p "$T/work" "$T/home"
@@ -70,6 +70,26 @@ X send-keys -t %0 Escape; ok "ready after a stop" "$(until_is 5 ready status)" r
 ok "a stop is no result" "$(opt %0 @odle_result)" ""
 X send-keys -t %0 C-c; X send-keys -t %0 C-c; sleep .5
 ok "the pane is cleared at the end" "$(X show-options -p -t %0 | grep -cE 'odle|agent')" 0
+;;
+resurrect)
+say "hello"; until_is 5 1 shown LAST-LINE >/dev/null; until_is 5 ready status >/dev/null
+one=$(ls "$T"/home/sessions/*/*.jsonl | wc -l | tr -d ' ')
+tty=$(X display -p -t %0 '#{pane_tty}' | sed 's#/dev/##')
+raw(){ stty -a < /dev/$tty 2>/dev/null | grep -c -- -icanon; }
+files(){ ls "$T"/home/sessions/*/*.jsonl 2>/dev/null | wc -l | tr -d ' '; }
+shell=$(X display -p -t %0 '#{pane_pid}'); kill -9 "$(pgrep -P "$shell")"
+for _ in $(seq 50); do pgrep -P "$shell" >/dev/null || break; sleep .1; done
+X clear-history -t %0; X send-keys -t %0 "$run" Enter
+for _ in $(seq 100); do [ "$(raw)" = 1 ] && break; sleep .1; done
+say "again"; until_is 8 1 logged '"again"' >/dev/null; until_is 8 ready status >/dev/null
+ok "a killed odle's pane goes on in its session" "$(ls "$T"/home/sessions/*/*.jsonl | wc -l | tr -d ' ')/$(logged '"hello"')/$(logged '"again"')" "$one/1/1"
+X send-keys -t %0 C-c; X send-keys -t %0 C-c
+until_is 8 "" opt %0 @odle_session_resurrect_v1 >/dev/null
+ok "an exited odle clears the marker" "$(opt %0 @odle_session_resurrect_v1)" ""
+X clear-history -t %0; X send-keys -t %0 "$run" Enter
+for _ in $(seq 100); do [ "$(raw)" = 1 ] && break; sleep .1; done
+say "hello"; until_is 8 $((one + 1)) files >/dev/null
+ok "but an exited one's does not" "$(files)" "$((one + 1))"
 ;;
 jobs)
 say 'lua:print("opened " .. tmux_run([[echo "$ONLY_HERE"; pwd; sleep 1; exit 3]]), tmux_wait)'

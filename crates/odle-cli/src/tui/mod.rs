@@ -10,7 +10,7 @@ mod keys;
 mod lua;
 mod markdown;
 mod menu;
-mod pane;
+pub(crate) mod pane;
 mod picker;
 mod printed;
 mod reload;

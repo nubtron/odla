@@ -11,6 +11,12 @@ that is open elsewhere, `/resume` and `--resume` offer to fork it, and `--contin
 `--session` do so with `--fork`: you go on in a copy with an id of its own. `--fork` also
 works when the session is not open, and [`/fork-tmux`](tmux.md) forks the current one.
 
+A plain `odle` in a tmux pane also goes on in the session the pane's last odle
+was in, when that odle ended without exiting — it was killed, crashed, or tmux
+closed and restored the pane — and that session is in this directory and not
+open elsewhere. An odle exited in the usual way clears the way for that, and
+the next one starts new.
+
 A fork has the conversation up to then, without a reply whose calls still run. The other
 session is not changed, and keeps its triggers and what it runs in the background. Both
 work on the same files, which the model is told. `/resume` lists a fork by the first

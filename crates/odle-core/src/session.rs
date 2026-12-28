@@ -614,6 +614,19 @@ impl Session {
         Self { id, path, cwd: cwd.into(), starter: None, file: None, last: None, ids: Vec::new(), used: None, saved: None, previous: None, reported: None, cost: None }
     }
 
+    /// A session at `path` that has no file yet, with the id in its name: what a
+    /// reload starts when the session it replaces had not received a prompt.
+    pub fn fresh_at(path: &Path, cwd: &Path) -> Self {
+        let id = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+        Self { id, path: path.into(), cwd: cwd.into(), starter: None, file: None, last: None, ids: Vec::new(), used: None, saved: None, previous: None, reported: None, cost: None }
+    }
+
+    /// Whether another odle has `path` locked, without opening the session.
+    pub fn in_use(path: &Path) -> bool {
+        let Ok(file) = File::open(path) else { return false };
+        matches!(try_lock(&file), Err(TryLockError::WouldBlock))
+    }
+
     /// The directory it was started in.
     pub fn cwd(&self) -> &Path {
         &self.cwd
@@ -658,6 +671,10 @@ impl Session {
 
     fn find_in(root: &Path, cwd: &Path, name: &Path) -> anyhow::Result<PathBuf> {
         if name.exists() {
+            return Ok(name.into());
+        }
+        // A reload carries the path of a session that has no file yet.
+        if name.parent() == Some(directory(root, cwd).as_path()) {
             return Ok(name.into());
         }
         let path = directory(root, cwd).join(name).with_extension("jsonl");
@@ -1104,6 +1121,30 @@ mod tests {
         assert!(self::messages(&fork).unwrap().any(|message| message == Message::user("old")));
         assert_eq!(Session::list_in(root.path(), Path::new("/q")).unwrap()[0].title, "the task");
         assert_eq!(Session::list_in(root.path(), Path::new("/p")).unwrap()[0].title, "old");
+    }
+
+    #[test]
+    fn a_fileless_session_in_the_directory_is_found_and_fresh() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/p");
+        let path = directory(root.path(), cwd).join("abc.jsonl");
+        assert_eq!(Session::find_in(root.path(), cwd, &path).unwrap(), path);
+        let session = Session::fresh_at(&path, cwd);
+        assert_eq!((session.id.as_str(), session.path.as_path(), session.cwd()), ("abc", path.as_path(), cwd));
+        assert!(Session::find_in(root.path(), cwd, Path::new("/elsewhere/abc.jsonl")).is_err());
+    }
+
+    #[test]
+    fn a_held_session_is_in_use() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = Session::create_in(root.path(), Path::new("/p"));
+        session.append(&Message::user("one")).unwrap();
+        let (path, lock) = (session.path.clone(), File::open(&session.path).unwrap());
+        drop(session);
+        try_lock(&lock).unwrap();
+        assert!(Session::in_use(&path));
+        drop(lock);
+        assert!(!Session::in_use(&path));
     }
 
     #[test]

@@ -168,10 +168,8 @@ impl Drop for Group {
 /// What starts another odle with `session` as it is in this one.
 pub fn arguments(setup: &Setup, session: &Path) -> Vec<OsString> {
     let mut arguments: Vec<OsString> = ["--model", &setup.model.name, "--effort", setup.effort.name()].map(Into::into).into();
-    // A session that hasn't received a prompt yet doesn't have a file.
-    if session.exists() {
-        arguments.extend(["--session".into(), session.into()]);
-    }
+    // Even without a file: the next odle starts the session at this path.
+    arguments.extend(["--session".into(), session.into()]);
     arguments.extend(setup.shared.arguments().map(Into::into));
     if setup.trust.is_some() {
         arguments.push(setup.trust_argument().into());

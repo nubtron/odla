@@ -504,9 +504,15 @@ async fn odle() -> anyhow::Result<()> {
         None => None,
     };
     let cwd = std::env::current_dir()?;
+    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let path = match cli.session {
         Some(name) => Some(Session::find(&cwd, &name)?),
         None if cli.r#continue => Some(Session::latest(&cwd)?.context("no session to continue in this directory")?),
+        // A pane whose odle ended without clearing its marker (it was replaced
+        // by a reload, killed, or tmux is restoring it) goes on in that session.
+        None if !cli.fork && !cli.resume && cli.woken.is_none() && !is_child()
+            && (cli.interactive || (terminal && cli.prompt.is_none())) =>
+            tui::pane::left(&cwd),
         None => None,
     };
     let path = match path {
@@ -514,10 +520,12 @@ async fn odle() -> anyhow::Result<()> {
         None if cli.fork => anyhow::bail!("--fork needs --continue or --session"),
         path => path,
     };
-    let opened = path.map(|path| Session::open(&path)).transpose().map_err(|error| {
+    let opened = path.map(|path| {
+        // A session a reload carries may not have a file yet.
+        if path.exists() { Session::open(&path) } else { Ok((Session::fresh_at(&path, &cwd), Vec::new())) }
+    }).transpose().map_err(|error| {
         if error.is::<InUse>() { anyhow::anyhow!("{error} With --fork, you go on in a copy.") } else { error }
     })?;
-    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     anyhow::ensure!(terminal || !cli.interactive, "--interactive needs a terminal");
     let interactive = terminal && (cli.prompt.is_none() || cli.interactive);
     // Nobody may be there when another agent, or a message to one that slept, started it.
