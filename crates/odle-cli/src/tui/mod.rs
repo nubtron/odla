@@ -1172,6 +1172,10 @@ impl App {
             lines.extend(above);
             lines.push(Line::default());
         }
+        // No empty line over the prompt: the blocks above end with one as a separator.
+        while lines.last().is_some_and(|line| line.width() == 0) {
+            lines.pop();
+        }
         let room = width.saturating_sub(2).max(1);
         for (at, line) in self.editor.lines(room as u16).into_iter().enumerate() {
             let mut spans = vec![Span::styled(if at == 0 { "› " } else { "  " }, Style::new().fg(Color::Cyan))];
