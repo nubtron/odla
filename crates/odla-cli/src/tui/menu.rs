@@ -20,7 +20,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("resume", "Choose a session to continue"),
     ("fork-tmux", "Go on in a copy of this session too, in a new tmux pane"),
     ("reload", "Rebuild and install Odla, then reopen this session once free (all, force)"),
-    ("reload-quick", "The same with a less optimised build, in seconds"),
+    ("reload-quick", "The same with a less optimised build, in seconds (all, force)"),
     ("sleep", "Take less memory until the next key or message"),
     ("jobs", "List what runs in the background, or stop one: stop <number>"),
     ("diff", "Show the uncommitted changes in a tmux popup"),
@@ -35,6 +35,14 @@ const COMMANDS: &[(&str, &str)] = &[
     ("quit", "Exit"),
 ];
 
+/// The arguments `/reload` and `/reload-quick` take, offered once a space
+/// follows the name: what each does belongs there, in full words, where the
+/// name is chosen.
+const RELOAD_ARGUMENTS: &[(&str, &str)] = &[
+    ("all", "Build once, then reload every open session, each once it is free"),
+    ("force", "Stop this session's work at once instead of waiting until it is free"),
+];
+
 struct Item {
     name: String,
     about: String,
@@ -42,6 +50,10 @@ struct Item {
 
 pub struct Menu {
     items: Vec<Item>,
+    /// The arguments of `command`, while those are shown instead of the names.
+    arguments: Vec<Item>,
+    command: String,
+    arguing: bool,
     /// The items that match what is typed, best first.
     matches: Vec<usize>,
     at: usize,
@@ -60,16 +72,38 @@ impl Menu {
                 items.push(Item { name: skill.name, about: clean(&skill.description) });
             }
         }
-        Self { items, matches: Vec::new(), at: 0, closed: false }
+        let arguments = RELOAD_ARGUMENTS.iter().copied().map(|(name, about)| Item { name: name.into(), about: about.into() }).collect();
+        Self { items, arguments, command: String::new(), arguing: false, matches: Vec::new(), at: 0, closed: false }
     }
 
     /// Show what matches `typed`: that very name, then names that start with
     /// it, then names that contain it.
     pub fn filter(&mut self, typed: &str) {
+        self.arguing = false;
         let items = &self.items;
         self.matches = (0..items.len()).filter(|at| items[*at].name.contains(typed)).collect();
         self.matches.sort_by_key(|at| (items[*at].name != typed, !items[*at].name.starts_with(typed)));
         self.at = 0;
+    }
+
+    /// Show what matches `typed` of the arguments of `command`, as `filter`
+    /// does for names.
+    pub fn filter_argument(&mut self, command: &str, typed: &str) {
+        self.arguing = true;
+        self.command = command.into();
+        let items = &self.arguments;
+        self.matches = (0..items.len()).filter(|at| items[*at].name.contains(typed)).collect();
+        self.matches.sort_by_key(|at| (items[*at].name != typed, !items[*at].name.starts_with(typed)));
+        self.at = 0;
+    }
+
+    /// The command whose arguments are shown, if they are.
+    pub fn for_command(&self) -> Option<&str> {
+        self.arguing.then_some(self.command.as_str())
+    }
+
+    fn shown(&self) -> &[Item] {
+        if self.arguing { &self.arguments } else { &self.items }
     }
 
     pub fn is_open(&self) -> bool {
@@ -90,7 +124,7 @@ impl Menu {
 
     /// The name of the marked row.
     pub fn marked(&self) -> Option<&str> {
-        self.matches.get(self.at).map(|at| self.items[*at].name.as_str())
+        self.matches.get(self.at).map(|at| self.shown()[*at].name.as_str())
     }
 
     /// At most `room` rows, with the marked one among them.
@@ -100,14 +134,16 @@ impl Menu {
         }
         let rows = room.clamp(1, ROWS);
         let first = (self.at + 1).saturating_sub(rows);
+        let items = self.shown();
+        let label = |item: &Item| if self.arguing { format!("/{} {}", self.command, item.name) } else { format!("/{}", item.name) };
         let shown = self.matches.iter().enumerate().skip(first).take(rows);
-        let column = shown.clone().map(|(_, at)| self.items[*at].name.chars().count()).max().unwrap_or_default();
+        let column = shown.clone().map(|(_, at)| label(&items[*at]).chars().count()).max().unwrap_or_default();
         shown
             .map(|(row, at)| {
-                let item = &self.items[*at];
+                let item = &items[*at];
                 let accent = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
                 let (mark, style) = if row == self.at { ("→ ", accent) } else { ("  ", Style::new()) };
-                let name = Span::styled(format!("/{:<column$}", clean(&item.name)), style);
+                let name = Span::styled(format!("{:<column$}", clean(&label(item))), style);
                 cut(Line::from(vec![Span::styled(mark, style), name, Span::styled(format!("  {}", item.about), dim())]), width)
             })
             .collect()
@@ -120,7 +156,8 @@ mod tests {
 
     fn menu(names: &[&str]) -> Menu {
         let items = names.iter().map(|name| Item { name: (*name).into(), about: "about".into() }).collect();
-        Menu { items, matches: Vec::new(), at: 0, closed: false }
+        let arguments = RELOAD_ARGUMENTS.iter().copied().map(|(name, about)| Item { name: name.into(), about: about.into() }).collect();
+        Menu { items, arguments, command: String::new(), arguing: false, matches: Vec::new(), at: 0, closed: false }
     }
 
     fn names(menu: &mut Menu, typed: &str) -> Vec<String> {
@@ -151,5 +188,20 @@ mod tests {
         assert_eq!(menu.lines(40, 0).len(), 1);
         menu.close();
         assert!(menu.lines(40, 2).is_empty());
+    }
+
+    #[test]
+    fn offers_the_reload_arguments_once_the_name_is_typed() {
+        let mut menu = menu(&["reload"]);
+        menu.filter_argument("reload", "");
+        assert_eq!(menu.for_command(), Some("reload"));
+        assert_eq!(menu.marked(), Some("all"));
+        let rows: Vec<String> = menu.lines(120, 2).iter().map(ToString::to_string).collect();
+        assert!(rows[0].contains("/reload all") && rows[0].contains("every open session"), "{rows:?}");
+        assert!(rows[1].contains("/reload force") && rows[1].contains("at once"), "{rows:?}");
+        menu.filter_argument("reload", "f");
+        assert_eq!(menu.marked(), Some("force"));
+        menu.filter("reload");
+        assert_eq!(menu.for_command(), None);
     }
 }

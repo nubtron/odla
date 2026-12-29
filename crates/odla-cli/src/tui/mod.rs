@@ -1707,7 +1707,11 @@ impl App {
     fn update_menu(&mut self) {
         match self.editor.naming() {
             Some(name) => self.menu.get_or_insert_with(|| Menu::new(&self.setup.cwd, self.setup.trusted(), self.agent.commands())).filter(name),
-            None => self.menu = None,
+            // Only reload takes arguments that are worth offering by name.
+            None => match self.editor.arguing().filter(|(name, _)| matches!(*name, "reload" | "reload-quick")).map(|(name, argument)| (name.to_owned(), argument.to_owned())) {
+                Some((command, argument)) => self.menu.get_or_insert_with(|| Menu::new(&self.setup.cwd, self.setup.trusted(), self.agent.commands())).filter_argument(&command, &argument),
+                None => self.menu = None,
+            },
         }
     }
 
@@ -1720,12 +1724,17 @@ impl App {
             KeyCode::Up => menu.up(),
             KeyCode::Down => menu.down(),
             KeyCode::Esc => menu.close(),
-            // Enter sends a name that is complete.
+            // Enter sends a name, or an argument, that is complete.
             KeyCode::Enter if menu.marked() == self.editor.naming() => return false,
+            KeyCode::Enter if self.editor.arguing().is_some_and(|(_, typed)| menu.marked() == Some(typed)) => return false,
             KeyCode::Tab | KeyCode::Enter => {
                 let name = menu.marked().unwrap_or_default().to_owned();
+                let command = menu.for_command().map(str::to_owned);
                 self.menu = None;
-                self.editor.set(&format!("/{name} "));
+                self.editor.set(&match command {
+                    Some(command) => format!("/{command} {name}"),
+                    None => format!("/{name} "),
+                });
                 // These show something without an argument, so they need no second key.
                 if matches!(name.as_str(), "model" | "mcp") {
                     match self.command(&name) {
