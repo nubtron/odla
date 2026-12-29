@@ -77,6 +77,78 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
     out.lines
 }
 
+/// Lines rendered for a text that only grows, such as a streaming reply.
+///
+/// The finished blocks before the open last one (see [`last_block`]) are
+/// rendered once at a given width and kept; only the open block is rendered
+/// again, so drawing a long text again after each new part does not cost a
+/// whole new rendering of it. Only the last `rows` lines are returned,
+/// which is all a screen that tall shows; the kept lines stay whole for a
+/// taller one. Clear it when the text is replaced by another.
+#[derive(Default)]
+pub struct Growing {
+    /// Bytes of the text rendered in `lines`.
+    upto: usize,
+    width: usize,
+    lines: Vec<Line<'static>>,
+}
+
+impl Growing {
+    pub fn clear(&mut self) {
+        *self = Growing::default();
+    }
+
+    pub fn render(&mut self, text: &str, width: usize, rows: usize) -> Vec<Line<'static>> {
+        let rows = rows.max(1);
+        // A link reference definition can be anywhere and changes how links
+        // elsewhere render, so a text with one is rendered whole instead.
+        if text.lines().any(|line| line.trim_start().starts_with('[') && line.contains("]:")) {
+            self.clear();
+            let mut lines = render(text, width);
+            if lines.len() > rows {
+                lines.drain(..lines.len() - rows);
+            }
+            return lines;
+        }
+        if width != self.width || self.upto > text.len() {
+            self.upto = 0;
+            self.width = width;
+            self.lines.clear();
+        }
+        let split = self.upto + last_block(&text[self.upto..]);
+        if self.upto < split {
+            let done = render(&text[self.upto..split], width);
+            extend(&mut self.lines, done);
+            self.upto = split;
+        }
+        let tail = if split < text.len() { render(&text[split..], width) } else { Vec::new() };
+        let seam = !tail.is_empty() && self.lines.last().is_some_and(|line| line.width() > 0);
+        let keep = rows.saturating_sub(tail.len() + usize::from(seam));
+        let from = self.lines.len().saturating_sub(keep);
+        let mut lines: Vec<Line<'static>> = self.lines[from..].to_vec();
+        if seam && (keep > 0 || rows == tail.len() + 1) {
+            lines.push(Line::default());
+        }
+        lines.extend(tail);
+        if lines.len() > rows {
+            lines.drain(..lines.len() - rows);
+        }
+        lines
+    }
+}
+
+/// Put the next block's lines after `lines`, with the blank line that a
+/// whole rendering puts between blocks.
+fn extend(lines: &mut Vec<Line<'static>>, more: Vec<Line<'static>>) {
+    if more.is_empty() {
+        return;
+    }
+    if lines.last().is_some_and(|line| line.width() > 0) {
+        lines.push(Line::default());
+    }
+    lines.extend(more);
+}
+
 #[derive(Default)]
 struct Renderer {
     width: usize,
@@ -536,5 +608,45 @@ mod tests {
         assert_eq!(&text[last_block(text)..], "```\na\n\nb");
         assert_eq!(last_block("just this"), 0);
         assert_eq!(last_block(""), 0);
+    }
+
+    #[test]
+    fn growing_render_is_render_as_it_arrives() {
+        let texts = [
+            "# Title\n\nSome **bold** `code` text and a [link](https://a.test/1) here.\n\n- one\n- two\n  1. in\n\n1. first\n2. second\n\n> quote\n> more\n\n---\n\n```rust\nfn x() {}\n\n  y\n```\n\ntail end",
+            "| a | bbbb |\n|---|---|\n| cc | d |\n\npara after a table",
+            "Setext\n======\n\none\ntwo\n\n- [x] done\n- [ ] open\n\nend",
+            "see [foo][bar] and [bar].\n\n[bar]: https://a.test/1\n\ntail end",
+            "[bar]: https://a.test/1\n\nsee [foo][bar] and [bar].\n\ntail end",
+            "a | b\n--|--\nc | d\n\ntail",
+            "1. one\n\n2. two\n\n10. ten\n\ntail",
+        ];
+        for text in texts {
+            for width in [40, 20, 9] {
+                let mut growing = Growing::default();
+                for (end, _) in text.char_indices() {
+                    assert_eq!(growing.render(&text[..end], width, usize::MAX), render(&text[..end], width), "width {width} at {:?}", &text[..end]);
+                }
+                assert_eq!(growing.render(text, width, usize::MAX), render(text, width), "width {width} whole");
+                assert_eq!(growing.render(text, width + 7, usize::MAX), render(text, width + 7), "width {width} changed");
+            }
+        }
+        let mut growing = Growing::default();
+        growing.render("one\n\ntwo\n\nthree", 40, usize::MAX);
+        growing.clear();
+        assert_eq!(growing.render("other\n\ntext here now", 40, usize::MAX), render("other\n\ntext here now", 40));
+    }
+
+    #[test]
+    fn growing_render_keeps_only_the_last_rows() {
+        let text = "# Title\n\nSome **bold** text here.\n\n- one\n- two\n\n```rust\nfn x() {}\n```\n\ntail end";
+        for rows in [1, 2, 5] {
+            let mut growing = Growing::default();
+            for (end, _) in text.char_indices().chain([(text.len(), ' ')]) {
+                let whole = render(&text[..end], 40);
+                let shown = growing.render(&text[..end], 40, rows);
+                assert_eq!(shown.as_slice(), &whole[whole.len().saturating_sub(rows)..], "rows {rows} at {:?}", &text[..end]);
+            }
+        }
     }
 }
