@@ -171,11 +171,11 @@ pub fn missed(miss: &CacheMiss) -> String {
     let why = if miss.model_changed {
         " after a change of model".into()
     } else if miss.idle.as_secs() >= FORGOTTEN * 60 {
-        format!(" after {} idle", duration::human(miss.idle))
+        format!(" after {}", duration::human(miss.idle))
     } else {
         String::new()
     };
-    format!("Cache miss{why}: {} tokens read again at full price.", tokens(miss.tokens))
+    format!("Cache miss{why}: {} tokens.", tokens(miss.tokens))
 }
 
 /// Such as `84.6k` and `1M`.
@@ -258,9 +258,9 @@ mod tests {
     #[test]
     fn a_miss_says_why() {
         let miss = |minutes: u64, model_changed| missed(&CacheMiss { tokens: 80_000, idle: Duration::from_secs(minutes * 60), model_changed });
-        assert_eq!(miss(1, false), "Cache miss: 80k tokens read again at full price.");
-        assert_eq!(miss(12, false), "Cache miss after 12m idle: 80k tokens read again at full price.");
-        assert_eq!(miss(12, true), "Cache miss after a change of model: 80k tokens read again at full price.");
+        assert_eq!(miss(1, false), "Cache miss: 80k tokens.");
+        assert_eq!(miss(12, false), "Cache miss after 12m: 80k tokens.");
+        assert_eq!(miss(12, true), "Cache miss after a change of model: 80k tokens.");
         let usage = Usage::new().input_tokens(200);
         assert_eq!((cached(&usage.clone()), cached(&usage.cached_input_tokens(188))), (None, Some(94)));
     }

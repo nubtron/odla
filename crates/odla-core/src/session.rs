@@ -862,7 +862,8 @@ impl Session {
                     let kept = first_kept.and_then(|first| ids.iter().position(|id| *id == first)).unwrap_or(ids.len());
                     ids.splice(..kept, [id]);
                     messages.splice(..kept, [message]);
-                    previous = None;
+                    // Kept, unlike in compact(): reopening, as /reload does, should
+                    // still notice what the next request re-reads after a summary.
                     reported = None;
                 }
                 _ => unreachable!(),
@@ -1242,11 +1243,12 @@ mod tests {
         let (mut session, _) = Session::open(&session.path).unwrap();
         session.used = used("b/two");
         assert_eq!(reply(&mut session, 90_000, 0), Some((80_000, true)));
-        // A summary is new to the cache.
+        // A summary is new to the cache in this session, so nothing is missed;
+        // reopening still compares with the request before the summary.
         session.compact(&summary_message("all"), 5).unwrap();
         let (mut reopened, _) = Session::open(&session.path).unwrap();
         assert_eq!(reply(&mut session, 40_000, 0), None);
-        assert_eq!(reply(&mut reopened, 40_000, 0), None);
+        assert_eq!(reply(&mut reopened, 40_000, 0), Some((40_000, false)));
     }
 
     #[test]
