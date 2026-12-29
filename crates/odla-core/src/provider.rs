@@ -26,15 +26,15 @@ use rig_core::operation::Completion;
 use rig_core::providers::auth::{AuthContext, AuthError, DeviceCodeHandler, DeviceCodePrompt, FileTokenStore};
 use rig_core::providers::chatgpt::auth::{AuthSource, Authenticator};
 use rig_core::providers::openai::responses_api::SystemInstructionsPlacement;
-use rig_core::providers::openai::wire::OpenAIConfig;
+use rig_core::providers::openai::wire::{OpenAIConfig, Route};
 use rig_core::providers::openrouter::extension::OpenRouterOptions;
 use rig_core::providers::registry::{ProviderConfig, ProviderId};
 use rig_core::streaming::{Item, StreamEvent};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 pub use rig_core::providers::registry::Format as Protocol;
 
-use crate::config::{Limits, ModelConfig, variable};
+use crate::config::{Limits, ModelConfig, OpenAiRoute, variable};
 use crate::images;
 use crate::model::{Delta, Effort, ModelClient, ModelError, Pricing, ReplyTime, Request, Retry, ServiceTier, Turn, Usage, Verbosity, compaction_limit};
 use crate::paths;
@@ -422,6 +422,14 @@ impl RigClient {
         if let ProviderConfig::OpenAi(openai) = &mut config {
             openai.account_id = context.account_id.clone().or(openai.account_id.take());
             lead_with_system(openai);
+            if let Some(route) = self.limits.openai_route {
+                openai.route = Some(match route {
+                    OpenAiRoute::Chat => Route::Chat,
+                    OpenAiRoute::Responses => Route::Responses,
+                });
+            }
+        } else if self.limits.openai_route.is_some() {
+            return Err(ModelError::fatal("`openai_route` is only for the openai format"));
         }
         if self.session_header.is_some() {
             match &mut config {
@@ -485,7 +493,7 @@ fn asks_for_cache(name: &str) -> bool {
     name.starts_with("anthropic/") || name.starts_with("openrouter/anthropic/")
 }
 
-fn to_rig(name: &str, request: Request, limits: &Limits, info: Option<&ModelInfo>) -> Result<CompletionRequest, ModelError> {
+fn to_rig(name: &str, vendor: &str, request: Request, limits: &Limits, info: Option<&ModelInfo>) -> Result<CompletionRequest, ModelError> {
     let mut tools = Vec::with_capacity(request.tools.len());
     for tool in request.tools {
         let name = tool
@@ -507,8 +515,21 @@ fn to_rig(name: &str, request: Request, limits: &Limits, info: Option<&ModelInfo
     if asks_for_cache(name) {
         out.options = out.options.cache(CacheRetention::Short);
     }
+    let mut params = limits.request.clone();
     if limits.reasoning != Some(false) && let Some(reasoning) = reasoning(request.effort, info) {
-        out.options = out.options.reasoning(reasoning);
+        // rig 0.47 does not map typed reasoning for this gateway. Send the
+        // field of the model's endpoint, leaving explicit request fields alone.
+        if let ("opencode-go", Some(route)) = (vendor, limits.openai_route) {
+            if let Reasoning::Effort(level) = reasoning {
+                let (field, value) = match route {
+                    OpenAiRoute::Chat => ("reasoning_effort", json!(level.as_str())),
+                    OpenAiRoute::Responses => ("reasoning", json!({"effort": level.as_str()})),
+                };
+                params.get_or_insert_with(Default::default).entry(field).or_insert(value);
+            }
+        } else {
+            out.options = out.options.reasoning(reasoning);
+        }
     }
     if let Some(tier) = limits.service_tier {
         out.options = out.options.service_tier(match tier {
@@ -526,7 +547,7 @@ fn to_rig(name: &str, request: Request, limits: &Limits, info: Option<&ModelInfo
         });
     }
     out.max_tokens = limits.max_output_tokens.map(u64::from);
-    out.additional_params = limits.request.clone().map(Value::Object);
+    out.additional_params = params.map(Value::Object);
     Ok(out)
 }
 
@@ -619,7 +640,7 @@ impl ModelClient for RigClient {
         request: Request,
         on_delta: &mut (dyn FnMut(Delta) + Send),
     ) -> Result<Turn, ModelError> {
-        let request = to_rig(&self.name, request, &self.limits, self.info.as_ref())?;
+        let request = to_rig(&self.name, &self.endpoint.vendor, request, &self.limits, self.info.as_ref())?;
         let (model, used) = self.connect().await?;
         let mut asked = Instant::now();
         let mut stream = model.stream(request.clone()).map_err(failed)?;

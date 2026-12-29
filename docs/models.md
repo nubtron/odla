@@ -106,6 +106,18 @@ providers["my-gateway"] = {
 }
 ```
 
+## OpenCode Go
+
+Set `OPENCODE_API_KEY` or `providers["opencode-go"].api_key_command`. Use
+`/model opencode-go/muse-ember-1.1`, `opencode-go/deepseek-v4.1-flash`, or
+`opencode-go/glm-5.3-flash`. Muse Ember uses Responses and offers `minimal`
+through `max`; DeepSeek and GLM use Chat Completions and offer `low`, `high`,
+and `max`. The models can be added to `selectable_models` to show in the picker.
+
+For a gateway that serves different models on OpenAI's two endpoints, set
+`openai_route = "chat"` or `openai_route = "responses"` in the model's settings
+to override the catalog. For OpenCode Go, this also selects how Odla sends effort.
+
 ## Headers
 
 `headers` of a provider go with every request to its models, also to its decision

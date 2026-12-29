@@ -88,6 +88,28 @@ providers.openai = {
   },
 }
 
+-- Endpoints and limits from https://opencode.ai/inference/go/v1/models.
+local go_chat = {openai_route = "chat", efforts = {"low", "high", "max"}, images = true}
+providers["opencode-go"] = {
+  api_key_env = "OPENCODE_API_KEY",
+  models = {
+    ["glm-5.3-flash"] = extend(go_chat, {context_window = 1000000, max_output_tokens = 131072}),
+    ["deepseek-v4.1-flash"] = extend(go_chat, {
+      short_name = "DS-4.1-flash", context_window = 1000000, max_output_tokens = 384000,
+    }),
+    ["muse-ember-1.1"] = {
+      short_name = "Ember-1.1",
+      openai_route = "responses",
+      context_window = 1048576,
+      max_output_tokens = 270000,
+      efforts = {"minimal", "low", "medium", "high", "xhigh", "max"},
+      images = true,
+      price = {input = 0.07, output = 0.35, cache_read = 0.002, cache_write = 0.07},
+      request = {store = false},
+    },
+  },
+}
+
 providers.openrouter = {
   decisions = {url = "https://openrouter.ai/api/alpha/decisions", format = "system_one"},
   models = {
