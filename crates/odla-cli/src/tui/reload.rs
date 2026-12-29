@@ -8,6 +8,7 @@ use std::process::Stdio;
 use anyhow::Context;
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use odla_core::paths;
 use odla_core::settings::Settings;
 use odla_core::tools::{Tool, ToolCtx, ToolOutput, ToolSpec};
 
@@ -86,7 +87,7 @@ pub fn ghost(binary: &Path) -> PathBuf {
 /// missing after a reload: an odla from before it installs only the new odla.
 /// A command of the user has just run, and would do no more the next time.
 pub fn without_ghost(cwd: &Path) -> Option<(Build, bool)> {
-    let odla = std::env::current_exe().ok()?;
+    let odla = paths::executable().ok()?;
     let build = build(cwd).ok().filter(|build| build.command.is_none())?;
     let missing = !ghost(&odla).exists() && build.source.join("crates/odla-cli/src/bin/odla-ghost.rs").exists();
     missing.then(|| (build, odla.parent().is_some_and(|directory| directory.ends_with("quick"))))

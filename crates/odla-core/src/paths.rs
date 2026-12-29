@@ -1,5 +1,27 @@
 use std::path::{Path, PathBuf};
 
+/// The running binary's path, as it can be started again by that path.
+///
+/// On Linux, once the binary has been replaced while running, `current_exe`
+/// ends in ` (deleted)` and names no file there; the path without it names
+/// the replacement. Elsewhere it is the path as it is.
+pub fn executable() -> std::io::Result<PathBuf> {
+    std::env::current_exe().map(undeleted)
+}
+
+#[cfg(unix)]
+fn undeleted(path: PathBuf) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let bytes = path.as_os_str().as_bytes();
+    let Some(stripped) = bytes.strip_suffix(b" (deleted)") else { return path };
+    PathBuf::from(std::ffi::OsString::from_vec(stripped.to_vec()))
+}
+
+#[cfg(not(unix))]
+fn undeleted(path: PathBuf) -> PathBuf {
+    path
+}
+
 /// `$ODLA_HOME`, else `~/.odla`. Use the old home until the user moves it.
 pub fn home() -> PathBuf {
     if let Some(dir) = ["ODLA_HOME", "ODLE_HOME"].into_iter().find_map(|name| std::env::var_os(name).filter(|dir| !dir.is_empty())) {
@@ -62,6 +84,11 @@ pub fn jobs() -> PathBuf {
     home().join("jobs")
 }
 
+/// Tool output too long to show, saved to files and pruned as they grow old.
+pub fn output() -> PathBuf {
+    home().join("output")
+}
+
 /// Which projects the user trusts.
 pub fn trust() -> PathBuf {
     home().join("trust.json")
@@ -80,6 +107,13 @@ pub fn mcp_auth() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_binary_loses_its_deleted_suffix() {
+        assert_eq!(undeleted(PathBuf::from("/bin/odla (deleted)")), PathBuf::from("/bin/odla"));
+        assert_eq!(undeleted(PathBuf::from("/bin/odla")), PathBuf::from("/bin/odla"));
+    }
 
     #[test]
     fn uses_the_old_home_only_until_there_is_a_new_one() {

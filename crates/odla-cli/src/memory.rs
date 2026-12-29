@@ -3,6 +3,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::os::unix::process::CommandExt;
 
+use odla_core::paths;
+
 /// Has malloc give back the pages of small buffers, too, instead of keeping more
 /// of them than an idle session uses. Nothing that can be called later does that:
 /// `malloc_zone_pressure_relief` gives back nothing. Apple doesn't document it.
@@ -17,7 +19,7 @@ pub fn spare() {
         unsafe { std::env::remove_var(SPARING) };
         return;
     }
-    let Ok(binary) = std::env::current_exe() else { return };
+    let Ok(binary) = paths::executable() else { return };
     let mut arguments = std::env::args_os();
     let mut command = std::process::Command::new(binary);
     if let Some(name) = arguments.next() {

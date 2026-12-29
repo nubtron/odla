@@ -448,6 +448,7 @@ reload(){
     ok "install leaves the old binary alone" 'cat "$T/install/bin/odle"' 'old odle'
     local was=$(installed); await raw 1
     ok "the new Odla says it reloaded" 'all | grep -cF "Reloaded Odla."' $((said + 1))
+    ok "and does not print the history again" 'n "› hello"' 1
     keys "after reload" Enter; idle 3
     ok "reloaded Odla accepts prompts in the same session" 'grep -l "after reload" "$T"/home/sessions/*/*.jsonl | xargs grep -l usetool | wc -l | tr -d " "' 1
     ok "reload preserves thinking effort" '$X capture-pane -p | grep -cF "glm-5.3-flash 1M H ·"' 1

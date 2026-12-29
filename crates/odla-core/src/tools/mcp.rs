@@ -10,6 +10,7 @@ use rmcp::model::{CallToolResult, ContentBlock, JsonObject, ResourceContents, To
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use super::bash::{SPILL_MAX, spill_file};
 use super::{Tool, ToolCtx, ToolOutput, ToolSpec, fit, parse, argument};
 use crate::view::View;
 use crate::decision::{Answer, DecisionModel, Full, Question, Questions};
@@ -311,9 +312,22 @@ fn content(result: CallToolResult) -> anyhow::Result<(String, Option<Value>)> {
 
 /// Save what is not text, and say where.
 fn file(data: &str, kind: &str) -> anyhow::Result<String> {
+    saved(data, kind, SPILL_MAX)
+}
+
+fn saved(data: &str, kind: &str, max: usize) -> anyhow::Result<String> {
+    let too_large = |bytes: usize| format!("[{kind}, {} KB, too large to save]", bytes.div_ceil(1024));
+    // Base64 is a third larger than what it holds. What is over the cap is refused
+    // before it is decoded, and a file cut at the cap would only be corrupt.
+    if data.len() / 4 * 3 > max {
+        return Ok(too_large(data.len() / 4 * 3));
+    }
     let bytes = BASE64_STANDARD.decode(data).context("the server sent a broken file")?;
+    if bytes.len() > max {
+        return Ok(too_large(bytes.len()));
+    }
     let ending: String = kind.rsplit('/').next().unwrap_or_default().chars().take_while(char::is_ascii_alphanumeric).collect();
-    let mut file = tempfile::Builder::new().prefix("odla-mcp-").suffix(&format!(".{ending}")).tempfile()?;
+    let mut file = spill_file("odla-mcp-", &format!(".{ending}"))?;
     file.write_all(&bytes)?;
     let (_, path) = file.keep()?;
     Ok(format!("[{kind}, {} KB, saved to {}]", bytes.len().div_ceil(1024), path.display()))
@@ -384,6 +398,15 @@ mod tests {
         let list: Vec<(&str, &str)> = list.iter().map(|(name, about)| (name.as_str(), about.as_str())).collect();
         let text = topics(&tools(&list));
         assert!(text.contains("has 43 tools") && text.ends_with("have each: logs (2)"), "{text}");
+    }
+
+    #[test]
+    fn a_file_over_the_cap_is_not_saved() {
+        assert_eq!(saved("aGk=", "image/png", 1).unwrap(), "[image/png, 1 KB, too large to save]");
+        let text = saved("aGk=", "image/png", 10).unwrap();
+        let path = text.trim_end_matches(']').rsplit("saved to ").next().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"hi");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

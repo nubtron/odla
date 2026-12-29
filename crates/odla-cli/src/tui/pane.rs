@@ -123,7 +123,7 @@ impl Pane {
     /// The whole conversation, from the session's file.
     pub fn log(&self, cwd: &Path, session: &Path) -> anyhow::Result<()> {
         anyhow::ensure!(session.exists(), "There is nothing in this session yet.");
-        let mut command = quote(std::env::current_exe()?.as_os_str());
+        let mut command = quote(paths::executable()?.as_os_str());
         command.extend_from_slice(b" __log ");
         command.extend(quote(session.as_os_str()));
         self.popup(" Session ", cwd, &command)

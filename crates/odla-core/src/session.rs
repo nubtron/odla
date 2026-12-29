@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -514,31 +515,46 @@ fn private(options: &mut OpenOptions) -> &mut OpenOptions {
     options.mode(0o600)
 }
 
-/// The entries of a session file, not decoded.
-struct Index<'a> {
+/// The entries of a session file, not decoded: where each line is, not its text,
+/// so opening a session holds its links, not the file.
+struct Index {
     id: String,
     cwd: PathBuf,
-    links: HashMap<Uuid, (Option<Uuid>, &'a [u8])>,
+    /// Each message or compaction: its parent, and its line without the newline.
+    links: HashMap<Uuid, (Option<Uuid>, Range<u64>)>,
     /// Where the conversation is.
     last: Option<Uuid>,
     /// See [`Session::cost`].
     cost: Option<f64>,
     /// The line of the last [`Entry::Name`].
-    name: Option<&'a [u8]>,
+    name: Option<Range<u64>>,
+    /// How much of the file is whole lines; a last line cut short is beyond it.
+    complete: u64,
 }
 
-impl<'a> Index<'a> {
-    /// `text` has whole lines only.
-    fn new(text: &'a [u8], path: &Path) -> anyhow::Result<Self> {
+impl Index {
+    /// Read `read` line by line. A last line cut short is left out, as no whole
+    /// line follows it and another process may still be writing it.
+    fn new(mut read: impl BufRead, path: &Path) -> anyhow::Result<Self> {
         let (mut header, mut links, mut last) = (None, HashMap::new(), None);
         let (mut before, mut cost, mut name) = (None, None, None);
         let mut pay = |paid: Paid| if let Some(paid) = paid.cost { *cost.get_or_insert(0.0) += paid.total };
-        for (index, line) in text.split(|byte| *byte == b'\n').enumerate() {
-            if line.is_empty() {
+        let (mut line, mut number, mut at, mut complete) = (Vec::new(), 0, 0, 0);
+        loop {
+            line.clear();
+            if read.read_until(b'\n', &mut line)? == 0 || !line.ends_with(b"\n") {
+                break;
+            }
+            number += 1;
+            let range = at..at + line.len() as u64 - 1;
+            at += line.len() as u64;
+            complete = at;
+            let text = &line[..line.len() - 1];
+            if text.is_empty() {
                 continue;
             }
-            let link: Link = serde_json::from_slice(line)
-                .with_context(|| format!("{}:{}", path.display(), index + 1))?;
+            let link: Link = serde_json::from_slice(text)
+                .with_context(|| format!("{}:{}", path.display(), number))?;
             match link {
                 Link::Session { version, id, cwd, forked } => {
                     if version != VERSION {
@@ -549,7 +565,7 @@ impl<'a> Index<'a> {
                 }
                 Link::Branch { parent } => last = parent,
                 Link::Message { id, parent, usage } => {
-                    links.insert(id, (parent, line));
+                    links.insert(id, (parent, range));
                     last = Some(id);
                     if before.is_some() {
                         before = before.filter(|last| *last != id);
@@ -558,20 +574,20 @@ impl<'a> Index<'a> {
                     }
                 }
                 Link::Spent { usage } => pay(usage),
-                Link::Name {} => name = Some(line),
+                Link::Name {} => name = Some(range),
             }
         }
         let (id, cwd) = header.with_context(|| format!("{} has no session header", path.display()))?;
-        Ok(Self { id, cwd, links, last, cost, name })
+        Ok(Self { id, cwd, links, last, cost, name, complete })
     }
 
-    /// The lines of the entries up to `head`, oldest first.
-    fn chain(&mut self, head: Option<Uuid>) -> anyhow::Result<Vec<&'a [u8]>> {
+    /// Where the lines of the entries up to `head` are, oldest first.
+    fn chain(&mut self, head: Option<Uuid>) -> anyhow::Result<Vec<Range<u64>>> {
         let mut chain = Vec::new();
         let mut cursor = head;
         while let Some(at) = cursor {
-            let (parent, line) = self.links.remove(&at).context("Missing or cyclic session parent")?;
-            chain.push(line);
+            let (parent, range) = self.links.remove(&at).context("Missing or cyclic session parent")?;
+            chain.push(range);
             cursor = parent;
         }
         chain.reverse();
@@ -579,9 +595,21 @@ impl<'a> Index<'a> {
     }
 }
 
-/// How much of `text` is whole lines.
-fn complete(text: &[u8]) -> usize {
-    text.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1)
+/// The line at `range` in `file`, without its newline.
+fn line_at(file: &File, range: &Range<u64>) -> anyhow::Result<Vec<u8>> {
+    let mut file = file;
+    file.seek(SeekFrom::Start(range.start))?;
+    let mut line = Vec::with_capacity((range.end - range.start) as usize);
+    file.take(range.end - range.start).read_to_end(&mut line)?;
+    Ok(line)
+}
+
+/// Copy the line at `range` in `source` to `into`, without holding it in memory.
+fn copy_range(source: &File, range: &Range<u64>, into: &mut impl Write) -> anyhow::Result<()> {
+    let mut source = source;
+    source.seek(SeekFrom::Start(range.start))?;
+    std::io::copy(&mut source.take(range.end - range.start), into)?;
+    Ok(())
 }
 
 /// Why a session cannot be opened, for those who can offer a [`Session::copy`].
@@ -888,17 +916,13 @@ impl Session {
         let locked = lock(file)?;
         let mut file = &*locked;
         file.seek(SeekFrom::Start(0))?;
-        let mut text = Vec::new();
-        file.read_to_end(&mut text)?;
-        let complete = complete(&text);
-        if complete < text.len() {
-            file.set_len(complete as u64)?;
-            file.seek(SeekFrom::End(0))?;
-            text.truncate(complete);
+        // Index only links, recording where each line is. Decode message bodies
+        // on the chosen path, never keeping tool output from sibling branches
+        // -- or the file itself -- in the running session.
+        let mut index = Index::new(BufReader::new(file), path)?;
+        if index.complete < locked.metadata()?.len() {
+            locked.set_len(index.complete)?;
         }
-        // Index only links. Decode message bodies on the chosen path, never
-        // keeping tool output from sibling branches in the running session.
-        let mut index = Index::new(&text, path)?;
         let last = index.last;
         let head = target.map_or(last, |node| node.target);
         let chain = index.chain(head)?;
@@ -908,8 +932,8 @@ impl Session {
         let mut last_used: Option<Used> = None;
         let mut previous = None;
         let mut reported = None;
-        for line in chain {
-            match serde_json::from_slice(line)? {
+        for range in &chain {
+            match serde_json::from_slice(&line_at(&locked, range)?)? {
                 Entry::Message { id, message, used, usage, .. } => {
                     last_used = used.or(last_used);
                     if let Some(usage) = usage {
@@ -931,6 +955,7 @@ impl Session {
                 _ => unreachable!(),
             }
         }
+        file.seek(SeekFrom::End(0))?;
         let mut session = Self { id, path: path.into(), cwd, starter: None, file: Some(locked), last: head, ids, used: last_used.clone(), saved: last_used, previous, reported, cost };
         if head != last {
             session.write(&Entry::Branch { parent: head })?;
@@ -952,18 +977,27 @@ impl Session {
 
     /// `note` is for an agent that the session at `path` starts.
     fn fork_in(root: &Path, path: &Path, cwd: &Path, note: Option<&Message>) -> anyhow::Result<PathBuf> {
-        let mut text = fs::read(path).with_context(|| format!("opening {}", path.display()))?;
-        text.truncate(complete(&text));
-        let mut index = Index::new(&text, path)?;
+        let source = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        // Only links are indexed; the lines copied below are read again from
+        // `source`, whose whole lines an append cannot move. A last line cut
+        // short is left out, and the file is not touched: it may be in use.
+        let mut index = Index::new(BufReader::new(&source), path)?;
         let mut chain = index.chain(index.last)?;
-        if let Some(Entry::Message { message: Message::Assistant(reply), .. }) = chain.last().map(|line| serde_json::from_slice(line)).transpose()?
+        let tail: Option<Entry> = match chain.last() {
+            Some(range) => Some(serde_json::from_slice(&line_at(&source, range)?)?),
+            None => None,
+        };
+        if let Some(Entry::Message { message: Message::Assistant(reply), .. }) = tail
             && reply.tool_calls().next().is_some()
         {
             chain.pop();
         }
-        let parent = match chain.last().map(|line| serde_json::from_slice(line)).transpose()? {
-            Some(Link::Message { id, .. }) => Some(id),
-            _ => None,
+        let parent = match chain.last() {
+            Some(range) => match serde_json::from_slice::<Link>(&line_at(&source, range)?)? {
+                Link::Message { id, .. } => Some(id),
+                _ => None,
+            },
+            None => None,
         };
         let new = Self::create_in(root, cwd);
         let id = Uuid::now_v7();
@@ -983,10 +1017,18 @@ impl Session {
             .with_context(|| format!("creating {}", new.path.display()))?;
         let mut file = std::io::BufWriter::new(file);
         let written = (|| -> anyhow::Result<()> {
-            for line in [&header[..]].into_iter().chain(chain).chain(index.name).chain([&note[..]]) {
-                file.write_all(line)?;
+            file.write_all(&header)?;
+            file.write_all(b"\n")?;
+            for range in &chain {
+                copy_range(&source, range, &mut file)?;
                 file.write_all(b"\n")?;
             }
+            if let Some(range) = &index.name {
+                copy_range(&source, range, &mut file)?;
+                file.write_all(b"\n")?;
+            }
+            file.write_all(&note)?;
+            file.write_all(b"\n")?;
             file.flush()?;
             Ok(())
         })();
@@ -1170,6 +1212,41 @@ mod tests {
         let (_, messages) = Session::open(&path).unwrap();
         assert_eq!(messages, [Message::user("one"), Message::assistant("two")]);
         assert_eq!(Session::list_in(root.path(), cwd).unwrap()[0].title, "one");
+    }
+
+    #[test]
+    fn a_fork_copies_only_the_current_branch_and_leaves_the_source_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/p");
+        let mut session = Session::create_in(root.path(), cwd);
+        let path = session.path.clone();
+        session.append(&Message::user("one")).unwrap();
+        session.append(&Message::assistant("two")).unwrap();
+        Session::set_name(&path, Some("kept")).unwrap();
+        // A branch that is left behind, with a payload the fork must not carry.
+        let (mut branch, _) = Session::tree(&path).unwrap()[0].select(&path).unwrap();
+        branch.append(&Message::user("elsewhere-sentinel")).unwrap();
+        branch.append(&Message::assistant("off branch")).unwrap();
+        drop(branch);
+        // Back on the first branch, then a last line cut short by a crash.
+        drop(Session::tree(&path).unwrap()[1].select(&path).unwrap().0);
+        OpenOptions::new().append(true).open(&path).unwrap()
+            .write_all(b"{\"type\":\"cut short").unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let fork = Session::fork_in(root.path(), &path, cwd, None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let text = fs::read_to_string(&fork).unwrap();
+        assert!(!text.contains("elsewhere-sentinel") && !text.contains("cut short"), "{text}");
+        let (mut forked, messages) = Session::open(&fork).unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[..2], [Message::user("one"), Message::assistant("two")]);
+        forked.append(&Message::user("mine")).unwrap();
+        drop(forked);
+        // The name comes along with the copy.
+        let titles: Vec<_> = Session::list_in(root.path(), cwd).unwrap()
+            .into_iter().filter(|s| s.path == fork).map(|s| s.title).collect();
+        assert_eq!(titles, ["kept"]);
     }
 
     #[test]

@@ -41,6 +41,7 @@ use odla_core::agent::{Agent, Command, Event, Outcome, PromptKind, Why};
 use odla_core::message::{AssistantContent, AssistantMessage, Message, ToolCall, UserContent};
 use odla_core::mcp::Server;
 use odla_core::model::{Delta, Effort};
+use odla_core::paths;
 use odla_core::config::{Config, ModelConfig};
 use odla_core::context;
 use odla_core::dialog::{Input as DialogInput, Step, WaitReason};
@@ -250,6 +251,10 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
         app.note(&format!("{error:#}"), Style::new().fg(Color::Red));
     }
     app.show_context(!matches!(before, Before::Asleep(..)));
+    // What is noted above is not the replay's. A process that replaces this one
+    // in the same terminal, as a reload does, drops the replay and keeps these:
+    // the terminal still has the history, printed by the process before it.
+    let noted = app.done.len();
     match start {
         Start::New => {}
         Start::Open(session, history) => app.open(App::agent_config(&app.setup)?, *session, history),
@@ -259,6 +264,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     match before {
         Before::Nothing => {}
         Before::Reload => {
+            app.done.drain(noted..);
             app.note("Reloaded Odla.", dim());
             if let Some((build, quick)) = reload::without_ghost(&app.setup.cwd) {
                 app.reload = Some(Reload { build, quick, all: false, force: false, by_model: false, only_ghost: true });
@@ -2092,7 +2098,7 @@ impl App {
     fn fork_tmux(&self) -> anyhow::Result<()> {
         let pane = tmux::pane().context("This opens a tmux pane, and odla is not in tmux.")?;
         anyhow::ensure!(self.session.exists(), "There is nothing in this session yet.");
-        let program = std::env::current_exe()?;
+        let program = paths::executable()?;
         let copy = Session::copy(&self.session, &self.setup.cwd)?;
         let command = reload::arguments(&self.setup, &copy).iter().fold(quote(program.as_os_str()), |mut command, word| {
             command.push(b' ');
