@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::paths;
 use crate::tools::bash::Output;
 use crate::tools::{MAX_PRINTED, MAX_WHOLE};
-use super::Interface;
+use super::TerminalWorkspace;
 
 const OLD: Duration = Duration::from_secs(30 * 24 * 3600);
 pub(super) const ENV: &str = "ODLA_PANE_RECORD";
@@ -40,13 +40,13 @@ fn prefix(session: &str) -> String {
     format!("{}.", BASE64_URL_SAFE_NO_PAD.encode(session))
 }
 
-pub(super) fn prepare(session: &str, interface: &dyn Interface) -> std::io::Result<TempDir> {
+pub(super) fn prepare(session: &str, workspace: &dyn TerminalWorkspace) -> std::io::Result<TempDir> {
     let dir = dir()?;
     DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     for record in all_with_prefix("") {
         let old = fs::metadata(&record.dir).and_then(|meta| meta.modified())
             .is_ok_and(|changed| changed.elapsed().is_ok_and(|age| age > OLD));
-        if old && interface.instance_running(&record.description.instance) == Some(false) {
+        if old && workspace.instance_running(&record.description.instance) == Some(false) {
             record.remove();
         }
     }

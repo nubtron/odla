@@ -25,7 +25,7 @@ use crate::agent::{CallKind, Command, Event};
 use crate::config::{Config, ModelConfig};
 use crate::decision::DecisionModel;
 use crate::dialog::{Choices, Dialog, Input, Step, WaitReason};
-use crate::extension::{Extension, LOOKING, Loaded, interface::Interface, panes::Panes};
+use crate::extension::{Extension, LOOKING, Loaded, terminal::TerminalWorkspace, panes::Panes};
 use crate::mcp::Servers;
 use crate::mcp::auth::McpSignIn;
 use crate::message::{ToolCall, ToolFunction};
@@ -279,9 +279,9 @@ impl Host {
         })
     }
 
-    /// The terminal adapter for this session, when one was enabled and detected.
-    pub fn interface(&self) -> Option<Arc<dyn Interface>> {
-        self.extension::<Panes>().map(|panes| Arc::clone(panes.interface()))
+    /// This session's terminal workspace, if an enabled adapter was detected.
+    pub fn terminal_workspace(&self) -> Option<Arc<dyn TerminalWorkspace>> {
+        self.extension::<Panes>().map(|panes| Arc::clone(panes.workspace()))
     }
 
     /// Offer a sign-in to the extensions, until one takes its answer. See

@@ -290,18 +290,31 @@ a turn and has no prompts left to send. For a prompt sent to the model,
 
 ## Terminal adapters
 
-`host.interface()` gives any extension the active terminal adapter, or `None`
-when Odla has no adapter for this terminal. The `extension::interface::Interface`
-trait lets an extension open, inspect, and close panes. Depending on the
-adapter, a pane can be a tab or another terminal surface. Check
-`can_capture()` for command output and `can_show_popup()` for popups.
+By default Odla tries enabled local adapters in order, followed by tmux. Set
+`terminal_workspace` in `~/.odla/init.lua` to `"auto"` for that behavior, a
+registered name such as `"tmux"` to use only that adapter, or `"none"` to turn
+off workspace features. Use Lua's `os.getenv` to read an override for each launch.
 
-For a terminal such as Warp or cmux, implement `Interface` in a module under
+~~~lua
+terminal_workspace = os.getenv("ODLA_TERMINAL_WORKSPACE") or "auto"
+~~~
+
+With this setting, `ODLA_TERMINAL_WORKSPACE=none odla` opens Odla without a
+workspace. Sessions, `bash`, and agent messaging still work. A named adapter
+must be enabled and able to reach the current pane. `extensions.tmux = false`
+disables tmux specifically.
+
+`host.terminal_workspace()` gives an extension the active adapter, or `None`
+when Odla has no workspace. The `extension::terminal::TerminalWorkspace` trait
+lets it open, inspect, and close panes. An adapter may map a pane to a tab or
+another terminal surface. Check `can_capture()` for command output and
+`can_show_popup()` for popups.
+
+For a terminal such as Warp or cmux, implement `TerminalWorkspace` in a module under
 `crates/odla-core/src/extension/local/` and register its detector in
-`local::INTERFACES` as `("name", module::detect)`. The detector receives the
-settings and returns an adapter only when it can reach the current pane. Odla
-tries enabled local adapters in order, followed by the built-in tmux adapter.
-`extensions.name = false` disables the named adapter.
+`local::TERMINAL_WORKSPACES` as `("name", module::detect)`. The detector receives
+the settings and returns an adapter when it can reach the current pane.
+`extensions.name = false` disables that adapter.
 
 Use stable pane IDs within a terminal instance and make the panes, ownership
 and status updates visible to other Odla processes in that instance. Odla uses

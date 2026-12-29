@@ -226,7 +226,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     if asks {
         let cwd = setup.cwd.clone();
         let session = match &start { Start::Open(session, _) => Some(session.id.as_str()), _ => None };
-        let pane = setup.shared.panes.as_ref().map(|panes| panes.interface().current_pane().to_owned());
+        let pane = setup.shared.panes.as_ref().map(|panes| panes.workspace().current_pane().to_owned());
         let answered = startup_wait(&cwd, session, pane.as_deref(), WaitReason::Trust, async {
             tokio::select! {
                 answered = ask(&mut setup, &mut screen, &mut inputs) => answered,

@@ -27,13 +27,13 @@ pub(super) async fn show(host: Host, connection: Arc<Connection>) {
     loop {
         let mut looks = 0;
         while looks < LOOKS {
-            let tree = working_agents(&*connection.interface).await.unwrap_or_default();
+            let tree = working_agents(&*connection.workspace).await.unwrap_or_default();
             looks = if tree.is_empty() { looks + 1 } else { 0 };
             let mut working = Vec::new();
             with_sockets(&tree, &mut working);
             let activities = join_all(working.into_iter().map(|(pane, pid)| {
                 let dir = &dir;
-                let instance = connection.interface.instance();
+                let instance = connection.workspace.instance();
                 async move { agents::activity(dir, pid, instance, pane).await.map(|activity| (pane, activity)) }
             })).await.into_iter().flatten().collect();
             let view = view(&tree, &activities);

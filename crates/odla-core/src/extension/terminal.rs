@@ -86,7 +86,7 @@ pub struct OpenPane<'a> {
 /// A terminal adapter may map panes to tabs or other surfaces. Calls run on
 /// the interface thread, so use async I/O or move blocking calls off it.
 #[async_trait]
-pub trait Interface: Send + Sync {
+pub trait TerminalWorkspace: Send + Sync {
     /// A stable identifier across reloads. Include the adapter name and distinguish
     /// independent instances so stored work cannot be mistaken for another pane.
     fn instance(&self) -> &str;
@@ -136,4 +136,4 @@ pub trait Interface: Send + Sync {
 }
 
 /// Register a detector in `extension/local` for a terminal used by a fork.
-pub type Detect = fn(&Settings) -> BoxFuture<'_, Option<Arc<dyn Interface>>>;
+pub type Detect = fn(&Settings) -> BoxFuture<'_, Option<Arc<dyn TerminalWorkspace>>>;

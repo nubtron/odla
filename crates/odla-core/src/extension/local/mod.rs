@@ -9,4 +9,4 @@ use super::Load;
 pub(super) const LOCAL: &[(&str, Load)] = &[];
 
 /// Terminal adapters registered by a fork, checked before the built-in adapters.
-pub(super) const INTERFACES: &[(&str, super::interface::Detect)] = &[];
+pub(super) const TERMINAL_WORKSPACES: &[(&str, super::terminal::Detect)] = &[];

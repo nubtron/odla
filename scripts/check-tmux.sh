@@ -5,7 +5,7 @@
 # Its parts do not depend on each other, so they run at the same time.
 if [ $# = 1 ]; then
     out=$(mktemp -d)
-    for part in status jobs agent fork fork-pane scout progress types popups separate resurrect disabled policy fork-cancel; do "$0" "$1" $part > "$out/$part" 2>&1 & done
+    for part in status jobs agent fork fork-pane scout progress types popups separate resurrect disabled no-workspace policy fork-cancel; do "$0" "$1" $part > "$out/$part" 2>&1 & done
     wait; cat "$out"/*; rm -r "$out"; exit
 fi
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir -p "$T/work" "$T/home"
@@ -57,8 +57,14 @@ if [ "$2" = scout ]; then
     mkdir "$T/bin"; printf '#!/bin/sh\necho "$TMUX_PANE $*" >> %s\nexec %s "$@"\n' "$T/calls" "$(command -v tmux)" > "$T/bin/tmux"; chmod +x "$T/bin/tmux"
     run="PATH=$T/bin:\$PATH $run"
 fi
-if [ "$2" = disabled ]; then
-    echo 'extensions.tmux = false' >> "$T/home/init.lua"
+if [ "$2" = disabled ] || [ "$2" = no-workspace ]; then
+    if [ "$2" = no-workspace ]; then
+        echo 'terminal_workspace = os.getenv("ODLA_TERMINAL_WORKSPACE") or "tmux"' >> "$T/home/init.lua"
+        run_with_default=$run
+        run="ODLA_TERMINAL_WORKSPACE=none $run"
+    else
+        echo 'extensions.tmux = false' >> "$T/home/init.lua"
+    fi
     mkdir "$T/bin"
     printf '#!/bin/sh\ntouch %s\nexit 1\n' "$T/tmux-called" > "$T/bin/tmux"
     chmod +x "$T/bin/tmux"
@@ -82,10 +88,10 @@ EOF
     run="PATH=$T/bin:\$PATH $run"
 fi
 X send-keys -t %0 "clear; $run" Enter
-[ "$2" = disabled ] || until_is 5 ready status >/dev/null
+[[ "$2" = disabled || "$2" = no-workspace ]] || until_is 5 ready status >/dev/null
 
 case $2 in
-disabled)
+disabled|no-workspace)
 until_is 5 1 shown 'glm-5.3-flash' >/dev/null
 say 'lua:print((not pane_run and not pane_wait and not agent and agents) and bash("echo plain-tools-work").output)'
 plain_result(){ X capture-pane -p -J -t %0 -S - | grep -c '^ *plain-tools-work *$'; }
@@ -94,6 +100,10 @@ say /help; until_is 5 1 shown 'Tab completes a name' >/dev/null
 ok "pane commands are absent from help" "$(shown '/fork-pane')" 0
 X send-keys -t %0 C-d; until_is 5 1 shown 'odla --session' >/dev/null
 ok "the extension does not run tmux or alter a pane marker" "$([ ! -e "$T/tmux-called" ] && opt %0 @odla_session_resurrect_v1)" previous
+if [ "$2" = no-workspace ]; then
+    X send-keys -t %0 "unset ODLA_TERMINAL_WORKSPACE; $run_with_default" Enter
+    ok "without the override, the configured tmux workspace is active" "$(until_is 5 ready status)" ready
+fi
 ;;
 policy)
 say 'lua:print(pcall(pane_run, "echo gh pr create"))'

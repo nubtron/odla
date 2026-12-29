@@ -365,12 +365,12 @@ impl Extension for Agents {
     fn session_start(&self, session_id: &str, cwd: &Path, host: &Host) {
         let mut now = self.0.now.lock().unwrap();
         if now.me.session != session_id {
-            let interface = host.interface();
+            let workspace = host.terminal_workspace();
             let me = Peer {
                 session: session_id.into(),
                 cwd: cwd.into(),
-                pane: interface.as_ref().map(|interface| interface.current_pane().into()),
-                pane_instance: interface.as_ref().map(|interface| interface.instance().into()),
+                pane: workspace.as_ref().map(|workspace| workspace.current_pane().into()),
+                pane_instance: workspace.as_ref().map(|workspace| workspace.instance().into()),
                 ..Peer::default()
             };
             *now = Now { me, listening: now.listening.take(), started: now.started, ..Now::default() };
@@ -612,11 +612,11 @@ async fn key_from(dir: &Path, own: u32, session: &str, command: &str, wrong: Opt
 async fn pass_on(report: Report, host: Host) {
     let Report { from, text, keep, .. } = report;
     if !keep
-        && let Some(interface) = host.interface()
-        && from.pane_instance.as_deref() == Some(interface.instance())
+        && let Some(workspace) = host.terminal_workspace()
+        && from.pane_instance.as_deref() == Some(workspace.instance())
         && let Some(pane) = &from.pane
     {
-        panes::set_seen(&*interface, pane).await;
+        panes::set_seen(&*workspace, pane).await;
     }
     host.report(&format!("The agent you started ({}) {text}", from.describe()));
 }

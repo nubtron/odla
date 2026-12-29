@@ -20,7 +20,7 @@ mod tree;
 
 use self::record::{Description, Record};
 use super::agents::{CHILD, FORK, forked_from, parent_session};
-use super::interface::{Interface, OpenPane, Pane, PaneChange, PaneResult, Placement, SessionLocation, Status};
+use super::terminal::{TerminalWorkspace, OpenPane, Pane, PaneChange, PaneResult, Placement, SessionLocation, Status};
 use super::{CommandSpec, Extension, Host, from};
 use crate::agent::{Event, Outcome};
 use crate::message::Message;
@@ -93,7 +93,7 @@ pub struct Panes {
 }
 
 struct Connection {
-    interface: Arc<dyn Interface>,
+    workspace: Arc<dyn TerminalWorkspace>,
     opening: Mutex<()>,
     opened: Notify,
     changed: Notify,
@@ -108,25 +108,25 @@ struct Launch {
 }
 
 impl Panes {
-    pub fn new(interface: Arc<dyn Interface>, interactive: bool, initial_work: bool) -> Self {
+    pub fn new(workspace: Arc<dyn TerminalWorkspace>, interactive: bool, initial_work: bool) -> Self {
         let (send, receive) = mpsc::unbounded_channel();
         let connection = Arc::new(Connection {
-            interface, opening: Mutex::new(()), opened: Notify::new(), changed: Notify::new(),
+            workspace, opening: Mutex::new(()), opened: Notify::new(), changed: Notify::new(),
             updates: interactive.then_some(send), initial_work: initial_work.into(),
         });
         if interactive {
-            tokio::spawn(updates(Arc::clone(&connection.interface), receive));
+            tokio::spawn(updates(Arc::clone(&connection.workspace), receive));
         }
         Self { connection, launch: Arc::default() }
     }
 
-    /// The terminal interface available to this session.
-    pub fn interface(&self) -> &Arc<dyn Interface> {
-        &self.connection.interface
+    /// The terminal workspace available to this session.
+    pub fn workspace(&self) -> &Arc<dyn TerminalWorkspace> {
+        &self.connection.workspace
     }
 
     pub async fn resume(&self, cwd: &Path) -> Option<PathBuf> {
-        let marker = self.interface().previous_session().await?;
+        let marker = self.workspace().previous_session().await?;
         let same = match (tokio::fs::canonicalize(&marker.cwd).await, tokio::fs::canonicalize(cwd).await) {
             (Ok(saved), Ok(current)) => saved == current,
             _ => marker.cwd == cwd,
@@ -182,11 +182,11 @@ impl Panes {
     }
 
     pub(super) async fn pending_children(&self) -> bool {
-        working_agents(&**self.interface()).await.is_ok_and(|children| !children.is_empty())
+        working_agents(&**self.workspace()).await.is_ok_and(|children| !children.is_empty())
     }
 
     pub(super) async fn running(&self, session: &str) -> Vec<String> {
-        let jobs = jobs(session, &**self.interface()).await.unwrap_or_default();
+        let jobs = jobs(session, &**self.workspace()).await.unwrap_or_default();
         jobs.into_iter().filter(|job| job.end == End::Runs && !job.record.description.agent).map(|job| {
             let Description { pane, about, .. } = job.record.description;
             format!("Pane {pane}: {}", cut(about.strip_prefix("command ").unwrap_or(&about)))
@@ -194,7 +194,7 @@ impl Panes {
     }
 
     pub(super) async fn runs(&self, pane: &str) -> bool {
-        self.interface().panes().await.is_ok_and(|panes| panes.iter().any(|open| open.id == pane && open.running))
+        self.workspace().panes().await.is_ok_and(|panes| panes.iter().any(|open| open.id == pane && open.running))
     }
 }
 
@@ -208,10 +208,10 @@ impl Extension for Panes {
         let interactive = self.connection.updates.is_some();
         let opener = Opener { connection: Arc::clone(&self.connection), host: host.clone(), interactive };
         let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
-        if self.interface().can_capture() {
+        if self.workspace().can_capture() {
             tools.push(Arc::new(Run(opener.clone())));
         }
-        if !interactive && (self.interface().can_capture() || !self.launch.agents.is_empty()) {
+        if !interactive && (self.workspace().can_capture() || !self.launch.agents.is_empty()) {
             tools.push(Arc::new(Wait(opener.clone())));
         }
         if !interactive || host.extension::<super::Agents>().is_some() {
@@ -225,7 +225,7 @@ impl Extension for Panes {
     fn commands(&self) -> &'static [CommandSpec] {
         if self.connection.updates.is_none() {
             &[]
-        } else if self.interface().can_show_popup() {
+        } else if self.workspace().can_show_popup() {
             COMMANDS
         } else {
             FORK_ONLY
@@ -236,7 +236,7 @@ impl Extension for Panes {
         ensure!(arguments.is_empty(), "Use /{name} without arguments.");
         let cwd = host.cwd().context("There is no working directory.")?;
         match name {
-            "diff" => self.interface().popup(" Changes ", &cwd,
+            "diff" => self.workspace().popup(" Changes ", &cwd,
                 b"{ git -c color.status=always status --short; echo; git -c color.ui=always diff HEAD; } 2>&1 | less -R").await?,
             "log" => {
                 let (_, file) = host.session().context("There is nothing in this session yet.")?;
@@ -245,13 +245,13 @@ impl Extension for Panes {
                 command.extend_from_slice(b" __log ");
                 command.extend(quote(file.as_os_str()));
                 command.extend_from_slice(b" | less -R");
-                self.interface().popup(" Session ", &cwd, &command).await?;
+                self.workspace().popup(" Session ", &cwd, &command).await?;
             }
             "fork-pane" => {
                 let (_, file) = host.session().context("There is nothing in this session yet.")?;
                 ensure!(tokio::fs::try_exists(&file).await?, "There is nothing in this session yet.");
                 let arguments = self.launch.fork.lock().unwrap().clone();
-                fork(host, Arc::clone(self.interface()), cwd, file, arguments).await?;
+                fork(host, Arc::clone(self.workspace()), cwd, file, arguments).await?;
             }
             _ => unreachable!("only the registered commands run here"),
         }
@@ -305,12 +305,12 @@ impl Extension for Panes {
         self.flush().await;
         let (session, _) = host.session().context("there is no session")?;
         ensure!(self.running(&session).await.is_empty(), "a command runs in another pane");
-        ensure!(!agents_work(&**self.interface()).await, "another agent works for this one");
+        ensure!(!agents_work(&**self.workspace()).await, "another agent works for this one");
         Ok(())
     }
 }
 
-async fn fork(host: &Host, interface: Arc<dyn Interface>, cwd: PathBuf, file: PathBuf, arguments: Vec<OsString>) -> anyhow::Result<()> {
+async fn fork(host: &Host, workspace: Arc<dyn TerminalWorkspace>, cwd: PathBuf, file: PathBuf, arguments: Vec<OsString>) -> anyhow::Result<()> {
     let cancel = host.left();
     host.finish(async move {
         let program = paths::executable()?;
@@ -325,7 +325,7 @@ async fn fork(host: &Host, interface: Arc<dyn Interface>, cwd: PathBuf, file: Pa
             command.extend(quote(word));
         }
         let env = separate_env(Env::new());
-        let opened = interface.open(OpenPane {
+        let opened = workspace.open(OpenPane {
             cwd: &cwd, command: &command, env: &env, placement: Placement::Foreground,
             owner: None, label: None, capture_to: None, cancel: &cancel,
         }).await?;
@@ -343,45 +343,45 @@ fn separate_env(mut env: Env) -> Env {
     env
 }
 
-async fn updates(interface: Arc<dyn Interface>, mut queue: mpsc::UnboundedReceiver<Update>) {
-    let interface = &*interface;
-    let pane = interface.current_pane();
+async fn updates(workspace: Arc<dyn TerminalWorkspace>, mut queue: mpsc::UnboundedReceiver<Update>) {
+    let workspace = &*workspace;
+    let pane = workspace.current_pane();
     let child = parent_session().is_some();
     while let Some(update) = queue.recv().await {
         match update {
             Update::Session { id, file, cwd, start } => {
-                let _ = interface.remember_session(Some(&SessionLocation { id, file, cwd })).await;
+                let _ = workspace.remember_session(Some(&SessionLocation { id, file, cwd })).await;
                 if let Some(start) = start {
                     let change = if start { PaneChange::Working } else { PaneChange::Ready { clear_result: !child } };
-                    let _ = interface.update(pane, change).await;
+                    let _ = workspace.update(pane, change).await;
                 }
             }
             Update::Working => {
                 record::set_replied(false).await;
-                let _ = interface.update(pane, PaneChange::Working).await;
+                let _ = workspace.update(pane, PaneChange::Working).await;
             }
             Update::Finished { outcome, file, jobs } => {
                 let result = match outcome {
-                    Outcome::Done if jobs || (child && agents_work(interface).await) => None,
+                    Outcome::Done if jobs || (child && agents_work(workspace).await) => None,
                     Outcome::Done => Some(PaneResult::Done(file)),
                     Outcome::Failed(error) => Some(PaneResult::Failed(error)),
                     Outcome::Aborted => None,
                 };
                 if let Some(result) = result
-                    && interface.update(pane, PaneChange::Result(&result)).await.is_ok()
+                    && workspace.update(pane, PaneChange::Result(&result)).await.is_ok()
                 {
                     record::set_replied(true).await;
                 }
             }
             Update::Idle => {
-                let _ = interface.update(pane, PaneChange::Idle).await;
-                tidy(interface, KEEP).await;
+                let _ = workspace.update(pane, PaneChange::Idle).await;
+                tidy(workspace, KEEP).await;
             }
             Update::Flush(done) => { let _ = done.send(()); }
             Update::Exit(done) => {
-                tidy(interface, 0).await;
-                let _ = interface.update(pane, PaneChange::Clear { clear_result: !child }).await;
-                let _ = interface.remember_session(None).await;
+                tidy(workspace, 0).await;
+                let _ = workspace.update(pane, PaneChange::Clear { clear_result: !child }).await;
+                let _ = workspace.remember_session(None).await;
                 let _ = done.send(());
                 return;
             }
@@ -410,11 +410,11 @@ async fn open(
         return Ok(None);
     }
     let _one = connection.opening.lock().await;
-    let interface = &*connection.interface;
+    let workspace = &*connection.workspace;
     let dir = tokio::task::spawn_blocking({
-        let interface = Arc::clone(&connection.interface);
+        let workspace = Arc::clone(&connection.workspace);
         let session = session.to_owned();
-        move || record::prepare(&session, &*interface)
+        move || record::prepare(&session, &*workspace)
     }).await??;
     let mut env = separate_env(job.env);
     let mut script = command.to_vec();
@@ -430,9 +430,9 @@ async fn open(
         script.extend(b" 2> ");
         script.extend(quote(dir.path().join("output").as_os_str()));
     }
-    let pane = interface.open(OpenPane {
+    let pane = workspace.open(OpenPane {
         cwd, command: &script, env: &env, placement: Placement::Background,
-        owner: Some(interface.current_pane()), label: job.is_agent.then_some(job.about.as_str()),
+        owner: Some(workspace.current_pane()), label: job.is_agent.then_some(job.about.as_str()),
         capture_to: (!job.is_agent).then_some(dir.path()), cancel,
     }).await?;
     if let Some(pane) = &pane {
@@ -441,22 +441,22 @@ async fn open(
             copy.keep()?;
         }
         let description = Description {
-            instance: interface.instance().to_owned(), pane: pane.clone(), about: job.about, agent: job.is_agent,
+            instance: workspace.instance().to_owned(), pane: pane.clone(), about: job.about, agent: job.is_agent,
         };
         connection.changed.notify_one();
         tokio::task::spawn_blocking(move || record::publish(dir, &description)).await??;
         connection.opened.notify_one();
-        tidy(interface, KEEP).await;
+        tidy(workspace, KEEP).await;
     }
     Ok(pane)
 }
 
 /// Keep the newest collected results and leave visible panes alone.
-async fn tidy(interface: &dyn Interface, keep: usize) {
-    while let Ok(panes) = interface.panes().await {
+async fn tidy(workspace: &dyn TerminalWorkspace, keep: usize) {
+    while let Ok(panes) = workspace.panes().await {
         let mut closed = false;
-        for pane in unneeded(&panes, interface.current_pane(), keep) {
-            closed |= interface.close(pane).await.is_ok();
+        for pane in unneeded(&panes, workspace.current_pane(), keep) {
+            closed |= workspace.close(pane).await.is_ok();
         }
         if !closed {
             break;
@@ -481,13 +481,13 @@ fn unneeded<'a>(panes: &'a [Pane], owner: &str, keep: usize) -> Vec<&'a str> {
     close.into_iter().filter(|pane| !pane.visible).map(|pane| pane.id.as_str()).collect()
 }
 
-async fn working_agents(interface: &dyn Interface) -> anyhow::Result<Vec<AgentPane>> {
-    let (agents, working) = tree(&interface.panes().await?, interface.current_pane());
+async fn working_agents(workspace: &dyn TerminalWorkspace) -> anyhow::Result<Vec<AgentPane>> {
+    let (agents, working) = tree(&workspace.panes().await?, workspace.current_pane());
     Ok(if working { agents } else { Vec::new() })
 }
 
-async fn agents_work(interface: &dyn Interface) -> bool {
-    interface.panes().await.is_ok_and(|panes| tree(&panes, interface.current_pane()).1)
+async fn agents_work(workspace: &dyn TerminalWorkspace) -> bool {
+    workspace.panes().await.is_ok_and(|panes| tree(&panes, workspace.current_pane()).1)
 }
 
 fn tree(panes: &[Pane], owner: &str) -> (Vec<AgentPane>, bool) {
@@ -608,7 +608,7 @@ async fn report(host: Host, connection: Arc<Connection>) {
     let Some((session, _)) = host.session() else { return };
     let mut since = Instant::now();
     loop {
-        let Ok(jobs) = jobs(&session, &*connection.interface).await else {
+        let Ok(jobs) = jobs(&session, &*connection.workspace).await else {
             let _ = timeout(RARELY, connection.opened.notified()).await;
             continue;
         };
@@ -655,25 +655,25 @@ struct Started {
     end: End,
 }
 
-async fn jobs(session: &str, interface: &dyn Interface) -> anyhow::Result<Vec<Started>> {
+async fn jobs(session: &str, workspace: &dyn TerminalWorkspace) -> anyhow::Result<Vec<Started>> {
     let records = record::all(session).await?;
     if records.is_empty() {
         return Ok(Vec::new());
     }
     // A command writes its code before its pane closes.
-    let panes = interface.panes().await?;
-    Ok(records.into_iter().filter_map(|record| started(record, interface, &panes)).collect())
+    let panes = workspace.panes().await?;
+    Ok(records.into_iter().filter_map(|record| started(record, workspace, &panes)).collect())
 }
 
-fn started(record: Record, interface: &dyn Interface, panes: &[Pane]) -> Option<Started> {
+fn started(record: Record, workspace: &dyn TerminalWorkspace, panes: &[Pane]) -> Option<Started> {
     let description = &record.description;
-    let here = description.instance == interface.instance();
+    let here = description.instance == workspace.instance();
     let is_open = here && panes.iter().any(|pane| pane.id == description.pane && pane.running);
     let end = match record.code() {
         Some(code) => End::Code(code),
         None if record.has_replied() && is_open => return None,
         None if is_open => End::Runs,
-        None if !here && interface.instance_running(&description.instance) != Some(false) => return None,
+        None if !here && workspace.instance_running(&description.instance) != Some(false) => return None,
         None if record.has_replied() || !here || !description.agent => {
             record.remove();
             return None;
@@ -887,20 +887,20 @@ impl Tool for Wait {
             Err(output) => return output,
         };
         let session = self.0.host.session().map(|(id, _)| id).unwrap_or_default();
-        wait(&*self.0.connection.interface, &session, &args.pane, args.timeout.map(|seconds| seconds.max(1)), ctx)
+        wait(&*self.0.connection.workspace, &session, &args.pane, args.timeout.map(|seconds| seconds.max(1)), ctx)
             .await
             .unwrap_or_else(|error| ToolOutput::error(format!("{error:#}")))
     }
 }
 
-async fn wait(interface: &dyn Interface, session: &str, pane: &str, seconds: Option<u64>, ctx: &ToolCtx) -> anyhow::Result<ToolOutput> {
+async fn wait(workspace: &dyn TerminalWorkspace, session: &str, pane: &str, seconds: Option<u64>, ctx: &ToolCtx) -> anyhow::Result<ToolOutput> {
     let record = record::all(session).await?.into_iter().rev().find(|record| {
-        record.description.instance == interface.instance() && record.description.pane == pane
+        record.description.instance == workspace.instance() && record.description.pane == pane
     }).context("this session has no record of that pane")?;
     let start = Instant::now();
     let mut pause = FIRST_LOOK;
     let state = loop {
-        let state = state(interface, pane, &record).await?;
+        let state = state(workspace, pane, &record).await?;
         if !matches!(state, State::Working) {
             break state;
         }
@@ -908,7 +908,7 @@ async fn wait(interface: &dyn Interface, session: &str, pane: &str, seconds: Opt
         if left == Some(Duration::ZERO) {
             return Ok(ToolOutput::error(format!(
                 "{}\n[Still running in {pane} after {} s]",
-                screen(interface, pane).await.unwrap_or_default(),
+                screen(workspace, pane).await.unwrap_or_default(),
                 seconds.unwrap_or_default()
             )));
         }
@@ -925,7 +925,7 @@ async fn wait(interface: &dyn Interface, session: &str, pane: &str, seconds: Opt
         State::Working => unreachable!("the loop goes on"),
     };
     record.remove();
-    set_seen(interface, pane).await;
+    set_seen(workspace, pane).await;
     Ok(match code {
         _ if ctx.whole => ToolOutput { text, data: None, is_error: code != 0, exit_code: Some(code), timed_out: false, output_path: None, images: Vec::new(), view: None },
         0 if text.is_empty() => ToolOutput::ok("[No output]"),
@@ -934,13 +934,13 @@ async fn wait(interface: &dyn Interface, session: &str, pane: &str, seconds: Opt
     })
 }
 
-pub(super) async fn set_seen(interface: &dyn Interface, pane: &str) {
+pub(super) async fn set_seen(workspace: &dyn TerminalWorkspace, pane: &str) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
-    let _ = interface.update(pane, PaneChange::Seen(now)).await;
+    let _ = workspace.update(pane, PaneChange::Seen(now)).await;
 }
 
-async fn state(interface: &dyn Interface, pane: &str, record: &Record) -> anyhow::Result<State> {
-    let panes = interface.panes().await;
+async fn state(workspace: &dyn TerminalWorkspace, pane: &str, record: &Record) -> anyhow::Result<State> {
+    let panes = workspace.panes().await;
     if let Some(code) = record.code() {
         return Ok(State::Ended(code));
     }
@@ -959,8 +959,8 @@ async fn state(interface: &dyn Interface, pane: &str, record: &Record) -> anyhow
     bail!("the pane {pane} was closed, or its result was given before")
 }
 
-async fn screen(interface: &dyn Interface, pane: &str) -> anyhow::Result<String> {
-    let text = interface.screen(pane).await?;
+async fn screen(workspace: &dyn TerminalWorkspace, pane: &str) -> anyhow::Result<String> {
+    let text = workspace.screen(pane).await?;
     let mut output = Output::new(MAX_PRINTED);
     output.push(text.trim_end().as_bytes())?;
     Ok(output.finish()?)
@@ -975,7 +975,7 @@ mod tests {
     struct Tabs(Mutex<Vec<Pane>>);
 
     #[async_trait]
-    impl Interface for Tabs {
+    impl TerminalWorkspace for Tabs {
         fn instance(&self) -> &str { "test:tabs" }
         fn current_pane(&self) -> &str { "main-tab" }
 
@@ -1025,11 +1025,11 @@ mod tests {
         tabs.0.lock().await.push(Pane { id: "main-tab".into(), group: "workspace".into(), ..Pane::default() });
         let panes = Panes::new(Arc::new(tabs), true, false);
         let host = Host::new(|_| None);
-        assert!(host.interface().is_none());
+        assert!(host.terminal_workspace().is_none());
         let hooks = Hooks::new(&[Arc::new(panes.clone())], &host, mpsc::unbounded_channel().0);
         assert_eq!(hooks.commands(), FORK_ONLY);
         assert_eq!(hooks.tools().count(), 0);
-        let terminal = host.interface().unwrap();
+        let terminal = host.terminal_workspace().unwrap();
         let opened = terminal.open(OpenPane {
             cwd: Path::new("."),
             command: b"exec odla",

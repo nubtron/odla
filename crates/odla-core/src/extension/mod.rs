@@ -10,11 +10,11 @@ pub(crate) mod agents;
 mod answered;
 mod continuations;
 mod host;
-pub mod interface;
 mod local;
 pub mod panes;
 mod pr_guard;
 mod provider_colors;
+pub mod terminal;
 mod tmux;
 pub mod triggers;
 
@@ -248,10 +248,10 @@ impl Loader<'_> {
     }
 }
 
-const INTERFACES: &[(&str, interface::Detect)] = &[(tmux::NAME, tmux::detect)];
+const TERMINAL_WORKSPACES: &[(&str, terminal::Detect)] = &[(tmux::NAME, tmux::detect)];
 
-fn interfaces() -> impl Iterator<Item = (&'static str, interface::Detect)> {
-    local::INTERFACES.iter().chain(INTERFACES).copied()
+fn terminal_workspaces() -> impl Iterator<Item = (&'static str, terminal::Detect)> {
+    local::TERMINAL_WORKSPACES.iter().chain(TERMINAL_WORKSPACES).copied()
 }
 
 fn process_running(pid: u32) -> bool {
@@ -259,21 +259,32 @@ fn process_running(pid: u32) -> bool {
     !matches!(test_kill_process(pid), Err(rustix::io::Errno::SRCH))
 }
 
-/// Use the first enabled adapter that can reach the current terminal.
-pub async fn detect_interface(settings: &Settings) -> Option<Arc<dyn interface::Interface>> {
-    for (name, detect) in interfaces() {
-        if settings.enabled(name, false) && let Some(interface) = detect(settings).await {
-            return Some(interface);
+/// Use the selected workspace adapter, or detect the first enabled one.
+pub async fn detect_terminal_workspace(settings: &Settings) -> anyhow::Result<Option<Arc<dyn terminal::TerminalWorkspace>>> {
+    let selected = settings.terminal_workspace()?;
+    if selected == "none" {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        selected == "auto" || terminal_workspaces().any(|(name, _)| name == selected),
+        "init.lua: unknown terminal_workspace `{selected}`",
+    );
+    for (name, detect) in terminal_workspaces() {
+        if (selected == "auto" || name == selected)
+            && settings.enabled(name, false)
+            && let Some(workspace) = detect(settings).await
+        {
+            return Ok(Some(workspace));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Load the extensions shared by all front ends.
 pub fn load(settings: &Settings, interactive: bool, agent: Option<&str>, types: &[&str]) -> (Vec<Arc<dyn Extension>>, Vec<String>) {
     let mut found = Vec::new();
     let names = BUILT_IN.iter().chain(local::LOCAL).chain(TEST_HOOKS).map(|(name, _)| *name);
-    let mut problems = settings.problems(names.chain(interfaces().map(|(name, _)| name)));
+    let mut problems = settings.problems(names.chain(terminal_workspaces().map(|(name, _)| name)));
     for (name, load) in BUILT_IN.iter().chain(local::LOCAL).chain(TEST_HOOKS) {
         if !settings.enabled(name, STRICT.contains(name)) {
             continue;

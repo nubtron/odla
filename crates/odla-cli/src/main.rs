@@ -541,8 +541,10 @@ async fn odla() -> anyhow::Result<()> {
     let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     anyhow::ensure!(terminal || !cli.interactive, "--interactive needs a terminal");
     let interactive = terminal && (cli.prompt.is_none() || cli.interactive);
-    let panes = extension::detect_interface(&Settings::load()).await
-        .map(|interface| Panes::new(interface, interactive, cli.prompt.is_some()));
+    let (panes, workspace_warning) = match extension::detect_terminal_workspace(&Settings::load()).await {
+        Ok(workspace) => (workspace.map(|workspace| Panes::new(workspace, interactive, cli.prompt.is_some())), None),
+        Err(error) => (None, Some(error.to_string())),
+    };
     let path = match cli.session {
         Some(name) => Some(Session::find(&cwd, &name)?),
         None if cli.r#continue => Some(Session::latest(&cwd)?.context("no session to continue in this directory")?),
@@ -568,7 +570,7 @@ async fn odla() -> anyhow::Result<()> {
     })?;
     // Nobody may be there when another agent, or a message to one that slept, started it.
     let session = opened.as_ref().map(|(session, _)| session.id.as_str());
-    if interactive && !is_child() && cli.woken.is_none() && !tui::approval::at_start(Some((&cwd, session, panes.as_ref().map(|panes| panes.interface().current_pane())))).await? {
+    if interactive && !is_child() && cli.woken.is_none() && !tui::approval::at_start(Some((&cwd, session, panes.as_ref().map(|panes| panes.workspace().current_pane())))).await? {
         return Ok(());
     }
     let (config, warnings) = match config::Config::load_with_warnings() {
@@ -600,6 +602,7 @@ async fn odla() -> anyhow::Result<()> {
     };
     let mut shared = Shared::new(&cwd, interactive, types, config.mcp_idle_after(), agent, cli.exclude_tools, panes.clone())?;
     shared.problems.extend(warnings);
+    shared.problems.extend(workspace_warning);
     shared.shows = tui::Shows { results: cli.show_results || (!cli.hide_results && config.show_results()), thinking: cli.show_thinking, compact: cli.compact || !cli.hide_compact };
     shared.host.set_compact_view(shared.shows.compact);
     let (mcp, host) = (Arc::clone(&shared.mcp), shared.host.clone());

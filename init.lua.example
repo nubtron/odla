@@ -106,6 +106,7 @@
 --  limit = 20,         -- pause all after telling the model this often in an hour
 --}
 --extensions.agents = {limit = 20} -- messages to other agents until you say something
+--terminal_workspace = os.getenv("ODLA_TERMINAL_WORKSPACE") or "auto" -- auto, none, or an adapter name
 --extensions.tmux = false        -- turn off the tmux terminal adapter
 --extensions.continuations = false -- leave out to suggest triggers when a decision model is set
 --extensions["provider-colors"] = {openrouter = "#a277d6"} -- colour of a provider's models, like "#rrggbb"; un-named ones get one from a palette by name

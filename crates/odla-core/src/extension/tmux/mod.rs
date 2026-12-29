@@ -1,4 +1,4 @@
-//! The tmux implementation of the terminal interface.
+//! The tmux terminal workspace adapter.
 
 mod pane;
 
@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::settings::Settings;
 use crate::tools::{Env, shell_quote as quote};
-use super::interface::{Interface, OpenPane, Pane, PaneChange, PaneResult, Placement, SessionLocation, Status};
+use super::terminal::{TerminalWorkspace, OpenPane, Pane, PaneChange, PaneResult, Placement, SessionLocation, Status};
 use super::process_running;
 
 pub(super) const NAME: &str = "tmux";
@@ -36,7 +36,7 @@ struct Tmux {
     instance: String,
 }
 
-pub(super) fn detect(_: &Settings) -> BoxFuture<'_, Option<Arc<dyn Interface>>> {
+pub(super) fn detect(_: &Settings) -> BoxFuture<'_, Option<Arc<dyn TerminalWorkspace>>> {
     Box::pin(async {
         std::env::var_os("TMUX").filter(|value| !value.is_empty())?;
         let pane = std::env::var("TMUX_PANE").ok().filter(|id| is_id(id))?;
@@ -47,12 +47,12 @@ pub(super) fn detect(_: &Settings) -> BoxFuture<'_, Option<Arc<dyn Interface>>> 
         if id != pane {
             return None;
         }
-        Some(Arc::new(Tmux { pane, instance: format!("tmux:{pid}:{started}") }) as Arc<dyn Interface>)
+        Some(Arc::new(Tmux { pane, instance: format!("tmux:{pid}:{started}") }) as Arc<dyn TerminalWorkspace>)
     })
 }
 
 #[async_trait]
-impl Interface for Tmux {
+impl TerminalWorkspace for Tmux {
     fn instance(&self) -> &str {
         &self.instance
     }
