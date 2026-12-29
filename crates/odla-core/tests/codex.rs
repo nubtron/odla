@@ -128,6 +128,54 @@ async fn codex_streams_and_replays_encrypted_reasoning() {
     assert!(head.contains("session-id: session-1") && head_after.contains("session-id: session-1"), "{head}");
 }
 
+#[tokio::test]
+async fn runaway_codex_arguments_are_stopped_before_the_tool_call_finishes() {
+    let mut body = sse(&[json!({"type": "response.output_item.added", "output_index": 0,
+        "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "run_parallel", "arguments": ""}})]);
+    for _ in 0..5 {
+        body.push_str(&sse(&[json!({"type": "response.function_call_arguments.delta", "output_index": 0,
+            "item_id": "fc_1", "delta": "x".repeat(64 * 1024)})]));
+    }
+    let (url, served) = serve_once("200 OK", body).await;
+    let mut deltas = Vec::new();
+    let error = client("chatgpt", "gpt-6.2-sol", url).stream(request(vec![Message::user("hi")]), &mut |d| deltas.push(d)).await.unwrap_err();
+    assert!(error.message.contains("256 KiB"), "{error}");
+    assert!(matches!(error.retry, Retry::Never));
+    assert_eq!(deltas.first(), Some(&Delta::ToolInput("run_parallel".into())));
+    assert_eq!(deltas.len(), 5, "the excess chunk must not reach the UI");
+    served.await.unwrap();
+}
+
+#[tokio::test]
+async fn the_request_deadline_applies_while_chunks_are_arriving() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let served = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n").await.unwrap();
+        let chunk = format!("data: {}\n\n", json!({"id": "c", "object": "chat.completion.chunk", "created": 1,
+            "model": "someone/new-model", "choices": [{"index": 0, "delta": {"content": "more"}, "finish_reason": null}]}));
+        while socket.write_all(chunk.as_bytes()).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let mut model = Config::built_in().model("local/someone/new-model").unwrap();
+    model.vendor = "openrouter".into();
+    model.base_url = Some(url);
+    model.api_key_env = "PATH".into();
+    model.limits.request_timeout_seconds = std::num::NonZeroU32::new(1);
+    let mut chunks = 0;
+    let model = configured(&model);
+    let error = tokio::time::timeout(Duration::from_secs(5),
+        model.stream(request(vec![Message::user("hi")]), &mut |delta| chunks += usize::from(matches!(delta, Delta::Text(_)))))
+        .await.expect("stream took too long").unwrap_err();
+    assert!(matches!(error.retry, Retry::Never));
+    assert!(error.message.contains("request exceeded 1s"), "{error}");
+    assert!(chunks > 1, "the stream was not active");
+    tokio::time::timeout(Duration::from_secs(2), served).await.expect("request was not closed").unwrap();
+}
+
 /// The speed is the tokens over this time, so it must not leave out when they were made.
 #[tokio::test]
 async fn the_time_of_a_reply_has_what_the_model_did_unseen() {

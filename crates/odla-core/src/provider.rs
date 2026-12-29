@@ -35,6 +35,7 @@ use serde_json::{Value, json};
 pub use rig_core::providers::registry::Format as Protocol;
 
 use crate::config::{Limits, ModelConfig, OpenAiRoute, variable};
+use crate::duration;
 use crate::images;
 use crate::model::{Delta, Effort, ModelClient, ModelError, Pricing, ReplyTime, Request, Retry, ServiceTier, Turn, Usage, Verbosity, compaction_limit};
 use crate::paths;
@@ -640,6 +641,23 @@ impl ModelClient for RigClient {
         request: Request,
         on_delta: &mut (dyn FnMut(Delta) + Send),
     ) -> Result<Turn, ModelError> {
+        let seconds = self.limits.request_timeout_seconds.map_or(600, |seconds| u64::from(seconds.get()));
+        let limit = Duration::from_secs(seconds);
+        tokio::time::timeout(limit, self.complete(request, on_delta)).await
+            .map_err(|_| ModelError::fatal(format!("Stopped: model request exceeded {}.", duration::human(limit))))?
+    }
+}
+
+/// The argument text is buffered until a tool call completes. Bound it even
+/// when the provider keeps streaming and its idle timeout never fires.
+const TOOL_ARGUMENT_LIMIT: usize = 256 * 1024;
+
+impl RigClient {
+    async fn complete(
+        &self,
+        request: Request,
+        on_delta: &mut (dyn FnMut(Delta) + Send),
+    ) -> Result<Turn, ModelError> {
         let request = to_rig(&self.name, &self.endpoint.vendor, request, &self.limits, self.info.as_ref())?;
         let (model, used) = self.connect().await?;
         let mut asked = Instant::now();
@@ -658,6 +676,7 @@ impl ModelClient for RigClient {
         let mut started = false;
         let (mut first, mut last) = (None, asked);
         let mut reasoned = 0;
+        let mut argument_bytes = 0;
         while let Some(item) = next {
             let item = item.map_err(|error| {
                 let error = failed(error);
@@ -670,14 +689,22 @@ impl ModelClient for RigClient {
                     reasoned += text.chars().count() as u64;
                     Some(Delta::Reasoning(text))
                 }
-                Item::Event(StreamEvent::Arguments { json, .. }) => Some(Delta::Arguments(json)),
+                Item::Event(StreamEvent::Start { name: Some(name), .. }) => Some(Delta::ToolInput(name.to_string())),
+                Item::Event(StreamEvent::Arguments { json, .. }) => {
+                    argument_bytes += json.len();
+                    if argument_bytes > TOOL_ARGUMENT_LIMIT {
+                        return Err(ModelError::fatal("Stopped: model sent more than 256 KiB of tool arguments in one reply."));
+                    }
+                    Some(Delta::Arguments(json))
+                }
                 _ => None,
             };
             if let Some(delta) = delta {
-                let text = match &delta {
-                    Delta::Text(text) | Delta::Reasoning(text) | Delta::Arguments(text) => text,
+                let has_text = match &delta {
+                    Delta::Text(text) | Delta::Reasoning(text) | Delta::Arguments(text) => !text.is_empty(),
+                    Delta::ToolInput(_) => false,
                 };
-                if !text.is_empty() {
+                if has_text {
                     last = Instant::now();
                     first.get_or_insert(last);
                 }

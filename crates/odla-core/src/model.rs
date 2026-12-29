@@ -108,6 +108,8 @@ pub struct Request {
 pub enum Delta {
     Text(String),
     Reasoning(String),
+    /// The model started supplying input for the named tool. It is not running yet.
+    ToolInput(String),
     /// A piece of a tool call's arguments, in JSON.
     Arguments(String),
 }

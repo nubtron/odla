@@ -52,6 +52,14 @@ class H(http.server.BaseHTTPRequestHandler):
             # Whether the system prompt has this text.
             elif last['role']=='user' and said.startswith('system:'):
                 c({"content":"SYSTEM-"+("YES" if said[7:] in str(q['messages'][0]['content']) else "NO")});c({},"stop")
+            elif does=='runaway tool input' and not s.seen.get(does):
+                s.seen[does]=True
+                tool=bash('echo never-run-this')
+                c({"role":"assistant","tool_calls":[{"index":0,"id":"call_runaway","type":"function","function":{"name":tool["name"],"arguments":"{\""}}]})
+                path=os.path.join(os.path.dirname(sys.argv[1]),'continue-tool-input')
+                until=time.monotonic()+15
+                while not os.path.exists(path) and time.monotonic()<until: time.sleep(.05)
+                for _ in range(5): c({"tool_calls":[{"index":0,"function":{"arguments":"x"*65536}}]})
             elif asked:
                 c({"role":"assistant","tool_calls":[{"index":0,"id":"call_%d"%time.time_ns(),"type":"function","function":asked}]});c({},"tool_calls")
             elif last['role']!='tool' and 'bigtool' in t:

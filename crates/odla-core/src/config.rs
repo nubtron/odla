@@ -2,6 +2,7 @@
 //! user's `~/.odla/init.lua` over it.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -202,6 +203,8 @@ pub struct Limits {
     pub context_window: Option<u32>,
     /// The most tokens a reply may have. Claude's API has to be told.
     pub max_output_tokens: Option<u32>,
+    /// Total time for one model request, including streaming.
+    pub request_timeout_seconds: Option<NonZeroU32>,
     /// Sum up older messages beyond this many tokens, if not sooner.
     pub compact_at: Option<u64>,
     /// How long the provider remembers a conversation; 0 when that is not known.
@@ -235,6 +238,7 @@ impl Limits {
         }
         self.context_window = over.context_window.or(self.context_window);
         self.max_output_tokens = over.max_output_tokens.or(self.max_output_tokens);
+        self.request_timeout_seconds = over.request_timeout_seconds.or(self.request_timeout_seconds);
         self.compact_at = over.compact_at.or(self.compact_at);
         self.cache_minutes = over.cache_minutes.or(self.cache_minutes);
         self.tools = over.tools.or(self.tools);

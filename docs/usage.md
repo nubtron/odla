@@ -84,7 +84,8 @@ colors in Lua, shell, Rust, Python, SQL, JSON, YAML, TOML, diffs, and languages 
 JavaScript, Go, C and Java.
 
 While the model writes a reply, the terminal shows a preview near the prompt.
-The full reply goes into scrollback when that message finishes.
+The full reply goes into scrollback when that message finishes. `Tool input: name`
+by the spinner means the model is writing arguments, not that the tool is running.
 
 Tables that are too wide wrap inside their cells. Where the columns would get too
 narrow to read, each row is shown as lines of `header: value` instead.
@@ -102,6 +103,9 @@ When a request fails, odla tries again as [codex](https://github.com/openai/code
 - Without a connection until there is one, after 5, 10, 20 and 40 seconds and then each
   minute.
 - Not at all when a plan is used up: it says when that ends, if the provider does.
+- Not at all when a model request exceeds its [time limit](models.md) (10 minutes by
+  default, even if it is still streaming), or when a reply streams more than 256 KiB
+  of tool arguments. Odla stops the request and does not run its unfinished calls.
 
 **Esc** stops it. Summaries written ahead and `ask` give up after 40 seconds. When a request has given up, as with a 403, `/retry` sends it again, without adding the message you would otherwise have to type.
 

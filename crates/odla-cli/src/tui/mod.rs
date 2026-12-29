@@ -541,6 +541,8 @@ struct App {
     thought: String,
     /// What else it does, next to the spinner.
     doing: Option<&'static str>,
+    /// The model has begun writing this call, but the tool is not running yet.
+    tool_input: Option<String>,
     /// Each with what is shown of it.
     running: Vec<(ToolCall, View)>,
     /// The last call that finished, with its name and when: shown grey in
@@ -666,6 +668,7 @@ impl App {
             reply: String::new(),
             thought: String::new(),
             doing: None,
+            tool_input: None,
             running: Vec::new(),
             recent: None,
             recent_at: None,
@@ -1173,6 +1176,9 @@ impl App {
             let ids: Vec<String> = self.running.iter().map(|(call, _)| call.id.to_string()).collect();
             let mut spans = spinners(frame, &ids, &self.setup.shared.host.held_up());
             spans.push(Span::styled(format!(" {}", duration::human(elapsed)), yellow));
+            if let Some(name) = &self.tool_input {
+                spans.push(Span::styled(format!(" · Tool input: {name}"), yellow));
+            }
             if let Some(speed) = self.speed.span() {
                 spans.extend([Span::styled(" · ", yellow), speed]);
             }
@@ -1327,8 +1333,10 @@ impl App {
                 self.thought.push_str(&clean(&text));
                 self.print_thought(false);
             }
+            Event::Delta(Delta::ToolInput(name)) => self.tool_input = Some(clean(&name)),
             Event::Delta(Delta::Arguments(json)) => self.speed.delta(&json),
             Event::Reply { id, message, usage, time, miss } => {
+                self.tool_input = None;
                 self.speed.reply(&usage, time);
                 self.doing = None;
                 self.reply = String::new();
@@ -1386,6 +1394,7 @@ impl App {
                 self.try_model();
             }
             Event::Retry { attempt, wait, error } => {
+                self.tool_input = None;
                 self.speed.drop_reply();
                 self.reply.clear();
                 self.thought.clear();
@@ -1444,6 +1453,7 @@ impl App {
                 self.speed.drop_reply();
                 self.print_thought(true);
                 let partial = std::mem::take(&mut self.reply);
+                self.tool_input = None;
                 self.add_reply(partial, None);
                 self.doing = None;
                 self.running.clear();

@@ -1,12 +1,12 @@
 #!/bin/bash
 # Drives the interface in tmux against a mock server, resizing as it works.
 # Usage: scripts/check-tui.sh path/to/odla [separate] [section...]
-# Sections: basics shell jobs images stash keymap reply models compaction reload reload-tool reload-late retry tree fork. All run unless some are named,
+# Sections: basics shell jobs images stash keymap reply models compaction reload reload-tool reload-late retry stream tree fork. All run unless some are named,
 # side by side, each with its own tmux, home and mock server.
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1") || exit 1; shift
 mode=; [ "$1" != separate ] || { mode=separate; shift; }
-sections=${*:-basics results thinking compact shell jobs images stash keymap reply models compaction reload reload-tool reload-late retry tree fork}
-for s in $sections; do case $s in basics|results|thinking|compact|shell|jobs|images|stash|keymap|reply|models|compaction|reload|reload-tool|reload-late|retry|tree|fork) ;; *) echo "FAIL no section $s"; exit 1;; esac; done
+sections=${*:-basics results thinking compact shell jobs images stash keymap reply models compaction reload reload-tool reload-late retry stream tree fork}
+for s in $sections; do case $s in basics|results|thinking|compact|shell|jobs|images|stash|keymap|reply|models|compaction|reload|reload-tool|reload-late|retry|stream|tree|fork) ;; *) echo "FAIL no section $s"; exit 1;; esac; done
 unset ODLA_RELOAD_FROM
 reload=/reload-quick; [[ $B != */release/* ]] || reload=/reload
 
@@ -513,6 +513,17 @@ retry(){
     ok "the session has the prompt once" 'logged "failonce please"' 1
     keys "/retry" Enter; ok "then there is nothing to retry" 'n "There is nothing to retry."' 2
     keys "/retry now" Enter; ok "retry takes no argument" 'n "Use /retry alone."' 1
+}
+stream(){
+    local tool=run_parallel; [ -z "$mode" ] || tool=bash
+    keys 'runaway tool input' Enter
+    ok "the tool is named while the model writes its input" 'n "Tool input: $tool"' 1
+    touch "$T/continue-tool-input"
+    ok "runaway input is stopped" 'n "more than 256 KiB of tool arguments"' 1
+    ok "no pending tool or tool result remains" 'n "Tool input: $tool" "● " LAST-LINE' 0/0/0
+    await spin 0
+    keys /retry Enter; idle 1
+    ok "a manual retry can continue" 'n LAST-LINE' 1
 }
 
 tree(){

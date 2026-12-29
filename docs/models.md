@@ -40,6 +40,7 @@ providers.openrouter = {
 local big = {
   context_window = 200000,
   max_output_tokens = 64000,           -- for a reply; Claude's API needs it if the catalog does not list the model
+  request_timeout_seconds = 600,       -- default: 10 minutes per request, including streaming
 }
 providers["my-gateway"] = {
   vendor = "openrouter",               -- the API it speaks, by rig's name
