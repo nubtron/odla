@@ -78,6 +78,24 @@ it for all of them:
 mcp_idle_after = 60 -- minutes; 0 is never
 ```
 
+### One broker for a local server
+
+Odlas of the same build share a broker for each local (`command`) server:
+the first odla that wants one starts a small `__mcp-broker` process beside
+itself, and every odla of that build, with the same `mcp.json` and working
+directory, calls the one server through it instead of starting its own
+copy. A server program can take more memory than odla itself, so one copy
+for many odlas is the saving; its idle time counts from the last use by any
+of them. The broker is keyed by a hash of the odla executable, so odlas of
+different builds never share one and never need a protocol in common: each
+build has its own broker while it runs. Remote (`url`) servers connect
+directly, as before.
+
+The broker stops the servers and exits when the last odla using it ends or
+sleeps, as a closing odla would. If no broker can be started or reached,
+the odla connects directly. Set `ODLA_NO_MCP_BROKER=1` in the environment
+to never use one.
+
 The model sees only the names and descriptions of servers, and looks
 their tools up:
 

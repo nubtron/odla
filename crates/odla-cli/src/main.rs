@@ -127,6 +127,20 @@ enum Action {
     /// Print the conversation in a session's file.
     #[command(name = "__log", hide = true)]
     Log { session: PathBuf },
+    /// Serve the local MCP servers for the odlas of this build that ask.
+    #[command(name = "__mcp-broker", hide = true)]
+    McpBroker {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        exe: String,
+        #[arg(long)]
+        config: String,
+        #[arg(long)]
+        cwd: PathBuf,
+        #[arg(long)]
+        idle_secs: Option<u64>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -498,6 +512,9 @@ async fn odla() -> anyhow::Result<()> {
         }
         Some(Action::Mcp { action }) => return mcp(action).await,
         Some(Action::Log { session }) => return log(&session),
+        Some(Action::McpBroker { socket, exe, config, cwd, idle_secs }) => {
+            return odla_core::mcp::broker::run(odla_core::mcp::broker::Args { socket, exe, config, cwd, idle_secs }).await;
+        }
         None => {}
     }
 
