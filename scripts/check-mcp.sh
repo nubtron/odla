@@ -34,6 +34,7 @@ cat > "$T/home/mcp.json" <<END
   "expiring": {"url": "$url/dcr/mcp", "headers": {"Authorization": "!cat $T/token"}},
   "fixed": {"url": "$url/dcr/mcp", "headers": {"Authorization": "!echo Bearer fixed"}},
   "atlassian": {"url": "$url/dcr/mcp"},
+  "far": {"url": "$url/far/mcp"},
   "slack": {"url": "$url/own/mcp", "oauth": {"clientId": "app", "clientSecret": "!echo s3cret", "scope": "read"}},
   "stale": {"url": "$url/stale/mcp", "oauth": {"clientId": "app", "clientSecret": "!echo s3cret", "scope": "read"}},
   "rescued": {"url": "$url/own/mcp", "oauth": {"clientId": "app", "clientSecret": "!echo s3cret", "scope": "read"}},
@@ -97,6 +98,7 @@ ok "one's own app" "$(browser slack)" "Signed in."
 ok "a server that wants one's own app" "$(browser noapp > /dev/null; grep -c 'takes only apps that it knows.*clientId' "$T/noapp.out")" 1
 ok "only the user can read it" "$(stat -f %Lp "$T/home/mcp-auth" "$T/home/mcp-auth/slack.json" 2>/dev/null | tr '\n' ' ' || stat -c %a "$T/home/mcp-auth" "$T/home/mcp-auth/slack.json" | tr '\n' ' ')" "700 600 "
 ok "sign-ins are not in plain text" "$(cd "$T/home/mcp-auth"; grep -lE '"secret":"sealed:' *.json | tr '\n' ' '; grep -lE 'access_token|refresh|s3cret' *.json)" "atlassian.json slack.json "
+ok "a registered app whose sign-in page is elsewhere" "$(browser far)" "Signed in."
 sleep 2.1; renewing=
 for s in atlassian slack; do for i in 1 2 3; do say "lua:print(mcp.$s.search_issues{text = \"$i\"}.data.found[1])" > "$T/$s.$i" & renewing+=" $!"; done; done; wait $renewing
 ok "access is renewed, by one odla at a time" "$(cat "$T"/{atlassian,slack}.[123] | tr '\n' ' ')$(grep -vc renewed "$T/mcp.log")" "1 2 3 1 2 3 0"
@@ -117,7 +119,8 @@ ok "a stale sign-in is forgotten when it is used" "$(say 'lua:print(pcall(mcp.st
 
 $X new-session -d -x 200 -y 40 -e ODLA_TEST_SIGN_IN_SOCKET=$T/signin.sock "$B --hide-compact"; sleep 1; shot(){ $X capture-pane -p -S - ; }
 ok "servers at the start" "$(shot | grep -c 'atlassian, broken')" 1
-$X send-keys "/mcp" Enter; sleep .4; ok "/mcp" "$(shot | grep -cE '^(→ |  )(●|○) (slack .*own/mcp · signed in|atlassian .*dcr/mcp( · needs sign-in)?)$')" 2
+$X send-keys "/mcp" Enter; sleep .4; found=$(shot | grep -cE '^(→ |  )(●|○) atlassian .*dcr/mcp · needs sign-in$')
+$X send-keys "slack"; sleep .4; found="$found$(shot | grep -cE '^(→ |  )(●|○) slack .*own/mcp · signed in$')"; ok "/mcp" "$found" 11
 $X send-keys End; sleep .4; for i in $(seq 20); do shot | grep -qE '^(→ |  )(●|○) looker .*stdio · not for main$' && break; sleep .2; done; ok "/mcp shows those for other agents" "$(shot | grep -cE '^(→ |  )(●|○) looker .*stdio · not for main$')" 1
 ok "a scout has them as its own" "$($X new-session -d -x 200 -y 40 -s scout "$B --agent scout --model $ODLA_MODEL --hide-compact"; sleep 1; $X send-keys -t scout /mcp Enter; sleep .4; $X capture-pane -p -t scout | grep -cE '^(→ |  )(●|○) looker .*stdio$'; $X kill-session -t scout)" 1
 mkdir "$T/only"; echo '{"mcpServers": {"looker": {"command": "x", "scout": true}}}' > "$T/only/mcp.json"

@@ -2,7 +2,9 @@
   mock-mcp.py stdio [crash|many]   on stdin and stdout; `many` has 50 tools
   mock-mcp.py http <file>     writes its port to <file>. /open/mcp needs no sign-in; /dcr/mcp registers any app, like
                               Atlassian; /own/mcp takes only the app `app` with the secret `s3cret`, and has its sign-in
-                              page at another address, like Slack. Access ends after 2 s, and a renewal token works once.
+                              page at another address, like Slack; /far/mcp registers any app like /dcr/mcp, but its sign-in page
+                              is at another address and its answer carries no iss, like Datadog. Access ends after 2 s, and a
+                              renewal token works once.
 """
 import http.server,json,os,sys,threading,time,urllib.parse as U,uuid,base64,hashlib
 def tool(name,about,properties={},required=[],**more): return {"name":name,"description":about,"inputSchema":{"type":"object","properties":properties,"required":required},**more}
@@ -46,9 +48,9 @@ class H(http.server.BaseHTTPRequestHandler):
         if s.path.startswith('/.well-known/oauth-authorization-server/'):
             k=kind[2]; page=(base if k=='dcr' else base.replace('127.0.0.1','localhost'))+f"/{k}/authorize"
             m={"issuer":f"{base}/{k}","authorization_endpoint":page,"token_endpoint":f"{base}/{k}/token","response_types_supported":["code"],"code_challenge_methods_supported":["S256"]}
-            m.update({"registration_endpoint":f"{base}/dcr/register"} if k=='dcr' else {"token_endpoint_auth_methods_supported":["client_secret_post"]}); return s.send(200,m)
+            m.update({"registration_endpoint":f"{base}/dcr/register"} if k in ('dcr','far') else {"token_endpoint_auth_methods_supported":["client_secret_post"]}); return s.send(200,m)
         if url.path.endswith('/authorize'):
-            if kind[0]=='own' and q['client_id']!='app' or kind[0]=='dcr' and q['redirect_uri'] not in clients.get(q['client_id'],[]): return s.send(400,{"error":"unknown app"})
+            if kind[0]=='own' and q['client_id']!='app' or kind[0] in ('dcr','far') and q['redirect_uri'] not in clients.get(q['client_id'],[]): return s.send(400,{"error":"unknown app"})
             if 'deny' in s.headers.get('user-agent',''): return s.send(302,None,location=q['redirect_uri']+'?'+U.urlencode({"error":"access_denied","error_description":"The user said no","state":q['state']}))
             code=uuid.uuid4().hex; codes[code]=q; return s.send(302,None,location=q['redirect_uri']+'?'+U.urlencode({"code":code,"state":q['state']}))
         s.send(405 if url.path.endswith('/mcp') else 404)
