@@ -7,12 +7,12 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use odla_core::session::{Summary, TreeNode};
 
-use super::{cut, dim, status, text::clean};
+use super::{cut, dim, status, text::clean, view};
 
 #[derive(Clone)]
 pub enum Choice {
     Session(Summary),
-    Model { name: String, window: Option<u64>, current: bool, default: bool },
+    Model { name: String, window: Option<u64>, color: Option<Color>, current: bool, default: bool },
     Node(TreeNode, String),
     /// Of a session that another odla has open: leave it alone, or go on in a copy.
     Leave,
@@ -101,12 +101,14 @@ impl Picker {
         Self::new(sessions.into_iter().map(Choice::Session).collect(), 0, None)
     }
 
-    /// `windows` has the context window of each, as far as they are known.
-    pub fn models(models: &[String], windows: &[Option<u64>], current: &str, default: &str) -> Self {
+    /// `windows` has the context window of each, as far as they are known, and
+    /// `colors` the colour of each provider, when an extension gives one.
+    pub fn models(models: &[String], windows: &[Option<u64>], colors: &[Option<odla_core::view::Color>], current: &str, default: &str) -> Self {
         let at = models.iter().position(|name| name == current).unwrap_or_default();
         let windows = windows.iter().copied().chain(std::iter::repeat(None));
-        let choices = models.iter().zip(windows).map(|(name, window)| Choice::Model {
-            name: name.clone(), window, current: name == current, default: name == default,
+        let colors = colors.iter().copied().chain(std::iter::repeat(None));
+        let choices = models.iter().zip(windows).zip(colors).map(|((name, window), color)| Choice::Model {
+            name: name.clone(), window, color: color.and_then(view::color), current: name == current, default: name == default,
         }).collect();
         Self::new(choices, at, Some(String::new()))
     }
@@ -304,14 +306,14 @@ impl Picker {
         let first = self.at.saturating_sub(rows / 2).min(self.visible.len().saturating_sub(rows));
         for (at, &index) in self.visible.iter().enumerate().skip(first).take(rows) {
             let label = match &self.choices[index] {
-                Choice::Model { name, window, current, default } => {
+                Choice::Model { name, window, color, current, default } => {
                     let selected = at == self.at;
                     let name = clean(name);
                     let (provider, id) = name.split_at(name.find('/').map_or(0, |i| i + 1));
                     let mut row = Line::from(vec![
                         Span::styled(if selected { "→ " } else { "  " }, bold),
                         Span::styled(if *current { "✓ " } else { "  " }, Style::new().fg(Color::Green)),
-                        Span::styled(provider.to_owned(), dim()),
+                        Span::styled(provider.to_owned(), color.map_or_else(dim, |color| Style::new().fg(color))),
                         Span::styled(id.to_owned(), if selected { bold } else { Style::new() }),
                     ]);
                     row.spans.extend(window.map(status::window));
@@ -478,7 +480,7 @@ mod tests {
     #[test]
     fn search_ranks_matches_and_clearing_it_restores_the_current_model() {
         let models = ["custom/g-p-t", "custom/gpt-mini", "custom/gpt"].map(String::from);
-        let mut picker = Picker::models(&models, &[], &models[1], &models[0]);
+        let mut picker = Picker::models(&models, &[], &[], &models[1], &models[0]);
         picker.paste("GPT cstm");
         assert_eq!(picker.visible, [2, 1, 0]);
         picker.key(KeyCode::Up.into());
@@ -488,6 +490,21 @@ mod tests {
         for _ in 0..8 { picker.key(KeyCode::Backspace.into()); }
         assert_eq!(picker.visible, [0, 1, 2]);
         assert_eq!(picker.at, 1);
+    }
+
+    #[test]
+    fn a_model_row_has_the_colour_of_its_provider() {
+        let models = ["openrouter/muse-ember-1.1".to_owned(), "opencode-go/muse-ember-1.1".to_owned(), "codex/gpt-6.2-sol".to_owned()];
+        let violet = odla_core::view::Color::Rgb(170, 110, 210);
+        let orange = odla_core::view::Color::Rgb(225, 130, 55);
+        let picker = Picker::models(&models, &[], &[Some(violet), Some(orange), None], &models[2], &models[2]);
+        let coloured = |provider: &str| {
+            picker.lines(80, 12).iter().flat_map(|line| &line.spans).find(|span| span.content == provider).and_then(|span| span.style.fg)
+        };
+        // The same Ember, told apart by its provider; a provider with no colour stays dim.
+        assert_eq!(coloured("openrouter/"), Some(Color::Rgb(170, 110, 210)));
+        assert_eq!(coloured("opencode-go/"), Some(Color::Rgb(225, 130, 55)));
+        assert_eq!(coloured("codex/"), dim().fg);
     }
 
     #[test]

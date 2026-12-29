@@ -121,8 +121,11 @@ pub fn bar(context: Option<(u64, Option<u64>)>, cost: Option<f64>) -> Vec<Span<'
 
 /// Such as `Sol-6.2 500k XH`. The colors here and of the directory are muted, and
 /// of a middle brightness, to be readable on a dark and on a light background.
-pub fn model(name: &str, window: Option<u64>, effort: Option<Effort>) -> Vec<Span<'static>> {
-    let mut spans = vec![Span::styled(name.to_owned(), Style::new().fg(Color::Rgb(97, 145, 214)).add_modifier(Modifier::BOLD))];
+/// `color` is the provider's, when an extension gives one; without it, the
+/// blue every model had.
+pub fn model(name: &str, window: Option<u64>, effort: Option<Effort>, color: Option<Color>) -> Vec<Span<'static>> {
+    let color = color.unwrap_or(Color::Rgb(97, 145, 214));
+    let mut spans = vec![Span::styled(name.to_owned(), Style::new().fg(color).add_modifier(Modifier::BOLD))];
     spans.extend(window.map(self::window));
     if let Some(effort) = effort {
         let (label, style) = level(effort);
@@ -237,7 +240,10 @@ mod tests {
 
     #[test]
     fn the_model_has_its_window_and_effort() {
-        let text = |window, effort| model("Sol", window, effort).iter().map(|span| span.content.as_ref()).collect::<String>();
+        let text = |window, effort| model("Sol", window, effort, None).iter().map(|span| span.content.as_ref()).collect::<String>();
+        let coloured = model("Ember-1.1", None, None, Some(Color::Rgb(170, 110, 210)));
+        assert_eq!(coloured[0].style.fg, Some(Color::Rgb(170, 110, 210)));
+        assert_eq!(model("Sol", None, None, None)[0].style.fg, Some(Color::Rgb(97, 145, 214)));
         assert_eq!(text(Some(500_000), Some(Effort::XHigh)), "Sol 500k XH");
         assert_eq!(text(Some(1_048_576), Some(Effort::High)), "Sol 1M H");
         assert_eq!(text(Some(262_144), None), "Sol 262k");

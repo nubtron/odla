@@ -895,7 +895,9 @@ impl App {
             let configs: Vec<_> = models.iter().map(|name| config.model(name).ok()).collect();
             let mut infos = model_infos(configs.iter().flatten()).into_iter();
             let windows: Vec<_> = configs.iter().map(|model| context_window(model.as_ref()?, infos.next().flatten().as_ref())).collect();
-            let mut picker = Picker::models(models, &windows, &self.setup.model.name, config.default_model());
+            let host = &self.setup.shared.host;
+            let colors: Vec<_> = models.iter().map(|name| host.provider_color(name.split('/').next().unwrap_or(name))).collect();
+            let mut picker = Picker::models(models, &windows, &colors, &self.setup.model.name, config.default_model());
             picker.paste(query);
             self.picker = Some(picker);
         }
@@ -1254,7 +1256,8 @@ impl App {
         let effort = (!self.setup.efforts.is_empty()).then_some(self.setup.effort);
         let mut spans = status::bar(self.context, self.setup.shared.host.state().cost);
         spans.push(Span::raw(" "));
-        spans.extend(status::model(self.setup.model.short_name(), self.setup.context_window(), effort));
+        let color = self.setup.shared.host.provider_color(&self.setup.model.provider).and_then(view::color);
+        spans.extend(status::model(self.setup.model.short_name(), self.setup.context_window(), effort, color));
 
         let mut parts = Vec::new();
         if self.asleep {
