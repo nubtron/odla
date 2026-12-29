@@ -76,7 +76,7 @@ fn style(from: view::Style) -> Style {
     style
 }
 
-fn color(from: view::Color) -> Option<Color> {
+pub(crate) fn color(from: view::Color) -> Option<Color> {
     Some(match from {
         view::Color::Default => return None,
         view::Color::Gray => Color::DarkGray,

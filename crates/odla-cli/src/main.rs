@@ -16,12 +16,13 @@ use odla_core::message::{AssistantContent, Message, UserContent};
 use odla_core::config::{self, AgentType, MAIN, ModelConfig};
 use odla_core::context;
 use odla_core::dialog::{Input, Step};
-use odla_core::extension::{self, Extension, Host, forked_from, parent_session};
+use odla_core::extension::{self, Extension, Host, forked_from, is_child, parent_session, started_by_another};
 use odla_core::extension::tmux::{self, Kind, Tmux};
 use odla_core::settings::Settings;
 use odla_core::decision::DecisionModel;
 use odla_core::mcp::{Server, Servers};
 use odla_core::model::{Delta, Effort};
+use odla_core::paths;
 use odla_core::provider::{self, ModelInfo, RigClient};
 use odla_core::session::{self, InUse, Session, Starter, Used};
 use odla_core::skills;
@@ -127,6 +128,20 @@ enum Action {
     /// Print the conversation in a session's file.
     #[command(name = "__log", hide = true)]
     Log { session: PathBuf },
+    /// Serve the local MCP servers for the odlas of this build that ask.
+    #[command(name = "__mcp-broker", hide = true)]
+    McpBroker {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        exe: String,
+        #[arg(long)]
+        config: String,
+        #[arg(long)]
+        cwd: PathBuf,
+        #[arg(long)]
+        idle_secs: Option<u64>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -171,7 +186,7 @@ impl Shared {
         let mut mcp = Servers::load(cwd, mcp_idle_after);
         let names: Vec<&str> = [MAIN].into_iter().chain(types.keys().map(String::as_str)).collect();
         let other_mcp = Arc::new(mcp.split(agent.as_deref().unwrap_or(MAIN), &names));
-        let (extensions, more) = extension::load(&Settings::load(), interactive, agent.as_deref());
+        let (extensions, more) = extension::load(&Settings::load(), interactive, agent.as_deref(), &names);
         let problems = mcp.problems.iter().cloned().chain(more).chain(approval::problem()).collect();
         let (mcp, types) = (Arc::new(mcp), Arc::new(types));
         let host = Host::with_mcp(model_info, Arc::clone(&mcp));
@@ -255,11 +270,6 @@ fn not_restored(used: &Used, error: &anyhow::Error) -> String {
     format!("Could not go on with {}, which this session used: {error:#}", used.model)
 }
 
-/// Whether another agent started this one. Nobody may be looking at its pane.
-fn is_child() -> bool {
-    parent_session().is_some()
-}
-
 /// What an agent is started with.
 struct Setup {
     model: ModelConfig,
@@ -292,7 +302,7 @@ fn model_info(model: &ModelConfig) -> Option<ModelInfo> {
 /// this process 8 MB for as long as it runs. Empty when the other one fails.
 fn model_infos<'a>(models: impl IntoIterator<Item = &'a ModelConfig>) -> Vec<Option<ModelInfo>> {
     let names = models.into_iter().flat_map(|model| [&model.vendor, &model.model]);
-    let output = std::env::current_exe().and_then(|program| std::process::Command::new(program).args(["__model", "--"]).args(names).output());
+    let output = paths::executable().and_then(|program| std::process::Command::new(program).args(["__model", "--"]).args(names).output());
     let text = output.map(|output| String::from_utf8_lossy(&output.stdout).into_owned()).unwrap_or_default();
     text.lines().map(ModelInfo::from_json).collect()
 }
@@ -385,7 +395,8 @@ impl Setup {
             model: Arc::new(RigClient::from_config(&self.model, self.info.clone())?),
             model_name: self.model.name.clone(),
             compaction_model: self.compaction_model.clone(),
-            judge: self.decisions.clone().filter(|_| self.checkpoints),
+            decisions: self.decisions.clone(),
+            compact_at_checkpoints: self.checkpoints,
             summarize_after: self.summarize_after,
             compaction_log: Some(odla_core::paths::compactions()),
             tools: self.tools(),
@@ -405,12 +416,22 @@ impl Setup {
         })
     }
 
+    fn sync_fork_arguments(&self) {
+        if let Some(tmux) = self.shared.host.extension::<Tmux>() {
+            tmux.set_fork_arguments(self.launch_arguments(None));
+        }
+    }
+
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
         let mut tools = tools::builtin(self.shared.interactive);
         let host = || self.shared.host.clone();
         tools.push(Arc::new(tools::History(host())));
         if self.shared.interactive {
             tools.push(Arc::new(tools::Jobs(host())));
+        }
+        // The user is with this one in chat. An agent started by another is in a pane
+        // nobody may be looking at, and peers can see that it is waiting for an answer.
+        if self.shared.interactive && started_by_another() {
             tools.push(Arc::new(tools::AskUser(host())));
         }
         tools.push(Arc::new(tools::Status(host())));
@@ -431,10 +452,10 @@ impl Setup {
         if self.shared.agent.is_some() {
             return Ok(Vec::new());
         }
-        let program = std::env::current_exe()?.to_str().context("odla's path is not text")?.to_owned();
+        let program = paths::executable()?.to_str().context("odla's path is not text")?.to_owned();
         let command = |more: &[&str]| [&[program.as_str(), "-i"], more].concat().into_iter().map(str::to_owned).collect();
         // A fork gets the same descriptions as its parent, and is told in other ways.
-        let child = is_child() && forked_from().is_none();
+        let child = started_by_another();
         let mut agents = Vec::new();
         if !child {
             agents.push(Kind {
@@ -449,10 +470,6 @@ impl Setup {
         }
         for (name, agent) in &*self.shared.types {
             let servers = Servers::describe(self.shared.other_mcp.iter().filter(|server| !server.config.excludes(name)));
-            // One that is built in has nothing to work with until there is a server for it.
-            if servers.is_empty() && !agent.by_user {
-                continue;
-            }
             let mut about = agent.about.clone().unwrap_or_default();
             if child {
                 // Its reply goes to its parent when its turn ends and none of these works.
@@ -506,9 +523,15 @@ async fn odla() -> anyhow::Result<()> {
         }
         Some(Action::Mcp { action }) => return mcp(action).await,
         Some(Action::Log { session }) => return log(&session),
+        Some(Action::McpBroker { socket, exe, config, cwd, idle_secs }) => {
+            return odla_core::mcp::broker::run(odla_core::mcp::broker::Args { socket, exe, config, cwd, idle_secs }).await;
+        }
         None => {}
     }
 
+    // A woken odla starts in the terminal its sleeping self left (cursor hidden,
+    // bracketed paste on); put it back if it ends before the interface starts.
+    let mut wake_guard = cli.woken.is_some().then(tui::WakeGuard::new);
     let _lock = match &cli.woken {
         // SAFETY: only `odla-ghost` passes this, with files that are open for us.
         Some(woken) => unsafe { odla_core::sleep::wake(&woken.left, cli.caller)? },
@@ -536,8 +559,9 @@ async fn odla() -> anyhow::Result<()> {
         path => path,
     };
     let opened = path.map(|path| {
-        // A session a reload carries may not have a file yet.
-        if path.exists() { Session::open(&path) } else { Ok((Session::fresh_at(&path, &cwd), Vec::new())) }
+        // A session a reload carries may not have a file yet, or only one
+        // whose header was never written whole.
+        if Session::has_header(&path) { Session::open(&path) } else { Ok((Session::fresh_at(&path, &cwd), Vec::new())) }
     }).transpose().map_err(|error| {
         if error.is::<InUse>() { anyhow::anyhow!("{error} With --fork, you go on in a copy.") } else { error }
     })?;
@@ -546,7 +570,13 @@ async fn odla() -> anyhow::Result<()> {
     if interactive && !is_child() && cli.woken.is_none() && !tui::approval::at_start(Some((&cwd, session, tmux.as_ref().map(Tmux::pane)))).await? {
         return Ok(());
     }
-    let config = config::Config::load()?;
+    let (config, warnings) = match config::Config::load_with_warnings() {
+        Ok(found) => found,
+        // A sleeping session has nobody to fix the file, and must not end for it:
+        // go on with the built-in settings, and say why where problems are shown.
+        Err(error) if cli.woken.is_some() => (config::Config::built_in(), vec![format!("Using the built-in settings instead: {error:#}")]),
+        Err(error) => return Err(error),
+    };
     let types = config.agents()?;
     let agent = cli.agent.or(cli.scout.then(|| config::SCOUT.into()));
     let type_model = match &agent {
@@ -556,7 +586,7 @@ async fn odla() -> anyhow::Result<()> {
         }
         None => None,
     };
-    let asked = Asked { model: cli.model.or_else(|| std::env::var("ODLE_MODEL").ok()), effort: cli.effort, type_model };
+    let asked = Asked { model: cli.model, effort: cli.effort, type_model };
     let used = opened.as_ref().and_then(|(session, _)| session.used.as_ref());
     let (model, effort) = asked.or_usable(used, &config)?;
     let trust = match (cli.approve, cli.no_approve) {
@@ -568,6 +598,7 @@ async fn odla() -> anyhow::Result<()> {
         }),
     };
     let mut shared = Shared::new(&cwd, interactive, types, config.mcp_idle_after(), agent, cli.exclude_tools, tmux.clone())?;
+    shared.problems.extend(warnings);
     shared.shows = tui::Shows { results: cli.show_results || (!cli.hide_results && config.show_results()), thinking: cli.show_thinking, compact: cli.compact || !cli.hide_compact };
     shared.host.set_compact_view(shared.shows.compact);
     let (mcp, host) = (Arc::clone(&shared.mcp), shared.host.clone());
@@ -577,6 +608,9 @@ async fn odla() -> anyhow::Result<()> {
         None if cli.reloaded => tui::Before::Reload,
         None => tui::Before::Nothing,
     };
+    if interactive && let Some(guard) = &mut wake_guard {
+        guard.disarm();
+    }
     let result = start(setup, opened, cli.prompt, cli.draft, before, interactive, cli.resume.then_some(asked)).await;
     host.close().await;
     if let Some(tmux) = tmux {

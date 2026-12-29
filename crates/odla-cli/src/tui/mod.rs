@@ -43,7 +43,7 @@ use odla_core::config::{Config, ModelConfig};
 use odla_core::context;
 use odla_core::dialog::{Input as DialogInput, Step, WaitReason};
 use odla_core::duration;
-use odla_core::extension::{ShownReply, restart_others, startup_wait, woken};
+use odla_core::extension::{JOBS, ShownReply, is_child, restart_others, startup_wait, woken};
 use odla_core::session::{InUse, Session, TreeNode, branch_message, branch_summary, is_summary, ran};
 use odla_core::settings::Settings;
 use odla_core::skills;
@@ -98,7 +98,7 @@ const HELP: &str = "Esc stops the work.\n\
 !<command> runs a command and shows the model its output; !!<command> does not show it.\n\
 Esc Esc or /tree browses branches when idle; Alt+Enter there also sums up the one you leave.\n\
 /reply answers the last reply part by part, with each part quoted above its answer.\n\
-/new (or /clear)  /resume  /compact  /retry  /reload [all|force]  /reload-quick [all|force]  /model [provider/model or role]  /effort <level>  /unstash  /skills  /mcp  /trust  /quit\n\
+/new (or /clear)  /resume  /compact  /retry  /reload [all|force]  /reload-quick [all|force]  /model [provider/model or role]  /effort <level>  /unstash  /skills  /mcp  /trust  /stats  /quit\n\
 /sleep takes less memory until the next key or message.\n\
 /<skill> <what to do> uses a skill. Tab completes a name after /.";
 
@@ -142,10 +142,11 @@ impl RawMode {
     }
 }
 
-impl Drop for RawMode {
-    fn drop(&mut self) {
+impl RawMode {
+    /// What `enter` turned on, off again.
+    fn restore(tmux: bool) {
         let mut out = stdout().lock();
-        if self.tmux {
+        if tmux {
             let _ = out.write_all(b"\x1b[>4;0m");
         } else {
             let _ = execute!(out, PopKeyboardEnhancementFlags);
@@ -153,7 +154,41 @@ impl Drop for RawMode {
         let _ = execute!(out, DisableBracketedPaste, cursor::Show);
         drop(out);
         let _ = terminal::disable_raw_mode();
+    }
+}
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        Self::restore(self.tmux);
         println!();
+    }
+}
+
+/// A woken odla starts in the terminal its sleeping self left: cursor hidden and
+/// bracketed paste on, as the ghost waited. If it ends before the interface
+/// starts and puts the terminal back itself, this does it instead.
+pub struct WakeGuard {
+    tmux: bool,
+    armed: bool,
+}
+
+impl WakeGuard {
+    pub fn new() -> Self {
+        Self { tmux: std::env::var_os("TMUX").is_some(), armed: true }
+    }
+
+    /// The interface has the terminal now, and puts it back itself.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for WakeGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            RawMode::restore(self.tmux);
+            println!();
+        }
     }
 }
 
@@ -181,7 +216,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     let mut screen = Screen::new(stdout());
     let mut hangup = signal(SignalKind::hangup())?;
     let mut terminate = signal(SignalKind::terminate())?;
-    let asks = setup.unanswered() && !crate::is_child();
+    let asks = setup.unanswered() && !is_child();
     // Keys typed before the question can be seen are no answer to it.
     while asks && poll(Duration::ZERO)? {
         read()?;
@@ -209,7 +244,11 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     if let Some(error) = problem {
         app.note(&format!("{error:#}"), Style::new().fg(Color::Red));
     }
-    app.show_context();
+    app.show_context(!matches!(before, Before::Asleep(..)));
+    // What is noted above is not the replay's. A process that replaces this one
+    // in the same terminal, as a reload does, drops the replay and keeps these:
+    // the terminal still has the history, printed by the process before it.
+    let noted = app.done.len();
     match start {
         Start::New => {}
         Start::Open(session, history) => app.open(App::agent_config(&app.setup)?, *session, history),
@@ -219,6 +258,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     match before {
         Before::Nothing => {}
         Before::Reload => {
+            app.done.drain(noted..);
             app.note("Reloaded Odla.", dim());
             if let Some((build, quick)) = reload::without_ghost(&app.setup.cwd) {
                 app.reload = Some(Reload { build, quick, all: false, force: false, by_model: false, only_ghost: true });
@@ -229,6 +269,11 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
             app.take_done();
             app.width = width;
             screen.resume(live);
+            // What is wrong since sleeping is not on the terminal yet.
+            if !app.setup.shared.problems.is_empty() {
+                let problems = app.setup.shared.problems.join("\n");
+                app.note(&problems, Style::new().fg(Color::Yellow));
+            }
         }
     }
     if let Some(prompt) = prompt {
@@ -259,7 +304,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
         let idle = app.is_free() && app.leaving.is_none();
         app.tip.wait(idle, Instant::now());
         let wait = if dirty { Some(FRAME) } else { app.working.map(|_| SPIN).or_else(|| app.moves()) };
-        let next = wait.map(|wait| drawn + wait).into_iter().chain(app.reflow_at).chain(app.recent_at).min();
+        let next = wait.map(|wait| drawn + wait).into_iter().chain(app.reflow_at).chain(app.recent_at).chain(app.jobs_at).chain(app.wake_at).min();
         // All that happens is drawn.
         let sleep = app.setup.sleep_after.filter(|_| !dirty && app.can_sleep()).map(|after| drawn + after);
         tokio::select! {
@@ -381,7 +426,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                         Some(Err(_)) | None => return Ok(()),
                     },
                     // It is drawn above.
-                    () = until(app.reflow_at.into_iter().chain(app.recent_at).min()) => {}
+                    () = until(app.reflow_at.into_iter().chain(app.recent_at).chain(app.jobs_at).chain(app.wake_at).min()) => {}
                     _ = hangup.recv() => return Ok(()),
                     _ = terminate.recv() => return Ok(()),
                 }
@@ -532,6 +577,8 @@ struct App {
     thought: String,
     /// What else it does, next to the spinner.
     doing: Option<&'static str>,
+    /// The model has begun writing this call, but the tool is not running yet.
+    tool_input: Option<String>,
     /// Each with what is shown of it.
     running: Vec<(ToolCall, View)>,
     /// The last call that finished, with its name and when: shown grey in
@@ -539,6 +586,15 @@ struct App {
     recent: Option<(String, View, Instant)>,
     /// When the recent call as drawn will dim or disappear.
     recent_at: Option<Instant>,
+    /// When the waiting-for-jobs line is drawn again, to count up.
+    jobs_at: Option<Instant>,
+    /// A job that ended and woke the agent, in compact view: shown dim where
+    /// the recent call is, and gone again after RECENT, instead of staying
+    /// in the chat as a note. Other wakes, such as an agent reporting, stay
+    /// notes wherever they were told.
+    wake: Option<(String, Instant)>,
+    /// When the wake as drawn will dim or disappear.
+    wake_at: Option<Instant>,
     /// The command that the user runs, and whether the model is told.
     shell: Option<(String, bool)>,
     /// Prompts sent that the agent has not taken up yet.
@@ -654,9 +710,13 @@ impl App {
             reply: String::new(),
             thought: String::new(),
             doing: None,
+            tool_input: None,
             running: Vec::new(),
             recent: None,
             recent_at: None,
+            jobs_at: None,
+            wake: None,
+            wake_at: None,
             shell: None,
             pending: Vec::new(),
             working: None,
@@ -732,7 +792,7 @@ impl App {
     }
 
     /// Say which instruction files and skills are in use, under headings.
-    fn show_context(&mut self) {
+    fn show_context(&mut self, problems: bool) {
         fn section(lines: &mut Vec<Line<'static>>, title: &str, body: Vec<Line<'static>>) {
             if body.is_empty() {
                 return;
@@ -765,7 +825,7 @@ impl App {
         if !self.setup.trusted() && !left_out.is_empty() {
             self.note(&format!("Not used, as you do not trust this project: {left_out} (/trust changes that)"), Style::new().fg(Color::Yellow));
         }
-        if !self.setup.shared.problems.is_empty() {
+        if problems && !self.setup.shared.problems.is_empty() {
             self.note(&self.setup.shared.problems.join("\n"), Style::new().fg(Color::Yellow));
         }
     }
@@ -879,7 +939,9 @@ impl App {
             let configs: Vec<_> = models.iter().map(|name| config.model(name).ok()).collect();
             let mut infos = model_infos(configs.iter().flatten()).into_iter();
             let windows: Vec<_> = configs.iter().map(|model| context_window(model.as_ref()?, infos.next().flatten().as_ref())).collect();
-            let mut picker = Picker::models(models, &windows, &self.setup.model.name, config.default_model());
+            let host = &self.setup.shared.host;
+            let colors: Vec<_> = models.iter().map(|name| host.provider_color(name.split('/').next().unwrap_or(name))).collect();
+            let mut picker = Picker::models(models, &windows, &colors, &self.setup.model.name, config.default_model());
             picker.paste(query);
             self.picker = Some(picker);
         }
@@ -914,8 +976,10 @@ impl App {
 
     /// Go on with the same conversation in an agent with `config`.
     fn restart(&mut self, config: odla_core::agent::Config) -> anyhow::Result<()> {
-        let (session, history) = if self.session.exists() {
+        let (session, history) = if Session::has_header(&self.session) {
             Session::open(&self.session)?
+        } else if self.session.exists() {
+            (Session::fresh_at(&self.session, &self.setup.cwd), Vec::new())
         } else {
             (self.setup.new_session(), Vec::new())
         };
@@ -1140,12 +1204,44 @@ impl App {
             // Keep the deadline of what was actually drawn, even if the write runs past it.
             self.recent_at = Some(next);
         }
+        self.wake_at = None;
+        if compact && !self.asleep && let Some((text, since)) = &self.wake {
+            match recent_frame(*since, Instant::now()) {
+                Some((style, next)) => {
+                    for line in clean(text).lines() {
+                        lines.extend(wrap(&Line::styled(line.to_owned(), style), width, &[]));
+                    }
+                    self.wake_at = Some(next);
+                }
+                None => self.wake = None,
+            }
+        }
         for (kind, prompt) in &self.pending {
             let label = match kind {
                 PromptKind::Steering => "⎈",
                 PromptKind::FollowUp | PromptKind::Wake => "⏳",
             };
             lines.extend(prompt_lines(&format!("{label} {prompt}"), width, dim()));
+        }
+        // The turn is over but a job goes on and will wake the agent: say so,
+        // where the idle prompt alone would look like nothing is left to come.
+        self.jobs_at = None;
+        if !self.asleep && self.working.is_none() && self.shell.is_none()
+            && self.dialog.is_none() && self.picker.is_none() && self.answers.is_none()
+            && self.question.is_none() && self.approval.is_none()
+            && self.setup.shared.host.has_jobs()
+        {
+            // A call in a script resolves to the script's job, so a job is
+            // shown once, by its number, not once per part.
+            let mut shown: Vec<u32> = Vec::new();
+            for call in self.setup.shared.host.calls() {
+                let Some(number) = call.job else { continue };
+                if shown.contains(&number) { continue; }
+                shown.push(number);
+                let text = format!("Waiting for job {number} · {} · {}", duration::human(call.since.elapsed()), call.about);
+                lines.push(cut(Line::styled(text, dim()), width));
+            }
+            self.jobs_at = Some(Instant::now() + Duration::from_secs(1));
         }
         if let Some(since) = self.building.or(self.working) {
             let elapsed = since.elapsed();
@@ -1159,6 +1255,9 @@ impl App {
             let ids: Vec<String> = self.running.iter().map(|(call, _)| call.id.to_string()).collect();
             let mut spans = spinners(frame, &ids, &self.setup.shared.host.held_up());
             spans.push(Span::styled(format!(" {}", duration::human(elapsed)), yellow));
+            if let Some(name) = &self.tool_input {
+                spans.push(Span::styled(format!(" · Tool input: {name}"), yellow));
+            }
             if let Some(speed) = self.speed.span() {
                 spans.extend([Span::styled(" · ", yellow), speed]);
             }
@@ -1234,7 +1333,8 @@ impl App {
         let effort = (!self.setup.efforts.is_empty()).then_some(self.setup.effort);
         let mut spans = status::bar(self.context, self.setup.shared.host.state().cost);
         spans.push(Span::raw(" "));
-        spans.extend(status::model(self.setup.model.short_name(), self.setup.context_window(), effort));
+        let color = self.setup.shared.host.provider_color(&self.setup.model.provider).and_then(view::color);
+        spans.extend(status::model(self.setup.model.short_name(), self.setup.context_window(), effort, color));
 
         let mut parts = Vec::new();
         if self.asleep {
@@ -1243,27 +1343,28 @@ impl App {
         if self.stash.is_some() {
             parts.push(vec![Span::styled("prompt stashed", dim())]);
         }
-        if !self.setup.shared.shows.results {
-            parts.push(vec![Span::styled("results hidden", dim())]);
-        }
         if self.setup.shared.shows.thinking {
             parts.push(vec![Span::styled("thinking shown", dim())]);
         }
-        if self.setup.shared.shows.compact {
-            parts.push(vec![Span::styled("compact", dim())]);
-        }
-        parts.extend(self.speed.span().map(|span| vec![span]));
-        parts.extend(self.context.map(|(used, _)| vec![Span::styled(status::tokens(used), dim())]));
-        parts.extend(self.cached.map(|percent| vec![Span::styled(format!("cache {percent}%"), dim())]));
-        parts.extend(self.statuses.values().map(|line| view::status(line).collect()));
+        // Extensions are asked last and kept longest: in a narrow pane the
+        // plainer parts (the view toggles) give way before what they report,
+        // such as how many jobs run, is cut off at the end of the bar.
+        let mine: Vec<Vec<Span<'static>>> = self.statuses.values().map(|line| view::status(line).collect()).collect();
         let separator = || Span::styled(" · ", dim());
-        let after: Vec<Span> = parts.into_iter().flat_map(|part| [separator()].into_iter().chain(part)).collect();
-
-        spans.push(separator());
-        let taken: usize = spans.iter().chain(&after).map(Span::width).sum();
+        let joined = |parts: &[Vec<Span<'static>>]| parts.iter().flat_map(|part| [separator()].into_iter().chain(part.iter().cloned())).collect::<Vec<Span<'static>>>();
+        let width_of = |parts: &[Vec<Span<'static>>]| parts.iter().map(|part| 3 + part.iter().map(Span::width).sum::<usize>()).sum::<usize>();
+        let left: usize = spans.iter().map(Span::width).sum();
+        while left + width_of(&parts) + width_of(&mine) > width && parts.pop().is_some() {}
+        let taken = left + width_of(&parts) + width_of(&mine);
         let branch = self.branch.as_deref().map(clean);
-        spans.extend(status::place(&clean(&home_relative(&self.setup.cwd)), branch.as_deref(), width.saturating_sub(taken)));
-        spans.extend(after);
+        let room = width.saturating_sub(taken + 3);
+        let place: Vec<Span> = status::place(&clean(&home_relative(&self.setup.cwd)), branch.as_deref(), room);
+        if place.iter().map(Span::width).sum::<usize>() <= room && !place.is_empty() {
+            spans.push(separator());
+            spans.extend(place);
+        }
+        spans.extend(joined(&parts));
+        spans.extend(joined(&mine));
         Line::from(spans)
     }
 
@@ -1273,7 +1374,15 @@ impl App {
         match event {
             Event::Prompt { kind: PromptKind::Wake, text } => {
                 self.start_working();
-                self.note(woken(&text).map_or(text.as_str(), |wake| self.agent.wake_preview(wake)), dim());
+                // A job ending is a call finishing, not a message to keep:
+                // in compact view it fades like the recent call. Outside it,
+                // and for every other wake, it stays a note in the chat.
+                match woken(&text) {
+                    Some((name, rest)) if name == JOBS && self.setup.shared.shows.compact => {
+                        self.wake = Some((self.agent.wake_preview((name, rest)).to_owned(), Instant::now()));
+                    }
+                    _ => self.note(woken(&text).map_or(text.as_str(), |wake| self.agent.wake_preview(wake)), dim()),
+                }
             }
             Event::Prompt { kind, text } => {
                 self.remove_pending(kind, &text);
@@ -1313,8 +1422,10 @@ impl App {
                 self.thought.push_str(&clean(&text));
                 self.print_thought(false);
             }
+            Event::Delta(Delta::ToolInput(name)) => self.tool_input = Some(clean(&name)),
             Event::Delta(Delta::Arguments(json)) => self.speed.delta(&json),
             Event::Reply { id, message, usage, time, miss } => {
+                self.tool_input = None;
                 self.speed.reply(&usage, time);
                 self.doing = None;
                 self.reply = String::new();
@@ -1349,7 +1460,7 @@ impl App {
             }
             Event::ToolEnd { call, output } => {
                 if call.function.name.as_str() == reload::TOOL_NAME && !output.is_error {
-                    let quick = call.function.arguments["quick"] == true;
+                    let quick = call.function.arguments.get("quick").is_some_and(|value| value.as_bool() == Some(true));
                     match reload::build(&self.setup.cwd) {
                         // What the user asked for stays.
                         Ok(_) if self.reload.as_ref().is_some_and(|reload| !reload.by_model) => {}
@@ -1372,6 +1483,7 @@ impl App {
                 self.try_model();
             }
             Event::Retry { attempt, wait, error } => {
+                self.tool_input = None;
                 self.speed.drop_reply();
                 self.reply.clear();
                 self.thought.clear();
@@ -1430,6 +1542,7 @@ impl App {
                 self.speed.drop_reply();
                 self.print_thought(true);
                 let partial = std::mem::take(&mut self.reply);
+                self.tool_input = None;
                 self.add_reply(partial, None);
                 self.doing = None;
                 self.running.clear();
@@ -1586,14 +1699,17 @@ impl App {
             Action::PasteImage => self.paste_image = true,
             Action::ToggleResults => {
                 self.setup.shared.shows.results ^= true;
+                self.setup.sync_fork_arguments();
                 self.reflow_at = Some(Instant::now());
             }
             Action::ToggleThinking => {
                 self.setup.shared.shows.thinking ^= true;
+                self.setup.sync_fork_arguments();
                 self.reflow_at = Some(Instant::now());
             }
             Action::ToggleCompact => {
                 self.setup.shared.shows.compact ^= true;
+                self.setup.sync_fork_arguments();
                 self.setup.shared.host.set_compact_view(self.setup.shared.shows.compact);
                 self.reflow_at = Some(Instant::now());
             }
@@ -1605,7 +1721,18 @@ impl App {
     fn update_menu(&mut self) {
         match self.editor.naming() {
             Some(name) => self.menu.get_or_insert_with(|| Menu::new(&self.setup.cwd, self.setup.trusted(), self.agent.commands())).filter(name),
-            None => self.menu = None,
+            None => match self.editor.arguing().map(|(name, argument)| (name.to_owned(), argument.to_owned())) {
+                // The commands whose arguments are worth offering by name, with what each takes.
+                Some((ref command, ref argument)) if matches!(command.as_str(), "reload" | "reload-quick" | "effort" | "jobs") => {
+                    let items = match command.as_str() {
+                        "effort" => self.setup.efforts.iter().map(|effort| (effort.name().to_owned(), if *effort == self.setup.effort { "the level in use".to_owned() } else { String::new() })).collect(),
+                        "jobs" => vec![("stop".to_owned(), "Stop a background job, then its number".to_owned())],
+                        _ => [("all", "Build once, then reload every open session, each once it is free"), ("force", "Stop this session's work at once instead of waiting until it is free")].into_iter().map(|(name, about)| (name.to_owned(), about.to_owned())).collect(),
+                    };
+                    self.menu.get_or_insert_with(|| Menu::new(&self.setup.cwd, self.setup.trusted(), self.agent.commands())).filter_argument(command, argument, items)
+                }
+                _ => self.menu = None,
+            },
         }
     }
 
@@ -1618,12 +1745,19 @@ impl App {
             KeyCode::Up => menu.up(),
             KeyCode::Down => menu.down(),
             KeyCode::Esc => menu.close(),
-            // Enter sends a name that is complete.
+            // Enter sends a name, or an argument, that is complete.
             KeyCode::Enter if menu.marked() == self.editor.naming() => return false,
+            KeyCode::Enter if self.editor.arguing().is_some_and(|(_, typed)| menu.marked() == Some(typed)) => return false,
             KeyCode::Tab | KeyCode::Enter => {
                 let name = menu.marked().unwrap_or_default().to_owned();
+                let command = menu.for_command().map(str::to_owned);
                 self.menu = None;
-                self.editor.set(&format!("/{name} "));
+                // `stop` is followed by a number that is still to type.
+                self.editor.set(&match command.as_deref() {
+                    Some("jobs") => format!("/jobs {name} "),
+                    Some(command) => format!("/{command} {name}"),
+                    None => format!("/{name} "),
+                });
                 // These show something without an argument, so they need no second key.
                 if matches!(name.as_str(), "model" | "mcp") {
                     match self.command(&name) {
@@ -1670,6 +1804,7 @@ impl App {
 
     fn set_effort(&mut self, effort: Effort) {
         self.setup.effort = effort;
+        self.setup.sync_fork_arguments();
         self.agent.send(Command::SetEffort(effort));
     }
 
@@ -1816,6 +1951,21 @@ impl App {
         }
     }
 
+    /// The token count, cache and speed of the last reply, as they were in the status bar.
+    fn stats(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some((used, _)) = self.context {
+            parts.push(format!("{} tokens", status::tokens(used)));
+        }
+        if let Some(percent) = self.cached {
+            parts.push(format!("cache {percent}%"));
+        }
+        if let Some(speed) = self.speed.text() {
+            parts.push(speed);
+        }
+        if parts.is_empty() { "No stats yet.".into() } else { parts.join(" \u{00b7} ") }
+    }
+
     fn run_command(&mut self, command: &str) -> anyhow::Result<bool> {
         let (name, argument) = command.trim().split_once(char::is_whitespace).unwrap_or((command.trim(), ""));
         let name = if name == "clear" { "new" } else { name };
@@ -1832,7 +1982,7 @@ impl App {
             "new" => {
                 self.open(Self::agent_config(&self.setup)?, self.setup.new_session(), Vec::new());
                 self.separator("New session.");
-                self.show_context();
+                self.show_context(true);
             }
             "skills" => self.list_skills(),
             "mcp" => match argument.split_once(char::is_whitespace) {
@@ -1867,6 +2017,10 @@ impl App {
                 if self.answers.is_none() {
                     self.note("There is no reply to answer yet.", dim());
                 }
+            }
+            "stats" => {
+                anyhow::ensure!(argument.is_empty(), "Use /stats alone.");
+                self.note(&self.stats(), dim());
             }
             "jobs" => match argument.strip_prefix("stop").map(|number| number.trim().parse()) {
                 Some(Ok(number)) => {
@@ -1943,7 +2097,7 @@ impl App {
             return self.note(&format!("{error:#}"), Style::new().fg(Color::Red));
         }
         self.note(if self.setup.trusted() { "This project is trusted." } else { "This project is not trusted." }, dim());
-        self.show_context();
+        self.show_context(true);
     }
 
     fn answers_key(&mut self, key: KeyEvent) {

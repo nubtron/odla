@@ -209,8 +209,8 @@ fn describe(tool: &ToolSpec) -> String {
     // What these return to a script differs from what they return to the model.
     match tool.name.as_str() {
         "read" => "- read(path, {offset=, limit=}): the text of a file, all of it unless given a first line and a \
-                   number of lines. Of an image (PNG, JPEG, GIF or WebP), a table with its path, which you see only if \
-                   you inspect, print or return it."
+                   number of lines. Of an image (PNG, JPEG, GIF or WebP), a table with its path and image (its kept name, \
+                   which decide takes as odla:<name>), seen only if you inspect, print or return it."
             .into(),
         "write" => "- write(path, content): create a file or replace all of its content. Missing directories are \
                     created."
@@ -228,7 +228,7 @@ fn describe(tool: &ToolSpec) -> String {
             background.map(|about| format!(" background, of all scripts of the call: {about}.")).unwrap_or_default()
         ),
         "decide" => format!(
-            "- decide(state, questions, {{each=}}): {} state is a text or a table. questions has, by names of your \
+            "- decide(state, questions, {{each=}}): {} state is a text, a table, or a list of parts, with image parts in it as the description says. questions has, by names of your \
              choice, any of\n    \"a yes or no question\", answered with the probability of yes, from 0 to 1\n    \
              {{ask=, yes=, no=}}, the same, saying what each answer means\n    {{ask=, options={{name=meaning, ...}}}}, \
              answered with {{choice=, probabilities=}}; an option such as none helps when nothing may fit\n    {{ask=, \
@@ -591,7 +591,20 @@ where
         let more = if hidden > 0 { format!("{hidden} earlier calls, ") } else { String::new() };
         text += &format!("\n[Already done, and not undone: {more}{}]", done.join(", "));
     }
+    if !whole {
+        // The failure, and what came after the printed output, are not in `printed`'s cap.
+        text = capped(text, max);
+    }
     ToolOutput { images, ..ToolOutput::error(text) }
+}
+
+/// `text` cut to `max` like the output of a command, as [`printed`] cuts a file.
+fn capped(text: String, max: usize) -> String {
+    let mut output = Output::new(max);
+    if output.push(text.as_bytes()).is_err() {
+        return text;
+    }
+    output.finish().unwrap_or(text)
 }
 
 /// What was printed to the file at `path`, cut to `max` like the output of a command.
@@ -1037,6 +1050,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_script_reads_an_images_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend_from_slice(&[0, 0, 0, 13]);
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes.extend_from_slice(&[8, 2, 0, 0, 0]);
+        std::fs::write(dir.path().join("x.png"), &bytes).unwrap();
+        let code = "local r = read('x.png') print(r.image ~= nil, r.path ~= nil, r.image:match('%.png$') ~= nil)";
+        assert!(ok(dir.path(), code).await.starts_with("true\ttrue\ttrue\n"));
+    }
+
+    #[tokio::test]
     async fn workspace_and_checked_commands() {
         let dir = tempfile::tempdir().unwrap();
         let code = r#"
@@ -1340,6 +1367,11 @@ mod tests {
         assert!(error(dir.path(), "read('x', 1, 2)").await.contains("it takes path, then a table with limit, offset"));
         assert!(error(dir.path(), "parallel('x')").await.contains("job 1"));
         assert_eq!(ok(dir.path(), "local good, e = pcall(read, 'none') print(good, type(e))").await, "false\tstring\n");
+        // A failure itself is cut like what was printed, not appended whole after it.
+        let text = error(dir.path(), "error('begin' .. string.rep('x', 200000) .. 'end', 0)").await;
+        assert!(text.starts_with("[begin") && text.ends_with("end]") && text.contains("were cut here") && text.len() < MAX_PRINTED + 300, "{} {}", text.len(), text);
+        let text = error(dir.path(), "io.write(string.rep('y', 200000)) error('oops', 0)").await;
+        assert!(text.contains("were cut here") && text.len() < MAX_PRINTED + 400, "{} {}", text.len(), text);
     }
 
     #[tokio::test]

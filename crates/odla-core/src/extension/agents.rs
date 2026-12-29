@@ -1,7 +1,7 @@
 //! Messages between the odlas that are open. Each listens on a socket named
 //! after its process, so who can be connected to is there, and an answer means
-//! that the message arrived. Nothing is kept in files, and nothing looks from
-//! time to time. tmux is not needed, but the id of a pane is an address.
+//! that the message arrived. Nothing is kept in files. tmux is not needed,
+//! but the id of a pane is an address.
 
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder};
@@ -27,9 +27,11 @@ use tokio::time::{Instant, sleep, timeout};
 
 use super::{CommandSpec, Extension, Host, Loader};
 use crate::agent::{Event, Outcome, PromptKind};
+use crate::config::MAIN;
 use crate::dialog::WaitReason;
-use crate::mcp::keys;
 use super::tmux::{self, Tmux};
+use crate::mcp::{key_allowed_at, keys};
+use crate::model::Delta;
 use crate::tools::{MAX_BYTES, Tool, ToolCtx, ToolOutput, ToolSpec, fit, parse, argument};
 use crate::session::{self, Session};
 use crate::paths;
@@ -48,12 +50,24 @@ pub fn parent_session() -> Option<String> {
 pub fn forked_from() -> Option<String> {
     std::env::var(FORK).ok()
 }
+/// Whether another agent started this process.
+pub fn is_child() -> bool {
+    parent_session().is_some()
+}
+
+/// Whether another agent started this one with a fresh conversation.
+pub fn started_by_another() -> bool {
+    is_child() && forked_from().is_none()
+}
+
 /// The most a message may hold. A report can be a little longer than
 /// [`MAX_BYTES`], and JSON escapes make it longer still.
 const MAX_TEXT: usize = 32 * 1024;
 const MAX_LINE: u64 = 8 * MAX_BYTES as u64;
 /// How long another odla may take to answer.
 const PATIENCE: Duration = Duration::from_secs(2);
+/// Drawing the agent tree should not wait for a busy or restarting child.
+const ACTIVITY_WAIT: Duration = Duration::from_millis(100);
 /// How long one that restarts, as on `/reload`, is waited for.
 const RESTART: Duration = Duration::from_secs(3);
 /// How long an agent that is opened again may take to start.
@@ -93,6 +107,34 @@ pub enum Delivery {
     FollowUp,
 }
 
+/// A snapshot for the parent’s tree, not a message to its model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Activity {
+    Thinking,
+    Reading,
+    Searching,
+    RunningCommand,
+    Writing,
+    Summarizing,
+    #[serde(other)]
+    UsingTool,
+}
+
+impl Activity {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Thinking => "thinking",
+            Self::Reading => "reading files",
+            Self::Searching => "searching",
+            Self::RunningCommand => "running a command",
+            Self::Writing => "writing a reply",
+            Self::Summarizing => "summarizing",
+            Self::UsingTool => "using a tool",
+        }
+    }
+}
+
 /// What others are told about an odla.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -102,6 +144,9 @@ pub struct Peer {
     pub pane: Option<String>,
     pub cwd: PathBuf,
     pub working: bool,
+    /// Last activity of this turn, if the peer supplies it. No tool arguments or text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<Activity>,
     /// A human needs to answer, whether or not a turn is active.
     pub waiting: Option<WaitReason>,
     /// The start of the last prompt.
@@ -153,8 +198,10 @@ enum Request {
     Report(Report),
     /// Go on in this binary, once free.
     Restart { binary: PathBuf },
-    /// What a command in `mcp.json` prints; see [`keys::get`].
-    Key { command: String, wrong: Option<String> },
+    /// What a command in `mcp.json` prints; see [`keys::get`]. `from` is who
+    /// asks, so the other can tell whether it may serve it; one of an older
+    /// version does not say.
+    Key { command: String, wrong: Option<String>, #[serde(default)] from: Option<Peer> },
 }
 
 /// What an agent came to, for the one that started it.
@@ -219,6 +266,14 @@ struct State {
     pid: u32,
     /// The session of the agent that started this one.
     parent: Option<String>,
+    /// The type of this agent; `None` for an ordinary one, which is `main`.
+    agent: Option<String>,
+    /// The types of agents there are, `main` included.
+    types: Vec<String>,
+    /// Where the sessions are, to tell who started an agent that asks for a key.
+    sessions: PathBuf,
+    /// Where the MCP servers are; which of their keys may be served is in the file.
+    mcp: PathBuf,
     now: Mutex<Now>,
     /// Held while one is opened again, so that two messages do not open it twice.
     opening: tokio::sync::Mutex<()>,
@@ -277,6 +332,10 @@ pub fn load(loader: &Loader) -> anyhow::Result<Option<Arc<dyn Extension>>> {
             dir: paths::run(),
             pid: std::process::id(),
             parent: parent_session(),
+            agent: loader.agent.map(str::to_owned),
+            types: loader.types.iter().map(|name| name.to_string()).collect(),
+            sessions: paths::sessions(),
+            mcp: paths::mcp(),
             now: Mutex::default(),
             opening: Default::default(),
         }))) as _
@@ -332,14 +391,29 @@ impl Extension for Agents {
                 now.turn.get_or_insert(by_user);
                 now.started = true;
                 now.me.working = true;
+                now.me.activity = Some(Activity::Thinking);
                 if *kind != PromptKind::Wake {
                     now.sent = 0;
                     now.me.about = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(ABOUT).collect();
                 }
             }
-            Event::Compacting => now.me.working = true,
+            Event::Compacting => {
+                now.me.working = true;
+                now.me.activity = Some(Activity::Summarizing);
+            }
+            Event::ToolStart(call) if now.me.working => {
+                now.me.activity = Some(match call.function.name.as_str() {
+                    "read" => Activity::Reading,
+                    "glob" | "mcp" => Activity::Searching,
+                    "bash" => Activity::RunningCommand,
+                    _ => Activity::UsingTool,
+                });
+            }
+            Event::Delta(Delta::Reasoning(_)) if now.me.working => now.me.activity = Some(Activity::Thinking),
+            Event::Delta(Delta::Text(_)) if now.me.working => now.me.activity = Some(Activity::Writing),
             Event::Idle(outcome) => {
                 now.me.working = false;
+                now.me.activity = None;
                 if let (Some(parent), Some(by_user)) = (&self.0.parent, now.turn.take()) {
                     now.by_user |= by_user;
                     let keep = now.by_user;
@@ -429,10 +503,7 @@ impl Endpoint {
         Ok(match (self, request) {
             (Self::Starting(peer), Request::Who) => Reply::Peer((**peer).clone()),
             (Self::Starting(peer), _) => Reply::Refused(format!("it is starting and {}", peer.status())),
-            (Self::Session(..), Request::Key { command, wrong }) => {
-                let key = tokio::task::spawn_blocking(move || keys::get(&command, wrong.as_deref())).await?;
-                Reply::Key(key.map_err(|error| format!("{error:#}")))
-            }
+            (Self::Session(state, _), Request::Key { command, wrong, from }) => state.key_for(from, command, wrong).await,
             (Self::Session(state, host), request) => state.receive(request, host),
         })
     }
@@ -496,6 +567,13 @@ async fn ask_within(patience: Duration, path: &Path, request: &Request) -> io::R
     .await?
 }
 
+/// The agent opened by tmux execs odla in the pane's process. Ask only that
+/// socket, not every odla, and fall back to the pane's status if it cannot tell.
+pub(crate) async fn activity(dir: &Path, pid: u32, pane: &str) -> Option<Activity> {
+    let Reply::Peer(peer) = ask_within(ACTIVITY_WAIT, &socket(dir, pid), &Request::Who).await.ok()? else { return None };
+    if peer.working && peer.pane.as_deref() == Some(pane) { peer.activity } else { None }
+}
+
 /// What `command` prints, from the agent that started this one. `None` if there
 /// is none, or if it cannot tell: it may have ended, or be of an older version.
 pub(crate) async fn ask_parent(command: &str, wrong: Option<&str>) -> Option<anyhow::Result<String>> {
@@ -505,7 +583,14 @@ pub(crate) async fn ask_parent(command: &str, wrong: Option<&str>) -> Option<any
 
 async fn key_from(dir: &Path, own: u32, session: &str, command: &str, wrong: Option<&str>) -> Option<anyhow::Result<String>> {
     let (path, _) = others(dir, own).await.0.into_iter().find(|(_, peer)| peer.session == session)?;
-    let request = Request::Key { command: command.into(), wrong: wrong.map(str::to_owned) };
+    // Say who asks, so the other can tell whether it may serve the command.
+    // Without a socket of our own we cannot say; then the caller runs the
+    // command itself, as when there is no parent to ask.
+    let me = match ask(&socket(dir, own), &Request::Who).await {
+        Ok(Reply::Peer(peer)) if !peer.session.is_empty() => peer,
+        _ => return None,
+    };
+    let request = Request::Key { command: command.into(), wrong: wrong.map(str::to_owned), from: Some(me) };
     match ask_within(KEY, &path, &request).await {
         Ok(Reply::Key(key)) => Some(key.map_err(anyhow::Error::msg)),
         _ => None,
@@ -580,6 +665,45 @@ impl State {
 
     fn is_parent(&self, peer: &Peer) -> bool {
         self.parent.as_ref() == Some(&peer.session)
+    }
+
+    /// What `command` prints for `from`, if it is an agent this one started and
+    /// its type gets a server that uses the command. A refusal is a `Key` error,
+    /// so that the asker does not run the command itself instead.
+    async fn key_for(&self, from: Option<Peer>, command: String, wrong: Option<String>) -> Reply {
+        let refused = |why: &str| Reply::Key(Err(why.into()));
+        let Some(from) = from.filter(|peer| !peer.session.is_empty()) else {
+            return refused("a key was asked for without saying who asks");
+        };
+        let me = self.me().session;
+        if me.is_empty() {
+            return refused("this agent cannot give keys: it has no session");
+        }
+        let (root, id) = (self.sessions.clone(), from.session.clone());
+        let started = tokio::task::spawn_blocking(move || Session::started_by_in(&root, &me, &id)).await;
+        let agent = match started {
+            Ok(Ok(Some(child))) => child.agent,
+            Ok(Ok(None)) => return refused("the agent that asked for a key was not started by this one"),
+            _ => return refused("this agent could not tell who started the asker"),
+        };
+        // One like this one, such as a fork, has the type of the one that started it.
+        let agent = agent.unwrap_or_else(|| self.agent.as_deref().unwrap_or(MAIN).to_owned());
+        let (path, types, own) = (self.mcp.clone(), self.types.clone(), command.clone());
+        let allowed = tokio::task::spawn_blocking(move || {
+            let types: Vec<&str> = types.iter().map(String::as_str).collect();
+            key_allowed_at(&path, &own, &agent, &types)
+        })
+        .await;
+        match allowed {
+            Ok(true) => {}
+            Ok(false) => return refused("that key is not for the agent that asked"),
+            Err(_) => return refused("this agent could not tell which keys it may give"),
+        }
+        let key = tokio::task::spawn_blocking(move || keys::get(&command, wrong.as_deref())).await;
+        match key {
+            Ok(key) => Reply::Key(key.map_err(|error| format!("{error:#}"))),
+            Err(error) => Reply::Key(Err(format!("{error:#}"))),
+        }
     }
 
     fn receive(&self, request: Request, host: &Host) -> Reply {
@@ -806,8 +930,7 @@ struct Args {
 #[async_trait]
 impl Tool for Send {
     fn spec(&self) -> ToolSpec {
-        // A fork is told so in its conversation; see `FORK`.
-        let parent = if self.0.parent.is_some() && forked_from().is_none() {
+        let parent = if started_by_another() {
             " Your last reply goes to your parent by itself: write to it only with a question, or what cannot wait."
         } else {
             ""
@@ -900,6 +1023,10 @@ mod tests {
             dir: dir.join("run"),
             pid,
             parent: parent.map(str::to_owned),
+            agent: None,
+            types: vec![MAIN.into(), "scout".into()],
+            sessions: dir.join("sessions"),
+            mcp: dir.join("mcp.json"),
             now: Mutex::default(),
             opening: Default::default(),
         }));
@@ -942,9 +1069,34 @@ mod tests {
     #[test]
     fn peer_wait_reasons_are_compatible() {
         let old: Peer = serde_json::from_value(json!({"working": true})).unwrap();
-        assert_eq!(old.waiting, None);
-        let new: Peer = serde_json::from_value(json!({"waiting": "another_reason"})).unwrap();
-        assert_eq!(new.waiting, Some(WaitReason::Dialog));
+        assert_eq!((old.waiting, old.activity), (None, None));
+        let new: Peer = serde_json::from_value(json!({"waiting": "another_reason", "activity": "another_activity"})).unwrap();
+        assert_eq!((new.waiting, new.activity), (Some(WaitReason::Dialog), Some(Activity::UsingTool)));
+    }
+
+    #[tokio::test]
+    async fn activity_is_only_visible_while_the_child_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut parent = one(dir.path(), pids().0, "a", None);
+        let child = one(dir.path(), pids().1, "b", Some("a"));
+        child.agents.0.now.lock().unwrap().me.pane = Some("%42".into());
+        let run = dir.path().join("run");
+        let current = || activity(&run, pids().1, "%42");
+        assert_eq!(current().await, None);
+        child.event(prompt(PromptKind::Steering));
+        assert_eq!(current().await, Some(Activity::Thinking));
+        assert_eq!(activity(&run, pids().1, "%43").await, None);
+        child.event(Event::Delta(Delta::Text("not yet a report".into())));
+        assert_eq!(current().await, Some(Activity::Writing));
+        assert!(parent.commands.try_recv().is_err());
+        child.event(Event::Idle(Outcome::Failed("no quota".into())));
+        assert!(parent.woken().await.ends_with("failed: no quota"));
+        assert_eq!(current().await, None);
+        child.event(prompt(PromptKind::Steering));
+        assert_eq!(current().await, Some(Activity::Thinking));
+        child.event(Event::Idle(Outcome::Aborted));
+        assert_eq!(current().await, None);
+        assert!(parent.commands.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -1068,13 +1220,55 @@ mod tests {
         let _parent = one(dir.path(), pids().0, "a", None);
         let run = dir.path().join("run");
         let command = format!("sleep .2; echo x >> {0}/n; wc -l < {0}/n", dir.path().display());
+        let excluded = format!("echo x >> {0}/excluded; wc -l < {0}/excluded", dir.path().display());
+        let mains = format!("echo x >> {0}/mains; wc -l < {0}/mains", dir.path().display());
+        let mcp = json!({"mcpServers": {
+            "allowed": {"command": "x", "env": {"K": format!("!{command}")}},
+            "private": {"command": "y", "excludeAgents": ["scout"], "env": {"K": format!("!{excluded}")}},
+            "scouts": {"command": "z", "excludeAgents": ["main"], "env": {"K": format!("!{mains}")}}
+        }});
+        std::fs::write(dir.path().join("mcp.json"), mcp.to_string()).unwrap();
+        // This parent started a scout, and an ordinary agent like itself.
+        let started = |id: &str, agent: Option<&str>| {
+            let directory = dir.path().join("sessions").join("p");
+            std::fs::create_dir_all(&directory).unwrap();
+            let mut starter = json!({"session": "a"});
+            if let Some(agent) = agent {
+                starter["agent"] = json!(agent);
+            }
+            let header = json!({"type": "session", "version": 1, "id": id, "cwd": "/", "starter": starter});
+            std::fs::write(directory.join(format!("{id}.jsonl")), format!("{header}\n")).unwrap();
+        };
+        let scout = uuid::Uuid::now_v7().to_string();
+        started(&scout, Some("scout"));
+        let _child = one(dir.path(), pids().1, &scout, Some("a"));
         let get = |wrong| key_from(&run, pids().1, "a", &command, wrong);
         // Several scouts may start at once.
         let (one, two) = tokio::join!(get(None), get(None));
         assert_eq!((one.unwrap().unwrap(), two.unwrap().unwrap()), ("1".into(), "1".into()));
         assert_eq!(get(Some("1")).await.unwrap().unwrap(), "2");
-        assert!(key_from(&run, pids().1, "a", "echo no >&2; exit 1", None).await.unwrap().is_err());
+        // A command of a server this scout does not get, and one in no server, are
+        // not run at all.
+        let arbitrary = format!("echo x >> {}/arbitrary", dir.path().display());
+        assert!(key_from(&run, pids().1, "a", &excluded, None).await.unwrap().is_err());
+        assert!(key_from(&run, pids().1, "a", &arbitrary, None).await.unwrap().is_err());
+        assert!(!dir.path().join("excluded").exists() && !dir.path().join("arbitrary").exists());
         assert!(key_from(&run, pids().1, "gone", &command, None).await.is_none());
+        // Who asks must be said, and be an agent this one started; one like this
+        // one has its type, so a server not for `main` is not for it either.
+        let ordinary = uuid::Uuid::now_v7().to_string();
+        started(&ordinary, None);
+        let peer = |session: &str| Peer { session: session.into(), ..Peer::default() };
+        let ask_request = |request: Request| {
+            let path = socket(&run, pids().0);
+            async move { ask_within(KEY, &path, &request).await }
+        };
+        let ask_key = |from| ask_request(Request::Key { command: command.clone(), wrong: None, from });
+        assert!(matches!(ask_key(None).await, Ok(Reply::Key(Err(_)))));
+        assert!(matches!(ask_key(Some(peer(&uuid::Uuid::now_v7().to_string()))).await, Ok(Reply::Key(Err(_)))));
+        let mains = Request::Key { command: mains, wrong: None, from: Some(peer(&ordinary)) };
+        assert!(matches!(ask_request(mains).await, Ok(Reply::Key(Err(_)))));
+        assert!(!dir.path().join("mains").exists());
     }
 
     #[tokio::test]

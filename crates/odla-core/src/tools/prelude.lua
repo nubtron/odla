@@ -65,7 +65,7 @@ local command = {
   end,
 }
 
--- What `read` gives for an image: { path = }. The rest is for showing it.
+-- What `read` gives for an image: { path =, image = }, its kept name. The rest is for showing it.
 local image_of = setmetatable({}, { __mode = "k" })
 local image = { __tostring = function(value) return image_of[value].text end }
 
@@ -83,6 +83,7 @@ local answer = { __tostring = function(result) return result.text end }
 local function value(name, result)
   if name == "read" and result.image then
     local found = setmetatable(result.data, image)
+    found.image = result.image
     image_of[found] = { name = result.image, text = result.text }
     return found
   end

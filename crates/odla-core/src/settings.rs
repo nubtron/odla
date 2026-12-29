@@ -126,31 +126,40 @@ mod tests {
     fn loaded(text: &str) -> (Vec<&'static str>, Vec<String>) {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), text).unwrap();
-        let (found, problems) = extension::load(&Settings::load_from(file.path()), true, None);
+        let (found, problems) = extension::load(&Settings::load_from(file.path()), true, None, &["main"]);
         (found.iter().map(|one| one.name()).collect(), problems)
     }
 
     #[test]
     fn extensions_are_on_unless_turned_off() {
         for on in ["", "-- nothing yet", "extensions = nil", "extensions.triggers = true", "extensions.triggers = {every = 5}"] {
-            assert_eq!(loaded(on), (vec!["agents", "triggers"], vec![]), "{on}");
+            assert_eq!(loaded(on), (vec!["agents", "triggers", "continuations", "provider-colors"], vec![]), "{on}");
         }
-        assert_eq!(loaded("extensions.triggers = false"), (vec!["agents"], vec![]));
-        assert!(extension::load(&Settings::load_from(Path::new("/no/such/file")), true, None).1.is_empty());
+        assert_eq!(loaded("extensions.triggers = false"), (vec!["agents", "continuations", "provider-colors"], vec![]));
+        assert_eq!(loaded("extensions.continuations = false"), (vec!["agents", "triggers", "provider-colors"], vec![]));
+        assert!(extension::load(&Settings::load_from(Path::new("/no/such/file")), true, None, &["main"]).1.is_empty());
     }
 
     #[test]
     fn the_guard_is_on_once_it_is_set_up() {
         for on in ["{allowed = {'a/b'}}", "{allowed = {}}", "{alowed = {'a/b'}}"] {
-            assert_eq!(loaded(&format!("extensions['pr-guard'] = {on}")), (vec!["agents", "triggers", "pr-guard"], vec![]), "{on}");
+            assert_eq!(loaded(&format!("extensions['pr-guard'] = {on}")), (vec!["agents", "triggers", "continuations", "pr-guard", "provider-colors"], vec![]), "{on}");
         }
+    }
+
+    #[test]
+    fn a_bad_provider_colour_turns_only_it_off() {
+        assert_eq!(loaded("extensions['provider-colors'] = {openrouter = '#a277d6'}"), (vec!["agents", "triggers", "continuations", "provider-colors"], vec![]));
+        let (found, problems) = loaded("extensions['provider-colors'] = {openrouter = 'red'}");
+        assert_eq!(found, ["agents", "triggers", "continuations"]);
+        assert!(problems.len() == 1 && problems[0].contains("provider-colors") && problems[0].contains("openrouter"), "{problems:?}");
     }
 
     #[test]
     fn the_example_is_valid() {
         let [unchanged, used] = init::example();
-        assert_eq!(loaded(&unchanged), (vec!["agents", "triggers"], vec![]));
-        assert_eq!(loaded(&used), (vec!["agents", "triggers", "pr-guard"], vec![]));
+        assert_eq!(loaded(&unchanged), (vec!["agents", "triggers", "continuations", "provider-colors"], vec![]));
+        assert_eq!(loaded(&used), (vec!["agents", "triggers", "pr-guard", "provider-colors"], vec![]));
     }
 
     #[test]
@@ -186,16 +195,16 @@ mod tests {
             assert!(reload(text).unwrap_err().contains(said), "{text}");
         }
         // It stops nothing else.
-        assert_eq!(loaded("reload.form = 1"), (vec!["agents", "triggers"], vec![]));
+        assert_eq!(loaded("reload.form = 1"), (vec!["agents", "triggers", "continuations", "provider-colors"], vec![]));
     }
 
     #[test]
     fn a_mistake_is_named_and_stays_where_it_is() {
         for (text, on, said) in [
-            ("extensions.triggers = {evry = 5}", vec!["agents"], "evry"),
-            ("extensions.triggers = {every = 0}", vec!["agents"], "1 or more"),
-            ("extensions.trigers = {every = 5}", vec!["agents", "triggers"], "no extension trigers"),
-            ("extensions.monitor = {every = 5}", vec!["agents", "triggers"], "now part of triggers"),
+            ("extensions.triggers = {evry = 5}", vec!["agents", "continuations", "provider-colors"], "evry"),
+            ("extensions.triggers = {every = 0}", vec!["agents", "continuations", "provider-colors"], "1 or more"),
+            ("extensions.trigers = {every = 5}", vec!["agents", "triggers", "continuations", "provider-colors"], "no extension trigers"),
+            ("extensions.monitor = {every = 5}", vec!["agents", "triggers", "continuations", "provider-colors"], "now part of triggers"),
             // It stays on, to refuse all, and says so itself.
             ("secrets = 'none'", vec!["pr-guard"], "Extensions are off"),
             ("extensions = = 1", vec!["pr-guard"], "Extensions are off"),

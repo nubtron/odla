@@ -4,7 +4,7 @@
 # Its parts do not depend on each other, so they run at the same time.
 if [ $# = 1 ]; then
     out=$(mktemp -d)
-    for part in key paste resize message lock timer busy missing; do "$0" "$1" $part > "$out/$part" 2>&1 & done
+    for part in key paste resize message lock timer busy missing broken; do "$0" "$1" $part > "$out/$part" 2>&1 & done
     wait; cat "$out"/*; rm -r "$out"; exit
 fi
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir -p "$T/one" "$T/two" "$T/home"
@@ -16,7 +16,6 @@ until [ -s "$T/port" ]; do sleep .1; done
 export OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") PS1='$ '
 state=$T/home
 export ODLA_HOME=$state
-echo '{"/": true}' > "$state/trust.json"
 echo 'default_model = "openrouter/z-ai/glm-5.3-flash" show_results = true' > "$state/init.lua"
 [ "$2" != timer ] || echo 'sleep_after = 0.03' >> "$T/home/init.lua"
 ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; for p in $(X list-panes -a -F '#{pane_id}'); do echo "--- $p"; X capture-pane -p -J -t "$p" -S -; done; fi; }
@@ -53,8 +52,11 @@ ok "nothing is shown twice" "$(shown %0 '› hello')/$(shown %0 LAST-LINE)/$(sho
 X send-keys -t %0 BSpace; say %0 again; ok "it goes on" "$(until_is 5 2 shown %0 LAST-LINE)" 2; until_is 5 ready status %0 > /dev/null
 new=$(command_files 2)
 ok "commands get nothing of it" "$([[ "$new" == "$original" && "$new" == *' sparing-0' ]] && echo yes)" yes
-X send-keys -t %0 C-o; until_is 5 1 shown %0 'results hidden' > /dev/null; asleep %0; X send-keys -t %0 x; until_is 5 1 shown %0 '› x' > /dev/null
-ok "results stay hidden" "$(shown %0 'results hidden')" 1; X send-keys -t %0 BSpace C-o; until_is 5 0 shown %0 'results hidden' > /dev/null
+X send-keys -t %0 C-o; asleep %0; X send-keys -t %0 x; until_is 5 1 shown %0 '› x' > /dev/null
+X send-keys -t %0 BSpace; before=$(shown %0 LAST-LINE); say %0 usetool; until_is 5 $((before + 1)) shown %0 LAST-LINE > /dev/null; until_is 5 ready status %0 > /dev/null
+ok "results stay hidden" "$(X capture-pane -p -J -t %0 -S - | grep -cE '^  [89] *$')" 0
+X send-keys -t %0 C-o; before=$(shown %0 LAST-LINE); say %0 usetool; until_is 5 $((before + 1)) shown %0 LAST-LINE > /dev/null; until_is 5 ready status %0 > /dev/null
+ok "and show again" "$([ $(X capture-pane -p -J -t %0 -S - | grep -cE '^  [89] *$') -ge 1 ] && echo yes)" yes
 asleep %0; X send-keys -t %0 C-d; until_is 5 "" pid %0 > /dev/null; say %0 "clear; stty -a | grep -oE -- '-?(icanon|echo) ' | xargs"
 ok "the terminal is as before after an exit" "$(until_is 5 1 shown %0 'icanon echo')/$(shown %0 '-icanon')/$(X display -p -t %0 '#{cursor_flag}')" 1/0/1
 ;;
@@ -124,5 +126,13 @@ printf '#!/bin/sh\necho x >> "%s/builds"; cp "%s" "%s/new/"\necho '"'"'{"reason"
 say %0 "clear; PATH=$T/bin:\$PATH ODLA_RELOAD_FROM=$T/from $T/new/odla -c --reloaded --hide-compact"
 ok "a missing ghost is installed after a reload" "$(until_is 8 1 shown %0 'Building and installing')/$(until_is 5 yes sh -c "[ -x $T/new/odla-ghost ] && echo yes")" 1/yes
 sleep 1.5; ok "once, without another reload" "$(wc -l < "$T/builds" | tr -d ' ')/$(shown %0 'Reloaded Odla.')" 1/1; asleep %0
+;;
+broken)
+hello %0; asleep %0
+printf 'x = = 1\\n' > "$T/home/init.lua"
+X send-keys -t %0 x; ok "a mistake in init.lua does not end it" "$(until_is 5 odla runs %0)" odla
+ok "and it says so" "$(until_is 5 1 shown %0 'built-in settings instead')" 1
+ok "and the history is still there" "$(shown %0 '› hello')/$(shown %0 LAST-LINE)" 1/1
+X send-keys -t %0 BSpace; say %0 again; ok "and it goes on" "$(until_is 5 2 shown %0 LAST-LINE)" 2
 ;;
 esac

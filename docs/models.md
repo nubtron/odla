@@ -2,9 +2,12 @@
 
 Most models need no settings: their limits come from rig's catalog, and one it
 does not list is taken to have a 1M context. `~/.odla/init.lua` changes that
-without a rebuild. It is read at each start and by `/model`. To start with one, copy
-[`init.lua.example`](../init.lua.example) there, which has the common settings commented
-out. It may look like this:
+without a rebuild. It is read at each start and by `/model`. Unknown fields in
+model, provider and agent settings are ignored, with a warning at startup, so
+versions can share a file. Invalid values for known fields still fail.
+
+To start with one, copy [`init.lua.example`](../init.lua.example) there, which
+has the common settings commented out. It may look like this:
 
 ```lua
 default_model = "codex/gpt-6.2-sol"
@@ -40,6 +43,7 @@ providers.openrouter = {
 local big = {
   context_window = 200000,
   max_output_tokens = 64000,           -- for a reply; Claude's API needs it if the catalog does not list the model
+  request_timeout_seconds = 600,       -- default: 10 minutes per request, including streaming
 }
 providers["my-gateway"] = {
   vendor = "openrouter",               -- the API it speaks, by rig's name
@@ -94,6 +98,15 @@ the provider answers 401, as it does to a token that expired. If that gives anot
 key, the request is sent once more with it, and you see nothing of this. A key from
 the variable stays the same until Odla restarts.
 
+Set `cache_in_keychain = true` on a provider to store the command's key in the
+system keychain on the machine running Odla (macOS Keychain or Linux Secret
+Service). Models from the same provider share it across sessions and restarts.
+The environment variable still wins and is never cached. A missing entry, a
+change to the command, or a cached key rejected with HTTP 401 makes Odla get a
+key again. This is opt-in: after the first 1Password approval, Odla can reuse the
+key without asking 1Password again. Set the option to `false` to stop using the
+cache; delete the `odla-api-keys` entries from the system keychain to erase it.
+
 Claude's API gets the key in `x-api-key` and Gemini's in `x-goog-api-key`. A gateway
 may want `Authorization: Bearer` for these too, which `bearer = true` sends instead:
 
@@ -105,6 +118,20 @@ providers["my-gateway"] = {
   bearer = true,
 }
 ```
+
+## OpenCode Go
+
+Set `OPENCODE_API_KEY` or `providers["opencode-go"].api_key_command`. Use
+`/model opencode-go/muse-ember-1.1`, `opencode-go/deepseek-v4.1-flash`, or
+`opencode-go/glm-5.3-flash`. Their list prices are set in Odla's `models.lua`,
+as [below](#prices), because a cache miss line can only name its extra cost when
+the price is known. Muse Ember uses Responses and offers `minimal`
+through `max`; DeepSeek and GLM use Chat Completions and offer `low`, `high`,
+and `max`. The models can be added to `selectable_models` to show in the picker.
+
+For a gateway that serves different models on OpenAI's two endpoints, set
+`openai_route = "chat"` or `openai_route = "responses"` in the model's settings
+to override the catalog. For OpenCode Go, this also selects how Odla sends effort.
 
 ## Headers
 
@@ -166,9 +193,9 @@ offers those that the catalog, or `efforts` in `init.lua`, lists for the model;
 for one that is in neither, `low`, `medium` and `high`. When a default or `--effort`
 is not among them, the next one up is used, or else the highest.
 
-Codex Sol models default to `high`; other models fall back to the top-level
-`default_effort` (`medium` unless changed). A model that is named by its [role](#roles)
-has the `effort` of the role instead, if set. `--effort` overrides the default at
+Codex Sol models and OpenCode Go's Muse Ember default to `high`; other
+models fall back to the top-level `default_effort` (`medium` unless changed). A
+model that is named by its [role](#roles) has the `effort` of the role instead, if set. `--effort` overrides the default at
 startup. `/model` uses the selected model's configured default, and `/effort`
 or Shift+Tab can change it for subsequent requests.
 
@@ -247,6 +274,18 @@ for i, answer in ipairs(decide(lines, {auth = "Is this code about signing in?"},
 end
 ```
 
+A decision model can also be shown images, where it takes them: an image part in
+the state, with a path to an image file, a `data:` or `https://` URL, or the name
+`read` gives for an image in Lua (`odla:<name>`, bare or as the part's URL). With
+System One the image is sent once, as an asset the state names; with OpenAI's format,
+as an `input_image` part of its own. Set `images = false` for a decision model that
+is not to be shown any:
+
+```lua
+local shot = read("screenshot.png").image
+local r = decide({screenshot = "odla:" .. shot}, {blank = "Is the page blank?"})
+```
+
 A question is a text, for yes or no, or `{ask=, options=}` or `{ask=, levels=}`. It
 is the same for every model, so another one takes only another name, such as
 `openrouter/openai/gpt-6-luna-decisions`, or `openai/gpt-6-luna` with an OpenAI key.
@@ -260,4 +299,6 @@ providers["my-box"] = {
 
 None is set at first, because what it judges is sent to its provider. Odla also
 asks it where to [sum up](sessions.md#summing-up) the conversation, and what a
-[trigger](extensions.md) with `only_if` should leave out.
+[trigger](extensions.md) with `only_if` should leave out. The
+[continuations extension](extensions.md) also uses it to suggest triggers for
+pending work, unless turned off.

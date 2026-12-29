@@ -1,8 +1,12 @@
 """An MCP server for tests.
-  mock-mcp.py stdio [crash|many]   on stdin and stdout; `many` has 50 tools
+  mock-mcp.py stdio [crash|many|strict]
+                              on stdin and stdout; `many` has 50 tools; `strict` knows only
+                              protocol versions up to 2025-06-18 and rejects newer ones
   mock-mcp.py http <file>     writes its port to <file>. /open/mcp needs no sign-in; /dcr/mcp registers any app, like
                               Atlassian; /own/mcp takes only the app `app` with the secret `s3cret`, and has its sign-in
-                              page at another address, like Slack. Access ends after 2 s, and a renewal token works once.
+                              page at another address, like Slack; /far/mcp registers any app like /dcr/mcp, but its sign-in page
+                              is at another address and its answer carries no iss, like Datadog. Access ends after 2 s, and a
+                              renewal token works once.
 """
 import http.server,json,os,sys,threading,time,urllib.parse as U,uuid,base64,hashlib
 def tool(name,about,properties={},required=[],**more): return {"name":name,"description":about,"inputSchema":{"type":"object","properties":properties,"required":required},**more}
@@ -12,14 +16,16 @@ if "many" in sys.argv: TOOLS=[tool("get_thing_%d"%i,"Returns a thing") for i in 
 def call(name,a):
     text=lambda t,**k: {"content":[{"type":"text","text":t}],**k}
     if name=="search-issues": return text(json.dumps({"found":[a["text"]]*a.get("limit",1),"given":a}))
-    if name=="fail": return text("it broke",isError=True)
+    if name=="fail": return text("big-error-begin\n"+"x"*200000+"\nbig-error-end" if a.get("big") else "it broke",isError=True)
     if name=="picture": return {"content":[{"type":"image","data":base64.b64encode(b"png!").decode(),"mimeType":"image/png"}]}
     if name=="slow": time.sleep(1); return text("done")
     return text("deleted")
 def answer(m):
     if 'id' not in m: return None
     r=lambda x: {"jsonrpc":"2.0","id":m["id"],"result":x}; p=m.get("params") or {}
-    if m["method"]=="initialize": return r({"protocolVersion":p["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"1"},"instructions":"Mock instructions."})
+    if m["method"]=="initialize":
+        if "strict" in sys.argv and p["protocolVersion"]>"2025-06-18": return {"jsonrpc":"2.0","id":m["id"],"error":{"code":-32022,"message":"unsupported protocol version","data":{"supported":["2024-11-05","2025-03-26","2025-06-18"]}}}
+        return r({"protocolVersion":p["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"1"},"instructions":"Mock instructions."})
     if m["method"]=="tools/list": return r({"tools":TOOLS})
     if m["method"]=="tools/call": return r(call(p["name"],p.get("arguments") or {}))
     if m["method"]=="ping": return r({})
@@ -46,9 +52,9 @@ class H(http.server.BaseHTTPRequestHandler):
         if s.path.startswith('/.well-known/oauth-authorization-server/'):
             k=kind[2]; page=(base if k=='dcr' else base.replace('127.0.0.1','localhost'))+f"/{k}/authorize"
             m={"issuer":f"{base}/{k}","authorization_endpoint":page,"token_endpoint":f"{base}/{k}/token","response_types_supported":["code"],"code_challenge_methods_supported":["S256"]}
-            m.update({"registration_endpoint":f"{base}/dcr/register"} if k=='dcr' else {"token_endpoint_auth_methods_supported":["client_secret_post"]}); return s.send(200,m)
+            m.update({"registration_endpoint":f"{base}/dcr/register"} if k in ('dcr','far') else {"token_endpoint_auth_methods_supported":["client_secret_post"]}); return s.send(200,m)
         if url.path.endswith('/authorize'):
-            if kind[0]=='own' and q['client_id']!='app' or kind[0]=='dcr' and q['redirect_uri'] not in clients.get(q['client_id'],[]): return s.send(400,{"error":"unknown app"})
+            if kind[0]=='own' and q['client_id']!='app' or kind[0] in ('dcr','far') and q['redirect_uri'] not in clients.get(q['client_id'],[]): return s.send(400,{"error":"unknown app"})
             if 'deny' in s.headers.get('user-agent',''): return s.send(302,None,location=q['redirect_uri']+'?'+U.urlencode({"error":"access_denied","error_description":"The user said no","state":q['state']}))
             code=uuid.uuid4().hex; codes[code]=q; return s.send(302,None,location=q['redirect_uri']+'?'+U.urlencode({"code":code,"state":q['state']}))
         s.send(405 if url.path.endswith('/mcp') else 404)

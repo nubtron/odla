@@ -32,7 +32,7 @@ use crate::model::{Delta, Effort, ModelClient, ModelError, Pricing, Request, Tur
 use crate::provider::{ModelInfo, RigClient};
 use crate::session::Session;
 use crate::tools::{Env, Mcp, Tool, ToolCtx, ToolOutput, mcp};
-use crate::view::{Line, Panel, Place, View};
+use crate::view::{Color, Line, Panel, Place, View};
 
 pub use calls::{JOBS, RunningCall, Waiting};
 pub(crate) use calls::{Call, Held, Running, go_to_background, hold};
@@ -492,6 +492,13 @@ impl Host {
     /// when the user stops the work.
     pub(crate) fn report(&self, text: &str) {
         self.command(Command::JobEnded { text: from(self.name, text), images: Vec::new(), calls: Vec::new() });
+    }
+
+    /// The colour the extensions give `provider`, such as for the model in the
+    /// status bar. The first to give one wins; `None` when none does.
+    pub fn provider_color(&self, provider: &str) -> Option<Color> {
+        let all = self.extensions()?;
+        all.iter().find_map(|(extension, _)| extension.provider_color(provider))
     }
 
     /// Show a few words in the status bar for as long as they hold. Each extension has

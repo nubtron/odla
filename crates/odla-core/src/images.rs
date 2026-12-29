@@ -23,7 +23,6 @@ const MAX_SIDE: u32 = 2000;
 const MAX_BYTES: usize = 3_500_000;
 /// What a name starts with in a saved message.
 const SCHEME: &str = "odla:";
-const OLD_SCHEME: &str = "odle:";
 
 /// The kind of image that starts with these bytes, if models can see it.
 fn kind(bytes: &[u8]) -> Option<ImageMediaType> {
@@ -136,6 +135,38 @@ pub(crate) fn part(name: &str) -> UserContent {
     UserContent::image_url(format!("{SCHEME}{name}"), None, None)
 }
 
+/// Whether `reference` is a kept image, as [`part`] writes it.
+pub(crate) fn kept(reference: &str) -> bool {
+    reference.starts_with(SCHEME)
+}
+
+/// A `data:` URL for what `reference` stands for: a kept image (`odla:<name>`,
+/// as `read` returns for an image), a path to an image file, kept as [`keep`]
+/// keeps it, or a `data:`/`http(s):` URL, which is itself.
+pub(crate) async fn data_url(reference: &str) -> io::Result<String> {
+    if reference.starts_with("data:") || reference.starts_with("http://") || reference.starts_with("https://") {
+        return Ok(reference.to_owned());
+    }
+    let bytes = if let Some(name) = reference.strip_prefix(SCHEME) {
+        // A kept name, never a path out of the images directory.
+        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+            return Err(io::Error::other("that is not the name of a kept image"));
+        }
+        tokio::fs::read(paths::images().join(name)).await?
+    } else {
+        let name = keep(Path::new(reference)).await?;
+        tokio::fs::read(paths::images().join(name)).await?
+    };
+    let media = match kind(&bytes) {
+        Some(ImageMediaType::PNG) => "image/png",
+        Some(ImageMediaType::JPEG) => "image/jpeg",
+        Some(ImageMediaType::GIF) => "image/gif",
+        Some(ImageMediaType::WEBP) => "image/webp",
+        _ => return Err(io::Error::other("this is not an image")),
+    };
+    Ok(format!("data:{media};base64,{}", BASE64_STANDARD.encode(bytes)))
+}
+
 /// `message` as it is sent, with its images, or for a model that does not see
 /// them, with a note in their place.
 pub(crate) fn load(message: Arc<Message>, sees: bool) -> Arc<Message> {
@@ -146,7 +177,7 @@ pub(crate) fn load(message: Arc<Message>, sees: bool) -> Arc<Message> {
     let content = content.iter().map(|part| {
         let UserContent::Image(image) = part else { return part.clone() };
         let DocumentSourceKind::Url(url) = &image.data else { return part.clone() };
-        let Some(name) = url.strip_prefix(SCHEME).or_else(|| url.strip_prefix(OLD_SCHEME)) else { return part.clone() };
+        let Some(name) = url.strip_prefix(SCHEME) else { return part.clone() };
         if !sees {
             return UserContent::text("[An image is left out, as this model does not see images]");
         }

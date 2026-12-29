@@ -1,27 +1,34 @@
 use std::path::{Path, PathBuf};
 
-/// `$ODLA_HOME`, else `~/.odla`. Use the old home until the user moves it.
+/// The running binary's path, as it can be started again by that path.
+///
+/// On Linux, once the binary has been replaced while running, `current_exe`
+/// ends in ` (deleted)` and names no file there; the path without it names
+/// the replacement. Elsewhere it is the path as it is.
+pub fn executable() -> std::io::Result<PathBuf> {
+    std::env::current_exe().map(undeleted)
+}
+
+#[cfg(unix)]
+fn undeleted(path: PathBuf) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let bytes = path.as_os_str().as_bytes();
+    let Some(stripped) = bytes.strip_suffix(b" (deleted)") else { return path };
+    PathBuf::from(std::ffi::OsString::from_vec(stripped.to_vec()))
+}
+
+#[cfg(not(unix))]
+fn undeleted(path: PathBuf) -> PathBuf {
+    path
+}
+
+/// `$ODLA_HOME`, else `~/.odla`.
 pub fn home() -> PathBuf {
-    if let Some(dir) = ["ODLA_HOME", "ODLE_HOME"].into_iter().find_map(|name| std::env::var_os(name).filter(|dir| !dir.is_empty())) {
+    if let Some(dir) = std::env::var_os("ODLA_HOME").filter(|dir| !dir.is_empty()) {
         return dir.into();
     }
     let user = std::env::var_os("HOME").unwrap_or_else(|| ".".into());
-    home_in(Path::new(&user))
-}
-
-/// A session named by its old absolute path, after moving the default home.
-pub fn relocated_session(path: &Path) -> Option<PathBuf> {
-    let user = std::env::var_os("HOME")?;
-    let old = Path::new(&user).join(".odle/sessions");
-    let relative = path.strip_prefix(old).ok()?;
-    let moved = sessions().join(relative);
-    moved.is_file().then_some(moved)
-}
-
-fn home_in(user: &Path) -> PathBuf {
-    let home = user.join(".odla");
-    let old = user.join(".odle");
-    if !home.exists() && old.is_dir() { old } else { home }
+    Path::new(&user).join(".odla")
 }
 
 /// Where the user's own instructions and skills are, first choice first.
@@ -57,6 +64,11 @@ pub fn run() -> PathBuf {
     home().join("run")
 }
 
+/// Tool output too long to show, saved to files and pruned as they grow old.
+pub fn output() -> PathBuf {
+    home().join("output")
+}
+
 /// Which projects the user trusts.
 pub fn trust() -> PathBuf {
     home().join("trust.json")
@@ -76,15 +88,10 @@ pub fn mcp_auth() -> PathBuf {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
-    fn uses_the_old_home_only_until_there_is_a_new_one() {
-        let user = tempfile::tempdir().unwrap();
-        let old = user.path().join(".odle");
-        let home = user.path().join(".odla");
-        assert_eq!(home_in(user.path()), home);
-        std::fs::create_dir(&old).unwrap();
-        assert_eq!(home_in(user.path()), old);
-        std::fs::create_dir(&home).unwrap();
-        assert_eq!(home_in(user.path()), home);
+    fn a_replaced_binary_loses_its_deleted_suffix() {
+        assert_eq!(undeleted(PathBuf::from("/bin/odla (deleted)")), PathBuf::from("/bin/odla"));
+        assert_eq!(undeleted(PathBuf::from("/bin/odla")), PathBuf::from("/bin/odla"));
     }
 }

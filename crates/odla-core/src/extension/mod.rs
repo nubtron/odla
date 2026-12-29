@@ -8,10 +8,12 @@
 pub(crate) mod agents;
 #[cfg(debug_assertions)]
 mod answered;
+mod continuations;
 mod host;
 mod local;
 mod pr_guard;
 pub mod tmux;
+mod provider_colors;
 pub mod triggers;
 
 use std::any::Any;
@@ -22,18 +24,21 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-pub use agents::{Agents, Delivery, Peer, restart_others, startup_wait, forked_from, parent_session};
+pub use agents::{Activity, Agents, Delivery, Peer, forked_from, is_child, parent_session, restart_others, started_by_another, startup_wait};
 pub(crate) use host::{Held, hold};
 pub use host::{Host, JOBS, ModelCall, RoleModel, RunningCall, State as SessionState, Waiting, woken};
+pub use provider_colors::ProviderColors;
 pub(crate) use host::{Call, Running, State, from, go_to_background};
 
 use crate::agent::Event;
+use crate::decision::DecisionModel;
 use crate::dialog::WaitReason;
 use crate::mcp::auth::McpSignIn;
 use crate::message::{Message, ToolCall};
 use crate::model::{Effort, ModelError, Request, Turn};
 use crate::settings::Settings;
 use crate::tools::{Tool, ToolOutput};
+use crate::view::Color;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Decision {
@@ -64,6 +69,18 @@ pub struct ShownReply<'a> {
     /// including those not shown. Compacted history appears as a summary.
     /// `None` when showing a live reply.
     pub replay_before: Option<&'a [Arc<Message>]>,
+}
+
+/// The last reply to a user prompt, just before the agent becomes idle.
+#[derive(Clone, Copy)]
+pub struct Settling<'a> {
+    pub prompt: &'a str,
+    pub reply: &'a Message,
+    pub used_tools: bool,
+    pub tools: &'a [String],
+    pub decisions: Option<&'a DecisionModel>,
+    pub(crate) log: &'a crate::compaction::Log,
+    pub(crate) reply_id: Uuid,
 }
 
 /// All methods do nothing unless implemented.
@@ -143,6 +160,13 @@ pub trait Extension: Any + Send + Sync {
         Ok(())
     }
 
+    /// The colour `provider` (the part before `/` in a model name) is shown in,
+    /// such as in the status bar and the list of models. The first extension to
+    /// give one wins; `None` leaves it to the interface.
+    fn provider_color(&self, _provider: &str) -> Option<Color> {
+        None
+    }
+
     // The agent waits for these, one extension after another, until the user
     // stops the work.
 
@@ -158,6 +182,12 @@ pub trait Extension: Any + Send + Sync {
     }
 
     async fn tool_result(&self, _call: &ToolCall, _output: &mut ToolOutput) {}
+
+    /// Suggest one more step before going idle. The first suggestion wins. A new
+    /// prompt or cancellation cuts this short, and the suggestion is not judged again.
+    async fn before_settle(&self, _turn: Settling<'_>, _host: &Host) -> Option<String> {
+        None
+    }
 
     /// The user runs `command` with `!`. An error is shown instead of running it. The
     /// agent does not wait for this, but the command does, until the user stops it.
@@ -177,7 +207,13 @@ pub trait Extension: Any + Send + Sync {
 /// Makes an extension from its settings. `None` when it has no use here.
 type Load = fn(&Loader) -> anyhow::Result<Option<Arc<dyn Extension>>>;
 
-const BUILT_IN: &[(&str, Load)] = &[(agents::NAME, agents::load), (triggers::NAME, triggers::load), (pr_guard::NAME, pr_guard::load)];
+const BUILT_IN: &[(&str, Load)] = &[
+    (agents::NAME, agents::load),
+    (triggers::NAME, triggers::load),
+    (continuations::NAME, continuations::load),
+    (pr_guard::NAME, pr_guard::load),
+    (provider_colors::NAME, provider_colors::load),
+];
 /// A stand-in that answers sign-ins from a socket, for `scripts/check-mcp.sh`.
 #[cfg(debug_assertions)]
 const TEST_HOOKS: &[(&str, Load)] = &[(answered::NAME, answered::load)];
@@ -198,6 +234,8 @@ pub struct Loader<'a> {
     /// The type of agent that this odla is, such as `scout`, or one of `agents` in
     /// `init.lua`. `None` for an ordinary one.
     pub agent: Option<&'a str>,
+    /// The types of agents there are, `main` included.
+    pub types: &'a [&'a str],
 }
 
 impl Loader<'_> {
@@ -209,14 +247,14 @@ impl Loader<'_> {
 
 /// Load the extensions shared by all front ends. The CLI checks for tmux before
 /// it chooses a session, then attaches it along with these extensions.
-pub fn load(settings: &Settings, interactive: bool, agent: Option<&str>) -> (Vec<Arc<dyn Extension>>, Vec<String>) {
+pub fn load(settings: &Settings, interactive: bool, agent: Option<&str>, types: &[&str]) -> (Vec<Arc<dyn Extension>>, Vec<String>) {
     let mut found = Vec::new();
     let mut problems = settings.problems(BUILT_IN.iter().chain(local::LOCAL).chain(TEST_HOOKS).map(|(name, _)| *name).chain([tmux::NAME]));
     for (name, load) in BUILT_IN.iter().chain(local::LOCAL).chain(TEST_HOOKS) {
         if !settings.enabled(name, STRICT.contains(name)) {
             continue;
         }
-        match load(&Loader { settings, name, interactive, agent }) {
+        match load(&Loader { settings, name, interactive, agent, types }) {
             Ok(extension) => found.extend(extension),
             Err(error) => problems.push(format!("The extension {name} is off: {error:#}")),
         }
@@ -339,6 +377,15 @@ impl Hooks {
         for (extension, _) in &*self.all {
             extension.before_request(request).await;
         }
+    }
+
+    pub async fn before_settle(&self, turn: Settling<'_>) -> Option<String> {
+        for (extension, host) in &*self.all {
+            if let Some(text) = extension.before_settle(turn, host).await {
+                return Some(from(extension.name(), &text));
+            }
+        }
+        None
     }
 
     /// See [`tool_call`].

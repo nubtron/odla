@@ -23,18 +23,19 @@ use rig_core::error::{ErrorKind, ErrorReport, ProviderError};
 use rig_core::http_client::{self, DynHttpClient, Exchange, HttpMiddleware};
 use rig_core::message::Message;
 use rig_core::operation::Completion;
-use rig_core::providers::auth::{AuthContext, DeviceCodeHandler, DeviceCodePrompt, FileTokenStore};
+use rig_core::providers::auth::{AuthContext, AuthError, DeviceCodeHandler, DeviceCodePrompt, FileTokenStore};
 use rig_core::providers::chatgpt::auth::{AuthSource, Authenticator};
 use rig_core::providers::openai::responses_api::SystemInstructionsPlacement;
-use rig_core::providers::openai::wire::OpenAIConfig;
+use rig_core::providers::openai::wire::{OpenAIConfig, Route};
 use rig_core::providers::openrouter::extension::OpenRouterOptions;
 use rig_core::providers::registry::{ProviderConfig, ProviderId};
 use rig_core::streaming::{Item, StreamEvent};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 pub use rig_core::providers::registry::Format as Protocol;
 
-use crate::config::{Limits, ModelConfig, variable};
+use crate::config::{Limits, ModelConfig, OpenAiRoute, variable};
+use crate::duration;
 use crate::images;
 use crate::model::{Delta, Effort, ModelClient, ModelError, Pricing, ReplyTime, Request, Retry, ServiceTier, Turn, Usage, Verbosity, compaction_limit};
 use crate::paths;
@@ -116,7 +117,7 @@ impl Key {
     pub(crate) async fn get(&self) -> anyhow::Result<String> {
         let mut held = self.held.lock().await;
         if held.is_none() {
-            *held = Some(self.ask().await?);
+            *held = Some(self.ask(None).await?);
         }
         Ok(held.clone().expect("just set"))
     }
@@ -126,15 +127,15 @@ impl Key {
         let mut held = self.held.lock().await;
         // Unless another request got a new one meanwhile.
         if held.as_deref().is_none_or(|key| key == refused) {
-            *held = Some(self.ask().await.context("the key was refused, and there is no new one")?);
+            *held = Some(self.ask(Some(refused.to_owned())).await.context("the key was refused, and there is no new one")?);
         }
         Ok(held.clone().filter(|key| key != refused))
     }
 
-    async fn ask(&self) -> anyhow::Result<String> {
+    async fn ask(&self, refused: Option<String>) -> anyhow::Result<String> {
         // A command that gets the key may wait for the user.
         let config = self.config.clone();
-        tokio::task::spawn_blocking(move || config.api_key()).await?
+        tokio::task::spawn_blocking(move || config.api_key(refused.as_deref())).await?
     }
 }
 
@@ -150,12 +151,7 @@ pub enum Auth {
 impl Auth {
     async fn resolve(&self, http: &DynHttpClient) -> Result<AuthContext, ModelError> {
         match self {
-            Self::ChatGpt(auth) => auth.auth_context(http).await.map_err(|error| {
-                let offline = is_offline(&error);
-                let report = rig_core::client::signed_in::failed_sign_in(error);
-                let error = to_error(report, offline);
-                ModelError { message: format!("{}. Run `odla login`", error.message), ..error }
-            }),
+            Self::ChatGpt(auth) => auth.auth_context(http).await.map_err(chatgpt_sign_in_error),
             Self::ApiKey(key) => Ok(with_key(key.clone())),
             Self::Configured(key) => key.get().await.map(with_key).map_err(no_key),
         }
@@ -168,6 +164,18 @@ impl Auth {
             _ => Ok(false),
         }
     }
+}
+
+fn chatgpt_sign_in_error(error: AuthError) -> ModelError {
+    // rig gives missing and expired sign-ins the same message, with directions
+    // for an app that has a Settings screen.
+    if matches!(&error, AuthError::Message(text) if text.starts_with("ChatGPT sign-in required.")) {
+        return ModelError::fatal("ChatGPT sign-in required. Run `odla login` in a shell, then retry.");
+    }
+    let offline = is_offline(&error);
+    let message = format!("Could not check your ChatGPT sign-in: {error}");
+    let report = rig_core::client::signed_in::failed_sign_in(error);
+    ModelError { message, ..to_error(report, offline) }
 }
 
 fn with_key(key: String) -> AuthContext {
@@ -367,7 +375,7 @@ impl RigClient {
             Auth::ChatGpt(authenticator(false, |_| {}))
         } else {
             // Now, so that a missing key is an error before the first request.
-            let held = Some(config.api_key()?).into();
+            let held = Some(config.api_key(None)?).into();
             Auth::Configured(Arc::new(Key { config: config.clone(), held }))
         };
         let base_url = var(&variable(&config.provider, "BASE_URL")).or_else(|| config.base_url.clone());
@@ -415,6 +423,14 @@ impl RigClient {
         if let ProviderConfig::OpenAi(openai) = &mut config {
             openai.account_id = context.account_id.clone().or(openai.account_id.take());
             lead_with_system(openai);
+            if let Some(route) = self.limits.openai_route {
+                openai.route = Some(match route {
+                    OpenAiRoute::Chat => Route::Chat,
+                    OpenAiRoute::Responses => Route::Responses,
+                });
+            }
+        } else if self.limits.openai_route.is_some() {
+            return Err(ModelError::fatal("`openai_route` is only for the openai format"));
         }
         if self.session_header.is_some() {
             match &mut config {
@@ -478,7 +494,7 @@ fn asks_for_cache(name: &str) -> bool {
     name.starts_with("anthropic/") || name.starts_with("openrouter/anthropic/")
 }
 
-fn to_rig(name: &str, request: Request, limits: &Limits, info: Option<&ModelInfo>) -> Result<CompletionRequest, ModelError> {
+fn to_rig(name: &str, vendor: &str, request: Request, limits: &Limits, info: Option<&ModelInfo>) -> Result<CompletionRequest, ModelError> {
     let mut tools = Vec::with_capacity(request.tools.len());
     for tool in request.tools {
         let name = tool
@@ -500,8 +516,21 @@ fn to_rig(name: &str, request: Request, limits: &Limits, info: Option<&ModelInfo
     if asks_for_cache(name) {
         out.options = out.options.cache(CacheRetention::Short);
     }
+    let mut params = limits.request.clone();
     if limits.reasoning != Some(false) && let Some(reasoning) = reasoning(request.effort, info) {
-        out.options = out.options.reasoning(reasoning);
+        // rig 0.47 does not map typed reasoning for this gateway. Send the
+        // field of the model's endpoint, leaving explicit request fields alone.
+        if let ("opencode-go", Some(route)) = (vendor, limits.openai_route) {
+            if let Reasoning::Effort(level) = reasoning {
+                let (field, value) = match route {
+                    OpenAiRoute::Chat => ("reasoning_effort", json!(level.as_str())),
+                    OpenAiRoute::Responses => ("reasoning", json!({"effort": level.as_str()})),
+                };
+                params.get_or_insert_with(Default::default).entry(field).or_insert(value);
+            }
+        } else {
+            out.options = out.options.reasoning(reasoning);
+        }
     }
     if let Some(tier) = limits.service_tier {
         out.options = out.options.service_tier(match tier {
@@ -519,7 +548,7 @@ fn to_rig(name: &str, request: Request, limits: &Limits, info: Option<&ModelInfo
         });
     }
     out.max_tokens = limits.max_output_tokens.map(u64::from);
-    out.additional_params = limits.request.clone().map(Value::Object);
+    out.additional_params = params.map(Value::Object);
     Ok(out)
 }
 
@@ -544,8 +573,10 @@ fn to_error(report: ErrorReport, offline: bool) -> ModelError {
     let mut retry = match report.http_status {
         _ if !report.retryable || overflow => Retry::Never,
         _ if offline => Retry::Online,
-        Some(429) => Retry::IfTold,
-        _ if code == Some("server_is_overloaded") => Retry::IfTold,
+        // The plan with OpenCode is used up, or its budget. It does not say until when.
+        _ if matches!(code, Some("GoUsageLimitError" | "FreeUsageLimitError" | "BudgetLimitError")) => Retry::Never,
+        Some(429) => Retry::Busy,
+        _ if code == Some("server_is_overloaded") => Retry::Busy,
         _ => Retry::Soon,
     };
     let quick = report.kind == ErrorKind::Http || report.http_status.is_some_and(|status| status >= 500);
@@ -612,7 +643,24 @@ impl ModelClient for RigClient {
         request: Request,
         on_delta: &mut (dyn FnMut(Delta) + Send),
     ) -> Result<Turn, ModelError> {
-        let request = to_rig(&self.name, request, &self.limits, self.info.as_ref())?;
+        let seconds = self.limits.request_timeout_seconds.map_or(600, |seconds| u64::from(seconds.get()));
+        let limit = Duration::from_secs(seconds);
+        tokio::time::timeout(limit, self.complete(request, on_delta)).await
+            .map_err(|_| ModelError::fatal(format!("Stopped: model request exceeded {}.", duration::human(limit))))?
+    }
+}
+
+/// The argument text is buffered until a tool call completes. Bound it even
+/// when the provider keeps streaming and its idle timeout never fires.
+const TOOL_ARGUMENT_LIMIT: usize = 256 * 1024;
+
+impl RigClient {
+    async fn complete(
+        &self,
+        request: Request,
+        on_delta: &mut (dyn FnMut(Delta) + Send),
+    ) -> Result<Turn, ModelError> {
+        let request = to_rig(&self.name, &self.endpoint.vendor, request, &self.limits, self.info.as_ref())?;
         let (model, used) = self.connect().await?;
         let mut asked = Instant::now();
         let mut stream = model.stream(request.clone()).map_err(failed)?;
@@ -630,6 +678,7 @@ impl ModelClient for RigClient {
         let mut started = false;
         let (mut first, mut last) = (None, asked);
         let mut reasoned = 0;
+        let mut argument_bytes = 0;
         while let Some(item) = next {
             let item = item.map_err(|error| {
                 let error = failed(error);
@@ -642,14 +691,22 @@ impl ModelClient for RigClient {
                     reasoned += text.chars().count() as u64;
                     Some(Delta::Reasoning(text))
                 }
-                Item::Event(StreamEvent::Arguments { json, .. }) => Some(Delta::Arguments(json)),
+                Item::Event(StreamEvent::Start { name: Some(name), .. }) => Some(Delta::ToolInput(name.to_string())),
+                Item::Event(StreamEvent::Arguments { json, .. }) => {
+                    argument_bytes += json.len();
+                    if argument_bytes > TOOL_ARGUMENT_LIMIT {
+                        return Err(ModelError::fatal("Stopped: model sent more than 256 KiB of tool arguments in one reply."));
+                    }
+                    Some(Delta::Arguments(json))
+                }
                 _ => None,
             };
             if let Some(delta) = delta {
-                let text = match &delta {
-                    Delta::Text(text) | Delta::Reasoning(text) | Delta::Arguments(text) => text,
+                let has_text = match &delta {
+                    Delta::Text(text) | Delta::Reasoning(text) | Delta::Arguments(text) => !text.is_empty(),
+                    Delta::ToolInput(_) => false,
                 };
-                if !text.is_empty() {
+                if has_text {
                     last = Instant::now();
                     first.get_or_insert(last);
                 }
@@ -685,5 +742,30 @@ impl ModelClient for RigClient {
             time,
             message,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rig_core::providers::auth::MemoryTokenStore;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn missing_chatgpt_sign_in_points_to_odla_login() {
+        let auth = Auth::ChatGpt(Authenticator::new(AuthSource::OAuth, MemoryTokenStore::default(), DeviceCodeHandler::default(), false));
+        let error = auth.resolve(&rig_reqwest::shared()).await.unwrap_err();
+        assert_eq!(error.message, "ChatGPT sign-in required. Run `odla login` in a shell, then retry.");
+        assert!(matches!(error.retry, Retry::Never));
+    }
+
+    #[test]
+    fn a_temporary_chatgpt_auth_failure_does_not_ask_for_login() {
+        let transport = http_client::Error::transient(std::io::Error::other("connection reset"));
+        let error = chatgpt_sign_in_error(AuthError::Http(transport));
+        assert!(error.message.starts_with("Could not check your ChatGPT sign-in:"));
+        assert!(error.message.contains("connection reset"));
+        assert!(!error.message.contains("odla login"));
+        assert!(matches!(error.retry, Retry::Soon));
     }
 }

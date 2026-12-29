@@ -1,10 +1,11 @@
-use std::fs::File;
+use std::fs::{DirBuilder, File};
 use std::io::Write as _;
 use std::os::fd::OwnedFd;
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
+use std::os::unix::fs::DirBuilderExt as _;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -26,6 +27,18 @@ const DEFAULT_TIMEOUT: u64 = 120;
 const DRAIN: Duration = Duration::from_millis(100);
 /// The same when it prints all the time.
 const DRAIN_ALL: Duration = Duration::from_secs(1);
+/// The most a spilled file may hold: a backstop only, so that a command that prints
+/// forever cannot fill the disk (or RAM, where /tmp is a tmpfs). Output a script is
+/// given its path for is often larger than the 16 MiB it gets in memory, so this is
+/// far larger; the broker already refuses MCP messages over 64 MiB.
+pub(super) const SPILL_MAX: usize = 64 * 1024 * 1024;
+/// How much spilled output is kept in all, and how long: what sits in a session
+/// history may still be read when it is opened again, so this is generous.
+const SPILL_TOTAL: u64 = 512 * 1024 * 1024;
+const SPILL_OLD: Duration = Duration::from_secs(30 * 24 * 3600);
+/// Files changed within this are not pruned for size: another odla may still
+/// write to them, or be about to read them.
+const SPILL_RECENT: Duration = Duration::from_secs(3600);
 
 const BACKGROUND: &str = "Do not wait: you go on at once and get the result by itself when it ends. For a server, or when \
                           you have other work meanwhile; else just wait, which costs nothing";
@@ -62,9 +75,10 @@ impl Tool for Bash {
             name: "bash".into(),
             description: format!(
                 "Run a bash command in the working directory. Returns stdout and stderr together, up to \
-                 {MAX_LINES} lines or {} KB; of longer output, the start and the end, and a file with all of it. \
+                 {MAX_LINES} lines or {} KB; of longer output, the start and the end, and a file with all of it, up to {} MiB. \
                  What it starts with & goes on after it, also at the timeout.",
-                MAX_PRINTED / 1024
+                MAX_PRINTED / 1024,
+                SPILL_MAX / 1024 / 1024
             ),
             parameters: json!({
                 "type": "object",
@@ -261,20 +275,78 @@ pub(crate) struct Output {
     /// How much there was in all.
     bytes: usize,
     spill: Option<tempfile::NamedTempFile>,
+    /// How much of the output the spill file holds; past the cap it stops growing.
+    spilled: usize,
+    spill_max: usize,
+}
+
+/// A spilled file, in the place for them, pruned as it is made.
+pub(super) fn spill_file(prefix: &str, suffix: &str) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new().prefix(prefix).suffix(suffix).tempfile_in(spill_dir()?)
+}
+
+/// The place for spilled files: only the user can read what is in it.
+fn spill_dir() -> std::io::Result<PathBuf> {
+    let dir = crate::paths::output();
+    DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    let now = SystemTime::now();
+    prune(&dir, now - SPILL_OLD, now - SPILL_RECENT, SPILL_TOTAL);
+    Ok(dir)
+}
+
+/// Remove spilled files changed before `older`, and enough of the rest, oldest
+/// first, that at most `max_total` bytes are left. Files changed at or after
+/// `recent` are spared the second: another odla may still write or read them.
+fn prune(dir: &Path, older: SystemTime, recent: SystemTime, max_total: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            if !(name.starts_with("odla-output-") || name.starts_with("odla-mcp-")) {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            Some((meta.modified().ok()?, meta.len(), entry.path()))
+        })
+        .collect();
+    files.retain(|(modified, _, path)| {
+        if *modified < older {
+            let _ = std::fs::remove_file(path);
+            false
+        } else {
+            true
+        }
+    });
+    files.sort_by_key(|(modified, _, _)| *modified);
+    let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
+    for (modified, len, path) in &files {
+        if total <= max_total {
+            break;
+        }
+        if *modified >= recent {
+            continue;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            total -= len;
+        }
+    }
 }
 
 impl Output {
     /// Keeps `max` bytes, and unless `max` is for a script, [`MAX_LINES`] lines:
     /// see [`ends`].
     pub(crate) fn new(max: usize) -> Self {
-        Self { max, kept: Vec::new(), gap: None, bytes: 0, spill: None }
+        Self { max, kept: Vec::new(), gap: None, bytes: 0, spill: None, spilled: 0, spill_max: SPILL_MAX }
     }
 
     pub(crate) fn push(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         self.bytes += bytes.len();
         self.kept.extend_from_slice(bytes);
         if let Some(file) = &mut self.spill {
-            file.write_all(bytes)?;
+            let room = self.spill_max.saturating_sub(self.spilled).min(bytes.len());
+            file.write_all(&bytes[..room])?;
+            self.spilled += room;
         } else if self.kept.len() > self.max {
             self.start_spill()?;
         }
@@ -301,8 +373,10 @@ impl Output {
     }
 
     fn start_spill(&mut self) -> std::io::Result<()> {
-        let mut file = tempfile::Builder::new().prefix("odla-output-").suffix(".log").tempfile()?;
-        file.write_all(&self.kept)?;
+        let mut file = spill_file("odla-output-", ".log")?;
+        let kept = self.kept.len().min(self.spill_max);
+        file.write_all(&self.kept[..kept])?;
+        self.spilled = kept;
         self.spill = Some(file);
         Ok(())
     }
@@ -330,12 +404,16 @@ impl Output {
         let line = start.iter().filter(|byte| **byte == b'\n').count() + 1;
         let cut = self.bytes - start.len() - end.len();
         let start = String::from_utf8_lossy(start);
+        let kept = if self.bytes > self.spilled {
+            format!("The first {} KB are in {}", self.spilled.div_ceil(1024), path.display())
+        } else {
+            format!("All of it is in {}", path.display())
+        };
         let text = format!(
-            "{start}{}[{} of {} KB were cut here, from line {line} on. All of it is in {}]\n{}",
+            "{start}{}[{} of {} KB were cut here, from line {line} on. {kept}]\n{}",
             if start.is_empty() || start.ends_with('\n') { "" } else { "\n" },
             cut.div_ceil(1024),
             self.bytes.div_ceil(1024),
-            path.display(),
             String::from_utf8_lossy(end)
         );
         Ok((text, Some(path)))
@@ -539,6 +617,41 @@ mod tests {
         assert_eq!(last(b"aaaaaaaaaaaaaaaa\n1\n", 10, 9), b"aaaaaaa\n1\n");
     }
 
+    #[test]
+    fn a_spill_stops_at_its_cap_but_the_count_goes_on() {
+        let mut output = Output::new(1024);
+        output.spill_max = 3000;
+        for chunk in vec![b'a'; 10_000].chunks(997) {
+            output.push(chunk).unwrap();
+        }
+        let (text, path) = output.finish_with_path().unwrap();
+        let path = path.unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 3000);
+        assert_eq!(std::fs::read(&path).unwrap(), vec![b'a'; 3000]);
+        assert!(text.contains("9 of 10 KB were cut here") && text.contains("The first 3 KB are in"), "{text}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn pruning_removes_old_spills_and_spares_recent_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["odla-output-a.log", "odla-mcp-b.png"] {
+            std::fs::write(dir.path().join(name), vec![0; 600]).unwrap();
+        }
+        std::fs::write(dir.path().join("keep.txt"), b"x").unwrap();
+        let spills = |dir: &Path| {
+            std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("odla-")).count()
+        };
+        let now = SystemTime::now();
+        prune(dir.path(), SystemTime::UNIX_EPOCH, SystemTime::UNIX_EPOCH, 0);
+        assert_eq!(spills(dir.path()), 2, "recent spills are spared");
+        prune(dir.path(), SystemTime::UNIX_EPOCH, now + Duration::from_secs(3600), 1000);
+        assert_eq!(spills(dir.path()), 1, "oldest first, until the rest fits");
+        prune(dir.path(), now + Duration::from_secs(3600), SystemTime::UNIX_EPOCH, u64::MAX);
+        assert_eq!(spills(dir.path()), 0, "older than the cutoff is removed");
+        assert!(dir.path().join("keep.txt").exists());
+    }
+
     /// What a script gets has a much higher limit, but not when the command failed.
     #[tokio::test]
     async fn a_failure_in_a_script_is_cut_as_for_the_model() {
@@ -548,7 +661,10 @@ mod tests {
             assert!(out.is_error && out.text.len() <= MAX_PRINTED + 300, "{}", out.text.len());
             let note = out.text.lines().find(|line| line.contains("were cut here")).unwrap();
             let path = note.rsplit(' ').next().unwrap().trim_end_matches(']');
-            assert_eq!(std::fs::metadata(path).unwrap().len(), size);
+            assert_eq!(std::fs::metadata(path).unwrap().len(), size.min(SPILL_MAX) as u64);
+            if size > SPILL_MAX {
+                assert!(note.contains(&format!("The first {} KB are in", SPILL_MAX / 1024)), "{note}");
+            }
             std::fs::remove_file(path).unwrap();
         }
     }

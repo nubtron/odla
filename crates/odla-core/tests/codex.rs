@@ -128,6 +128,54 @@ async fn codex_streams_and_replays_encrypted_reasoning() {
     assert!(head.contains("session-id: session-1") && head_after.contains("session-id: session-1"), "{head}");
 }
 
+#[tokio::test]
+async fn runaway_codex_arguments_are_stopped_before_the_tool_call_finishes() {
+    let mut body = sse(&[json!({"type": "response.output_item.added", "output_index": 0,
+        "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "run_parallel", "arguments": ""}})]);
+    for _ in 0..5 {
+        body.push_str(&sse(&[json!({"type": "response.function_call_arguments.delta", "output_index": 0,
+            "item_id": "fc_1", "delta": "x".repeat(64 * 1024)})]));
+    }
+    let (url, served) = serve_once("200 OK", body).await;
+    let mut deltas = Vec::new();
+    let error = client("chatgpt", "gpt-6.2-sol", url).stream(request(vec![Message::user("hi")]), &mut |d| deltas.push(d)).await.unwrap_err();
+    assert!(error.message.contains("256 KiB"), "{error}");
+    assert!(matches!(error.retry, Retry::Never));
+    assert_eq!(deltas.first(), Some(&Delta::ToolInput("run_parallel".into())));
+    assert_eq!(deltas.len(), 5, "the excess chunk must not reach the UI");
+    served.await.unwrap();
+}
+
+#[tokio::test]
+async fn the_request_deadline_applies_while_chunks_are_arriving() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let served = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n").await.unwrap();
+        let chunk = format!("data: {}\n\n", json!({"id": "c", "object": "chat.completion.chunk", "created": 1,
+            "model": "someone/new-model", "choices": [{"index": 0, "delta": {"content": "more"}, "finish_reason": null}]}));
+        while socket.write_all(chunk.as_bytes()).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let mut model = Config::built_in().model("local/someone/new-model").unwrap();
+    model.vendor = "openrouter".into();
+    model.base_url = Some(url);
+    model.api_key_env = "PATH".into();
+    model.limits.request_timeout_seconds = std::num::NonZeroU32::new(1);
+    let mut chunks = 0;
+    let model = configured(&model);
+    let error = tokio::time::timeout(Duration::from_secs(5),
+        model.stream(request(vec![Message::user("hi")]), &mut |delta| chunks += usize::from(matches!(delta, Delta::Text(_)))))
+        .await.expect("stream took too long").unwrap_err();
+    assert!(matches!(error.retry, Retry::Never));
+    assert!(error.message.contains("request exceeded 1s"), "{error}");
+    assert!(chunks > 1, "the stream was not active");
+    tokio::time::timeout(Duration::from_secs(2), served).await.expect("request was not closed").unwrap();
+}
+
 /// The speed is the tokens over this time, so it must not leave out when they were made.
 #[tokio::test]
 async fn the_time_of_a_reply_has_what_the_model_did_unseen() {
@@ -264,7 +312,7 @@ async fn a_service_tier_reaches_the_request() {
 
 #[tokio::test]
 async fn a_server_error_can_be_retried_and_a_bad_key_cannot() {
-    for (status, retry) in [("503 Service Unavailable", Retry::Soon), ("429 Too Many Requests", Retry::IfTold), ("401 Unauthorized", Retry::Never)] {
+    for (status, retry) in [("503 Service Unavailable", Retry::Soon), ("429 Too Many Requests", Retry::Busy), ("401 Unauthorized", Retry::Never)] {
         let (url, _served) = serve_once(status, "{\"error\":{\"message\":\"no\"}}".into()).await;
         let error = client("chatgpt", "gpt-6.2-sol", url).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap_err();
         assert_eq!((error.retry, error.quick), (retry, status.starts_with('5')), "{status}: {error}");
@@ -295,10 +343,13 @@ async fn a_provider_can_say_how_long_to_wait() {
         json!({"error": error}).to_string()
     };
     for (status, body, retry, wait) in [
-        ("429 Too Many Requests\r\nretry-after: 45", "{\"error\":{\"message\":\"no\"}}".to_owned(), Retry::IfTold, Some(45)),
+        ("429 Too Many Requests\r\nretry-after: 45", "{\"error\":{\"message\":\"no\"}}".to_owned(), Retry::Busy, Some(45)),
         // A plan that is used up.
         ("429 Too Many Requests", limit(json!({"resets_at": soon})), Retry::Never, Some(7200)),
         ("429 Too Many Requests", limit(json!({})), Retry::Never, None),
+        ("429 Too Many Requests", json!({"type": "error", "error": {"type": "GoUsageLimitError", "message": "Go usage limit exceeded"}}).to_string(), Retry::Never, None),
+        // A gateway that says nothing of use.
+        ("429 Too Many Requests", json!({"errors": [{"status": "429", "title": "Too Many Requests"}]}).to_string(), Retry::Busy, None),
     ] {
         let (url, _served) = serve_once(status, body).await;
         let error = client("chatgpt", "gpt-6.2-sol", url).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap_err();
@@ -600,6 +651,31 @@ async fn a_decision_model_gets_the_headers_of_its_provider() {
     DecisionModel::new(model, Host::new(|_| None)).unwrap().ask(&json!("text"), &questions).await.unwrap_err();
     let head = served.await.unwrap().0;
     assert!(head.contains("x-team: platform"), "{head}");
+}
+
+#[tokio::test]
+async fn a_decision_model_is_shown_an_image_file() {
+    let (url, served) = serve_once("200 OK", json!({"answers": {"fine": {"noul": 0.9}}}).to_string()).await;
+    let mut model = Config::built_in().model("openrouter/typesafe/jev-1.16").unwrap();
+    model.decisions.as_mut().unwrap().url = url;
+    model.api_key_command = Some("echo key".into());
+    // A PNG header and IHDR for a 1x1 image is all `keep` needs to leave it as it is.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shot.png");
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.extend_from_slice(&[0, 0, 0, 13]);
+    bytes.extend_from_slice(b"IHDR");
+    bytes.extend_from_slice(&1u32.to_be_bytes());
+    bytes.extend_from_slice(&1u32.to_be_bytes());
+    bytes.extend_from_slice(&[8, 2, 0, 0, 0]);
+    std::fs::write(&path, &bytes).unwrap();
+    let questions = serde_json::from_value(json!({"fine": "Is it fine?"})).unwrap();
+    let state = json!({"note": "a screen", "shot": {"type": "image_url", "image_url": {"url": path.display().to_string()}}});
+    DecisionModel::new(model, Host::new(|_| None)).unwrap().ask(&state, &questions).await.unwrap();
+    let sent = served.await.unwrap().1;
+    assert_eq!(sent["state"], json!({"note": "a screen", "shot": "image1"}), "{sent}");
+    assert_eq!(sent["assets"]["image1"]["format"], "png");
+    assert!(sent["assets"]["image1"]["data_base64"].as_str().unwrap().starts_with("iVBOR"), "{sent}");
 }
 
 #[test]

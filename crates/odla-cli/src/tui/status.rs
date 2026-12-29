@@ -1,4 +1,4 @@
-//! The status bar: how full the context is, the cost, model, effort, directory and speed.
+//! The status bar: how full the context is, the cost, model, effort and directory.
 
 use std::fs;
 use std::path::Path;
@@ -74,6 +74,11 @@ impl Speed {
         self.span_at(Instant::now())
     }
 
+    /// The speed as words, for /stats.
+    pub fn text(&self) -> Option<String> {
+        self.span().map(|span| span.content.trim().to_owned())
+    }
+
     fn span_at(&self, now: Instant) -> Option<Span<'static>> {
         if let Some(sample) = &self.live {
             let time = sample.last - sample.first;
@@ -121,8 +126,11 @@ pub fn bar(context: Option<(u64, Option<u64>)>, cost: Option<f64>) -> Vec<Span<'
 
 /// Such as `Sol-6.2 500k XH`. The colors here and of the directory are muted, and
 /// of a middle brightness, to be readable on a dark and on a light background.
-pub fn model(name: &str, window: Option<u64>, effort: Option<Effort>) -> Vec<Span<'static>> {
-    let mut spans = vec![Span::styled(name.to_owned(), Style::new().fg(Color::Rgb(97, 145, 214)).add_modifier(Modifier::BOLD))];
+/// `color` is the provider's, when an extension gives one; without it, the
+/// blue every model had.
+pub fn model(name: &str, window: Option<u64>, effort: Option<Effort>, color: Option<Color>) -> Vec<Span<'static>> {
+    let color = color.unwrap_or(Color::Rgb(97, 145, 214));
+    let mut spans = vec![Span::styled(name.to_owned(), Style::new().fg(color).add_modifier(Modifier::BOLD))];
     spans.extend(window.map(self::window));
     if let Some(effort) = effort {
         let (label, style) = level(effort);
@@ -175,7 +183,9 @@ pub fn missed(miss: &CacheMiss) -> String {
     } else {
         String::new()
     };
-    format!("Cache miss{why}: {} tokens.", tokens(miss.tokens))
+    // Below a cent says no more than the bar's own rounding, as in pi.
+    let cost = miss.cost.filter(|cost| *cost >= 0.01).map_or(String::new(), |cost| format!(" (${cost:.2} extra)"));
+    format!("Cache miss{why}: {} tokens{cost}.", tokens(miss.tokens))
 }
 
 /// Such as `84.6k` and `1M`.
@@ -237,7 +247,10 @@ mod tests {
 
     #[test]
     fn the_model_has_its_window_and_effort() {
-        let text = |window, effort| model("Sol", window, effort).iter().map(|span| span.content.as_ref()).collect::<String>();
+        let text = |window, effort| model("Sol", window, effort, None).iter().map(|span| span.content.as_ref()).collect::<String>();
+        let coloured = model("Ember-1.1", None, None, Some(Color::Rgb(170, 110, 210)));
+        assert_eq!(coloured[0].style.fg, Some(Color::Rgb(170, 110, 210)));
+        assert_eq!(model("Sol", None, None, None)[0].style.fg, Some(Color::Rgb(97, 145, 214)));
         assert_eq!(text(Some(500_000), Some(Effort::XHigh)), "Sol 500k XH");
         assert_eq!(text(Some(1_048_576), Some(Effort::High)), "Sol 1M H");
         assert_eq!(text(Some(262_144), None), "Sol 262k");
@@ -257,10 +270,12 @@ mod tests {
 
     #[test]
     fn a_miss_says_why() {
-        let miss = |minutes: u64, model_changed| missed(&CacheMiss { tokens: 80_000, idle: Duration::from_secs(minutes * 60), model_changed });
-        assert_eq!(miss(1, false), "Cache miss: 80k tokens.");
-        assert_eq!(miss(12, false), "Cache miss after 12m: 80k tokens.");
-        assert_eq!(miss(12, true), "Cache miss after a change of model: 80k tokens.");
+        let miss = |minutes: u64, model_changed, cost| missed(&CacheMiss { tokens: 80_000, cost, idle: Duration::from_secs(minutes * 60), model_changed });
+        assert_eq!(miss(1, false, None), "Cache miss: 80k tokens.");
+        assert_eq!(miss(12, false, None), "Cache miss after 12m: 80k tokens.");
+        assert_eq!(miss(12, true, None), "Cache miss after a change of model: 80k tokens.");
+        assert_eq!(miss(12, false, Some(0.42)), "Cache miss after 12m: 80k tokens ($0.42 extra).");
+        assert_eq!(miss(1, false, Some(0.004)), "Cache miss: 80k tokens.");
         let usage = Usage::new().input_tokens(200);
         assert_eq!((cached(&usage.clone()), cached(&usage.cached_input_tokens(188))), (None, Some(94)));
     }
@@ -280,6 +295,7 @@ mod tests {
         assert_eq!(speed.span().unwrap().content, "2 tok/s");
         speed.reply(&Usage::new().output_tokens(4_400), ReplyTime::EndToEnd(Duration::from_secs(20)));
         assert_eq!(speed.span().unwrap().content, "220 tok/s avg");
+        assert_eq!(speed.text().as_deref(), Some("220 tok/s avg"));
     }
 
     #[test]

@@ -1,10 +1,10 @@
 #!/bin/bash
 # Checks extensions and their settings in the interface, against a mock server.
-# Usage: scripts/check-extensions.sh path/to/odla [section...]   (all: fire keep judge lua settings guard)
+# Usage: scripts/check-extensions.sh path/to/odla [section...]   (all: fire keep judge continuations lua settings guard)
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); shift
 # Each section has a home of its own, as they count what is in the sessions there.
 if [ $# != 1 ]; then
-  out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; sections=${*:-fire keep judge lua settings guard}
+  out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; sections=${*:-fire keep judge continuations lua settings guard}
   for section in $sections; do "$here/check-extensions.sh" "$B" "$section" > "$out/$section" 2>&1 & done; wait
   for section in $sections; do cat "$out/$section"; done; exit
 fi
@@ -106,6 +106,14 @@ key /triggers Enter; ok "per-trigger limits are shown" "$(until_ 5 'filters up t
 echo 'nope 3' >> list; ok "the inline condition can drop an event" "$(until_ 5 '• review  watching · 1 left out')" 1
 echo 'yes 4' >> list; ok "it can keep an event" "$(until_ 5 'The trigger `review` fired: there is a new line.')" 1
 ok "the journal has the named scores" "$(journal '"scores":{"change":0\.1,"failure":0\.9}')" 1
+}
+
+continuations(){
+set_up "decision_model = 'jev/typesafe/jev-1.16' providers.jev = {api_key_command = 'echo the-key', decisions = {url = '$OPENROUTER_BASE_URL/decisions', format = 'system_one'}}"; open
+key 'lua:print("MOCK-CI-PENDING")' Enter
+ok "a pending CI run gets a suggestion" "$(until_ 5 'use a bounded, one-shot')" 1
+ok "the agent gets one more reply" "$(until_ 5 LAST-LINE)/$(n 'Before finishing, check')" 1/1
+ok "without a trigger unless the agent asks for one" "$(find "$T/home/sessions" -name '*.triggers' | grep -c .)" 0
 }
 
 # With a `gh` that only notes what it is asked.

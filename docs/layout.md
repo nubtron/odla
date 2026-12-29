@@ -33,3 +33,10 @@
   - `bin/odla-ghost`: a program of its own that waits in the place of an idle odla, and
     becomes odla again. It uses only the standard library and libc, to stay at 1 MB
 - `scripts`: checks of the built program: the interface in tmux, and memory use
+
+## CI
+
+GitHub Actions runs Clippy and the workspace tests on Linux for pushes to
+`main` and pull requests targeting `main`. PRs can reuse the compiled dependency
+cache from `main`; only pushes to `main` save it. The tmux checks still run
+locally against a debug build.

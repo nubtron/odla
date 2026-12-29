@@ -68,16 +68,8 @@ say %1 /trust; until_is 5 1 shown %1 'Do you trust' > /dev/null
 say %0 /agents; ok "the trust command is visible too" "$(until_is 5 "waiting for a trust decision" peer_status %1)" "waiting for a trust decision"
 X send-keys -t %1 C-c; until_is 5 0 shown %1 'Do you trust' > /dev/null
 say %0 /agents; ok "interrupt clears the trust wait" "$(until_is 5 idle peer_status %1)" idle
-say %1 'lua:print(ask_user("Which color?"))'; ok "the model can ask a question" "$(until_is 5 1 shown %1 'Answer:')" 1
-say %0 /agents; ok "the question is visible to peers as a status" "$(until_is 5 "waiting for an answer" peer_status %1)" "waiting for an answer"
-# The dialog ignores keys that could have been meant for a prompt just sent.
-sleep .7; say %1 tangerine
-ok "the answer goes back to the model" "$(until_is 5 2 shown %1 tangerine)/$(until_is 5 1 shown %1 LAST-LINE)" 2/1
-until_is 5 ready status %1 > /dev/null
-say %0 /agents; ok "answering clears the wait" "$(until_is 5 idle peer_status %1)" idle
-say %1 'lua:print(pcall(ask_user, "One last thing?"))'; until_is 5 1 shown %1 'Answer:' > /dev/null
-sleep .7; X send-keys -t %1 Escape
-ok "the model is told when a question is dismissed" "$(until_is 5 2 shown %1 'The user dismissed the question')" 2
+say %1 'lua:print("askuser is " .. tostring(ask_user))'
+ok "the agent talked to has no ask_user" "$(until_is 5 1 shown %1 'askuser is nil')" 1
 # Adding a command after the first start asks for approval, but does not run it.
 echo 'providers.mine = {vendor="openrouter", api_key_command="echo should-not-run"}' >> "$T/home/init.lua"
 X new-window -d -c "$T/two" "$B --hide-compact --no-approve"
@@ -90,6 +82,19 @@ say %1 /model; until_is 5 1 shown %1 'Use the new ones' > /dev/null
 say %0 /agents; ok "later settings approval is visible too" "$(until_is 5 "waiting for approval" peer_status %1)" "waiting for approval"
 X send-keys -t %1 C-c; until_is 5 0 shown %1 'Use the new ones' > /dev/null
 say %0 /agents; ok "interrupt clears the approval wait" "$(until_is 5 idle peer_status %1)" idle
+# An agent that another one started does get ask_user, in its own pane.
+say %0 'lua:print(agent("say hello"))'
+until_is 10 1 shown %0 'The agent you started (pane %3' > /dev/null; until_is 5 ready status %3 > /dev/null
+say %3 'lua:print(ask_user("Which color?"))'; ok "a started agent can ask a question" "$(until_is 5 1 shown %3 'Answer:')" 1
+say %0 /agents; ok "the question is visible to peers as a status" "$(until_is 5 "waiting for an answer" peer_status %3)" "waiting for an answer"
+# The dialog ignores keys that could have been meant for a prompt just sent.
+sleep .7; say %3 tangerine
+ok "the answer goes back to the model" "$(until_is 5 2 shown %3 tangerine)/$(until_is 5 2 shown %3 LAST-LINE)" 2/2
+until_is 5 ready status %3 > /dev/null
+say %0 /agents; ok "answering clears the wait" "$(until_is 5 idle peer_status %3)" idle
+say %3 'lua:print(pcall(ask_user, "One last thing?"))'; until_is 5 1 shown %3 'Answer:' > /dev/null
+sleep .7; X send-keys -t %3 Escape
+ok "the model is told when a question is dismissed" "$(until_is 5 2 shown %3 'The user dismissed the question')" 2
 ;;
 reload)
 X new-window -d -c "$T/two" "$B --hide-compact"; until_is 5 2 sockets > /dev/null

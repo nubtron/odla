@@ -2,9 +2,9 @@
 //! through files finds them. They are encrypted, with a key that the system's
 //! keychain has. This is not against someone with the time to ask the keychain.
 //!
-//! Only the key is in there: `security` cuts off what is longer than 4 KB, as
-//! tokens can be. It is used rather than the system's own interface, which
-//! would ask the user again after each build of odla.
+//! Sign-ins keep only the wrapping key in the keychain: `security` limits the
+//! size of what it can store. Provider API keys can be cached there directly.
+//! Using `security` lets the user grant access once, rather than at each build.
 
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
@@ -12,8 +12,9 @@ use std::sync::OnceLock;
 
 use anyhow::{Context, anyhow, bail, ensure};
 use aws_lc_rs::aead::{AES_256_GCM, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
+use aws_lc_rs::digest::{SHA256, digest};
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use futures::future::BoxFuture;
 use rig_core::providers::auth::{FileTokenStore, StoreLock, TokenStore};
 
@@ -22,7 +23,6 @@ use crate::settings::{Secrets, Settings};
 /// What encrypted text starts with.
 const SEALED: &str = "sealed:";
 const SERVICE: &str = "odla";
-const OLD_SERVICE: &str = "odle";
 const ACCOUNT: &str = "sign-ins";
 
 type Key = [u8; 32];
@@ -76,38 +76,36 @@ fn key(create: bool) -> anyhow::Result<Option<Key>> {
     }
     let mut found = look_up(SERVICE)?;
     if found.is_none() {
-        // Reuse the key so that existing sign-ins still open. Keep the old entry
-        // for rollback and for installations that still use it.
-        let previous = look_up(OLD_SERVICE)?;
-        let new = match previous {
-            Some(key) => key,
-            None if !create => return Ok(None),
-            None => {
-                let mut key = Key::default();
-                aws_lc_rs::rand::fill(&mut key)?;
-                key
-            }
-        };
-        let kept = keep(&STANDARD.encode(new));
+        if !create {
+            return Ok(None);
+        }
+        let mut key = Key::default();
+        aws_lc_rs::rand::fill(&mut key)?;
+        let kept = keep(&STANDARD.encode(key));
         // Another odla may have been first, so what counts is what is there.
         found = look_up(SERVICE)?;
         if found.is_none() {
             kept?;
         }
-        ensure!(previous.is_none() || found == previous, "the Odle and Odla keychain entries do not match");
     }
     Ok(found.map(|key| *KEY.get_or_init(|| key)))
 }
 
 fn look_up(service: &str) -> anyhow::Result<Option<Key>> {
+    lookup_password(service, ACCOUNT)?.map(|password| {
+        STANDARD.decode(password.trim_ascii()).ok().and_then(|key| key.try_into().ok())
+            .with_context(|| format!("the keychain's entry `{service}` is not a key of odla; remove it"))
+    }).transpose()
+}
+
+fn lookup_password(service: &str, account: &str) -> anyhow::Result<Option<Vec<u8>>> {
     let output = if cfg!(target_os = "macos") {
-        run("security", &["find-generic-password", "-s", service, "-a", ACCOUNT, "-w"], "")?
+        run("security", &["find-generic-password", "-s", service, "-a", account, "-w"], "")?
     } else {
-        run("secret-tool", &["lookup", "service", service, "account", ACCOUNT], "")?
+        run("secret-tool", &["lookup", "service", service, "account", account], "")?
     };
     if output.status.success() {
-        let key = STANDARD.decode(output.stdout.trim_ascii()).ok().and_then(|key| key.try_into().ok());
-        return Ok(Some(key.with_context(|| format!("the keychain's entry `{service}` is not a key of odla; remove it"))?));
+        return Ok(Some(output.stdout));
     }
     // 44: there is no such entry. `secret-tool` says nothing then.
     let missing = if cfg!(target_os = "macos") { output.status.code() == Some(44) } else { output.stderr.is_empty() };
@@ -116,18 +114,63 @@ fn look_up(service: &str) -> anyhow::Result<Option<Key>> {
 
 /// The key goes through standard input, as all users can see arguments.
 fn keep(key: &str) -> anyhow::Result<()> {
-    let output = if cfg!(target_os = "macos") {
-        run("security", &["-i"], &format!("add-generic-password -s {SERVICE} -a {ACCOUNT} -w {key}\n"))?
-    } else {
-        run("secret-tool", &["store", "--label=odla", "service", SERVICE, "account", ACCOUNT], key)?
-    };
-    ensure!(output.status.success(), refused(&output));
+    let output = store_password(SERVICE, ACCOUNT, key, false)?;
+    ensure!(output.status.success(), "{}; {OTHERWISE}", refused(&output));
     Ok(())
+}
+
+fn store_password(service: &str, account: &str, password: &str, replace: bool) -> anyhow::Result<Output> {
+    if cfg!(target_os = "macos") {
+        // All three values are constants or base64, so the interactive command needs no quoting.
+        let update = if replace { "-U " } else { "" };
+        run("security", &["-i"], &format!("add-generic-password {update}-s {service} -a {account} -w {password}\n"))
+    } else {
+        run("secret-tool", &["store", &format!("--label={service}"), "service", service, "account", account], password)
+    }
+}
+
+pub(crate) struct ApiKeyCache(String);
+
+impl ApiKeyCache {
+    const SERVICE: &str = "odla-api-keys";
+
+    pub(crate) fn new(provider: &str, command: &str) -> Self {
+        // A different command must not get an old key, and a command may itself contain a secret.
+        let id = digest(&SHA256, format!("{provider:?}:{command}").as_bytes());
+        Self(URL_SAFE_NO_PAD.encode(id))
+    }
+
+    pub(crate) fn get(&self, refused: Option<&str>, fetch: impl FnOnce() -> anyhow::Result<String>) -> anyhow::Result<String> {
+        let stored = lookup_password(Self::SERVICE, &self.0)?.and_then(|password| {
+            String::from_utf8(STANDARD.decode(password.trim_ascii()).ok()?).ok()
+        });
+        cached_or_fetch(stored, refused, fetch, |key| {
+            let password = STANDARD.encode(key);
+            let output = store_password(Self::SERVICE, &self.0, &password, true)?;
+            // The interactive command may echo the key in its diagnostics.
+            ensure!(output.status.success(), "the keychain did not store the API key ({})", output.status);
+            Ok(())
+        })
+    }
+}
+
+fn cached_or_fetch(
+    cached: Option<String>, refused: Option<&str>, fetch: impl FnOnce() -> anyhow::Result<String>,
+    store: impl FnOnce(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<String> {
+    if let Some(key) = cached.filter(|key| !key.is_empty() && !key.contains(char::is_whitespace) && Some(key.as_str()) != refused) {
+        return Ok(key);
+    }
+    let key = fetch()?;
+    if Some(key.as_str()) != refused {
+        store(&key)?;
+    }
+    Ok(key)
 }
 
 fn refused(output: &Output) -> anyhow::Error {
     let hint = if cfg!(target_os = "macos") { "It may be locked, as over SSH: run `security unlock-keychain`" } else { "It may be locked" };
-    anyhow!("the keychain: {}. {hint}, or {OTHERWISE}", String::from_utf8_lossy(&output.stderr).trim())
+    anyhow!("the keychain: {}. {hint}", String::from_utf8_lossy(&output.stderr).trim())
 }
 
 const OTHERWISE: &str = "set `secrets = \"plain\"` in init.lua to keep sign-ins in plain text";
@@ -136,7 +179,7 @@ fn run(program: &str, args: &[&str], input: &str) -> anyhow::Result<Output> {
     let child = Command::new(program).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
     let mut child = match child {
         Ok(child) => child,
-        Err(error) => bail!("running {program}, to use the keychain: {error}. Install it, or {OTHERWISE}"),
+        Err(error) => bail!("running {program}, to use the keychain: {error}"),
     };
     // Why it did not read this is in what it says.
     let _ = child.stdin.take().context("no input")?.write_all(input.as_bytes());
@@ -177,6 +220,32 @@ impl TokenStore for SealedStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_api_keys_are_shared_until_refused() {
+        for (cached, refused, fresh, writes, expected) in [
+            (None, None, true, true, "new"),
+            (Some("old"), None, false, false, "old"),
+            (Some("old"), Some("old"), true, true, "new"),
+            (Some("new"), Some("old"), false, false, "new"),
+            (Some("old"), Some("new"), false, false, "old"),
+            (Some("new"), Some("new"), true, false, "new"),
+        ] {
+            let mut did_fetch = false;
+            let mut did_store = false;
+            let key = cached_or_fetch(cached.map(str::to_owned), refused, || {
+                did_fetch = true;
+                Ok("new".into())
+            }, |key| {
+                did_store = true;
+                assert_eq!(key, "new");
+                Ok(())
+            }).unwrap();
+            assert_eq!((did_fetch, did_store, key.as_str()), (fresh, writes, expected));
+        }
+        assert_ne!(ApiKeyCache::new("a", "one").0, ApiKeyCache::new("a", "two").0);
+        assert_ne!(ApiKeyCache::new("a", "one").0, ApiKeyCache::new("b", "one").0);
+    }
 
     #[test]
     fn only_the_key_and_the_place_open_it() {

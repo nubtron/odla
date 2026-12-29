@@ -2,20 +2,24 @@
 //! user's `~/.odla/init.lua` over it.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use rig_core::catalog::Pricing;
-use serde::de::{Error as _, IgnoredAny};
+use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Deserializer};
+use serde_ignored::Path as FieldPath;
 use serde_json::{Map, Value};
 
 use crate::decision::Endpoint;
 use crate::init;
 use crate::model::{Effort, ServiceTier, Verbosity};
 use crate::provider::Protocol;
+use crate::secrets::ApiKeyCache;
 use crate::tools::{self, ToolMode};
 
 const BUILT_IN: &str = include_str!("../models.lua");
@@ -42,9 +46,9 @@ pub(crate) fn minutes(minutes: f64) -> Option<Duration> {
     Duration::try_from_secs_f64(minutes * 60.0).ok().filter(|time| !time.is_zero())
 }
 
-/// One file. A misspelled key is an error, not ignored.
+/// The model, provider and agent settings from one file.
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(default)]
 struct File {
     default_model: Option<String>,
     default_effort: Option<Effort>,
@@ -68,20 +72,47 @@ struct File {
     providers: BTreeMap<String, Provider>,
     /// For all models.
     defaults: Limits,
-    /// These are for [`crate::settings`].
-    #[serde(rename = "extensions")]
-    _extensions: IgnoredAny,
-    #[serde(rename = "keys")]
-    _keys: IgnoredAny,
-    #[serde(rename = "secrets")]
-    _secrets: IgnoredAny,
-    #[serde(rename = "reload")]
-    _reload: IgnoredAny,
+}
+
+#[derive(Default)]
+struct CheckedFile {
+    file: File,
+    unknown: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for CheckedFile {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        let mut unknown = Vec::new();
+        let file = serde_ignored::deserialize(from, |path| {
+            // These sections are read by crate::settings instead.
+            if !matches!(&path, FieldPath::Map { parent: FieldPath::Root, key }
+                if matches!(key.as_str(), "extensions" | "keys" | "secrets" | "reload"))
+            {
+                unknown.push(field_name(&path));
+            }
+        })?;
+        unknown.sort_unstable();
+        Ok(Self { file, unknown })
+    }
+}
+
+fn field_name(path: &FieldPath<'_>) -> String {
+    fn parts(path: &FieldPath<'_>, names: &mut Vec<String>) {
+        match path {
+            FieldPath::Root => (),
+            FieldPath::Map { parent, key } => { parts(parent, names); names.push(key.escape_debug().to_string()); }
+            FieldPath::Seq { parent, index } => { parts(parent, names); names.push(index.to_string()); }
+            FieldPath::Some { parent } | FieldPath::NewtypeStruct { parent } | FieldPath::NewtypeVariant { parent } => parts(parent, names),
+        }
+    }
+    let mut names = Vec::new();
+    parts(path, &mut names);
+    names.join(".")
 }
 
 /// The model for a role: `"provider/model"`, or a table to set its effort, too.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields, remote = "Self")]
+#[serde(remote = "Self")]
 struct Role {
     model: String,
     /// Instead of the model's `default_effort`.
@@ -90,7 +121,7 @@ struct Role {
 
 /// A type of agent, which an odla starts for a part of its work.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(default)]
 pub struct AgentType {
     /// What to use it for, for the model that can start it.
     pub about: Option<String>,
@@ -107,18 +138,31 @@ pub struct AgentType {
     pub by_user: bool,
 }
 
-// By hand, as an untagged enum would not say what is wrong with a table.
+// Read the table directly so serde_ignored can see its unknown fields.
 impl<'de> Deserialize<'de> for Role {
     fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
-        match Value::deserialize(from)? {
-            Value::String(model) => Ok(Self { model, effort: None }),
-            table => Self::deserialize(table).map_err(D::Error::custom),
+        struct StringOrTable;
+        impl<'de> Visitor<'de> for StringOrTable {
+            type Value = Role;
+
+            fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+                out.write_str("a model name or a table with a model")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, model: &str) -> Result<Role, E> {
+                Ok(Role { model: model.to_owned(), effort: None })
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Role, M::Error> {
+                Role::deserialize(MapAccessDeserializer::new(map))
+            }
         }
+        from.deserialize_any(StringOrTable)
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(default)]
 struct Provider {
     /// rig's name for the API this speaks; the provider's own name if not set.
     vendor: Option<String>,
@@ -127,6 +171,7 @@ struct Provider {
     api_key_env: Option<String>,
     /// A shell command that prints the key, for when the variable is not set.
     api_key_command: Option<String>,
+    cache_in_keychain: Option<bool>,
     /// Send the key as `Authorization: Bearer`, also where the vendor has a header
     /// of its own for it.
     bearer: Option<bool>,
@@ -153,6 +198,7 @@ impl Provider {
         self.base_url = over.base_url.or(self.base_url.take());
         self.api_key_env = over.api_key_env.or(self.api_key_env.take());
         self.api_key_command = over.api_key_command.or(self.api_key_command.take());
+        self.cache_in_keychain = over.cache_in_keychain.or(self.cache_in_keychain);
         self.bearer = over.bearer.or(self.bearer);
         self.format = over.format.or(self.format);
         self.session_header = over.session_header.or(self.session_header.take());
@@ -169,7 +215,6 @@ impl Provider {
 /// In dollars per million tokens. All four are needed: without a price for the cache,
 /// the cost would be too low, and nothing would say so.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Price {
     /// Not from the cache.
     pub input: f64,
@@ -184,9 +229,17 @@ impl From<Price> for Pricing {
     }
 }
 
+/// Which endpoint a model uses within the OpenAI API family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAiRoute {
+    Chat,
+    Responses,
+}
+
 /// What can be set for a model.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(default)]
 pub struct Limits {
     /// What the interface calls the model; see [`ModelConfig::short_name`].
     pub short_name: Option<String>,
@@ -194,6 +247,8 @@ pub struct Limits {
     pub context_window: Option<u32>,
     /// The most tokens a reply may have. Claude's API has to be told.
     pub max_output_tokens: Option<u32>,
+    /// Total time for one model request, including streaming.
+    pub request_timeout_seconds: Option<NonZeroU32>,
     /// Sum up older messages beyond this many tokens, if not sooner.
     pub compact_at: Option<u64>,
     /// How long the provider remembers a conversation; 0 when that is not known.
@@ -214,6 +269,8 @@ pub struct Limits {
     pub images: Option<bool>,
     /// For when the provider does not say what a call cost, instead of the catalog's.
     pub price: Option<Price>,
+    /// Override the OpenAI endpoint rig would otherwise choose.
+    pub openai_route: Option<OpenAiRoute>,
     /// Fields to add to each request.
     pub request: Option<Map<String, Value>>,
 }
@@ -225,6 +282,7 @@ impl Limits {
         }
         self.context_window = over.context_window.or(self.context_window);
         self.max_output_tokens = over.max_output_tokens.or(self.max_output_tokens);
+        self.request_timeout_seconds = over.request_timeout_seconds.or(self.request_timeout_seconds);
         self.compact_at = over.compact_at.or(self.compact_at);
         self.cache_minutes = over.cache_minutes.or(self.cache_minutes);
         self.tools = over.tools.or(self.tools);
@@ -237,6 +295,7 @@ impl Limits {
         self.service_tier = over.service_tier.or(self.service_tier);
         self.images = over.images.or(self.images);
         self.price = over.price.or(self.price);
+        self.openai_route = over.openai_route.or(self.openai_route);
         if over.request.is_some() {
             self.request.clone_from(&over.request);
         }
@@ -254,6 +313,7 @@ pub struct ModelConfig {
     pub base_url: Option<String>,
     pub api_key_env: String,
     pub api_key_command: Option<String>,
+    cache_in_keychain: bool,
     pub bearer: bool,
     pub format: Option<Protocol>,
     pub session_header: Option<String>,
@@ -268,13 +328,21 @@ impl ModelConfig {
         self.limits.short_name.as_deref().unwrap_or_else(|| self.model.rsplit('/').next().unwrap_or(&self.model))
     }
 
-    /// The provider's key. Waits for the command that prints it, if there is one.
-    pub fn api_key(&self) -> anyhow::Result<String> {
+    /// The provider's key. May wait for the command or the keychain.
+    pub fn api_key(&self, refused: Option<&str>) -> anyhow::Result<String> {
         let name = &self.api_key_env;
         if let Some(key) = std::env::var(name).ok().filter(|key| !key.is_empty()) {
             return Ok(key);
         }
         let command = self.api_key_command.as_ref().with_context(|| format!("set {name} to use {}", self.provider))?;
+        if !self.cache_in_keychain {
+            return self.key_from_command(command);
+        }
+        ApiKeyCache::new(&self.provider, command).get(refused, || self.key_from_command(command))
+            .with_context(|| format!("the API key of {} (cache_in_keychain)", self.provider))
+    }
+
+    fn key_from_command(&self, command: &str) -> anyhow::Result<String> {
         let output = Command::new("sh").arg("-c").arg(command).stdin(Stdio::null()).output()
             .with_context(|| format!("running the api_key_command of {}", self.provider))?;
         let key = String::from_utf8(output.stdout).unwrap_or_default().trim().to_owned();
@@ -298,20 +366,29 @@ pub struct Config {
 
 impl Config {
     pub fn load() -> anyhow::Result<Self> {
+        Self::load_with_warnings().map(|(config, _)| config)
+    }
+
+    /// Read the user's settings and report fields this version does not know.
+    pub fn load_with_warnings() -> anyhow::Result<(Self, Vec<String>)> {
         Self::load_from(&init::path())
     }
 
     /// Without the user's file.
     pub fn built_in() -> Self {
-        Self { files: vec![init::read(BUILT_IN).expect("the compiled-in models.lua is valid")] }
+        let CheckedFile { file, unknown } = init::read(BUILT_IN).expect("the compiled-in models.lua is valid");
+        assert!(unknown.is_empty(), "unknown fields in the compiled-in models.lua: {}", unknown.join(", "));
+        Self { files: vec![file] }
     }
 
-    fn load_from(path: &Path) -> anyhow::Result<Self> {
+    fn load_from(path: &Path) -> anyhow::Result<(Self, Vec<String>)> {
         let mut files = Self::built_in().files;
-        files.push(init::load(path)?);
+        let CheckedFile { file, unknown } = init::load(path)?;
+        files.push(file);
         let config = Self { files };
         config.agents().with_context(|| format!("in {}", path.display()))?;
-        Ok(config)
+        let warnings = unknown.into_iter().map(|field| format!("{}: ignoring unknown field `{field}`", path.display())).collect();
+        Ok((config, warnings))
     }
 
     pub fn default_model(&self) -> &str {
@@ -450,6 +527,7 @@ impl Config {
             base_url: set.base_url,
             api_key_env: set.api_key_env.unwrap_or_else(|| variable(provider, "API_KEY")),
             api_key_command: set.api_key_command,
+            cache_in_keychain: set.cache_in_keychain.unwrap_or_default(),
             bearer: set.bearer.unwrap_or_default(),
             format: set.format,
             session_header: set.session_header,
@@ -478,6 +556,10 @@ mod tests {
     use std::fs;
 
     fn config(text: &str) -> anyhow::Result<Config> {
+        configured(text).map(|(config, _)| config)
+    }
+
+    fn configured(text: &str) -> anyhow::Result<(Config, Vec<String>)> {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("init.lua");
         fs::write(&path, text).unwrap();
@@ -646,14 +728,22 @@ mod tests {
         let mut model = config.decision_model().unwrap().unwrap();
         assert_eq!(model.model, "typesafe/jev-1.16");
         assert!(model.decisions.as_ref().unwrap().url.starts_with("https://openrouter.ai/"));
-        assert_eq!(model.api_key().unwrap(), "a-key");
+        assert_eq!(model.api_key(None).unwrap(), "a-key");
         for (command, said) in [("echo secret words", "printed no key"), ("echo secret; echo why >&2; false", "why")] {
             model.api_key_command = Some(command.into());
-            let error = format!("{:#}", model.api_key().unwrap_err());
+            let error = format!("{:#}", model.api_key(None).unwrap_err());
             assert!(error.contains(said) && !error.contains("secret"), "{error}");
         }
         model.api_key_command = None;
-        assert!(model.api_key().unwrap_err().to_string().contains("ODLA_TEST_UNSET"));
+        assert!(model.api_key(None).unwrap_err().to_string().contains("ODLA_TEST_UNSET"));
+    }
+
+    #[test]
+    fn command_key_caching_is_opt_in_for_each_provider() {
+        let config = config("providers.a = {cache_in_keychain = true}").unwrap();
+        assert!(config.model("a/one").unwrap().cache_in_keychain);
+        assert!(config.model("a/two").unwrap().cache_in_keychain);
+        assert!(!config.model("b/one").unwrap().cache_in_keychain);
     }
 
     #[test]
@@ -735,6 +825,8 @@ mod tests {
     fn a_type_of_agent_is_built_in_or_the_users() {
         let built_in = &Config::built_in().agents().unwrap()["scout"];
         assert!(!built_in.by_user && built_in.prompt.as_ref().unwrap().starts_with("You are a scout"));
+        // A scout reports back instead of asking the human.
+        assert!(built_in.exclude_tools.as_ref().unwrap().iter().any(|tool| tool == "ask_user"));
         let types = config(
             "agents.scout = {model = 'a/b'}\n\
              agents.reviewer = {about = 'Reviews.', exclude_tools = {'bash', 'scout'}}",
@@ -746,7 +838,6 @@ mod tests {
         for (text, said) in [
             ("agents.x = {model = 'a/b'}", "`about`"),
             ("agents.x = {about = 'a', model = 'nope'}", "agents.x"),
-            ("agents.x = {about = 'a', exclude = {}}", "exclude"),
             ("agents.main = {about = 'a'}", "another name"),
             ("agents.bash = {about = 'a'}", "another name"),
             ("agents['my-x'] = {about = 'a'}", "my-x"),
@@ -759,7 +850,6 @@ mod tests {
     #[test]
     fn a_mistake_in_a_role_is_named() {
         for (role, said) in [
-            ("{model = 'a/b', efort = 'high'}", "efort"),
             ("{model = 'a/b', effort = 'hihg'}", "hihg"),
             ("{effort = 'high'}", "missing field `model`"),
             ("5", "5"),
@@ -781,11 +871,13 @@ mod tests {
     }
 
     #[test]
-    fn effort_defaults_to_high_for_sol_and_medium_for_other_models() {
+    fn effort_defaults_to_high_for_sol_and_ember_and_medium_for_other_models() {
         let config = Config::built_in();
         for (name, effort) in [
             (config.default_model(), Effort::High),
             ("codex/gpt-6.1-sol", Effort::High),
+            ("opencode-go/muse-ember-1.1", Effort::High),
+            ("opencode-go/deepseek-v4.1-flash", Effort::Medium),
             ("codex/gpt-6.1-terra", Effort::Medium),
             ("openrouter/another-model", Effort::Medium),
         ] {
@@ -810,7 +902,11 @@ mod tests {
 
     #[test]
     fn the_example_is_valid_and_says_the_defaults() {
-        let [unchanged, used] = init::example().map(|text| config(&text).unwrap());
+        let [unchanged, used] = init::example().map(|text| {
+            let (config, warnings) = configured(&text).unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+            config
+        });
         assert_eq!(unchanged.files[1].default_model, None);
         let [built_in, example] = &used.files[..] else { panic!() };
         assert_eq!((&example.default_model, example.default_effort), (&built_in.default_model, built_in.default_effort));
@@ -823,13 +919,56 @@ mod tests {
     }
 
     #[test]
-    fn a_mistake_is_reported_and_an_empty_file_is_fine() {
-        let error = format!("{:#}", config("providers.a = {models = {b = {context_windw = 5}}}").unwrap_err());
-        assert!(error.contains("init.lua") && error.contains("context_windw"), "{error}");
-        assert!(format!("{:#}", config("extension = {}").unwrap_err()).contains("extension"));
-        for text in ["", "-- nothing yet\n", "secrets = 'none' extensions.triggers = {evry = 5}"] {
-            assert_eq!(config(text).unwrap().default_model(), "codex/gpt-6.2-sol");
+    fn unknown_fields_warn_without_losing_known_settings() {
+        let (config, warnings) = configured(r#"
+            default_model = 'mine/wide'
+            extension = {}
+            roles.worker = {model = 'mine/wide', efort = 'high'}
+            agents.reviewer = {about = 'Reviews.', exclude = {'bash'}}
+            providers.mine = {
+                future_cache = true,
+                decisions = {url = 'https://example.test', format = 'openai', new_option = true},
+                models = {wide = {
+                    context_window = 100000,
+                    context_windw = 5,
+                    price = {input = 1, output = 2, cache_read = 0, cache_write = 0, new_option = true},
+                    request = {vendor_option = 'on'},
+                }},
+            }
+        "#).unwrap();
+        let fields = [
+            "agents.reviewer.exclude",
+            "extension",
+            "providers.mine.decisions.new_option",
+            "providers.mine.future_cache",
+            "providers.mine.models.wide.context_windw",
+            "providers.mine.models.wide.price.new_option",
+            "roles.worker.efort",
+        ];
+        assert_eq!(warnings.len(), fields.len(), "{warnings:?}");
+        for (warning, field) in warnings.iter().zip(fields) {
+            assert!(warning.ends_with(&format!("init.lua: ignoring unknown field `{field}`")), "{warning}");
         }
-        assert!(Config::load_from(Path::new("/no/such/file")).is_ok());
+        assert_eq!(config.default_model(), "mine/wide");
+        let model = config.model("worker").unwrap();
+        assert_eq!(model.name, "mine/wide");
+        assert_eq!(model.limits.context_window, Some(100000));
+        assert_eq!(model.limits.request.unwrap()["vendor_option"], "on");
+    }
+
+    #[test]
+    fn an_invalid_known_setting_still_fails() {
+        let error = config("providers.a = {cache_in_keychain = {}, future_cache = true}").unwrap_err();
+        assert!(format!("{error:#}").contains("expected a boolean"), "{error:#}");
+    }
+
+    #[test]
+    fn an_empty_file_or_a_setting_for_another_loader_is_fine() {
+        for text in ["", "-- nothing yet\n", "secrets = 'none' extensions.triggers = {evry = 5}"] {
+            let (config, warnings) = configured(text).unwrap();
+            assert_eq!(config.default_model(), "codex/gpt-6.2-sol");
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+        assert!(Config::load_from(Path::new("/no/such/file")).unwrap().1.is_empty());
     }
 }

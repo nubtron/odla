@@ -31,15 +31,17 @@ impl Tool for Decide {
             name: NAME.into(),
             description: "Ask a small, fast model to judge `state`, and get probabilities. It costs almost nothing, so \
                           use it to sort or filter many things, such as search results, instead of reading them all \
-                          yourself. It judges what a text means, and nothing else: do sums, counts, comparisons of \
-                          numbers or dates, and exact matches in code. Give it only what the questions need, and ask \
-                          one thing per question. It is less able than you: check what matters. The state goes to \
-                          another company, so leave out keys, passwords and personal data."
+                          yourself. It judges what the state means, not sums, counts, comparisons of numbers or \
+                          dates, or exact matches in code. An image may be part of the state: an image part, \
+                          {type=\"image_url\", image_url={url=...}}, whose URL is a path to an image file, a data: or \
+                          https:// URL, or odla:<name> as read(path).image gives in Lua. Give it only what the \
+                          questions need, and ask one thing per question. It is less able than you: check what \
+                          matters. The state goes to another company, so leave out keys, passwords and personal data."
                 .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "state": {"description": "What to judge: a text, or a table with named fields"},
+                    "state": {"description": "What to judge: a text, a table with named fields, or a list of parts. An image is an image part in it, or a bare odla:<name> (in Lua, read(path).image for an image)"},
                     "questions": {
                         "type": "object",
                         "description": "By a name of your choice, one of: \"a yes or no question\", answered with the \

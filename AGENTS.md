@@ -10,6 +10,9 @@ you change it.
   Load things when they are needed and drop them after; keep large data out of
   long-lived structs. rig's catalog takes 8 MB, so a second process reads it.
 - **Small.** Prefer less code and few dependencies. Say why when adding one.
+- **Greenfield, before 1.0.** Do not preserve backwards compatibility: prefer a
+  clean break over shims or dual support, and drop superseded formats, APIs and
+  settings rather than carrying them. Revisit only at 1.0.
 - **No rebuild for settings.** What differs per model belongs in `models.lua`, and
   the settings of the user and of extensions in `~/.odla/init.lua`.
 - **Extensions for what not everyone needs.** See `crates/odla-core/src/extension`.

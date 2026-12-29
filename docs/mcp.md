@@ -62,8 +62,11 @@ reloads. So one that asks you, as `op read` may, does so once, also when a serve
 starts again. Scouts and other agents get it from the odla that started them. If a
 server does not start with a value that was kept, the command runs again.
 
-Atlassian lets odla register itself. Slack and Google take only an app that you or
-an administrator registered, with `http://127.0.0.1:<callbackPort>/callback` as its
+Atlassian lets odla register itself, as does Datadog, whose sign-in page
+is at another address and whose answer carries no `iss`; such an answer is
+accepted, and one with a wrong `iss` still is not. Slack and Google take only
+an app that you or an administrator registered, with
+`http://127.0.0.1:<callbackPort>/callback` as its
 redirect address (`callbackUrl` sets another). `scope` limits what odla may do.
 
 A server starts when one of its tools is first used, and stops after ten minutes
@@ -74,6 +77,24 @@ it for all of them:
 ```lua
 mcp_idle_after = 60 -- minutes; 0 is never
 ```
+
+### One broker for a local server
+
+Odlas of the same build share a broker for each local (`command`) server:
+the first odla that wants one starts a small `__mcp-broker` process beside
+itself, and every odla of that build, with the same `mcp.json` and working
+directory, calls the one server through it instead of starting its own
+copy. A server program can take more memory than odla itself, so one copy
+for many odlas is the saving; its idle time counts from the last use by any
+of them. The broker is keyed by a hash of the odla executable, so odlas of
+different builds never share one and never need a protocol in common: each
+build has its own broker while it runs. Remote (`url`) servers connect
+directly, as before.
+
+The broker stops the servers and exits when the last odla using it ends or
+sleeps, as a closing odla would. If no broker can be started or reached,
+the odla connects directly. Set `ODLA_NO_MCP_BROKER=1` in the environment
+to never use one.
 
 The model sees only the names and descriptions of servers, and looks
 their tools up:
@@ -122,13 +143,18 @@ An odla sees only the names and descriptions of the servers that others have, an
 starts them. `/mcp` marks them, such as `not for main`, and puts them last; `odla mcp` tries them and
 `odla mcp login` signs in.
 
+An agent that another started asks that one for what a server's `!` command prints, so the
+user is asked once. The other serves it only for a server that the asker's type gets, and
+only commands that are in `mcp.json` that way; it runs nothing else it is sent.
+
 ## Scouts
 
-A scout is an odla with a small model that looks something up and reports the facts with
-their sources. The searches fill its context, not yours. In tmux, the model gets
-`scout(task)` once there is a server that scouts have and `main` does not, or once
-`init.lua` sets something for `agents.scout`. Several can run at once. An agent can start
-scouts too, and gets their reports itself.
+A scout is an odla with a small model that finds something out and reports the facts:
+where things are and how they connect in a codebase, or what sources on the web say.
+The searching fills its context, not yours. In tmux, the model always gets `scout(task)`;
+servers that only scouts have are named in its description. Several can run at once, for
+separate questions. An agent can start scouts too, and gets their reports itself. What
+`init.lua` sets for `agents.scout` goes over the built-in scout, field by field.
 
 The model can ask a scout or another agent more with `agent_send`. It still knows what
 it found, also after its pane was closed, and its answer comes back like the first.

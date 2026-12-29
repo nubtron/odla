@@ -126,7 +126,7 @@ pub(super) async fn diff(pane: &str, cwd: &Path) -> anyhow::Result<()> {
 
 pub(super) async fn log(pane: &str, cwd: &Path, session: &Path) -> anyhow::Result<()> {
     ensure!(tokio::fs::try_exists(session).await?, "There is nothing in this session yet.");
-    let mut command = quote(std::env::current_exe()?.as_os_str());
+    let mut command = quote(paths::executable()?.as_os_str());
     command.extend_from_slice(b" __log ");
     command.extend(quote(session.as_os_str()));
     popup(pane, " Session ", cwd, &command).await
@@ -137,8 +137,7 @@ pub(super) async fn left(pane: &str, cwd: &Path) -> Option<PathBuf> {
     let format = format!("#{{{RESUME}}}");
     let text = tmux(&["display-message", "-p", "-t", pane, &format]).await.ok()?;
     let file = marker(&text, cwd)?;
-    let file = if file.exists() { file } else { paths::relocated_session(&file)? };
-    (!Session::in_use(&file)).then_some(file)
+    (file.exists() && !Session::in_use(&file)).then_some(file)
 }
 
 fn marker(text: &str, cwd: &Path) -> Option<PathBuf> {

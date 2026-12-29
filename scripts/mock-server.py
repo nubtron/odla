@@ -32,7 +32,12 @@ class H(http.server.BaseHTTPRequestHandler):
         size=lambda url: "%dx%d"%struct.unpack('>II',base64.b64decode(url.split(',')[1])[16:24])
         if last['role']!='tool' and does.startswith('lua:'): asked=script(does[4:])
         if last['role']!='tool' and does.startswith('call:'): asked=dict(zip(("name","arguments"),does[5:].split(' ',1)))
-        if last['role']=='user' and said.endswith('please reload Odla'):
+        if last['role']=='user' and said.endswith('please reload Odla without quick'):
+            if lua and 'reload({quick=})' in q['tools'][0]['function']['description']:
+                asked=script("print(reload())")
+            elif any(x['function']['name']=='reload' for x in q.get('tools',[])):
+                asked={"name":"reload","arguments":"{}"}
+        elif last['role']=='user' and said.endswith('please reload Odla'):
             if lua and 'reload({quick=})' in q['tools'][0]['function']['description']:
                 asked=script("print(reload({quick=true}))")
             elif any(x['function']['name']=='reload' for x in q.get('tools',[])):
@@ -52,12 +57,22 @@ class H(http.server.BaseHTTPRequestHandler):
             # Whether the system prompt has this text.
             elif last['role']=='user' and said.startswith('system:'):
                 c({"content":"SYSTEM-"+("YES" if said[7:] in str(q['messages'][0]['content']) else "NO")});c({},"stop")
+            elif does=='runaway tool input' and not s.seen.get(does):
+                s.seen[does]=True
+                tool=bash('echo never-run-this')
+                c({"role":"assistant","tool_calls":[{"index":0,"id":"call_runaway","type":"function","function":{"name":tool["name"],"arguments":"{\""}}]})
+                path=os.path.join(os.path.dirname(sys.argv[1]),'continue-tool-input')
+                until=time.monotonic()+15
+                while not os.path.exists(path) and time.monotonic()<until: time.sleep(.05)
+                for _ in range(5): c({"tool_calls":[{"index":0,"function":{"arguments":"x"*65536}}]})
             elif asked:
                 c({"role":"assistant","tool_calls":[{"index":0,"id":"call_%d"%time.time_ns(),"type":"function","function":asked}]});c({},"tool_calls")
             elif last['role']!='tool' and 'bigtool' in t:
                 c({"role":"assistant","tool_calls":[{"index":0,"id":"call_%d"%time.time_ns(),"type":"function","function":big("seq 1 9000 | tr '\\n' ' ' | fold -w 200; echo "+str(time.time_ns()))}]});c({},"tool_calls")
             elif last['role']!='tool' and 'usetool' in t:
                 c({"role":"assistant","tool_calls":[{"index":0,"id":"call_%d"%time.time_ns(),"type":"function","function":bash("printf '\\033[31mred\\033[0m\\n'; seq 1 9")}]});c({},"tool_calls")
+            elif last['role']=='tool' and 'MOCK-CI-PENDING' in said:
+                c({"content":"The first CI run is still in progress."});c({},"stop")
             elif last['role']=='tool' and 'Reload requested.' in said:
                 time.sleep(1)
                 c({"content":"MOCK-RELOAD-FINAL"});c({},"stop")
@@ -85,13 +100,16 @@ class H(http.server.BaseHTTPRequestHandler):
     # Yes to what has "yes" in it, unless exact details are asked for, the first option, the middle of the levels.
     def decide(s,q):
         ok=s.headers['authorization']=='Bearer the-key' and q['model']=='typesafe/jev-1.16'
-        def one(x):
+        def one(key,x):
             c=x.get('criteria')
+            state=q['state']
+            if key in ('pending','watchable') and isinstance(state,dict) and 'proposed_reply' in state:
+                return {"type":"noul","noul":.9 if state['proposed_reply']=='The first CI run is still in progress.' else .1}
             if x['type']=='noul': return {"type":"noul","noul":.9 if 'slow' in json.dumps(q['state']) and 'start_trace' in json.dumps(x) or 'yes' in json.dumps(q['state']) and 'exact details' not in json.dumps(x) else .1}
             if x['type']=='choice': return {"type":"choice","choice":sorted(c)[0],"probabilities":{k:1/len(c) for k in c}}
             return {"type":"score","score":(len(c)-1)/2}
         busy='busy' in json.dumps(q['state']) and not s.seen.get('busy'); s.seen['busy']=s.seen.get('busy') or busy
-        body=json.dumps({"answers":{k:one(x) for k,x in q['questions'].items()},"usage":{"input_tokens":10,"output_tokens":1,"cost":.25}} if ok and not busy else {"error":{"message":"slow down" if ok else "wrong key"}}).encode()
+        body=json.dumps({"answers":{k:one(k,x) for k,x in q['questions'].items()},"usage":{"input_tokens":10,"output_tokens":1,"cost":.25}} if ok and not busy else {"error":{"message":"slow down" if ok else "wrong key"}}).encode()
         s.send_response(429 if busy else 200 if ok else 401); s.send_header('content-type','application/json')
         if busy: s.send_header('retry-after','1')
         s.end_headers(); s.wfile.write(body)

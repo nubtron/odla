@@ -1,7 +1,7 @@
 #!/bin/bash
 # Checks MCP servers, local and remote, and signing in to them, against mocks.
 # Usage: scripts/check-mcp.sh path/to/odla
-here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir "$T/work" "$T/home" "$T/apart" "$T/tools" "$T/many" "$T/brief"; cd "$T/work" || exit
+here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir "$T/work" "$T/home" "$T/apart" "$T/tools" "$T/many" "$T/brief" "$T/strict"; cd "$T/work" || exit
 # Keeps odla from opening the browser.
 export SSH_CONNECTION=test ODLA_HOME=$T/home; unset TMUX
 python3 -I "$here/mock-server.py" "$T/port" & model=$!; python3 -I "$here/mock-mcp.py" http "$T/mcp" & mcp=$!; disown -a
@@ -34,6 +34,7 @@ cat > "$T/home/mcp.json" <<END
   "expiring": {"url": "$url/dcr/mcp", "headers": {"Authorization": "!cat $T/token"}},
   "fixed": {"url": "$url/dcr/mcp", "headers": {"Authorization": "!echo Bearer fixed"}},
   "atlassian": {"url": "$url/dcr/mcp"},
+  "far": {"url": "$url/far/mcp"},
   "slack": {"url": "$url/own/mcp", "oauth": {"clientId": "app", "clientSecret": "!echo s3cret", "scope": "read"}},
   "stale": {"url": "$url/stale/mcp", "oauth": {"clientId": "app", "clientSecret": "!echo s3cret", "scope": "read"}},
   "rescued": {"url": "$url/own/mcp", "oauth": {"clientId": "app", "clientSecret": "!echo s3cret", "scope": "read"}},
@@ -72,9 +73,14 @@ echo Bearer old > "$T/token"
 ok "a key that expired is read again" "$(say "lua:mcp.keyed.search_issues{text = 'a'} bash('echo Bearer fixed > $T/token') print(mcp.expiring.search_issues{text = 'b'}.data.found[1])")" "b"
 ok "an unknown server" "$(say 'lua:print(pcall(mcp.nope.x))' | grep -c 'no MCP server `nope`; there is atlassian, broken')" 1
 ok "as a separate tool" "$(ODLA_HOME=$T/apart say 'call:mcp {"server":"open","tool":"search-issues","arguments":{"text":"c"}}')" '{"found": ["c"], "given": {"text": "c"}}'
+ok "a big error is cut in a script" "$(say 'lua:mcp.open.fail{big=true}' | grep -c 'were cut here')" 1
+ok "a big error is cut as a separate tool" "$(ODLA_HOME=$T/apart say 'call:mcp {"server":"my-jira","tool":"fail","arguments":{"big":true}}' | grep -c 'were cut here')" 1
 cp "$here/mock-mcp.py" "$T/brief"
 echo "{\"mcpServers\": {\"brief\": {\"command\": \"python3\", \"args\": [\"-I\", \"$T/brief/mock-mcp.py\", \"stdio\", \"brief\"], \"idleMinutes\": 0.02}}}" > "$T/brief/mcp.json"
 ok "a server idle for its idleMinutes stops and starts again" "$(ODLA_HOME=$T/brief say 'lua:mcp.brief.search_issues{text = "a"} local n = function() return tonumber(bash("pgrep -f \"stdio brie[f]\" | wc -l").output) end local running = n() bash("sleep 3") local stopped = n() print(mcp.brief.search_issues{text = "a"}.data.found[1], running, stopped, n())')" $'a\t1\t0\t1'
+cp "$here/mock-mcp.py" "$T/strict"
+echo "{\"mcpServers\": {\"strict\": {\"command\": \"python3\", \"args\": [\"-I\", \"$T/strict/mock-mcp.py\", \"stdio\", \"strict\"]}}}" > "$T/strict/mcp.json"
+ok "a server that rejects unknown protocol versions" "$(ODLA_HOME=$T/strict say 'lua:print(mcp.strict.search_issues{text = "s"}.data.found[1])')" "s"
 export ODLA_HOME=$T/many; decisions the-key; slow='"why is it slow, looking at the page"'
 ok "many tools are not all listed" "$(say 'lua:print(mcp.help("many"))' | tail -1 | sed 's/ Ask.*each:/ .../')" "It has 50 tools. ... logs (3)"
 ok "a word finds some of many" "$(say 'lua:print(mcp.help("many", "logs"))' | cut -d'{' -f1 | tr '\n' ' ')" "list_logs search_logs clear_logs "
@@ -97,13 +103,14 @@ ok "one's own app" "$(browser slack)" "Signed in."
 ok "a server that wants one's own app" "$(browser noapp > /dev/null; grep -c 'takes only apps that it knows.*clientId' "$T/noapp.out")" 1
 ok "only the user can read it" "$(stat -f %Lp "$T/home/mcp-auth" "$T/home/mcp-auth/slack.json" 2>/dev/null | tr '\n' ' ' || stat -c %a "$T/home/mcp-auth" "$T/home/mcp-auth/slack.json" | tr '\n' ' ')" "700 600 "
 ok "sign-ins are not in plain text" "$(cd "$T/home/mcp-auth"; grep -lE '"secret":"sealed:' *.json | tr '\n' ' '; grep -lE 'access_token|refresh|s3cret' *.json)" "atlassian.json slack.json "
+ok "a registered app whose sign-in page is elsewhere" "$(browser far)" "Signed in."
 sleep 2.1; renewing=
 for s in atlassian slack; do for i in 1 2 3; do say "lua:print(mcp.$s.search_issues{text = \"$i\"}.data.found[1])" > "$T/$s.$i" & renewing+=" $!"; done; done; wait $renewing
 ok "access is renewed, by one odla at a time" "$(cat "$T"/{atlassian,slack}.[123] | tr '\n' ' ')$(grep -vc renewed "$T/mcp.log")" "1 2 3 1 2 3 0"
 sed "s#$url/own#$url/dcr#" "$T/home/mcp.json" > "$T/m"; cp "$T/home/mcp.json" "$T/keep"; cp "$T/m" "$T/home/mcp.json"
 ok "a sign-in is not sent to another address" "$(say 'lua:print(pcall(mcp.slack.fail))' | grep -c 'sign in first')" 1; cp "$T/keep" "$T/home/mcp.json"
 ok "all servers in a list" "$("$B" mcp | grep -cE '^(my-jira: 4|open: 5|fixed: 5|atlassian: 5|slack: 5) tools$')" 5
-touch "$T/locked"; ok "a keychain that is locked" "$(say 'lua:print(pcall(mcp.slack.fail))' | grep -c 'it is locked.*secrets = .*plain')" 1; rm "$T/locked"
+sleep 2.1; touch "$T/locked"; ok "a keychain that is locked" "$(say 'lua:print(pcall(mcp.slack.fail))' | grep -c 'it is locked.*secrets = .*plain')" 1; rm "$T/locked"
 mv "$T/key" "$T/kept"; ok "a key that is gone" "$(say 'lua:print(pcall(mcp.slack.fail))' | grep -c 'sign in first')" 1; mv "$T/kept" "$T/key"
 echo 'secrets = "plain"' > "$T/home/init.lua"
 ok "plain text, if asked for" "$(browser slack)$(grep -c access_token "$T/home/mcp-auth/slack.json")" "Signed in.1"; rm "$T/home/init.lua"
@@ -117,8 +124,9 @@ ok "a stale sign-in is forgotten when it is used" "$(say 'lua:print(pcall(mcp.st
 
 $X new-session -d -x 200 -y 40 -e ODLA_TEST_SIGN_IN_SOCKET=$T/signin.sock "$B --hide-compact"; sleep 1; shot(){ $X capture-pane -p -S - ; }
 ok "servers at the start" "$(shot | grep -c 'atlassian, broken')" 1
-$X send-keys "/mcp" Enter; sleep .4; ok "/mcp" "$(shot | grep -cE '^(→ |  )(●|○) (slack .*own/mcp · signed in|atlassian .*dcr/mcp( · needs sign-in)?)$')" 2
-$X send-keys End; sleep .4; for i in $(seq 20); do shot | grep -qE '^(→ |  )(●|○) looker .*stdio · not for main$' && break; sleep .2; done; ok "/mcp shows those for other agents" "$(shot | grep -cE '^(→ |  )(●|○) looker .*stdio · not for main$')" 1
+$X send-keys "/mcp" Enter; sleep .4; found=$(shot | grep -cE '^(→ |  )(●|○) atlassian .*dcr/mcp · needs sign-in$')
+$X send-keys "slack"; sleep .4; found="$found$(shot | grep -cE '^(→ |  )(●|○) slack .*own/mcp · signed in$')"; ok "/mcp" "$found" 11
+$X send-keys End; sleep .4; for i in $(seq 20); do shot | grep -qE '^(→ |  )(●|○) looker .*stdio · not for main$' && break; $X send-keys End; sleep .2; done; ok "/mcp shows those for other agents" "$(shot | grep -cE '^(→ |  )(●|○) looker .*stdio · not for main$')" 1
 ok "a scout has them as its own" "$($X new-session -d -x 200 -y 40 -s scout "$B --agent scout --model $ODLA_MODEL --hide-compact"; sleep 1; $X send-keys -t scout /mcp Enter; sleep .4; $X capture-pane -p -t scout | grep -cE '^(→ |  )(●|○) looker .*stdio$'; $X kill-session -t scout)" 1
 mkdir "$T/only"; echo '{"mcpServers": {"looker": {"command": "x", "scout": true}}}' > "$T/only/mcp.json"
 ok "a server only for other agents is not none" "$($X new-session -d -x 200 -y 40 -s only "ODLA_HOME=$T/only $B --hide-compact"; sleep 1; $X send-keys -t only /mcp Enter; sleep .4; $X capture-pane -p -t only | grep -cE '^(→ |  )(●|○) looker  x · not for main$'; $X kill-session -t only)" 1
@@ -134,7 +142,7 @@ $X send-keys Escape; sleep .4; ok "Esc cancels" "$(shot | grep -c 'Not signed in
 $X send-keys "/mcp login atlassian" Enter; sleep 1
 page=$(shot | tr -d '\n ' | sed "s#.*\($url/dcr/authorize.*\)Ifthebrowser.*#\1#"); to=$(curl -s -o /dev/null -w '%{redirect_url}' "$page")
 $X set-buffer "$to"; $X paste-buffer -p; sleep 1; ok "the address can be pasted" "$(shot | grep -c 'Signed in to atlassian.')" 1
-$X send-keys "lua:print(mcp.atlassian.slow().text, mcp.my_jira.slow().text)" Enter; sleep 4; $X send-keys "/mcp" Enter; sleep .4
+before=$(shot | grep -c LAST-LINE); $X send-keys "lua:print(mcp.atlassian.slow().text, mcp.my_jira.slow().text)" Enter; for i in $(seq 40); do test "$(shot | grep -c LAST-LINE)" -gt "$before" && break; sleep .5; done; $X send-keys "/mcp" Enter; for i in $(seq 20); do test "$(shot | grep -c 'running, [45] tools')" -ge 2 && break; sleep .5; done
 ok "they stay running" "$(shot | grep -c 'running, [45] tools')" 2
 ok "running servers have a filled dot at the left" "$(shot | grep -cE '● (atlassian|my-jira) .*running, [0-9]+ tools')" 2
 $X send-keys Escape; sleep .4; $X send-keys "lua:print(pcall(mcp.broken.x))" Enter; sleep 3; $X send-keys "/mcp" Enter; sleep .4

@@ -9,6 +9,7 @@ extensions.triggers = {every = 60, sure_no = 0.25, judging = 30, judged = 100}
 extensions.agents = {limit = 50}   -- messages; see below
 -- extensions.tmux = false       -- turn off the tmux integration
 extensions["pr-guard"] = {allowed = {"me/my-project"}} -- off unless set; see below
+extensions["provider-colors"] = {openrouter = "#a277d6"} -- colour of a provider's models; see below
 ```
 
 A mistake in one of these turns off only the extension it is about, and is shown at the start
@@ -110,6 +111,21 @@ A mistake in one of these turns off only the extension it is about, and is shown
   sandbox: what a script prints, such as a stranger's comment, goes to a model that can
   run commands.
 
+- `continuations` can suggest a one-shot trigger before the agent goes idle. For
+  example, after the agent pushes a CI change, the first run may still be pending.
+  In an ordinary interactive session with `trigger` available and a
+  [decision model](models.md#a-decision-model) set, the extension can ask it whether
+  the reply leaves a result pending and whether an external event could help. It
+  asks at most once per user prompt after tool use, and skips the check while an
+  odla background job already has a result to report later. A slow or unavailable
+  decision model does not stop the turn.
+
+  The configured provider sees bounded excerpts of the user prompt and assistant
+  reply, plus active trigger names, but not raw tool arguments or output. The
+  session records the suggestion if there is one. The main model chooses whether
+  to set a trigger; the extension does not set one or run commands. Set
+  `extensions.continuations = false` in `init.lua` to stop these automatic checks.
+
 - [`tmux`](tmux.md) adds pane jobs, agent launches, popups, and session restoration
   in a usable tmux pane.
 
@@ -135,6 +151,15 @@ A mistake in one of these turns off only the extension it is about, and is shown
   refuses all pull requests. It goes by the text of a call, against accidents: a
   command put together from pieces, or in a file that is run, gets past it. What you run with `!` is up to you.
 
+- `provider-colors` colours each provider's models alike in the status bar and
+  in `/model`, so that the same model from two providers can be told apart:
+  Ember from OpenRouter is not Ember from OpenCode Go. Codex, OpenAI,
+  OpenRouter and OpenCode Go are picked by hand; any other provider gets a
+  colour from a palette by its name, the same in every session. Set one by
+  hand with a colour like `"#a277d6"`, as above, or turn it off with
+  `extensions["provider-colors"] = false` for the plain blue every model had.
+  A colour that is not like that turns only this extension off.
+
 To add one, implement `Extension` in a module of `crates/odla-core/src/extension`
 and add it to the list there. In a fork, use the directory `local` there, which odla
 itself never changes, so that merges have no conflicts. It is made by a function that gets a
@@ -144,6 +169,11 @@ does, change or block calls, work in the background, and give the agent somethin
 `host.wake(text)` at its next step, `host.queue(text)` once its work is done. `Event::Used`
 tells it the tokens and cost of every call of a model, with what the call was for,
 also of those that an extension makes with `host.model(role)` or `host.decision_model()`.
+
+`before_settle` sees the last reply to a user prompt before the agent goes idle.
+Return text to give the agent one more step, or `None` to leave it alone. The
+first suggestion wins and its reply is not checked again. New input or Esc
+cancels the hook; keep any checks short so an ordinary reply can end promptly.
 
 To see where tokens go, `model_called` gets each request as it is sent: the system prompt,
 the tools and all messages, with what the call is for, the model's price and its context
@@ -164,6 +194,7 @@ and Markdown. The interface draws it, so an extension needs no change there.
 `host.panel(key, place, view)` keeps one above or below the prompt until
 `close_panel(key)`, such as a summary or the state of a monitor. Spinners and the
 time since something started move by themselves.
+`provider_color(provider)` in the trait says the colour a provider's models are shown in, such as in the status bar and `/model`; the first extension to give one wins, and `host.provider_color(provider)` asks them all. `provider-colors` is one such extension, and `host.extension::<ProviderColors>()` gives it to another extension.
 `host.status(line)` puts a few words in the status bar, and `host.title(title)` names the
 terminal's window or tab. `host.name_session(name)` names the session in `/resume`, for good
 or until it is changed; `None` goes back to the first prompt. A `Span` can be a `link` to a web page, in terminals that

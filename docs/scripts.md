@@ -48,17 +48,21 @@ A call that fails raises an error, and the results of the others are gone. With
 `{errors = true}` as the last argument, it gives `{error = "..."}` in its place instead.
 
 A command can return up to 16 MiB to Lua. If the output is longer, `result.truncated`
-is true and `result.path` names a temporary file with the whole output. The script's
+is true and `result.path` names a file in `~/.odla/output` with the whole output, up to
+64 MiB; past that the file holds the first 64 MiB and the output says so. Files there
+are pruned after thirty days, and oldest first when they pass 512 MiB in all. The script's
 own output to the model is limited to 12 KiB for each script, or 50 KiB if it reads a file that is not an image,
-and to 2,000 lines. Of longer output, either kind, the start and the end are kept, a third and two
-thirds of the limit. A line between them says how much was cut, from which line on, and
+and to 2,000 lines. A script's failure is cut to the same limit. Of longer output, either
+kind, the start and the end are kept, a third and two thirds of the limit. A line between
+them says how much was cut, from which line on, and
 which file has all of it. Of a line that was printed over with `\r`, as progress bars do,
 the model gets only the last state, while scripts and that file have all of them.
 
 What a command starts with `&` goes on when the command ends, also when odla exits. At a
 `timeout`, only what the command waits for is stopped, and the note in `output` has the
-process ids of the rest. A program that resets its signals, as Node.js does, cannot be
-told apart and stops too. Stopping a call stops everything.
+process ids of the rest. A program started directly with `&` that resets its signals,
+as Node.js does, may not be recognized as a background job. Once a job is recognized,
+its child processes in the same process group go on too. Stopping a call stops everything.
 
 Lua globals, including functions and tables, last between scripts in the live
 session. The next script can use `sources` above, but not the local `repo`.

@@ -5,7 +5,7 @@
 # Its parts do not depend on each other, so they run at the same time.
 if [ $# = 1 ]; then
     out=$(mktemp -d)
-    for part in status jobs agent fork fork-tmux scout types popups separate resurrect disabled policy; do "$0" "$1" $part > "$out/$part" 2>&1 & done
+    for part in status jobs agent fork fork-tmux scout progress types popups separate resurrect disabled policy fork-cancel; do "$0" "$1" $part > "$out/$part" 2>&1 & done
     wait; cat "$out"/*; rm -r "$out"; exit
 fi
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir -p "$T/work" "$T/home"
@@ -40,6 +40,8 @@ popup(){ O capture-pane -p | grep -cF -- "$1"; }
 echo 'show_results = true' > "$T/home/init.lua"
 [ "$2" != separate ] || echo 'defaults.tools = "separate"' >> "$T/home/init.lua"
 [ "$2" != policy ] || echo 'extensions["pr-guard"] = {allowed = {}}' >> "$T/home/init.lua"
+# No agents.scout and no MCP server here: the built-in scout must be offered as it is.
+[ "$2" != progress ] || echo 'roles.scout = "openrouter/z-ai/small"' >> "$T/home/init.lua"
 if [ "$2" = types ]; then
     server="\"command\": \"python3\", \"args\": [\"-I\", \"$here/mock-mcp.py\", \"stdio\"]"
     echo "{\"mcpServers\": {\"open\": {$server}, \"private\": {$server, \"excludeAgents\": [\"reviewer\"]}, \"typo\": {$server, \"excludeAgents\": [\"reviwer\"]}}}" > "$T/home/mcp.json"
@@ -62,6 +64,22 @@ if [ "$2" = disabled ]; then
     chmod +x "$T/bin/tmux"
     run="PATH=$T/bin:\$PATH $run"
     X set -p -t %0 @odla_session_resurrect_v1 previous
+fi
+if [ "$2" = fork-cancel ]; then
+    mkdir "$T/bin"
+    cat > "$T/bin/tmux" <<EOF
+#!/bin/bash
+if [[ \$1 == display-message && \${!#} == *pane_width* ]]; then
+    touch '$T/copy-made'
+    for attempt in {1..50}; do
+        [ ! -e '$T/continue' ] || break
+        sleep .1
+    done
+fi
+exec "$(command -v tmux)" "\$@"
+EOF
+    chmod +x "$T/bin/tmux"
+    run="PATH=$T/bin:\$PATH $run"
 fi
 X send-keys -t %0 "clear; $run" Enter
 [ "$2" = disabled ] || until_is 5 ready status >/dev/null
@@ -257,14 +275,26 @@ say "lua:bash('tmux kill-pane -t $worker') tmux_run('sleep 20')"; until_is 5 wor
 ok "its scouts are closed with it" "$(until_is 5 0 its)/$(X list-panes -a -F '#{pane_id}' | grep -cx "$worker")" 0/0
 until_is 5 ready status >/dev/null
 say 'lua:agent([==[lua:scout("slow one")]==])'
-ok "who works is shown below who started it" "$(until_is 10 1 lines '^└─ agent %[0-9]+ [a-z]+ · lua:scout')/$(until_is 10 1 lines '^   └─ scout %[0-9]+ working · slow one$')" 1/1
+ok "who works is shown below who started it" "$(until_is 10 1 lines '^└─ agent %[0-9]+ [a-z]+( \([^)]+\))? · lua:scout')/$(until_is 10 1 lines '^   └─ scout %[0-9]+ working( \([^)]+\))? · slow one$')" 1/1
 ok "until the work is done" "$(until_is 25 0 lines '^ *└─ ')" 0
+;;
+progress)
+say 'lua:scout([[lua:bash("tmux wait-for first")]]) scout([[lua:bash("tmux wait-for second")]])'
+phase(){ X capture-pane -p -J -t %0 | grep -cE '^.─ scout %[0-9]+ working \(running a command\)'; }
+report(){ shown 'The agent you started'; }
+ok "both scouts show activity in the parent" "$(until_is 10 2 phase)" 2
+ok "activity does not wake the parent" "$(report)/$(status)" 0/ready
+X wait-for -S first
+ok "only the other scout still shows activity" "$(until_is 10 1 report)/$(until_is 5 1 phase)" 1/1
+X wait-for -S second
+ok "both final reports arrive and the activity clears" "$(until_is 10 2 report)/$(until_is 5 0 phase)" 2/0
+ok "activity is not in the model transcript" "$(logged 'running a command')" 0
 ;;
 types)
 ok "a server that excludes an unknown type is for nobody" "$(until_is 5 1 shown 'there is no type of agent `reviwer`')" 1
 say 'lua:print("kinds", scout, type(reviewer)) reviewer("hello")'
 ok "an agent of the user's own type reports" "$(until_is 15 1 shown 'The agent you started')" 1; until_is 5 ready status >/dev/null
-ok "one that is built in needs a server for it" "$(X capture-pane -p -J -t %0 -S - | grep -cE '^ *kinds +nil +function$')" 1
+ok "the built-in scout is there without a server for it" "$(X capture-pane -p -J -t %0 -S - | grep -cE '^ *kinds +function: 0x[0-9a-f]+ +function$')" 1
 python3 -I - "$T/requests" > "$T/seen" <<'END'
 import json,sys
 all=[json.loads(line) for line in open(sys.argv[1])]
@@ -282,11 +312,14 @@ ok "an unknown tool or type is an error" "$(until_is 8 1 said 'there is no tool 
 fork-tmux)
 say "/fork-tmux"; ok "an empty session is not forked" "$(until_is 5 1 shown 'There is nothing in this session yet.')" 1
 say "remember the marmot"; until_is 5 1 shown LAST-LINE >/dev/null; until_is 5 ready status >/dev/null
+say "/effort high"; X send-keys -t %0 C-o C-t C-e
 say "slow one"; until_is 5 working status >/dev/null; say "/fork-tmux"
 panes(){ X list-panes -t main -F x | wc -l | tr -d ' '; }
 ok "a pane opens in the same window" "$(until_is 5 2 panes)" 2
 new=$(X display -p -t main '#{pane_id}'); its(){ X capture-pane -p -J -t "$new" -S - | grep -cF -- "$1"; }
 ok "with the conversation" "$(until_is 5 1 its 'This session is a copy of')/$(its '› remember the marmot')" 1/1
+args(){ ps -p "$(X display -p -t "$new" '#{pane_pid}')" -o args=; }
+ok "with the current effort and display settings" "$(args | grep -cE -- '--effort high .*--hide-results --show-thinking --compact( |$)')" 1
 ok "and the keys go there" "$([ "$new" != %0 ] && echo yes)" yes
 ok "the work goes on here" "$(status)" working
 ok "it is no agent of this one" "$(jobs_)$(opt "$new" @odla_agent)" ""
@@ -295,6 +328,15 @@ ok "it answers" "$(until_is 5 working opt "$new" @pi_agent_status)" working; X s
 ok "in a session of its own" "$(grep -lF 'in the copy' "$T"/home/sessions/*/*.jsonl | wc -l | tr -d ' ')/$(ls "$T"/home/sessions/*/*.jsonl | wc -l | tr -d ' ')/$(shown 'in the copy')" 1/2/0
 until_is 5 ready opt "$new" @pi_agent_status >/dev/null; X send-keys -t "$new" C-d
 ok "the pane closes when it is quit" "$(until_is 5 1 panes)" 1
+;;
+fork-cancel)
+say "hello"; until_is 5 1 shown LAST-LINE >/dev/null; until_is 5 ready status >/dev/null
+say /fork-tmux
+copy_made(){ [ ! -e "$T/copy-made" ] || echo yes; }
+ok "the fork reached tmux before the session changed" "$(until_is 5 yes copy_made)" yes
+say /new; until_is 5 1 shown 'New session.' >/dev/null; touch "$T/continue"
+files(){ find "$T/home/sessions" -name '*.jsonl' | wc -l | tr -d ' '; }
+ok "leaving the session removes its unfinished fork" "$(until_is 5 1 files)/$(X list-panes -t main -F x | wc -l | tr -d ' ')" 1/1
 ;;
 popups)
 say "hello"; until_is 5 working status >/dev/null; until_is 5 ready status >/dev/null

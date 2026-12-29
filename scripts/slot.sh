@@ -19,12 +19,12 @@ common=$(git -C "$(dirname "$0")" rev-parse --path-format=absolute --git-common-
 # Where odla is in the repository, such as `tools/odla/`: empty at the root.
 prefix=$(git -C "$(dirname "$0")/.." rev-parse --show-prefix) || exit 1
 setting(){ git -C "$common" config "$@"; }
-main=$(setting odla.main || setting odle.main || git -C "$common" symbolic-ref -q --short refs/remotes/origin/HEAD || echo main)
+main=$(setting odla.main || git -C "$common" symbolic-ref -q --short refs/remotes/origin/HEAD || echo main)
 main=${main#origin/}
 git -C "$common" show-ref -q --verify "refs/heads/$main" || die "There is no branch $main. Name the main one with: git config odla.main <branch>"
-count=$(setting odla.slotCount || setting odle.slotCount || echo 5)
+count=$(setting odla.slotCount || echo 5)
 [[ $count =~ ^[1-9][0-9]?$ ]] || die "odla.slotCount must be a number from 1 to 99, not '$count'."
-if dir=$(setting --type=path odla.slots || setting --type=path odle.slots); then
+if dir=$(setting --type=path odla.slots); then
     [[ $dir == /* ]] || die "odla.slots must be an absolute path, not '$dir'."
     # Made here, it could end up in the mount point of a drive that is not mounted.
     [ -d "$dir" ] || die "$dir, set as odla.slots, does not exist. Mount its drive, or create it."
@@ -55,7 +55,7 @@ keep(){
     [ -e "$1/target" ] || return 0
     # Only the dependencies: our own crates differ per branch, and build in seconds.
     # What old versions of dependencies leave adds up, so start anew at times.
-    local core=odla-core; [ ! -d "$1/crates/odle-core" ] || core=odle-core
+    local core=odla-core
     if (cd "$1" && for profile in dev quick; do cargo clean -q --offline --target-dir target --profile $profile -p odla -p "$core" || exit; done) &&
         [ "$(du -sm "$1/target" | cut -f1)" -lt 4000 ]; then
         rm -rf "$cache"; mv "$1/target" "$cache"

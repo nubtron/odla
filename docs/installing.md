@@ -14,27 +14,6 @@ your `PATH`; `command -v odla` shows what your shell will run. This is a local
 install, not a crates.io publish. Plain `cargo build --release` does not replace
 the installed binary.
 
-## Upgrading from Odle
-
-Odla keeps its settings, sessions, triggers and sign-ins in `~/.odla`. If only
-`~/.odle` exists, Odla uses it until you move it. `ODLA_HOME` overrides the
-location; the old `ODLE_HOME` also works if `ODLA_HOME` is unset.
-
-1. Install `odla` and `odla-ghost` from a trusted checkout as above. Update any
-   scripts and custom `reload.command` to use the new commands and paths.
-2. Let work finish, record the session IDs shown by `/agents`, and quit every
-   open Odle or Odla session, including sleeping ones. Back up `~/.odle`, then
-   move it to `~/.odla` if the destination does not already exist. Don't merge
-   two state directories blindly. Update any absolute paths in settings or
-   trigger scripts that refer to the old location.
-3. From each session's working directory, use `odla --session <id>` to open the
-   exact conversation, or `odla --resume` to pick one. The key for existing sign-ins is
-   copied to the new keychain entry when needed; no sign-in files are rewritten.
-   Remove the old binaries only after verifying that your sessions work.
-
-If you want to keep using the old state directory, leave it in place in step 2
-and reopen the sessions from that directory in step 3.
-
 ## In a larger repository
 
 odla can be in any directory of another repository. Add it with `git subtree`, from the
@@ -91,7 +70,8 @@ Type `/reload` to rebuild and install from the checkout that built
 the running binary, even when your session is in another directory. It includes
 uncommitted changes and updates the same Cargo-installed binary as
 `cargo publish-local`. On success, Odla says `Reloaded Odla.` and resumes the same
-session in the same terminal with the current model and thinking effort. If Cargo fails, Odla
+session in the same terminal with the current model and thinking effort, without
+printing the history again. If Cargo fails, Odla
 shows the diagnostics and stays open. While Cargo runs, a spinner and elapsed
 time replace the input bar. Press Esc to cancel.
 
@@ -110,6 +90,11 @@ release build back.
 Both also install `odla-ghost`, which a [sleeping](usage.md#sleeping) session needs. If it
 is missing after a reload, as when the odla before did not know it, the new odla builds
 and installs it at once.
+
+Type `/reload`, `/effort` or `/jobs` and a space and it offers what each
+takes — `all` and `force`, the model's effort levels with the one in use
+marked, or `stop` for the number that follows; Tab completes the one marked,
+as it does a command name.
 
 `/reload all` or `/reload-quick all` builds once and then reloads all open sessions,
 each into the same conversation. One that works, or has a draft or an open list,

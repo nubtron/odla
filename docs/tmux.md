@@ -43,13 +43,19 @@ and your own [types of agents](agents.md).
 pane and returns its output and exit code, or the reply of the agent in it.
 
 While agents work, a tree above the prompt shows them, each below the one
-that started it, with its pane, its status and its task:
+that started it, with its pane, its status, its latest activity and its task:
 
 ```
-├─ agent %5 working · Port the parser to the new API
-│  └─ scout %7 working · When was tmux 3.6 released?
+├─ agent %5 working (reading files) · Port the parser to the new API
+│  └─ scout %7 working (searching) · When was tmux 3.6 released?
 └─ scout %6 starting · Which crates read EXIF data?
 ```
+
+The tree asks the socket of each working pane once per refresh for its current
+`Who` snapshot. The optional `activity` field is a phase, not output or tool
+arguments. It clears when that turn ends. An unavailable or older peer still
+shows its tmux status. Activity is only for the display: it is not saved or
+sent to the model. The final `Report` still reaches the parent as before.
 
 `/fork-tmux` opens a [fork](sessions.md) of the session in a new pane of the same window,
 also while the agent works, and goes there. It has the same model and effort. It is

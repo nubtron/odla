@@ -19,6 +19,8 @@ use serde_json::{Map, Value, json};
 use tokio::process::Command;
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio::time::{Instant, sleep, timeout};
+use tokio_util::sync::CancellationToken;
+use tempfile::TempPath;
 
 mod pane;
 mod record;
@@ -34,7 +36,7 @@ use super::agents::{CHILD, FORK, forked_from, parent_session};
 use crate::settings::Settings;
 use crate::message::Message;
 use crate::session::{AgentSession, Session};
-use crate::{session, trust};
+use crate::{paths, session, trust};
 
 /// What such an agent is told between that conversation and its task.
 const FORKED: &str = "You are another agent now, started by the one in the conversation above with a copy of it.\n\
@@ -130,7 +132,7 @@ struct Connection {
 #[derive(Default)]
 struct Launch {
     agents: Vec<Kind>,
-    fork: Vec<OsString>,
+    fork: std::sync::Mutex<Vec<OsString>>,
 }
 
 impl Tmux {
@@ -161,7 +163,12 @@ impl Tmux {
 
     /// Keep the pane and its observers when the session or model changes.
     pub fn with_launch(&self, agents: Vec<Kind>, fork: Vec<OsString>) -> Self {
-        Self { connection: Arc::clone(&self.connection), launch: Arc::new(Launch { agents, fork }) }
+        Self { connection: Arc::clone(&self.connection), launch: Arc::new(Launch { agents, fork: fork.into() }) }
+    }
+
+    /// The current session options a new pane should start with.
+    pub fn set_fork_arguments(&self, arguments: Vec<OsString>) {
+        *self.launch.fork.lock().unwrap() = arguments;
     }
 
     pub fn pane(&self) -> &str {
@@ -248,20 +255,10 @@ impl Extension for Tmux {
             "fork-tmux" => {
                 let (_, file) = host.session().context("There is nothing in this session yet.")?;
                 ensure!(tokio::fs::try_exists(&file).await?, "There is nothing in this session yet.");
-                let program = std::env::current_exe()?;
-                let copy = tokio::task::spawn_blocking({
-                    let cwd = cwd.clone();
-                    move || Session::copy(&file, &cwd)
-                }).await??;
-                let mut command = quote(program.as_os_str());
-                for word in self.launch.fork.iter().map(OsString::as_os_str).chain([OsStr::new("--session"), copy.as_os_str()]) {
-                    command.push(b' ');
-                    command.extend(quote(word));
-                }
-                if let Err(error) = split(self.pane(), &cwd, &command).await {
-                    let _ = tokio::fs::remove_file(&copy).await;
-                    return Err(error);
-                }
+                let pane = self.pane().to_owned();
+                let arguments = self.launch.fork.lock().unwrap().clone();
+                let left = host.left();
+                tokio::task::spawn_blocking(move || fork(&pane, &cwd, &file, &arguments, &left)).await??;
             }
             _ => unreachable!("only the registered commands run here"),
         }
@@ -373,23 +370,40 @@ fn save(script: &[u8]) -> std::io::Result<PathBuf> {
     Ok(file.keep().map_err(|error| error.error)?.1)
 }
 
-/// Run `command` in a pane next to `beside`, and go there. It is the user's own: it is
-/// not in the way of those opened for the model, and closes when the command ends.
-async fn split(beside: &str, cwd: &Path, command: &[u8]) -> anyhow::Result<()> {
-    let direction = tmux(&["display-message", "-p", "-t", beside, DIRECTION]).await?;
-    // The user's, also when this odla is the agent of another.
+/// Copy the session and open a pane for it. Once we ask tmux to open the
+/// pane, wait for its answer so the copy and pane are committed together.
+fn fork(pane: &str, cwd: &Path, file: &Path, arguments: &[OsString], left: &CancellationToken) -> anyhow::Result<()> {
+    let program = paths::executable()?;
+    let copy = TempPath::try_from_path(Session::copy(file, cwd)?)?;
+    if left.is_cancelled() {
+        return Ok(());
+    }
+
+    let direction = std::process::Command::new("tmux").args(["display-message", "-p", "-t", pane, DIRECTION])
+        .output().context("running tmux")?;
+    ensure!(direction.status.success(), "tmux: {}", String::from_utf8_lossy(&direction.stderr).trim());
+    let direction = String::from_utf8_lossy(&direction.stdout);
     let mut text = exports(&Env::new());
     text.extend_from_slice(format!("unset {FORK} {CHILD}\nexec ").as_bytes());
-    text.extend_from_slice(command);
-    text.push(b'\n');
-    let script = save(&text)?;
-    let result = Command::new("tmux").args(["split-window", &direction, "-t", beside, "-c"])
-        .arg(cwd).arg("bash").arg(&script).kill_on_drop(true).output().await;
-    if !result.as_ref().is_ok_and(|output| output.status.success()) {
-        let _ = tokio::fs::remove_file(&script).await;
+    text.extend(quote(program.as_os_str()));
+    for word in arguments.iter().map(OsString::as_os_str).chain([OsStr::new("--session"), copy.as_os_str()]) {
+        text.push(b' ');
+        text.extend(quote(word));
     }
-    let result = result.context("running tmux")?;
+    text.push(b'\n');
+    let mut script = tempfile::Builder::new().prefix("odla-pane-").tempfile()?;
+    script.write_all(&text)?;
+    let script = script.into_temp_path();
+    if left.is_cancelled() {
+        return Ok(());
+    }
+
+    let result = std::process::Command::new("tmux").args(["split-window", direction.trim(), "-t", pane, "-c"])
+        .arg(cwd).arg("bash").arg(script.as_os_str()).output().context("running tmux")?;
     ensure!(result.status.success(), "tmux: {}", String::from_utf8_lossy(&result.stderr).trim());
+    // The new pane may still be opening the files. The script removes itself.
+    script.keep()?;
+    copy.keep()?;
     Ok(())
 }
 
@@ -557,6 +571,7 @@ async fn place(owner: &str, cwd: &Path, script: &Path) -> anyhow::Result<String>
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgentPane {
     pub pane: String,
+    pub pid: Option<u32>,
     /// The name of its [`Kind`].
     pub kind: String,
     /// The start of its task.
@@ -595,7 +610,7 @@ async fn agents_work(owner: &str) -> bool {
 fn agents_format() -> [String; 2] {
     // The task is last, as it can have a `|` in it.
     let format =
-        format!("#{{pane_id}}|#{{{OWNER}}}|#{{{STATUS}}}|#{{=4:{RESULT}}}|#{{?{SEEN},1,}}|#{{{AGENT}}}");
+        format!("#{{pane_id}}|#{{{OWNER}}}|#{{{STATUS}}}|#{{=4:{RESULT}}}|#{{?{SEEN},1,}}|#{{pane_pid}}|#{{{AGENT}}}");
     [format!("#{{{AGENT}}}"), format]
 }
 
@@ -605,8 +620,8 @@ fn tree(panes: &str, owner: &str) -> (Vec<AgentPane>, bool) {
     let mut found = Vec::new();
     let mut any = false;
     for line in panes.lines() {
-        let fields: Vec<&str> = line.splitn(6, '|').collect();
-        let [pane, of, status, result, seen, about] = fields[..] else { continue };
+        let fields: Vec<&str> = line.splitn(7, '|').collect();
+        let [pane, of, status, result, seen, pid, about] = fields[..] else { continue };
         if of != owner || pane == owner {
             continue;
         }
@@ -622,7 +637,7 @@ fn tree(panes: &str, owner: &str) -> (Vec<AgentPane>, bool) {
         any |= working;
         if working || !agents.is_empty() || matches!(state, AgentState::Done | AgentState::Failed) {
             let (kind, task) = about.split_once(' ').unwrap_or((about, ""));
-            found.push(AgentPane { pane: pane.into(), kind: kind.into(), task: task.into(), state, agents });
+            found.push(AgentPane { pane: pane.into(), pid: pid.parse().ok(), kind: kind.into(), task: task.into(), state, agents });
         }
     }
     // The order they were opened in, not that of the windows.
@@ -658,7 +673,7 @@ impl Opener {
 pub(super) async fn reopen(integration: &Tmux, host: &Host, agent: &AgentSession, cwd: &Path, message: &str) -> anyhow::Result<String> {
     // tmux would take the home directory instead of one that is not there.
     ensure!(agent.cwd.is_dir(), "its directory {} is gone", agent.cwd.display());
-    let program = std::env::current_exe()?;
+    let program = paths::executable()?;
     let mut words = vec![program.as_os_str(), OsStr::new("-i")];
     if let Some(name) = &agent.agent {
         words.extend([OsStr::new("--agent"), OsStr::new(name)]);
@@ -671,7 +686,7 @@ pub(super) async fn reopen(integration: &Tmux, host: &Host, agent: &AgentSession
         words.push(OsStr::new("--hide-compact"));
     }
     // It goes on with the model that it had.
-    let mut command = b"unset ODLA_MODEL ODLE_MODEL; exec".to_vec();
+    let mut command = b"unset ODLA_MODEL; exec".to_vec();
     for word in words {
         command.push(b' ');
         command.extend(quote(word));
@@ -1103,16 +1118,16 @@ mod tests {
 
     #[test]
     fn agents_are_shown_while_they_or_theirs_work() {
-        // Id, owner, status, result, collected, kind and task.
-        let panes = "%10|%0|working|||agent a | b\n%2|%0|done-unseen|done|1|agent waits\n%3|%2||||scout starts\n\
-                     %4|%0|ready|fail||scout x\n%5|%0|ready|done|1|scout collected\n%6|%0|ready|||agent stopped\n\
-                     %8|%9|working|||agent of another\n";
+        // Id, owner, status, result, collected, pid, kind and task.
+        let panes = "%10|%0|working|||123|agent a | b\n%2|%0|done-unseen|done|1||agent waits\n%3|%2|||||scout starts\n\
+                     %4|%0|ready|fail|||scout x\n%5|%0|ready|done|1||scout collected\n%6|%0|ready||||agent stopped\n\
+                     %8|%9|working|||456|agent of another\n";
         let (agents, working) = tree(panes, "%0");
         let states: Vec<_> = agents.iter().map(|agent| (agent.pane.as_str(), agent.state)).collect();
         assert_eq!(states, [("%2", AgentState::Idle), ("%4", AgentState::Failed), ("%10", AgentState::Working)]);
         assert!(working);
-        assert_eq!((agents[0].agents[0].state, agents[2].task.as_str()), (AgentState::Starting, "a | b"));
-        assert!(!tree("%4|%0|ready|done||scout x\n", "%0").1);
+        assert_eq!((agents[0].agents[0].state, agents[2].pid, agents[2].task.as_str()), (AgentState::Starting, Some(123), "a | b"));
+        assert!(!tree("%4|%0|ready|done|||scout x\n", "%0").1);
         assert_eq!(about("scout", "find\n it;"), "scout find it");
     }
 

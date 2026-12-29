@@ -108,6 +108,8 @@ pub struct Request {
 pub enum Delta {
     Text(String),
     Reasoning(String),
+    /// The model started supplying input for the named tool. It is not running yet.
+    ToolInput(String),
     /// A piece of a tool call's arguments, in JSON.
     Arguments(String),
 }
@@ -139,8 +141,8 @@ pub struct Turn {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Retry {
     Never,
-    /// Only if the provider said how long to wait: it has too much to do.
-    IfTold,
+    /// After a longer pause, unless the provider said how long: it has too much to do.
+    Busy,
     Soon,
     /// Once there is a connection again.
     Online,

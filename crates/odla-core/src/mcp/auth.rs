@@ -174,13 +174,15 @@ async fn own_client(oauth: &OAuth) -> anyhow::Result<Option<Client>> {
     .await?
 }
 
-async fn new_manager(url: &str, store: Store, oauth: &OAuth) -> anyhow::Result<AuthorizationManager> {
+async fn new_manager(url: &str, store: Store) -> anyhow::Result<AuthorizationManager> {
     // A company's sign-in is often at a private address.
     let mut manager = AuthorizationManager::new_allowing_private_addresses(url).await?;
     manager.set_credential_store(store);
-    // Slack's sign-in page is not where the rest is, and its answer does not
-    // say whose it is. An app registered by hand is known to one place only.
-    manager.set_allow_missing_response_issuer(oauth.client_id.is_some());
+    // A sign-in page need not be where the rest is (Slack's and Datadog's are
+    // not), and its answer may carry no iss saying whose it is. Letting one
+    // pass still refuses a wrong iss, and a server that says it sends iss is
+    // still made to.
+    manager.set_allow_missing_response_issuer(true);
     Ok(manager)
 }
 
@@ -192,7 +194,7 @@ pub async fn manager(name: &str, url: &str, oauth: &OAuth, use_saved: bool) -> a
     let Some(Saved { client, credentials }) = saved else { return without().await };
     let client = own_client(oauth).await?.or(client);
     let Some(client) = client.filter(|client| client.id == credentials.client_id) else { return without().await };
-    let mut manager = new_manager(url, store, oauth).await?;
+    let mut manager = new_manager(url, store).await?;
     if manager.initialize_from_store().await? {
         // That knows only the client's id; renewing may take its secret too.
         let mut config = OAuthClientConfig::new(client.id, url);
@@ -273,7 +275,7 @@ pub async fn login(
     let mut store = Store::new(name, url);
     let own = own_client(oauth).await?;
     let is_own = own.is_some();
-    let mut manager = new_manager(url, store.clone(), oauth).await?;
+    let mut manager = new_manager(url, store.clone()).await?;
     let found = manager.resolve_metadata().await.context("finding out how to sign in")?;
     manager.set_metadata(found.metadata);
     let scopes: Vec<String> = match &oauth.scope {

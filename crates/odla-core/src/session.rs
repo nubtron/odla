@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -17,7 +18,7 @@ use crate::cache::{CacheMiss, Previous};
 use crate::config::SCOUT;
 use crate::extension::{from, woken};
 use crate::message::{Message, UserContent};
-use crate::model::{Cost, Effort, Usage};
+use crate::model::{Cost, Effort, Pricing, Usage};
 use crate::{paths, skills};
 
 pub const VERSION: u32 = 1;
@@ -256,17 +257,49 @@ fn files(root: &Path, cwd: &Path) -> anyhow::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-/// The name of the session, or else what the user first asked. `None` when the file holds
-/// no prompt. Of a fork, only what it was asked itself counts.
-fn title(path: &Path) -> anyhow::Result<Option<String>> {
+/// What the list shows, saved beside the session file: the first prompt, and the last
+/// name given to it. Listing every session then reads this instead of every file.
+/// Not an entry of the session, so it is only a cache: [`Session::set_name`] removes
+/// it when the name changes, and a missing or unreadable one is found by reading.
+#[derive(Serialize, Deserialize)]
+struct SavedTitle {
+    prompt: String,
+    name: Option<String>,
+}
+
+impl SavedTitle {
+    fn path(session: &Path) -> PathBuf {
+        session.with_extension("title")
+    }
+
+    fn read(session: &Path) -> Option<Self> {
+        serde_json::from_slice(&fs::read(Self::path(session)).ok()?).ok()
+    }
+
+    fn write(&self, session: &Path) -> anyhow::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(Self::path(session))?;
+        Ok(file.write_all(&serde_json::to_vec(self)?)?)
+    }
+
+    fn remove(session: &Path) {
+        let _ = fs::remove_file(Self::path(session));
+    }
+}
+
+/// The first prompt of the session and the last name given to it. Of a fork, only what
+/// it was asked itself counts as its prompt. Whole lines only, as in [`whole_lines`]:
+/// a last line cut short -- by another odla writing it, or a crash in a multibyte
+/// character -- is left out, and a line that cannot be decoded is skipped.
+fn title_parts(path: &Path) -> anyhow::Result<(Option<String>, Option<String>)> {
     let (mut before, mut prompt, mut name) = (None, None, None);
-    for line in BufReader::new(File::open(path)?).lines() {
-        let line = line?;
+    for line in whole_lines(path)? {
+        let Ok((_, line)) = line else { break };
         // The last name counts, so all lines are read, but few are decoded.
-        if prompt.is_some() && !line.starts_with(NAME) {
+        if prompt.is_some() && !line.starts_with(NAME.as_bytes()) {
             continue;
         }
-        let (id, message) = match serde_json::from_str(&line) {
+        let (id, message) = match serde_json::from_slice(&line) {
             Ok(Entry::Name { title }) => {
                 name = title;
                 continue;
@@ -290,7 +323,25 @@ fn title(path: &Path) -> anyhow::Result<Option<String>> {
             });
         }
     }
-    Ok(prompt.map(|prompt| name.unwrap_or(prompt)))
+    Ok((prompt, name))
+}
+
+/// The title for the list: the saved one beside the session if there is one, else what
+/// reading the file finds, saved for the next list. `None` when the file holds no
+/// prompt or cannot be read; the list leaves such a session out rather than fail.
+fn listed_title(path: &Path) -> Option<String> {
+    if let Some(saved) = SavedTitle::read(path) {
+        return Some(saved.name.unwrap_or(saved.prompt));
+    }
+    let before = fs::metadata(path).ok().map(|meta| meta.len());
+    let (prompt, name) = title_parts(path).ok()?;
+    let prompt = prompt?;
+    // Save only what the scan saw. If the file grew while it was read, another odla
+    // appended to it, and a name it gave may not be in what was saved.
+    if before.is_some() && fs::metadata(path).is_ok_and(|meta| Some(meta.len()) == before) {
+        let _ = SavedTitle { prompt: prompt.clone(), name: name.clone() }.write(path);
+    }
+    Some(name.unwrap_or(prompt))
 }
 
 /// How the line of an [`Entry::Name`] starts.
@@ -464,31 +515,46 @@ fn private(options: &mut OpenOptions) -> &mut OpenOptions {
     options.mode(0o600)
 }
 
-/// The entries of a session file, not decoded.
-struct Index<'a> {
+/// The entries of a session file, not decoded: where each line is, not its text,
+/// so opening a session holds its links, not the file.
+struct Index {
     id: String,
     cwd: PathBuf,
-    links: HashMap<Uuid, (Option<Uuid>, &'a [u8])>,
+    /// Each message or compaction: its parent, and its line without the newline.
+    links: HashMap<Uuid, (Option<Uuid>, Range<u64>)>,
     /// Where the conversation is.
     last: Option<Uuid>,
     /// See [`Session::cost`].
     cost: Option<f64>,
     /// The line of the last [`Entry::Name`].
-    name: Option<&'a [u8]>,
+    name: Option<Range<u64>>,
+    /// How much of the file is whole lines; a last line cut short is beyond it.
+    complete: u64,
 }
 
-impl<'a> Index<'a> {
-    /// `text` has whole lines only.
-    fn new(text: &'a [u8], path: &Path) -> anyhow::Result<Self> {
+impl Index {
+    /// Read `read` line by line. A last line cut short is left out, as no whole
+    /// line follows it and another process may still be writing it.
+    fn new(mut read: impl BufRead, path: &Path) -> anyhow::Result<Self> {
         let (mut header, mut links, mut last) = (None, HashMap::new(), None);
         let (mut before, mut cost, mut name) = (None, None, None);
         let mut pay = |paid: Paid| if let Some(paid) = paid.cost { *cost.get_or_insert(0.0) += paid.total };
-        for (index, line) in text.split(|byte| *byte == b'\n').enumerate() {
-            if line.is_empty() {
+        let (mut line, mut number, mut at, mut complete) = (Vec::new(), 0, 0, 0);
+        loop {
+            line.clear();
+            if read.read_until(b'\n', &mut line)? == 0 || !line.ends_with(b"\n") {
+                break;
+            }
+            number += 1;
+            let range = at..at + line.len() as u64 - 1;
+            at += line.len() as u64;
+            complete = at;
+            let text = &line[..line.len() - 1];
+            if text.is_empty() {
                 continue;
             }
-            let link: Link = serde_json::from_slice(line)
-                .with_context(|| format!("{}:{}", path.display(), index + 1))?;
+            let link: Link = serde_json::from_slice(text)
+                .with_context(|| format!("{}:{}", path.display(), number))?;
             match link {
                 Link::Session { version, id, cwd, forked } => {
                     if version != VERSION {
@@ -499,7 +565,7 @@ impl<'a> Index<'a> {
                 }
                 Link::Branch { parent } => last = parent,
                 Link::Message { id, parent, usage } => {
-                    links.insert(id, (parent, line));
+                    links.insert(id, (parent, range));
                     last = Some(id);
                     if before.is_some() {
                         before = before.filter(|last| *last != id);
@@ -508,20 +574,20 @@ impl<'a> Index<'a> {
                     }
                 }
                 Link::Spent { usage } => pay(usage),
-                Link::Name {} => name = Some(line),
+                Link::Name {} => name = Some(range),
             }
         }
         let (id, cwd) = header.with_context(|| format!("{} has no session header", path.display()))?;
-        Ok(Self { id, cwd, links, last, cost, name })
+        Ok(Self { id, cwd, links, last, cost, name, complete })
     }
 
-    /// The lines of the entries up to `head`, oldest first.
-    fn chain(&mut self, head: Option<Uuid>) -> anyhow::Result<Vec<&'a [u8]>> {
+    /// Where the lines of the entries up to `head` are, oldest first.
+    fn chain(&mut self, head: Option<Uuid>) -> anyhow::Result<Vec<Range<u64>>> {
         let mut chain = Vec::new();
         let mut cursor = head;
         while let Some(at) = cursor {
-            let (parent, line) = self.links.remove(&at).context("Missing or cyclic session parent")?;
-            chain.push(line);
+            let (parent, range) = self.links.remove(&at).context("Missing or cyclic session parent")?;
+            chain.push(range);
             cursor = parent;
         }
         chain.reverse();
@@ -529,9 +595,21 @@ impl<'a> Index<'a> {
     }
 }
 
-/// How much of `text` is whole lines.
-fn complete(text: &[u8]) -> usize {
-    text.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1)
+/// The line at `range` in `file`, without its newline.
+fn line_at(file: &File, range: &Range<u64>) -> anyhow::Result<Vec<u8>> {
+    let mut file = file;
+    file.seek(SeekFrom::Start(range.start))?;
+    let mut line = Vec::with_capacity((range.end - range.start) as usize);
+    file.take(range.end - range.start).read_to_end(&mut line)?;
+    Ok(line)
+}
+
+/// Copy the line at `range` in `source` to `into`, without holding it in memory.
+fn copy_range(source: &File, range: &Range<u64>, into: &mut impl Write) -> anyhow::Result<()> {
+    let mut source = source;
+    source.seek(SeekFrom::Start(range.start))?;
+    std::io::copy(&mut source.take(range.end - range.start), into)?;
+    Ok(())
 }
 
 /// Why a session cannot be opened, for those who can offer a [`Session::copy`].
@@ -648,7 +726,18 @@ impl Session {
     }
 
     pub fn latest_in(root: &Path, cwd: &Path) -> anyhow::Result<Option<PathBuf>> {
-        Ok(files(root, cwd)?.pop())
+        // A file with no whole header was never saved to: a crash between
+        // creating it and its first write, or a fork cut short.
+        Ok(files(root, cwd)?.into_iter().rev().find(|path| Self::has_header(path)))
+    }
+
+    /// Whether the file at `path` starts with a whole session header.
+    pub fn has_header(path: &Path) -> bool {
+        let Ok(file) = File::open(path) else { return false };
+        let mut line = String::new();
+        BufReader::new(file).read_line(&mut line).is_ok()
+            && line.ends_with('\n')
+            && matches!(serde_json::from_str::<Link>(&line), Ok(Link::Session { .. }))
     }
 
     /// What finds the session at `path` again from `cwd`: its id if it was started
@@ -666,7 +755,7 @@ impl Session {
 
     /// The file of the session with this [`name`](Self::name).
     pub fn find(cwd: &Path, name: &Path) -> anyhow::Result<PathBuf> {
-        Self::find_in(&paths::sessions(), cwd, name).or_else(|error| paths::relocated_session(name).ok_or(error))
+        Self::find_in(&paths::sessions(), cwd, name)
     }
 
     fn find_in(root: &Path, cwd: &Path, name: &Path) -> anyhow::Result<PathBuf> {
@@ -689,7 +778,7 @@ impl Session {
         Self::started_by_in(&paths::sessions(), starter, id)
     }
 
-    fn started_by_in(root: &Path, starter: &str, id: &str) -> anyhow::Result<Option<AgentSession>> {
+    pub(crate) fn started_by_in(root: &Path, starter: &str, id: &str) -> anyhow::Result<Option<AgentSession>> {
         // Nothing else, such as a path, is part of a file's name.
         if Uuid::parse_str(id).is_err() || !root.exists() {
             return Ok(None);
@@ -716,8 +805,9 @@ impl Session {
     pub fn list_in(root: &Path, cwd: &Path) -> anyhow::Result<Vec<Summary>> {
         let mut found = Vec::new();
         for path in files(root, cwd)? {
-            let modified = fs::metadata(&path)?.modified()?;
-            if let Some(title) = title(&path)? {
+            // A file that cannot be read is left out, not a reason to fail the list.
+            let Ok(modified) = fs::metadata(&path).and_then(|meta| meta.modified()) else { continue };
+            if let Some(title) = listed_title(&path) {
                 found.push(Summary { path, modified, title });
             }
         }
@@ -826,17 +916,13 @@ impl Session {
         let locked = lock(file)?;
         let mut file = &*locked;
         file.seek(SeekFrom::Start(0))?;
-        let mut text = Vec::new();
-        file.read_to_end(&mut text)?;
-        let complete = complete(&text);
-        if complete < text.len() {
-            file.set_len(complete as u64)?;
-            file.seek(SeekFrom::End(0))?;
-            text.truncate(complete);
+        // Index only links, recording where each line is. Decode message bodies
+        // on the chosen path, never keeping tool output from sibling branches
+        // -- or the file itself -- in the running session.
+        let mut index = Index::new(BufReader::new(file), path)?;
+        if index.complete < locked.metadata()?.len() {
+            locked.set_len(index.complete)?;
         }
-        // Index only links. Decode message bodies on the chosen path, never
-        // keeping tool output from sibling branches in the running session.
-        let mut index = Index::new(&text, path)?;
         let last = index.last;
         let head = target.map_or(last, |node| node.target);
         let chain = index.chain(head)?;
@@ -846,8 +932,8 @@ impl Session {
         let mut last_used: Option<Used> = None;
         let mut previous = None;
         let mut reported = None;
-        for line in chain {
-            match serde_json::from_slice(line)? {
+        for range in &chain {
+            match serde_json::from_slice(&line_at(&locked, range)?)? {
                 Entry::Message { id, message, used, usage, .. } => {
                     last_used = used.or(last_used);
                     if let Some(usage) = usage {
@@ -869,6 +955,7 @@ impl Session {
                 _ => unreachable!(),
             }
         }
+        file.seek(SeekFrom::End(0))?;
         let mut session = Self { id, path: path.into(), cwd, starter: None, file: Some(locked), last: head, ids, used: last_used.clone(), saved: last_used, previous, reported, cost };
         if head != last {
             session.write(&Entry::Branch { parent: head })?;
@@ -890,18 +977,27 @@ impl Session {
 
     /// `note` is for an agent that the session at `path` starts.
     fn fork_in(root: &Path, path: &Path, cwd: &Path, note: Option<&Message>) -> anyhow::Result<PathBuf> {
-        let mut text = fs::read(path).with_context(|| format!("opening {}", path.display()))?;
-        text.truncate(complete(&text));
-        let mut index = Index::new(&text, path)?;
+        let source = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        // Only links are indexed; the lines copied below are read again from
+        // `source`, whose whole lines an append cannot move. A last line cut
+        // short is left out, and the file is not touched: it may be in use.
+        let mut index = Index::new(BufReader::new(&source), path)?;
         let mut chain = index.chain(index.last)?;
-        if let Some(Entry::Message { message: Message::Assistant(reply), .. }) = chain.last().map(|line| serde_json::from_slice(line)).transpose()?
+        let tail: Option<Entry> = match chain.last() {
+            Some(range) => Some(serde_json::from_slice(&line_at(&source, range)?)?),
+            None => None,
+        };
+        if let Some(Entry::Message { message: Message::Assistant(reply), .. }) = tail
             && reply.tool_calls().next().is_some()
         {
             chain.pop();
         }
-        let parent = match chain.last().map(|line| serde_json::from_slice(line)).transpose()? {
-            Some(Link::Message { id, .. }) => Some(id),
-            _ => None,
+        let parent = match chain.last() {
+            Some(range) => match serde_json::from_slice::<Link>(&line_at(&source, range)?)? {
+                Link::Message { id, .. } => Some(id),
+                _ => None,
+            },
+            None => None,
         };
         let new = Self::create_in(root, cwd);
         let id = Uuid::now_v7();
@@ -920,11 +1016,28 @@ impl Session {
         let file = private(OpenOptions::new().append(true).create_new(true)).open(&new.path)
             .with_context(|| format!("creating {}", new.path.display()))?;
         let mut file = std::io::BufWriter::new(file);
-        for line in [&header[..]].into_iter().chain(chain).chain(index.name).chain([&note[..]]) {
-            file.write_all(line)?;
+        let written = (|| -> anyhow::Result<()> {
+            file.write_all(&header)?;
             file.write_all(b"\n")?;
+            for range in &chain {
+                copy_range(&source, range, &mut file)?;
+                file.write_all(b"\n")?;
+            }
+            if let Some(range) = &index.name {
+                copy_range(&source, range, &mut file)?;
+                file.write_all(b"\n")?;
+            }
+            file.write_all(&note)?;
+            file.write_all(b"\n")?;
+            file.flush()?;
+            Ok(())
+        })();
+        // A cut-short fork is no session to open again; leave no file behind.
+        if written.is_err() {
+            drop(file);
+            let _ = fs::remove_file(&new.path);
         }
-        file.flush()?;
+        written?;
         Ok(new.path)
     }
 
@@ -938,11 +1051,11 @@ impl Session {
     }
 
     /// Append a reply of the model. Tells if its request missed the cache.
-    pub fn append_reply(&mut self, message: &Message, usage: &Usage) -> anyhow::Result<Option<CacheMiss>> {
+    pub fn append_reply(&mut self, message: &Message, usage: &Usage, price: Option<Pricing>) -> anyhow::Result<Option<CacheMiss>> {
         let id = self.add(message, usage.input_tokens.and(Some(*usage)), Vec::new())?;
         let model = self.used.as_ref().map(|used| used.model.as_str());
         let Some(now) = Previous::new(self.previous.as_deref(), usage, model, &id) else { return Ok(None) };
-        let miss = self.previous.as_ref().and_then(|previous| previous.miss(&now, usage));
+        let miss = self.previous.as_ref().and_then(|previous| previous.miss(&now, usage, price));
         self.previous = Some(Box::new(now));
         Ok(miss)
     }
@@ -979,24 +1092,48 @@ impl Session {
     /// Call the session in the file at `path` this in the list, or `None` for its first
     /// prompt. `false` if there is no file yet. This process has it open: see [`lock`].
     pub(crate) fn set_name(path: &Path, name: Option<&str>) -> anyhow::Result<bool> {
+        // Removed first, so a crash between this and the writing leaves no saved
+        // title to be stale, only none to be found by reading again.
+        SavedTitle::remove(path);
         Self::write_beside(path, &Entry::Name { title: name.map(str::to_owned) })
     }
 
     /// Add an entry that is no part of the conversation, without the [`Session`]. `false`
     /// if there is no file, which comes with the first message.
     fn write_beside(path: &Path, entry: &Entry) -> anyhow::Result<bool> {
-        let mut file = match OpenOptions::new().append(true).open(path) {
+        let file = match OpenOptions::new().read(true).append(true).open(path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             file => file.with_context(|| format!("opening {}", path.display()))?,
         };
-        // It is just being made, and the header has to be first.
-        if file.metadata()?.len() == 0 {
+        // It is just being made, and the header has to be first: a header cut
+        // short has no whole first line, and writing after it would garble it.
+        let mut first = Vec::new();
+        BufReader::new(&file).read_until(b'\n', &mut first)?;
+        if !first.ends_with(b"\n") {
             return Ok(false);
         }
         let mut line = serde_json::to_vec(entry)?;
         line.push(b'\n');
-        file.write_all(&line).with_context(|| format!("writing {}", path.display()))?;
+        Self::append_line(&file, &line).with_context(|| format!("writing {}", path.display()))?;
         Ok(true)
+    }
+
+    /// Append `line` to `file`, the session file opened for appending.
+    fn append_line(file: &File, line: &[u8]) -> anyhow::Result<()> {
+        Self::append_line_with(file, |mut file| file.write_all(line))
+    }
+
+    /// Append to `file` with `write`, removing again what was written if that fails
+    /// part-way. Otherwise the next append goes onto the partial line, and the file
+    /// holds a corrupt line in its middle, which opening cannot drop as a torn last
+    /// line. The error of `write` is kept even if removing fails too.
+    fn append_line_with(file: &File, write: impl FnOnce(&File) -> std::io::Result<()>) -> anyhow::Result<()> {
+        let len = file.metadata()?.len();
+        if let Err(error) = write(file) {
+            let _ = file.set_len(len);
+            return Err(error.into());
+        }
+        Ok(())
     }
 
     fn write(&mut self, entry: &Entry) -> anyhow::Result<()> {
@@ -1005,8 +1142,8 @@ impl Session {
         if self.file.is_none() {
             self.file = Some(self.start()?);
         }
-        let mut file = &**self.file.as_ref().expect("just opened");
-        file.write_all(&line).with_context(|| format!("writing {}", self.path.display()))
+        let file = &**self.file.as_ref().expect("just opened");
+        Self::append_line(file, &line).with_context(|| format!("writing {}", self.path.display()))
     }
 
     /// Create the file with its header line.
@@ -1014,14 +1151,43 @@ impl Session {
         if let Some(directory) = self.path.parent() {
             fs::create_dir_all(directory).with_context(|| format!("creating {}", directory.display()))?;
         }
-        let file = private(OpenOptions::new().read(true).append(true).create_new(true)).open(&self.path)
-            .with_context(|| format!("creating {}", self.path.display()))?;
-        let file = lock(file)?;
         let header = Entry::Session { version: VERSION, id: self.id.clone(), cwd: self.cwd.clone(), forked: None, starter: self.starter.clone() };
         let mut line = serde_json::to_vec(&header)?;
         line.push(b'\n');
-        (&*file).write_all(&line)?;
-        Ok(file)
+        // Not created here only if an earlier attempt, or a crash in one, left
+        // the file before its header was written whole. [`write`](Session::write)
+        // retries from `file: None`, so that alone must not block every later try.
+        let (file, created) = match private(OpenOptions::new().read(true).append(true).create_new(true)).open(&self.path) {
+            Ok(file) => (file, true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let file = private(OpenOptions::new().read(true).append(true)).open(&self.path)
+                    .with_context(|| format!("creating {}", self.path.display()))?;
+                (file, false)
+            }
+            Err(error) => return Err(error).with_context(|| format!("creating {}", self.path.display())),
+        };
+        // Not locked means another odla has it: not ours to take over or remove.
+        let locked = lock(file)?;
+        if !created {
+            let mut file = &*locked;
+            file.seek(SeekFrom::Start(0))?;
+            let mut first = Vec::new();
+            BufReader::new(file.try_clone()?).read_until(b'\n', &mut first)?;
+            if first.ends_with(b"\n") {
+                // A whole line is there already, header or not: never ours to take.
+                return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "File exists"))
+                    .with_context(|| format!("creating {}", self.path.display()));
+            }
+            file.set_len(0)?;
+        }
+        if let Err(error) = Self::append_line(&locked, &line) {
+            // Ours and empty: take it away so the next try can create it again,
+            // as a partial header must not stay. If even that fails, the next
+            // try finds it empty and starts here.
+            let _ = fs::remove_file(&self.path);
+            return Err(error);
+        }
+        Ok(locked)
     }
 }
 
@@ -1046,6 +1212,146 @@ mod tests {
         let (_, messages) = Session::open(&path).unwrap();
         assert_eq!(messages, [Message::user("one"), Message::assistant("two")]);
         assert_eq!(Session::list_in(root.path(), cwd).unwrap()[0].title, "one");
+    }
+
+    #[test]
+    fn a_fork_copies_only_the_current_branch_and_leaves_the_source_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/p");
+        let mut session = Session::create_in(root.path(), cwd);
+        let path = session.path.clone();
+        session.append(&Message::user("one")).unwrap();
+        session.append(&Message::assistant("two")).unwrap();
+        Session::set_name(&path, Some("kept")).unwrap();
+        // A branch that is left behind, with a payload the fork must not carry.
+        let (mut branch, _) = Session::tree(&path).unwrap()[0].select(&path).unwrap();
+        branch.append(&Message::user("elsewhere-sentinel")).unwrap();
+        branch.append(&Message::assistant("off branch")).unwrap();
+        drop(branch);
+        // Back on the first branch, then a last line cut short by a crash.
+        drop(Session::tree(&path).unwrap()[1].select(&path).unwrap().0);
+        OpenOptions::new().append(true).open(&path).unwrap()
+            .write_all(b"{\"type\":\"cut short").unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let fork = Session::fork_in(root.path(), &path, cwd, None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let text = fs::read_to_string(&fork).unwrap();
+        assert!(!text.contains("elsewhere-sentinel") && !text.contains("cut short"), "{text}");
+        let (mut forked, messages) = Session::open(&fork).unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[..2], [Message::user("one"), Message::assistant("two")]);
+        forked.append(&Message::user("mine")).unwrap();
+        drop(forked);
+        // The name comes along with the copy.
+        let titles: Vec<_> = Session::list_in(root.path(), cwd).unwrap()
+            .into_iter().filter(|s| s.path == fork).map(|s| s.title).collect();
+        assert_eq!(titles, ["kept"]);
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_partial_line_for_the_next_one() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/some/project");
+        let mut session = Session::create_in(root.path(), cwd);
+        session.append(&Message::user("one")).unwrap();
+        let path = session.path.clone();
+        let before = fs::read(&path).unwrap();
+        // A write that gets part of its line out and then fails, as a full disk does.
+        let partial = |mut file: &File| -> std::io::Result<()> {
+            file.write_all(b"{\"type\":\"mess")?;
+            Err(std::io::ErrorKind::Other.into())
+        };
+        assert!(Session::append_line_with(session.file.as_ref().unwrap(), partial).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        // write_beside writes through its own handle, so it is rolled back too.
+        let beside = OpenOptions::new().append(true).open(&path).unwrap();
+        assert!(Session::append_line_with(&beside, partial).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        Session::set_name(&path, Some("named")).unwrap();
+        session.append(&Message::assistant("two")).unwrap();
+        assert_eq!(Session::open(&path).unwrap().1, [Message::user("one"), Message::assistant("two")]);
+        assert_eq!(Session::list_in(root.path(), cwd).unwrap()[0].title, "named");
+    }
+
+    #[test]
+    fn a_torn_last_line_that_is_not_utf8_does_not_break_the_list() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/p");
+        let mut session = Session::create_in(root.path(), cwd);
+        session.append(&Message::user("héllo 🌍")).unwrap();
+        // Cut off in the middle of a character that takes several bytes.
+        OpenOptions::new().append(true).open(&session.path).unwrap()
+            .write_all(b"\\xff\\xf0\\x9f").unwrap();
+        let mut other = Session::create_in(root.path(), cwd);
+        other.append(&Message::user("other")).unwrap();
+
+        let list = Session::list_in(root.path(), cwd).unwrap();
+        assert_eq!(list.len(), 2);
+        let title = |path: &Path| list.iter().find(|one| one.path == path).map(|one| one.title.as_str());
+        assert_eq!(title(&session.path), Some("héllo 🌍"));
+        assert_eq!(title(&other.path), Some("other"));
+        // The scan that found it saved it, so the next list need not read the file.
+        assert!(session.path.with_extension("title").exists());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_does_not_break_the_list() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/p");
+        let mut session = Session::create_in(root.path(), cwd);
+        session.append(&Message::user("one")).unwrap();
+        let dir = directory(root.path(), cwd);
+        fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink("nothing", dir.join("missing.jsonl")).unwrap();
+        fs::create_dir(dir.join("folder.jsonl")).unwrap();
+
+        let list = Session::list_in(root.path(), cwd).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].path.as_path(), list[0].title.as_str()), (session.path.as_path(), "one"));
+    }
+
+    #[test]
+    fn a_bad_line_in_the_middle_does_not_hide_a_later_name() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/p");
+        let mut session = Session::create_in(root.path(), cwd);
+        let path = session.path.clone();
+        session.append(&Message::user("one")).unwrap();
+        OpenOptions::new().append(true).open(&path).unwrap().write_all(b"\\xff garbage\\n").unwrap();
+        session.append(&Message::assistant("two")).unwrap();
+        Session::set_name(&path, Some("named")).unwrap();
+
+        assert_eq!(Session::list_in(root.path(), cwd).unwrap()[0].title, "named");
+    }
+
+    #[test]
+    fn a_saved_title_saves_reading_the_file_and_a_name_clears_it() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/p");
+        let mut session = Session::create_in(root.path(), cwd);
+        let path = session.path.clone();
+        session.append(&Message::user("one")).unwrap();
+        let title = || Session::list_in(root.path(), cwd).unwrap()[0].title.clone();
+        let saved = path.with_extension("title");
+        assert_eq!(title(), "one");
+        let saved_title = SavedTitle::read(&path).unwrap();
+        assert_eq!((saved_title.prompt.as_str(), saved_title.name), ("one", None));
+
+        // A name replaces the saved title, and clearing it brings the prompt back.
+        session.append(&Message::assistant("two")).unwrap();
+        Session::set_name(&path, Some("named")).unwrap();
+        assert!(!saved.exists());
+        assert_eq!(title(), "named");
+        assert!(saved.exists());
+        Session::set_name(&path, None).unwrap();
+        assert_eq!(title(), "one");
+
+        // An unreadable saved title falls back to reading the file.
+        fs::write(&saved, b"junk").unwrap();
+        assert_eq!(title(), "one");
+        assert_eq!(SavedTitle::read(&path).unwrap().prompt, "one");
     }
 
     #[test]
@@ -1231,7 +1537,7 @@ mod tests {
         let used = |model: &str| Some(Used { model: model.into(), effort: Effort::Low });
         let reply = |session: &mut Session, input, cached| {
             let usage = Usage::new().input_tokens(input).cached_input_tokens(cached);
-            session.append_reply(&Message::assistant("reply"), &usage).unwrap().map(|miss| (miss.tokens, miss.model_changed))
+            session.append_reply(&Message::assistant("reply"), &usage, None).unwrap().map(|miss| (miss.tokens, miss.model_changed))
         };
         session.used = used("a/one");
         // The first has nothing to read, and this provider may not have a cache.
@@ -1263,7 +1569,7 @@ mod tests {
         assert!(!path.exists());
         session.append(&Message::user("one")).unwrap();
         assert_eq!(known(&path), (None, None));
-        session.append_reply(&Message::assistant("two"), &usage(100, 0.5)).unwrap();
+        session.append_reply(&Message::assistant("two"), &usage(100, 0.5), None).unwrap();
         session.append(&Message::user("three")).unwrap();
         Session::spent(&path, CallKind::Ask, "a/b", &usage(7, 0.25)).unwrap();
         assert_eq!(known(&path), (Some((100, 2)), Some(0.75)));
@@ -1272,7 +1578,7 @@ mod tests {
         let (mut branch, _) = Session::tree(&path).unwrap()[0].select(&path).unwrap();
         assert_eq!((branch.reported, branch.cost), (None, Some(0.75)));
         branch.append(&Message::user("other")).unwrap();
-        branch.append_reply(&Message::assistant("reply"), &usage(60, 1.0)).unwrap();
+        branch.append_reply(&Message::assistant("reply"), &usage(60, 1.0), None).unwrap();
         assert_eq!(known(&path), (Some((60, 2)), Some(1.75)));
 
         // A fork starts with the context, and pays only for itself.
@@ -1297,17 +1603,17 @@ mod tests {
         let model = |name: &str| Some(Used { model: name.into(), effort: Effort::Low });
         session.used = model("a/one");
         session.append(&Message::user("one")).unwrap(); // Line 2, after the header.
-        session.append_reply(&Message::assistant("two"), &usage(0.5)).unwrap();
+        session.append_reply(&Message::assistant("two"), &usage(0.5), None).unwrap();
         session.used = model("a/two");
         session.append(&Message::user("left")).unwrap();
-        session.append_reply(&Message::assistant("too"), &usage(1.0)).unwrap();
+        session.append_reply(&Message::assistant("too"), &usage(1.0), None).unwrap();
         Session::spent(&path, CallKind::Branch, "a/b", &usage(2.0)).unwrap();
         // Back to the first reply, which is a line in the file, too.
         let (mut session, _) = Session::tree(&path).unwrap()[1].select(&path).unwrap();
         session.append(&Message::user("other")).unwrap();
         Session::set_name(&path, Some("name")).unwrap();
         session.compact(&summary_message("S"), 3).unwrap();
-        session.append_reply(&Message::assistant("last"), &usage(4.0)).unwrap();
+        session.append_reply(&Message::assistant("last"), &usage(4.0), None).unwrap();
         // Another odla is writing this.
         OpenOptions::new().append(true).open(&path).unwrap().write_all("{\"type\":\"é".as_bytes().split_last().unwrap().1).unwrap();
 
@@ -1339,7 +1645,7 @@ mod tests {
         // What a fork has from the other session is not paid twice.
         let fork = Session::fork_in(root.path(), &path, Path::new("/p"), None).unwrap();
         let (mut forked, _) = Session::open(&fork).unwrap();
-        forked.append_reply(&Message::assistant("own"), &usage(8.0)).unwrap();
+        forked.append_reply(&Message::assistant("own"), &usage(8.0), None).unwrap();
         let own: Vec<_> = read(&fork).iter().filter(|entry| !entry.copied).map(|entry| short(entry).4).collect();
         assert_eq!(own, [8.0]);
 
@@ -1362,7 +1668,7 @@ mod tests {
         assert_eq!(messages, expected);
         session.compact(&summary_message("all"), 3).unwrap();
         assert_eq!(Session::open(&session.path).unwrap().1, [summary_message("all")]);
-        assert_eq!(title(&session.path).unwrap().as_deref(), Some("a"));
+        assert_eq!(listed_title(&session.path).as_deref(), Some("a"));
         assert_eq!(last_reply(&session.path).unwrap(), "");
         session.append(&Message::assistant("the reply")).unwrap();
         session.append(&Message::user("e")).unwrap();
@@ -1470,6 +1776,56 @@ mod tests {
         assert!(Session::find_in(root.path(), elsewhere, &id).is_err());
         let path = Session::name_in(root.path(), elsewhere, &session.path);
         assert_eq!(Session::find_in(root.path(), elsewhere, &path).unwrap(), session.path);
+    }
+
+    #[test]
+    fn a_header_that_will_not_write_leaves_no_file_behind() {
+        // A cwd that is not UTF-8 cannot be written into the header.
+        use std::os::unix::ffi::OsStrExt;
+        let root = tempfile::tempdir().unwrap();
+        let bad = std::ffi::OsStr::from_bytes(&[0xff]);
+        let mut session = Session::create_in(root.path(), Path::new(bad));
+        let path = session.path.clone();
+        let first = session.append(&Message::user("one")).unwrap_err();
+        assert!(!first.to_string().contains("File exists"), "{first}");
+        assert!(!path.exists());
+        // Tried again, it fails the same way, not with "File exists".
+        let second = session.append(&Message::user("one")).unwrap_err();
+        assert_eq!(second.to_string(), first.to_string());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_file_left_before_its_header_is_started_anyway() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/p");
+        for initial in [&b""[..], &b"{\"type\":\"sess"[..]] {
+            let mut session = Session::create_in(root.path(), cwd);
+            fs::create_dir_all(session.path.parent().unwrap()).unwrap();
+            fs::write(&session.path, initial).unwrap();
+            // Nothing may be written beside a header that is not whole.
+            assert!(!Session::set_name(&session.path, Some("x")).unwrap());
+            assert_eq!(fs::read(&session.path).unwrap(), initial);
+            session.append(&Message::user("one")).unwrap();
+            assert_eq!(Session::open(&session.path).unwrap().1, [Message::user("one")]);
+        }
+    }
+
+    #[test]
+    fn latest_passes_over_a_file_with_no_whole_header() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/p");
+        let mut session = Session::create_in(root.path(), cwd);
+        session.append(&Message::user("one")).unwrap();
+        let directory = directory(root.path(), cwd);
+        fs::write(directory.join("zzzz-empty.jsonl"), "").unwrap();
+        fs::write(directory.join("zzzzz-torn.jsonl"), "{\"type\":\"mess").unwrap();
+        assert_eq!(Session::latest_in(root.path(), cwd).unwrap(), Some(session.path.clone()));
+        // And a directory with only such a file has no latest.
+        let alone = Session::create_in(root.path(), Path::new("/q"));
+        fs::create_dir_all(alone.path.parent().unwrap()).unwrap();
+        fs::write(&alone.path, "").unwrap();
+        assert!(Session::latest_in(root.path(), Path::new("/q")).unwrap().is_none());
     }
 
     #[test]

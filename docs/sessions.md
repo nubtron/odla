@@ -6,8 +6,10 @@ model cannot be used, such as without its key, odla says so and uses the default
 or for `/resume` the current one.
 
 A session can be open in one odla at a time, as two would each go on without what the
-other adds. The lock goes with the process, so a crash leaves none behind. For a session
-that is open elsewhere, `/resume` and `--resume` offer to fork it, and `--continue` and
+other adds. The lock goes with the process, so a crash leaves none behind. A session file
+whose header was never written whole holds no conversation: `--continue` passes over it
+to the last saved session, and a reload carrying it starts it afresh. For a session that
+is open elsewhere, `/resume` and `--resume` offer to fork it, and `--continue` and
 `--session` do so with `--fork`: you go on in a copy with an id of its own. `--fork` also
 works when the session is not open, and [`/fork-tmux`](tmux.md) forks the current one.
 
@@ -23,7 +25,9 @@ work on the same files, which the model is told. `/resume` lists a fork by the f
 prompt you gave it, so not before there is one.
 
 An [extension](extensions.md) can name a session. `/resume` then shows the name in place of
-the first prompt, also for forks made after that.
+the first prompt, also for forks made after that. What `/resume` shows is kept beside the
+session file in a `.title` file, so listing sessions need not read them all; deleting it
+is harmless. A session file that cannot be read is left out of the list.
 
 Odla reads both `AGENTS.md` and `CLAUDE.md` in `~/.odla`, `~/.agents` and
 `~/.claude`. In a trusted project it then reads both in each directory from the
@@ -129,8 +133,9 @@ Some settings run commands, get your keys or limit what agents may do. When one 
 changes in `init.lua` or `mcp.json`, odla shows the old and new values at the next start, `/reload`
 or `/model`, and asks. Until you agree, what you approved before stays in use. These are:
 
-- in `init.lua`: `api_key_command`, `base_url` and `decisions` of providers, `reload`, `keys`
-  that run a `!command`, `secrets = "plain"`, `exclude_tools` of agents, and `pr-guard`
+- in `init.lua`: `api_key_command`, `base_url`, `decisions` and `cache_in_keychain`
+  of providers, `reload`, `keys` that run a `!command`, `secrets = "plain"`,
+  `exclude_tools` of agents, and `pr-guard`
 - in `mcp.json`: all of each server
 
 To remove a command, or to set a limit where there was none, needs no question. The first
@@ -145,6 +150,9 @@ odla does not read `init.lua` or `mcp.json` at all if another user owns them or 
 them or to their directory, as ssh does for its own files: `chmod go-w` sets that right.
 
 ## Secrets
+
+If a Codex model says ChatGPT sign-in is required, run `odla login` in a shell,
+then retry your prompt.
 
 `odla login` and sign-ins to MCP servers are saved encrypted. The key is in the
 system's keychain: the login keychain of macOS, or on Linux what `secret-tool` (of

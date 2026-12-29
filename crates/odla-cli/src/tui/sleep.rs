@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, ensure};
 use crossterm::event::PopKeyboardEnhancementFlags;
 use crossterm::{execute, terminal};
+use odla_core::paths;
 use odla_core::sleep::{Left, leave};
 use serde::{Deserialize, Serialize};
 
@@ -41,7 +42,7 @@ impl App {
     /// Returns only if there is something to do instead, or with why it cannot be.
     pub async fn sleep(&mut self, raw: &RawMode, screen: &mut Screen<Stdout>, inputs: &mut Inputs) -> anyhow::Result<()> {
         ensure!(self.can_sleep(), "there is something open, or nothing in this session yet");
-        let odla = std::env::current_exe()?;
+        let odla = paths::executable()?;
         let ghost = reload::ghost(&odla);
         ensure!(ghost.exists(), "{} is not there; /reload installs it", ghost.display());
         let host = self.setup.shared.host.clone();
