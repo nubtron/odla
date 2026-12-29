@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 
 use odla_core::view::View;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::{VIEW_ROWS, BAND, about_lines, approval, cut, dim, markdown, prompt_lines, thought_lines, text::{clean, wrap}, view};
@@ -56,6 +56,12 @@ pub enum Item {
     Thought(String),
     /// A note of the interface.
     Note(String, Style),
+    /// Trying again after a failure, in the words of `error`. Consecutive
+    /// ones for the same error are one item: `more` counts the hidden ones,
+    /// shown as `(and n more)`, and `told` whether that line was printed
+    /// live already. A 429 retried five times is one line, not five dumps
+    /// of the same words.
+    Retry { text: String, error: String, more: u32, told: bool },
     /// A rule with words in it, where a new session begins. Shown also in
     /// compact view, so what was before stays apart from what comes after.
     Separator(String),
@@ -97,6 +103,14 @@ impl Item {
             Self::Thought(text) => thought_lines(text, width),
             Self::Note(text, style) => {
                 clean(text).lines().flat_map(|line| wrap(&Line::styled(line.to_owned(), *style), width, &[])).collect()
+            }
+            Self::Retry { text, more, .. } => {
+                let style = Style::new().fg(Color::Yellow);
+                let mut lines: Vec<Line<'static>> = wrap(&Line::from(vec![Span::styled("↻ ", style), Span::styled(text.clone(), style)]), width, &[Span::raw("  ")]);
+                if *more > 0 {
+                    lines.push(more_line(*more));
+                }
+                lines
             }
             Self::Separator(text) => {
                 let text = clean(text);
@@ -154,6 +168,7 @@ impl Item {
         size_of::<Self>()
             + match self {
                 Self::Prompt(text) | Self::Thought(text) | Self::Note(text, ..) | Self::Separator(text) => text.len(),
+                Self::Retry { text, error, .. } => text.len() + error.len(),
                 Self::Reply { text, shown } => text.len() + shown.as_ref().map_or(0, String::len),
                 Self::List(lines) | Self::Changes(lines) => lines.iter().map(line).sum(),
                 Self::Tool { name, about, output, .. } => {
@@ -180,11 +195,26 @@ impl Printed {
 
     /// Keep `item`, and return the lines to print for it: none if it is not shown.
     pub fn add(&mut self, item: Item, width: usize, shows: Shows) -> Vec<Line<'static>> {
-        let lines = if item.is_shown(shows) {
-            spaced(self.items.iter().rev().find(|item| item.is_shown(shows)), &item, width, shows)
-        } else {
-            Vec::new()
+        // A retry of the failure just retried adds nothing: it is counted
+        // on that item, and its `(and n more)` line printed when the run
+        // of retries ends, before whatever comes next.
+        if let Item::Retry { error, .. } = &item
+            && let Some(Item::Retry { error: last, more, .. }) = self.items.back_mut()
+            && *last == *error
+        {
+            *more += 1;
+            return Vec::new();
+        }
+        let mut lines = match self.items.back_mut() {
+            Some(Item::Retry { more, told, .. }) if *more > 0 && !*told => {
+                *told = true;
+                vec![more_line(*more)]
+            }
+            _ => Vec::new(),
         };
+        if item.is_shown(shows) {
+            lines.extend(spaced(self.items.iter().rev().find(|item| item.is_shown(shows)), &item, width, shows));
+        }
         self.size += item.size();
         self.items.push_back(item);
         while self.size > KEPT && self.items.len() > 1 {
@@ -227,6 +257,11 @@ impl Printed {
         }
         lines
     }
+}
+
+/// How many more of the same failure there were, under the first one.
+fn more_line(more: u32) -> Line<'static> {
+    Line::styled(format!("  (and {more} more)"), dim())
 }
 
 /// The lines of `item`, after an empty one unless it is a tool that follows another.
@@ -375,6 +410,31 @@ mod tests {
         let lines = text(&printed.lines(40, compact));
         assert!(lines.contains(&"● bash false".to_string()) && lines.contains(&"  exit status: 1".to_string()));
         assert!(lines.contains(&"could not sum up".to_string()) && lines.contains(&"summed up".to_string()) && lines.contains(&"/try-me".to_string()) && lines.contains(&"  + new".to_string()));
+    }
+
+    #[test]
+    fn repeated_retries_of_one_failure_are_counted_not_repeated() {
+        let compact = Shows { results: false, thinking: false, compact: true };
+        let retry = |attempt: u32, error: &str| Item::Retry {
+            text: format!("Trying again in 2 s ({attempt}): {error}"),
+            error: error.into(),
+            more: 0,
+            told: false,
+        };
+        let busy = "429 Too Many Requests: Slow down";
+        let first = "↻ Trying again in 2 s (1): 429 Too Many Requests: Slow down";
+        let mut printed = Printed::default();
+        assert_eq!(text(&printed.add(retry(1, busy), 80, compact)), [first]);
+        assert!(printed.add(retry(2, busy), 80, compact).is_empty());
+        assert!(printed.add(retry(3, busy), 80, compact).is_empty());
+        assert_eq!(text(&printed.add(reply("back"), 80, compact)), ["  (and 2 more)", "", "back"]);
+        assert_eq!(text(&printed.lines(80, compact)), [first, "  (and 2 more)", "", "back"]);
+        let mut printed = Printed::default();
+        printed.add(retry(1, busy), 80, compact);
+        printed.add(retry(2, busy), 80, compact);
+        let other = "↻ Trying again in 2 s (1): 503 Service Unavailable";
+        assert_eq!(text(&printed.add(retry(1, "503 Service Unavailable"), 80, compact)), ["  (and 1 more)", "", other]);
+        assert_eq!(text(&printed.lines(80, compact)), [first, "  (and 1 more)", "", other]);
     }
 
     #[test]

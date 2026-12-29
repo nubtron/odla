@@ -12,6 +12,11 @@ class H(http.server.BaseHTTPRequestHandler):
         # Prompts in a row come as one message: the last one counts.
         texts=[x['text'] for x in last['content'] if x.get('type')=='text'] if isinstance(last.get('content'),list) else []
         does=texts[-1] if texts else said
+        # Refuse the first two requests for a prompt with `busytwice`, then answer it.
+        if 'busytwice' in does and s.seen.get('busytwice',0)<2:
+            s.seen['busytwice']=s.seen.get('busytwice',0)+1
+            body=json.dumps({"error":{"message":"MOCK-BUSY","code":429}}).encode()
+            s.send_response(429);s.send_header('retry-after','1');s.send_header('content-type','application/json');s.send_header('content-length',str(len(body)));s.end_headers();s.wfile.write(body);return
         # Refuse the first request for a prompt with `failonce`, then answer it.
         if 'failonce' in does and not s.seen.get('failonce'):
             s.seen['failonce']=True

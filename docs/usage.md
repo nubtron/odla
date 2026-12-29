@@ -115,6 +115,8 @@ When a request fails, odla tries again as [codex](https://github.com/openai/code
   default, even if it is still streaming), or when a reply streams more than 256 KiB
   of tool arguments. Odla stops the request and does not run its unfinished calls.
 
+A failure that keeps coming back is shown once — `↻ Trying again in 2 s (1): 429 Too Many Requests: …` — with `(and n more)` under it when the retries end, instead of the same line, and the provider's JSON body, again and again. Provider errors are shown with their status and in the provider's own words, without the JSON they arrived in.
+
 **Esc** stops it. Summaries written ahead and `ask` give up after 40 seconds. When a request has given up, as with a 403, `/retry` sends it again, without adding the message you would otherwise have to type.
 
 A model that makes the same call again and again is told so from the third on, and
