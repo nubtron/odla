@@ -16,6 +16,7 @@ use rmcp::model::Tool as McpTool;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel};
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
@@ -24,7 +25,7 @@ use crate::agent::{CallKind, Command, Event};
 use crate::config::{Config, ModelConfig};
 use crate::decision::DecisionModel;
 use crate::dialog::{Choices, Dialog, Input, Step, WaitReason};
-use crate::extension::{Extension, LOOKING, Loaded};
+use crate::extension::{Extension, LOOKING, Loaded, interface::Interface, panes::Panes};
 use crate::mcp::Servers;
 use crate::mcp::auth::McpSignIn;
 use crate::message::{ToolCall, ToolFunction};
@@ -277,6 +278,12 @@ impl Host {
             one.downcast().ok()
         })
     }
+
+    /// The terminal adapter for this session, when one was enabled and detected.
+    pub fn interface(&self) -> Option<Arc<dyn Interface>> {
+        self.extension::<Panes>().map(|panes| Arc::clone(panes.interface()))
+    }
+
     /// Offer a sign-in to the extensions, until one takes its answer. See
     /// [`Extension::mcp_sign_in`].
     pub(crate) fn mcp_sign_in(&self, sign_in: &mut McpSignIn) {
@@ -387,6 +394,12 @@ impl Host {
     /// Do `work` in the background. It is dropped when the session is left.
     pub fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
         self.shared.tasks.spawn(until(self.left(), work));
+    }
+
+    /// Let work that may already have taken effect finish even if its caller
+    /// goes away. A full shutdown waits for it to settle.
+    pub(super) fn finish<T: Send + 'static>(&self, work: impl Future<Output = T> + Send + 'static) -> JoinHandle<T> {
+        self.shared.tasks.spawn(work)
     }
 
     /// The same for what mostly waits, and goes on after a restart: it does not

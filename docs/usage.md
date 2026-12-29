@@ -19,7 +19,7 @@ in `~/.odla/init.lua`. See [What is shown](#what-is-shown).
 - **`/new`** or **`/clear`** starts a new session when idle. It leaves a separator (`── New session. ──`) in the scrollback, also
   in compact view, so the old session stays apart from the new one when scrolling back. Use `/resume` to return to a previous session.
 - **`/retry`** asks for the reply that failed or was stopped, without adding a message. When none is missing it says so.
-- **`/fork-tmux`** goes on in a [copy of the session](sessions.md) in a new pane with the [tmux extension](tmux.md).
+- **`/fork-pane`** goes on in a [copy of the session](sessions.md) in a new pane when a [terminal adapter](extensions.md#terminal-adapters) is active.
 - **`/sleep`** takes less memory until the next key or message; see [Sleeping](#sleeping).
 - **Ctrl+C** twice, **Ctrl+D** in the empty editor or **`/quit`** exits, and prints the command that resumes the session: `odla --session <id>`, for the same directory.
 - **Esc** stops the work, but not [jobs](#long-calls); `/help` lists the commands.
@@ -168,7 +168,9 @@ session the oldest may be gone.
 
 To change what is already printed, odla clears the terminal and prints the session again,
 as it does for another width. That takes what was in the scrollback before odla started,
-too. Results from before `/reload`, `/resume` or sleeping do not come back. The [tmux extension](tmux.md) has `/log` to show them.
+too. Results from before `/reload`, `/resume` or sleeping do not come back in
+scrollback. A [terminal adapter with popups](extensions.md#terminal-adapters) offers
+`/log` to show them.
 
 ## Sleeping
 

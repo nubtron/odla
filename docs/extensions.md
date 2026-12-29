@@ -126,12 +126,12 @@ A mistake in one of these turns off only the extension it is about, and is shown
   to set a trigger; the extension does not set one or run commands. Set
   `extensions.continuations = false` in `init.lua` to stop these automatic checks.
 
-- [`tmux`](tmux.md) adds pane jobs, agent launches, popups, and session restoration
-  in a usable tmux pane.
+- [`tmux`](tmux.md) is the built-in terminal adapter. In a usable tmux pane it
+  enables Odla's shared pane jobs, agent launches, popups, and session restoration.
 
 - `agents` lets open odlas send each other messages in any terminal. `agents` and
   `/agents` list them, and `agent_send` writes to one by its session ID, its pane if available, or
-  as `parent`. With the [`tmux` extension](tmux.md), a message to a closed
+  as `parent`. With a [terminal adapter](#terminal-adapters), a message to a closed
   child opens it in a new pane with its conversation, model, and directory. A message reaches the other with its next request, or starts a new turn,
   and is marked as not from you. With `delivery = "followUp"` it waits until the other is
   done with its work. An agent that odla started reports to its parent after
@@ -272,7 +272,7 @@ the address whole or from the path; the path and query are enough. The first
 extension to take it wins, and if none does, nothing changes. It is for
 compiled-in extensions, and the carrying itself must be spawned, never waited for.
 
-`host.set_env(env)` changes the environment of all commands of the session, also in tmux
+`host.set_env(env)` changes the environment of all commands of the session, also in terminal
 panes and with `!`, such as to use a project's virtual environment. `user_command` can
 refuse what the user runs with `!`.
 
@@ -287,6 +287,26 @@ If the observed work needs the session to stay awake, return an error explaining
 why from `before_sleep`. `foreground_idle` runs once the front end has processed
 a turn and has no prompts left to send. For a prompt sent to the model,
 `wake_preview` can choose what text to show in the terminal.
+
+## Terminal adapters
+
+`host.interface()` gives any extension the active terminal adapter, or `None`
+when Odla has no adapter for this terminal. The `extension::interface::Interface`
+trait lets an extension open, inspect, and close panes. Depending on the
+adapter, a pane can be a tab or another terminal surface. Check
+`can_capture()` for command output and `can_show_popup()` for popups.
+
+For a terminal such as Warp or cmux, implement `Interface` in a module under
+`crates/odla-core/src/extension/local/` and register its detector in
+`local::INTERFACES` as `("name", module::detect)`. The detector receives the
+settings and returns an adapter only when it can reach the current pane. Odla
+tries enabled local adapters in order, followed by the built-in tmux adapter.
+`extensions.name = false` disables the named adapter.
+
+Use stable pane IDs within a terminal instance and make the panes, ownership
+and status updates visible to other Odla processes in that instance. Odla uses
+those operations for `/fork-pane`, agent launches, reporting and cleanup.
+`pane_run` needs output capture, and `/diff` and `/log` need popups.
 
 A tool that passes text to a shell declares those argument names with
 `Tool::shell_arguments`. Odla excludes those tools when `bash` is excluded, and

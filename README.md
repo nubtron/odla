@@ -40,7 +40,7 @@ start with. MCP servers are in `~/.odla/mcp.json`. Sessions and sign-ins are kep
 - [Models](docs/models.md): `init.lua`, providers, roles, effort, decision models
 - [Sessions and instructions](docs/sessions.md): `AGENTS.md`, skills, summing up, trust, secrets
 - [Scripts and tools](docs/scripts.md): code mode in Lua, `history` and `ask`, images
-- [tmux extension](docs/tmux.md): commands and other agents in panes
+- [tmux adapter](docs/tmux.md): commands and other agents in panes
 - [Types of agents](docs/agents.md): scouts, your own, leaving out tools
 - [Extensions](docs/extensions.md): triggers, messages between agents, `pr-guard`, your own
 - [MCP servers and scouts](docs/mcp.md): setting them up, signing in, looking things up

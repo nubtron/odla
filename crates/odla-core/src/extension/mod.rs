@@ -10,10 +10,12 @@ pub(crate) mod agents;
 mod answered;
 mod continuations;
 mod host;
+pub mod interface;
 mod local;
+pub mod panes;
 mod pr_guard;
-pub mod tmux;
 mod provider_colors;
+mod tmux;
 pub mod triggers;
 
 use std::any::Any;
@@ -21,6 +23,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use rustix::process::{Pid, test_kill_process};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -245,11 +248,32 @@ impl Loader<'_> {
     }
 }
 
-/// Load the extensions shared by all front ends. The CLI checks for tmux before
-/// it chooses a session, then attaches it along with these extensions.
+const INTERFACES: &[(&str, interface::Detect)] = &[(tmux::NAME, tmux::detect)];
+
+fn interfaces() -> impl Iterator<Item = (&'static str, interface::Detect)> {
+    local::INTERFACES.iter().chain(INTERFACES).copied()
+}
+
+fn process_running(pid: u32) -> bool {
+    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else { return false };
+    !matches!(test_kill_process(pid), Err(rustix::io::Errno::SRCH))
+}
+
+/// Use the first enabled adapter that can reach the current terminal.
+pub async fn detect_interface(settings: &Settings) -> Option<Arc<dyn interface::Interface>> {
+    for (name, detect) in interfaces() {
+        if settings.enabled(name, false) && let Some(interface) = detect(settings).await {
+            return Some(interface);
+        }
+    }
+    None
+}
+
+/// Load the extensions shared by all front ends.
 pub fn load(settings: &Settings, interactive: bool, agent: Option<&str>, types: &[&str]) -> (Vec<Arc<dyn Extension>>, Vec<String>) {
     let mut found = Vec::new();
-    let mut problems = settings.problems(BUILT_IN.iter().chain(local::LOCAL).chain(TEST_HOOKS).map(|(name, _)| *name).chain([tmux::NAME]));
+    let names = BUILT_IN.iter().chain(local::LOCAL).chain(TEST_HOOKS).map(|(name, _)| *name);
+    let mut problems = settings.problems(names.chain(interfaces().map(|(name, _)| name)));
     for (name, load) in BUILT_IN.iter().chain(local::LOCAL).chain(TEST_HOOKS) {
         if !settings.enabled(name, STRICT.contains(name)) {
             continue;

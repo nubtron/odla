@@ -18,8 +18,7 @@ const EVERY: Duration = Duration::from_secs(1);
 const LOOKS: usize = 3;
 const PANEL: &str = "agents";
 
-/// Keep the tree up to date. tmux knows the agents, also after a reload, and is
-/// only asked while some work, starting whenever a pane may have new work.
+/// Poll while any child works, and start again when a pane may have new work.
 pub(super) async fn show(host: Host, connection: Arc<Connection>) {
     let dir = paths::run();
     // What the agent before this one showed may no longer be so: the first
@@ -28,13 +27,14 @@ pub(super) async fn show(host: Host, connection: Arc<Connection>) {
     loop {
         let mut looks = 0;
         while looks < LOOKS {
-            let tree = working_agents(&connection.pane).await.unwrap_or_default();
+            let tree = working_agents(&*connection.interface).await.unwrap_or_default();
             looks = if tree.is_empty() { looks + 1 } else { 0 };
             let mut working = Vec::new();
             with_sockets(&tree, &mut working);
             let activities = join_all(working.into_iter().map(|(pane, pid)| {
                 let dir = &dir;
-                async move { agents::activity(dir, pid, pane).await.map(|activity| (pane, activity)) }
+                let instance = connection.interface.instance();
+                async move { agents::activity(dir, pid, instance, pane).await.map(|activity| (pane, activity)) }
             })).await.into_iter().flatten().collect();
             let view = view(&tree, &activities);
             if last.as_ref() != Some(&view) {
