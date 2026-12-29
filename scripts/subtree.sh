@@ -14,7 +14,6 @@ prefix=${prefix%/}; [ -n "$prefix" ] || die "odla is at the root of this reposit
 cd "$top" || exit 1
 remote=https://github.com/nubtron/odla.git
 config=.odla-subtrees
-[ -e "$config" ] || config=.odle-subtrees
 if [ -e "$config" ]; then
     set=$(git config -f "$config" "subtree.$prefix.remote")
     # 1 is for one that is not set; do not go to the wrong repository after a mistake.

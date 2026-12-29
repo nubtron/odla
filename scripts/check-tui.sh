@@ -47,7 +47,6 @@ setup(){
     printf -- '---\ndescription: Another.\n---\n' > $T/work/.agents/skills/try-too/SKILL.md
     echo '{"/": true}' > $T/home/trust.json
     printf 'not yet installed\n' > "$T/install/bin/odla"
-    printf 'old odle\n' > "$T/install/bin/odle"
     echo 'show_results = true' > $T/home/init.lua
     [ -z "$mode" ] || echo 'defaults.tools = "separate"' >> $T/home/init.lua
     # Only a quick or release build reloads through Cargo itself, with its own
@@ -447,7 +446,6 @@ reload(){
     LIMIT=$build ok "reload finds its checkout and resumes the exact session" 'resumed "--session $T/home/"' 1
     ok "with its context and cost" 'all | grep -cE "^ +1% \\\$0.50 .*glm-5.3-flash 1M . · .*work *$"' 1
     ok "reload replaces the installed Odla" '"$T/install/bin/odla" --version' "$("$B" --version)"
-    ok "install leaves the old binary alone" 'cat "$T/install/bin/odle"' 'old odle'
     local was=$(installed); await raw 1
     ok "the new Odla says it reloaded" 'all | grep -cF "Reloaded Odla."' $((said + 1))
     ok "and does not print the history again" 'n "› hello"' 1

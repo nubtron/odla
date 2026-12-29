@@ -574,7 +574,7 @@ async fn odla() -> anyhow::Result<()> {
         }
         None => None,
     };
-    let asked = Asked { model: cli.model.or_else(|| std::env::var("ODLE_MODEL").ok()), effort: cli.effort, type_model };
+    let asked = Asked { model: cli.model, effort: cli.effort, type_model };
     let used = opened.as_ref().and_then(|(session, _)| session.used.as_ref());
     let (model, effort) = asked.or_usable(used, &config)?;
     let trust = match (cli.approve, cli.no_approve) {

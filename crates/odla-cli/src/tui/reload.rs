@@ -56,7 +56,7 @@ pub fn build(cwd: &Path) -> anyhow::Result<Build> {
 }
 
 fn source(cwd: &Path, set: Option<PathBuf>) -> anyhow::Result<PathBuf> {
-    if let Some(path) = ["ODLA_RELOAD_FROM", "ODLE_RELOAD_FROM"].into_iter().find_map(|name| std::env::var_os(name).filter(|path| !path.is_empty())) {
+    if let Some(path) = std::env::var_os("ODLA_RELOAD_FROM").filter(|path| !path.is_empty()) {
         return Ok(cwd.join(path));
     }
     if let Some(path) = set {

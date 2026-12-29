@@ -755,7 +755,7 @@ impl Session {
 
     /// The file of the session with this [`name`](Self::name).
     pub fn find(cwd: &Path, name: &Path) -> anyhow::Result<PathBuf> {
-        Self::find_in(&paths::sessions(), cwd, name).or_else(|error| paths::relocated_session(name).ok_or(error))
+        Self::find_in(&paths::sessions(), cwd, name)
     }
 
     fn find_in(root: &Path, cwd: &Path, name: &Path) -> anyhow::Result<PathBuf> {

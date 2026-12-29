@@ -56,23 +56,6 @@ pub const STATUS: &str = "@pi_agent_status";
 /// On the pane of an agent opened here: the name of its [`Kind`] and its task.
 const AGENT: &str = "@odla_agent";
 
-/// Carry tmux metadata through a reload from before the rename.
-pub fn rename_options(pane: &str) {
-    if !pane.starts_with('%') || !pane[1..].bytes().all(|byte| byte.is_ascii_digit()) {
-        return;
-    }
-    let mut command = std::process::Command::new("tmux");
-    for (i, new) in [OWNER, AGENT, RESULT, SEEN].into_iter().enumerate() {
-        if i != 0 {
-            command.arg(";");
-        }
-        let old = new.replacen("@odla_", "@odle_", 1);
-        let value = format!("#{{{old}}}");
-        let copy = format!("set -pF -t {pane} {new} '{value}'; set -pu -t {pane} {old}");
-        command.args(["if-shell", "-F", "-t", pane, &value, &copy]);
-    }
-    let _ = command.output();
-}
 /// Who a message about a pane is from, as [`crate::extension::woken`] tells.
 pub const NAME: &str = "tmux";
 /// How much of the task that has, in characters.
@@ -518,7 +501,7 @@ pub(crate) async fn reopen(host: &Host, agent: &AgentSession, cwd: &Path, messag
         words.push(OsStr::new("--hide-compact"));
     }
     // It goes on with the model that it had.
-    let mut command = b"unset ODLA_MODEL ODLE_MODEL; exec".to_vec();
+    let mut command = b"unset ODLA_MODEL; exec".to_vec();
     for word in words {
         command.push(b' ');
         command.extend(quote(word));
