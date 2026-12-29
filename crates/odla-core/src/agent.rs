@@ -669,7 +669,7 @@ impl Worker {
 
     fn push_reply(&mut self, message: Arc<Message>, usage: &Usage) -> anyhow::Result<Option<CacheMiss>> {
         self.set_used();
-        let miss = self.session.append_reply(&message, usage)?;
+        let miss = self.session.append_reply(&message, usage, self.config.model.price())?;
         self.messages.push(message);
         Ok(miss)
     }

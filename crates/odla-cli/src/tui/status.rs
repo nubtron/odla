@@ -178,7 +178,9 @@ pub fn missed(miss: &CacheMiss) -> String {
     } else {
         String::new()
     };
-    format!("Cache miss{why}: {} tokens.", tokens(miss.tokens))
+    // Below a cent says no more than the bar's own rounding, as in pi.
+    let cost = miss.cost.filter(|cost| *cost >= 0.01).map_or(String::new(), |cost| format!(" (${cost:.2} extra)"));
+    format!("Cache miss{why}: {} tokens{cost}.", tokens(miss.tokens))
 }
 
 /// Such as `84.6k` and `1M`.
@@ -263,10 +265,12 @@ mod tests {
 
     #[test]
     fn a_miss_says_why() {
-        let miss = |minutes: u64, model_changed| missed(&CacheMiss { tokens: 80_000, idle: Duration::from_secs(minutes * 60), model_changed });
-        assert_eq!(miss(1, false), "Cache miss: 80k tokens.");
-        assert_eq!(miss(12, false), "Cache miss after 12m: 80k tokens.");
-        assert_eq!(miss(12, true), "Cache miss after a change of model: 80k tokens.");
+        let miss = |minutes: u64, model_changed, cost| missed(&CacheMiss { tokens: 80_000, cost, idle: Duration::from_secs(minutes * 60), model_changed });
+        assert_eq!(miss(1, false, None), "Cache miss: 80k tokens.");
+        assert_eq!(miss(12, false, None), "Cache miss after 12m: 80k tokens.");
+        assert_eq!(miss(12, true, None), "Cache miss after a change of model: 80k tokens.");
+        assert_eq!(miss(12, false, Some(0.42)), "Cache miss after 12m: 80k tokens ($0.42 extra).");
+        assert_eq!(miss(1, false, Some(0.004)), "Cache miss: 80k tokens.");
         let usage = Usage::new().input_tokens(200);
         assert_eq!((cached(&usage.clone()), cached(&usage.cached_input_tokens(188))), (None, Some(94)));
     }

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use odla_core::config::Config;
+use odla_core::config::{Config, Price};
 use odla_core::model::{Effort, ModelClient, Request};
 use odla_core::provider::{ModelInfo, RigClient, efforts};
 use serde_json::{Value, json};
@@ -14,6 +14,15 @@ async fn go_sends_each_models_effort_on_its_own_endpoint() {
     use Effort::*;
 
     let config = Config::built_in();
+    // The list prices of https://opencode.ai/inference/go/v1/models, with no
+    // cache-write price listed, so that repeats `input`.
+    for (name, price) in [
+        ("glm-5.3-flash", Price { input: 0.15, output: 0.5, cache_read: 0.03, cache_write: 0.15 }),
+        ("deepseek-v4.1-flash", Price { input: 0.15, output: 0.6, cache_read: 0.003, cache_write: 0.15 }),
+        ("muse-ember-1.1", Price { input: 0.07, output: 0.35, cache_read: 0.002, cache_write: 0.07 }),
+    ] {
+        assert_eq!(config.model(&format!("opencode-go/{name}")).unwrap().limits.price, Some(price), "{name}");
+    }
     let chat = &[Low, High, Max][..];
     let responses = &[Minimal, Low, Medium, High, XHigh, Max][..];
     for (model, levels, effort, override_effort, path, cap, field, value) in [
