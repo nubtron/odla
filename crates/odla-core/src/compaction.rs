@@ -39,6 +39,10 @@ pub(crate) const BRIEF: Duration = Duration::from_secs(40);
 /// not be asked again and again.
 const TRIES: u32 = 5;
 const QUICK: u32 = 4;
+/// The first pause before trying again, in milliseconds. A provider with too much to do
+/// often counts requests by the minute, so the five tries then take about one.
+const SOON: u64 = 200;
+const BUSY: u64 = 2000;
 /// The longest pause without a connection. A longer one asked for is told in minutes.
 const LONG: Duration = Duration::from_secs(60);
 /// So many of the latest messages of the user and the agent stay as they were written.
@@ -310,17 +314,17 @@ pub(crate) async fn call(
             Retry::Never => None,
             _ if silent => {
                 quick += 1;
-                Some(error.wait.map_or_else(|| backoff(quick), |wait| asked(wait, quick)))
+                Some(error.wait.map_or_else(|| backoff(SOON, quick), |wait| asked(wait, quick)))
             }
             Retry::Online => {
                 offline += 1;
                 Some(reconnect(offline))
             }
-            Retry::IfTold if error.wait.is_none() => None,
             _ if tries == TRIES => None,
             _ => {
                 tries += 1;
-                Some(error.wait.map_or_else(|| backoff(tries), |wait| asked(wait, tries)))
+                let first = if error.retry == Retry::Busy { BUSY } else { SOON };
+                Some(error.wait.map_or_else(|| backoff(first, tries), |wait| asked(wait, tries)))
             }
         };
         let Some(pause) = pause.filter(|pause| down.elapsed().saturating_add(*pause) <= patience) else {
@@ -355,11 +359,11 @@ impl Told<'_> {
 /// Told the number of the next try, how long until then, and what went wrong.
 pub(crate) type OnRetry<'a> = &'a mut (dyn FnMut(u32, Duration, String) + Send);
 
-/// How long to wait before the retry with this number, from 1: 0.2 seconds and then
-/// twice as long each time. It varies by a tenth, as many sessions may fail at once.
-fn backoff(attempt: u32) -> Duration {
+/// How long to wait before the retry with this number, from 1: `first` milliseconds and
+/// then twice as long each time. It varies by a tenth, as many sessions may fail at once.
+fn backoff(first: u64, attempt: u32) -> Duration {
     let vary = RandomState::new().hash_one(attempt) % 201;
-    Duration::from_micros((200 << (attempt - 1)) * (900 + vary))
+    Duration::from_micros((first << (attempt - 1)) * (900 + vary))
 }
 
 /// How long to wait when the provider asks for a wait: that wait, and up to a fifth
@@ -754,7 +758,7 @@ mod tests {
     fn retries_wait_longer_each_time() {
         for (attempt, wait) in (1..).zip([200, 400, 800, 1600, 3200]) {
             let near = wait * 9 / 10..=wait * 11 / 10;
-            assert!(near.contains(&backoff(attempt).as_millis()), "{attempt}");
+            assert!(near.contains(&backoff(SOON, attempt).as_millis()), "{attempt}");
         }
         let waits: Vec<u64> = (1..8).map(|attempt| reconnect(attempt).as_secs()).collect();
         assert_eq!(waits, [5, 10, 20, 40, 60, 60, 60]);

@@ -104,7 +104,8 @@ When a request fails, odla tries again as [codex](https://github.com/openai/code
   as long as the provider asks, however long that is — and a little longer, so that
   sessions told to retry at the same moment do not all do so. When the server failed
   before it began to reply, four quick tries come first, without a message.
-- After "too many requests" only if the provider says how long to wait.
+- After "too many requests" five times too, as long as the provider asks. If it does not
+  say, after 2, 4, 8, 16 and 32 seconds.
 - Without a connection until there is one, after 5, 10, 20 and 40 seconds and then each
   minute.
 - Not at all when a plan is used up: it says when that ends, if the provider does.

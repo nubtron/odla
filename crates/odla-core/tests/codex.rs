@@ -312,7 +312,7 @@ async fn a_service_tier_reaches_the_request() {
 
 #[tokio::test]
 async fn a_server_error_can_be_retried_and_a_bad_key_cannot() {
-    for (status, retry) in [("503 Service Unavailable", Retry::Soon), ("429 Too Many Requests", Retry::IfTold), ("401 Unauthorized", Retry::Never)] {
+    for (status, retry) in [("503 Service Unavailable", Retry::Soon), ("429 Too Many Requests", Retry::Busy), ("401 Unauthorized", Retry::Never)] {
         let (url, _served) = serve_once(status, "{\"error\":{\"message\":\"no\"}}".into()).await;
         let error = client("chatgpt", "gpt-6.2-sol", url).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap_err();
         assert_eq!((error.retry, error.quick), (retry, status.starts_with('5')), "{status}: {error}");
@@ -343,10 +343,13 @@ async fn a_provider_can_say_how_long_to_wait() {
         json!({"error": error}).to_string()
     };
     for (status, body, retry, wait) in [
-        ("429 Too Many Requests\r\nretry-after: 45", "{\"error\":{\"message\":\"no\"}}".to_owned(), Retry::IfTold, Some(45)),
+        ("429 Too Many Requests\r\nretry-after: 45", "{\"error\":{\"message\":\"no\"}}".to_owned(), Retry::Busy, Some(45)),
         // A plan that is used up.
         ("429 Too Many Requests", limit(json!({"resets_at": soon})), Retry::Never, Some(7200)),
         ("429 Too Many Requests", limit(json!({})), Retry::Never, None),
+        ("429 Too Many Requests", json!({"type": "error", "error": {"type": "GoUsageLimitError", "message": "Go usage limit exceeded"}}).to_string(), Retry::Never, None),
+        // A gateway that says nothing of use.
+        ("429 Too Many Requests", json!({"errors": [{"status": "429", "title": "Too Many Requests"}]}).to_string(), Retry::Busy, None),
     ] {
         let (url, _served) = serve_once(status, body).await;
         let error = client("chatgpt", "gpt-6.2-sol", url).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap_err();

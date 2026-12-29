@@ -25,7 +25,7 @@ enum Step {
     Fail(Retry),
     /// Fails before any reply began, so it may be tried again quickly.
     Quick,
-    /// The provider asks to wait so many seconds.
+    /// The provider has too much to do, and may ask to wait so many seconds.
     Busy(Option<u64>),
     Overflow,
     /// An empty reply that took this many tokens.
@@ -100,7 +100,7 @@ impl ModelClient for Script {
             Step::Fail(retry) => return Err(ModelError { retry, ..ModelError::fatal("boom") }),
             Step::Quick => return Err(ModelError { retry: Retry::Soon, quick: true, ..ModelError::fatal("boom") }),
             Step::Busy(wait) => {
-                return Err(ModelError { retry: Retry::IfTold, wait: wait.map(Duration::from_secs), ..ModelError::fatal("busy") });
+                return Err(ModelError { retry: Retry::Busy, wait: wait.map(Duration::from_secs), ..ModelError::fatal("busy") });
             }
             Step::Overflow => return Err(ModelError { overflow: true, ..ModelError::fatal("too long") }),
             Step::Empty(tokens) => {
@@ -206,7 +206,8 @@ impl Fixture {
     async fn until_idle(&mut self) -> (Vec<Event>, Outcome) {
         let mut events = Vec::new();
         loop {
-            let event = tokio::time::timeout(Duration::from_secs(10), self.agent.next()).await;
+            // Longer than any pause between tries.
+            let event = tokio::time::timeout(Duration::from_secs(60), self.agent.next()).await;
             match event.expect("the agent hung").expect("the agent died") {
                 Event::Idle(outcome) => return (events, outcome),
                 event => events.push(event),
@@ -459,15 +460,29 @@ async fn quick_tries_are_spent_once_not_before_each_try() {
 }
 
 #[tokio::test]
-async fn waits_as_long_as_a_busy_provider_asks_and_only_then() {
-    let mut t = start(vec![Step::Busy(Some(3)), Step::Say("ok"), Step::Busy(None)], vec![]);
+async fn waits_as_long_as_a_busy_provider_asks() {
+    let mut t = start(vec![Step::Busy(Some(3)), Step::Say("ok")], vec![]);
     let started = std::time::Instant::now();
     t.agent.send(Command::Prompt("go".into()));
     let (events, outcome) = t.until_idle().await;
     assert_eq!(outcome, Outcome::Done);
     assert!(started.elapsed() >= Duration::from_secs(3));
     assert!(events.iter().any(|e| matches!(e, Event::Retry { wait, .. } if wait.as_secs() == 3)));
-    assert_eq!(t.turn("go").await.0, Outcome::Failed("busy".into()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_provider_that_asks_for_no_wait_gets_longer_pauses() {
+    let mut steps: Vec<Step> = (0..6).map(|_| Step::Busy(None)).collect();
+    steps.push(Step::Say("too late"));
+    let mut t = start(steps, vec![]);
+    t.agent.send(Command::Prompt("go".into()));
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Failed("busy".into()));
+    let waits: Vec<f64> = events.iter().filter_map(|e| if let Event::Retry { wait, .. } = e { Some(wait.as_secs_f64()) } else { None }).collect();
+    assert_eq!(waits.len(), 5, "{waits:?}");
+    for (wait, about) in waits.iter().zip([2.0, 4.0, 8.0, 16.0, 32.0]) {
+        assert!((wait / about - 1.0).abs() < 0.11, "{waits:?}");
+    }
 }
 
 #[tokio::test]

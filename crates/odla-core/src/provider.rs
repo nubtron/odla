@@ -573,8 +573,10 @@ fn to_error(report: ErrorReport, offline: bool) -> ModelError {
     let mut retry = match report.http_status {
         _ if !report.retryable || overflow => Retry::Never,
         _ if offline => Retry::Online,
-        Some(429) => Retry::IfTold,
-        _ if code == Some("server_is_overloaded") => Retry::IfTold,
+        // The plan with OpenCode is used up, or its budget. It does not say until when.
+        _ if matches!(code, Some("GoUsageLimitError" | "FreeUsageLimitError" | "BudgetLimitError")) => Retry::Never,
+        Some(429) => Retry::Busy,
+        _ if code == Some("server_is_overloaded") => Retry::Busy,
         _ => Retry::Soon,
     };
     let quick = report.kind == ErrorKind::Http || report.http_status.is_some_and(|status| status >= 500);

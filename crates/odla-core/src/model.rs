@@ -141,8 +141,8 @@ pub struct Turn {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Retry {
     Never,
-    /// Only if the provider said how long to wait: it has too much to do.
-    IfTold,
+    /// After a longer pause, unless the provider said how long: it has too much to do.
+    Busy,
     Soon,
     /// Once there is a connection again.
     Online,

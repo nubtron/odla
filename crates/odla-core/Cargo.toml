@@ -29,3 +29,7 @@ tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "process"
 tokio-util = { version = "0.7.20", features = ["rt"] }
 unicode-width = "0.2.3"
 uuid = { version = "1.30.0", features = ["v7"] }
+
+[dev-dependencies]
+# To skip the pauses between tries.
+tokio = { version = "1.55.0", features = ["test-util"] }
