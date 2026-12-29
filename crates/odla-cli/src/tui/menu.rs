@@ -35,14 +35,6 @@ const COMMANDS: &[(&str, &str)] = &[
     ("quit", "Exit"),
 ];
 
-/// The arguments `/reload` and `/reload-quick` take, offered once a space
-/// follows the name: what each does belongs there, in full words, where the
-/// name is chosen.
-const RELOAD_ARGUMENTS: &[(&str, &str)] = &[
-    ("all", "Build once, then reload every open session, each once it is free"),
-    ("force", "Stop this session's work at once instead of waiting until it is free"),
-];
-
 struct Item {
     name: String,
     about: String,
@@ -72,8 +64,7 @@ impl Menu {
                 items.push(Item { name: skill.name, about: clean(&skill.description) });
             }
         }
-        let arguments = RELOAD_ARGUMENTS.iter().copied().map(|(name, about)| Item { name: name.into(), about: about.into() }).collect();
-        Self { items, arguments, command: String::new(), arguing: false, matches: Vec::new(), at: 0, closed: false }
+        Self { items, arguments: Vec::new(), command: String::new(), arguing: false, matches: Vec::new(), at: 0, closed: false }
     }
 
     /// Show what matches `typed`: that very name, then names that start with
@@ -88,9 +79,10 @@ impl Menu {
 
     /// Show what matches `typed` of the arguments of `command`, as `filter`
     /// does for names.
-    pub fn filter_argument(&mut self, command: &str, typed: &str) {
+    pub fn filter_argument(&mut self, command: &str, typed: &str, items: Vec<(String, String)>) {
         self.arguing = true;
         self.command = command.into();
+        self.arguments = items.into_iter().map(|(name, about)| Item { name, about }).collect();
         let items = &self.arguments;
         self.matches = (0..items.len()).filter(|at| items[*at].name.contains(typed)).collect();
         self.matches.sort_by_key(|at| (items[*at].name != typed, !items[*at].name.starts_with(typed)));
@@ -156,8 +148,7 @@ mod tests {
 
     fn menu(names: &[&str]) -> Menu {
         let items = names.iter().map(|name| Item { name: (*name).into(), about: "about".into() }).collect();
-        let arguments = RELOAD_ARGUMENTS.iter().copied().map(|(name, about)| Item { name: name.into(), about: about.into() }).collect();
-        Menu { items, arguments, command: String::new(), arguing: false, matches: Vec::new(), at: 0, closed: false }
+        Menu { items, arguments: Vec::new(), command: String::new(), arguing: false, matches: Vec::new(), at: 0, closed: false }
     }
 
     fn names(menu: &mut Menu, typed: &str) -> Vec<String> {
@@ -193,13 +184,14 @@ mod tests {
     #[test]
     fn offers_the_reload_arguments_once_the_name_is_typed() {
         let mut menu = menu(&["reload"]);
-        menu.filter_argument("reload", "");
+        let reload = || vec![("all".to_owned(), "every open session".to_owned()), ("force".to_owned(), "at once".to_owned())];
+        menu.filter_argument("reload", "", reload());
         assert_eq!(menu.for_command(), Some("reload"));
         assert_eq!(menu.marked(), Some("all"));
         let rows: Vec<String> = menu.lines(120, 2).iter().map(ToString::to_string).collect();
         assert!(rows[0].contains("/reload all") && rows[0].contains("every open session"), "{rows:?}");
         assert!(rows[1].contains("/reload force") && rows[1].contains("at once"), "{rows:?}");
-        menu.filter_argument("reload", "f");
+        menu.filter_argument("reload", "f", reload());
         assert_eq!(menu.marked(), Some("force"));
         menu.filter("reload");
         assert_eq!(menu.for_command(), None);
