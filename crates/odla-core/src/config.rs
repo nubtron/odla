@@ -184,6 +184,14 @@ impl From<Price> for Pricing {
     }
 }
 
+/// Which endpoint a model uses within the OpenAI API family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAiRoute {
+    Chat,
+    Responses,
+}
+
 /// What can be set for a model.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -214,6 +222,8 @@ pub struct Limits {
     pub images: Option<bool>,
     /// For when the provider does not say what a call cost, instead of the catalog's.
     pub price: Option<Price>,
+    /// Override the OpenAI endpoint rig would otherwise choose.
+    pub openai_route: Option<OpenAiRoute>,
     /// Fields to add to each request.
     pub request: Option<Map<String, Value>>,
 }
@@ -237,6 +247,7 @@ impl Limits {
         self.service_tier = over.service_tier.or(self.service_tier);
         self.images = over.images.or(self.images);
         self.price = over.price.or(self.price);
+        self.openai_route = over.openai_route.or(self.openai_route);
         if over.request.is_some() {
             self.request.clone_from(&over.request);
         }
