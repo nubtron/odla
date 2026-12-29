@@ -35,6 +35,7 @@ cat > "$T/home/mcp.json" <<END
   "fixed": {"url": "$url/dcr/mcp", "headers": {"Authorization": "!echo Bearer fixed"}},
   "atlassian": {"url": "$url/dcr/mcp"},
   "slack": {"url": "$url/own/mcp", "oauth": {"clientId": "app", "clientSecret": "!echo s3cret", "scope": "read"}},
+  "stale": {"url": "$url/stale/mcp", "oauth": {"clientId": "app", "clientSecret": "!echo s3cret", "scope": "read"}},
   "noapp": {"url": "$url/own/mcp"},
   "looker": {$local_server, "excludeAgents": ["main"], "description": "Looks things up"}
 }}
@@ -106,6 +107,9 @@ ok "which is not used otherwise" "$(say 'lua:print(pcall(mcp.slack.fail))' | gre
 ok "but replaced" "$(browser slack)$(grep -c access_token "$T/home/mcp-auth/slack.json")" "Signed in.0"
 ok "sign out" "$("$B" mcp logout atlassian; "$B" mcp logout atlassian)" "Signed out.
 There was no sign-in."
+ok "a sign-in that goes stale" "$(browser stale)" "Signed in."
+sleep 2.1
+ok "a stale sign-in is forgotten when it is used" "$(say 'lua:print(pcall(mcp.stale.search_issues{text = "x"}))' | grep -c 'sign in first')$(test -e "$T/home/mcp-auth/stale.json"; echo $?)" "11"
 
 $X new-session -d -x 200 -y 40 "$B --hide-compact"; sleep 1; shot(){ $X capture-pane -p -S - ; }
 ok "servers at the start" "$(shot | grep -c 'atlassian, broken')" 1
@@ -117,6 +121,7 @@ ok "a server only for other agents is not none" "$($X new-session -d -x 200 -y 4
 $X send-keys Escape; sleep .4; $X send-keys "/mcp" Enter; sleep .4; $X send-keys "jira"; sleep .4; ok "/mcp searches what servers are for" "$(shot | grep -cE 'MCP servers  › jira|Issues of the team')" 2
 $X send-keys Escape; sleep .4; $X send-keys "/mcp" Enter Enter; sleep .4; ok "Enter on a server opens what can be done with it" "$(shot | grep -c '^→ Sign in$')" 1
 $X send-keys Escape; sleep .4; $X send-keys "/mcp slack" Enter; sleep .4; ok "/mcp <server> opens it" "$(shot | grep -c '^→ Sign out$')" 1
+$X send-keys Escape; sleep .4; $X send-keys "/mcp stale" Enter; sleep .4; ok "/mcp offers Sign in for a forgotten sign-in" "$(shot | grep -c '^→ Sign in$')" 1
 $X send-keys Escape; sleep .4
 $X send-keys "/mcp login atlassian" Enter; sleep 1; ok "the page to sign in at" "$(shot | grep -c 'Sign in at this page')" 1
 $X send-keys Escape; sleep .4; ok "Esc cancels" "$(shot | grep -c 'Not signed in.')" 1
