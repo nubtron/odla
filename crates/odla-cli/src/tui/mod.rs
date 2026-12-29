@@ -1374,7 +1374,7 @@ impl App {
             }
             Event::ToolEnd { call, output } => {
                 if call.function.name.as_str() == reload::TOOL_NAME && !output.is_error {
-                    let quick = call.function.arguments["quick"] == true;
+                    let quick = call.function.arguments.get("quick").is_some_and(|value| value.as_bool() == Some(true));
                     match reload::build(&self.setup.cwd) {
                         // What the user asked for stays.
                         Ok(_) if self.reload.as_ref().is_some_and(|reload| !reload.by_model) => {}
