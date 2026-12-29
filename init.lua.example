@@ -42,6 +42,10 @@
 -- at the next key or message. Off unless set.
 --sleep_after = 30
 
+-- How long an MCP server of the session may be idle before it is stopped, in minutes;
+-- 0 is never. Ten, unless a server sets its own `idleMinutes` in mcp.json.
+--mcp_idle_after = 10
+
 -- For all models ---------------------------------------------------------------------
 
 --defaults.compact_at = 272000 -- sum up older messages beyond this many tokens

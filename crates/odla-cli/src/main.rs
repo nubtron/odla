@@ -166,8 +166,8 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(cwd: &Path, interactive: bool, types: BTreeMap<String, AgentType>, agent: Option<String>, exclude_tools: Vec<String>) -> anyhow::Result<Self> {
-        let mut mcp = Servers::load(cwd);
+    fn new(cwd: &Path, interactive: bool, types: BTreeMap<String, AgentType>, mcp_idle_after: Option<Duration>, agent: Option<String>, exclude_tools: Vec<String>) -> anyhow::Result<Self> {
+        let mut mcp = Servers::load(cwd, mcp_idle_after);
         let names: Vec<&str> = [MAIN].into_iter().chain(types.keys().map(String::as_str)).collect();
         let other_mcp = Arc::new(mcp.split(agent.as_deref().unwrap_or(MAIN), &names));
         let (extensions, more) = extension::load(&Settings::load(), interactive, agent.as_deref());
@@ -561,7 +561,7 @@ async fn odla() -> anyhow::Result<()> {
             None
         }),
     };
-    let mut shared = Shared::new(&cwd, interactive, types, agent, cli.exclude_tools)?;
+    let mut shared = Shared::new(&cwd, interactive, types, config.mcp_idle_after(), agent, cli.exclude_tools)?;
     shared.shows = tui::Shows { results: cli.show_results || (!cli.hide_results && config.show_results()), thinking: cli.show_thinking, compact: cli.compact || !cli.hide_compact };
     shared.host.set_compact_view(shared.shows.compact);
     let (mcp, host) = (Arc::clone(&shared.mcp), shared.host.clone());
@@ -628,7 +628,9 @@ async fn mcp(action: Option<McpAction>) -> anyhow::Result<()> {
     if terminal && !is_child() && !tui::approval::at_start(None).await? {
         return Ok(());
     }
-    let servers = Servers::load(&std::env::current_dir()?);
+    // The idle time does not matter here: what it starts is closed below, and the
+    // user's init.lua is not loaded for it.
+    let servers = Servers::load(&std::env::current_dir()?, config::Config::built_in().mcp_idle_after());
     for problem in servers.problems.iter().chain(&approval::problem()) {
         eprintln!("warning: {problem}");
     }

@@ -34,9 +34,11 @@ const TAKEN: [&str; 13] =
 const DECISION: &str = "decision";
 /// In minutes.
 const SLEEP_AFTER: f64 = 30.0;
+/// In minutes.
+const MCP_IDLE_AFTER: f64 = 10.0;
 
 /// `None` for 0, which is never.
-fn minutes(minutes: f64) -> Option<Duration> {
+pub(crate) fn minutes(minutes: f64) -> Option<Duration> {
     Duration::try_from_secs_f64(minutes * 60.0).ok().filter(|time| !time.is_zero())
 }
 
@@ -55,6 +57,8 @@ struct File {
     summarize_after_unknown_cache_only: Option<bool>,
     /// In minutes; 0 is never.
     sleep_after: Option<f64>,
+    /// In minutes; 0 is never.
+    mcp_idle_after: Option<f64>,
     /// Whether the results of tools are shown at the start, as Ctrl+O toggles.
     show_results: Option<bool>,
     /// Models by what they are for. These names go wherever a model is named.
@@ -389,6 +393,11 @@ impl Config {
         minutes(self.files.iter().rev().find_map(|file| file.sleep_after).unwrap_or(SLEEP_AFTER))
     }
 
+    /// How long an MCP server of the session may be idle before it is stopped, if ever.
+    pub fn mcp_idle_after(&self) -> Option<Duration> {
+        minutes(self.files.iter().rev().find_map(|file| file.mcp_idle_after).unwrap_or(MCP_IDLE_AFTER))
+    }
+
     /// Whether the results of tools are shown at the start.
     pub fn show_results(&self) -> bool {
         self.files.iter().rev().find_map(|file| file.show_results).unwrap_or(false)
@@ -587,6 +596,14 @@ mod tests {
         assert_eq!(after(""), Some(Duration::from_secs(1800)));
         assert_eq!((after("sleep_after = 0"), after("sleep_after = -1")), (None, None));
         assert_eq!(after("sleep_after = 1.5"), Some(Duration::from_secs(90)));
+    }
+
+    #[test]
+    fn an_mcp_server_is_stopped_after_it_was_idle() {
+        let after = |text: &str| config(text).unwrap().mcp_idle_after();
+        assert_eq!(after(""), Some(Duration::from_secs(600)));
+        assert_eq!((after("mcp_idle_after = 0"), after("mcp_idle_after = -1")), (None, None));
+        assert_eq!(after("mcp_idle_after = 1.5"), Some(Duration::from_secs(90)));
     }
 
     #[test]
@@ -801,6 +818,7 @@ mod tests {
             used.model(name).unwrap();
         }
         assert!(used.decision_model().unwrap().is_some() && used.model("my-gateway/some-model").unwrap().base_url.is_some());
+        assert_eq!(used.mcp_idle_after(), Some(Duration::from_secs(600)));
         assert!(used.model("my-gateway/some-model").unwrap().limits.price.is_some());
     }
 

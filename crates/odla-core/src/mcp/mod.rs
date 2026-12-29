@@ -47,8 +47,6 @@ pub(crate) fn load_names(path: &Path) -> Vec<String> {
 
 /// How long to wait for a server to start; `npx` may have to download it.
 const STARTING: Duration = Duration::from_secs(60);
-/// A server not used for this long is stopped.
-const IDLE: Duration = Duration::from_secs(10 * 60);
 /// How much of what a program says about its problems is kept.
 const COMPLAINTS: usize = 2000;
 
@@ -65,6 +63,8 @@ pub struct Servers {
 pub struct Server {
     pub name: String,
     pub config: ServerConfig,
+    /// How long it may be idle before it is stopped; `None` is never.
+    idle: Option<Duration>,
     cwd: PathBuf,
     connection: Mutex<Option<Connection>>,
     /// The last of what the program wrote to stderr.
@@ -77,6 +77,8 @@ struct Connection {
     client: Arc<Client>,
     tools: Arc<Vec<Tool>>,
     used: Instant,
+    /// An extension asked that it not be stopped before this, if ever.
+    held: Option<Instant>,
 }
 
 impl Connection {
@@ -94,10 +96,13 @@ pub struct Connected {
 }
 
 impl Servers {
-    pub fn load(cwd: &Path) -> Self {
+    /// `idle_after`: how long a server may be idle before it is stopped, if ever;
+    /// a server's own `idleMinutes` goes over it. See [`ServerConfig::idle`].
+    pub fn load(cwd: &Path, idle_after: Option<Duration>) -> Self {
         let (servers, problems) = config::load(&paths::mcp());
         let server = |(name, config): (String, ServerConfig)| {
-            (name.clone(), Arc::new(Server { name, config, cwd: cwd.to_owned(), connection: Mutex::default(), complaints: Arc::default(), last_error: std::sync::Mutex::default() }))
+            let idle = config.idle(idle_after);
+            (name.clone(), Arc::new(Server { name, config, idle, cwd: cwd.to_owned(), connection: Mutex::default(), complaints: Arc::default(), last_error: std::sync::Mutex::default() }))
         };
         Self { servers: servers.into_iter().map(server).collect(), problems }
     }
@@ -227,6 +232,35 @@ impl Server {
         }
     }
 
+    /// Keep the server running for `seconds` from now, if it runs, however long it
+    /// has been idle; 0 undoes a hold. It does not start it: that is a tool call.
+    pub async fn hold(&self, seconds: u64) {
+        let mut held = self.connection.lock().await;
+        let Some(connection) = held.as_mut().filter(|connection| connection.alive()) else { return };
+        let now = Instant::now();
+        // A year is more than a hold is for.
+        connection.held = (seconds > 0).then(|| now + Duration::from_secs(seconds.min(60 * 60 * 24 * 365)));
+    }
+
+    /// Stop the server now, if it runs and nothing is using it, as after its idle
+    /// time. False if it does not run, or a call uses it: then it is stopped in the
+    /// usual way. The next tool call starts it again.
+    pub async fn stop_if_idle(&self) -> bool {
+        let connection = {
+            let mut held = self.connection.lock().await;
+            let unused = held.as_ref().is_some_and(|connection| connection.alive() && Arc::strong_count(&connection.client) == 1);
+            // The connection's own Arc is the only one left when nothing uses it.
+            if unused { held.take() } else { None }
+        };
+        match connection {
+            Some(connection) => {
+                stop(connection.client).await;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The running server, started if it is not.
     pub fn connect(self: &Arc<Self>) -> BoxFuture<'_, anyhow::Result<Connected>> {
         self.connected().boxed()
@@ -256,8 +290,10 @@ impl Server {
                 }
             };
             let client = Arc::new(client);
-            tokio::spawn(stop_when_idle(Arc::downgrade(self), Arc::downgrade(&client)));
-            *held = Some(Connection { client, tools: Arc::new(tools), used: Instant::now() });
+            if let Some(idle) = self.idle {
+                tokio::spawn(stop_when_idle(Arc::downgrade(self), Arc::downgrade(&client), idle));
+            }
+            *held = Some(Connection { client, tools: Arc::new(tools), used: Instant::now(), held: None });
         }
         let connection = held.as_mut().expect("just set");
         connection.used = Instant::now();
@@ -408,18 +444,18 @@ async fn keep_last(mut stderr: ChildStderr, last: Arc<std::sync::Mutex<Vec<u8>>>
     }
 }
 
-async fn stop_when_idle(server: Weak<Server>, client: Weak<Client>) {
-    let mut at = Instant::now() + IDLE;
+async fn stop_when_idle(server: Weak<Server>, client: Weak<Client>, idle: Duration) {
+    let mut at = Instant::now() + idle;
     loop {
         sleep_until(at).await;
         let (Some(server), Some(client)) = (server.upgrade(), client.upgrade()) else { return };
         let mut held = server.connection.lock().await;
         // Another one may run by now.
         let Some(connection) = held.as_ref().filter(|connection| Arc::ptr_eq(&connection.client, &client)) else { return };
-        at = connection.used + IDLE;
+        at = deadline(connection.used, connection.held, Some(idle)).expect("an idle time was given");
         // Two are this and the connection's own; more are calls.
         if Arc::strong_count(&client) > 2 {
-            at = Instant::now() + IDLE;
+            at = Instant::now() + idle;
         } else if at <= Instant::now() {
             *held = None;
             return stop(client).await;
@@ -427,9 +463,37 @@ async fn stop_when_idle(server: Weak<Server>, client: Weak<Client>) {
     }
 }
 
+/// When a connection is stopped: `idle` after it was last used, or later if an
+/// extension held it; never, without an idle time.
+fn deadline(used: Instant, held: Option<Instant>, idle: Option<Duration>) -> Option<Instant> {
+    let by_idle = idle.map(|idle| used + idle);
+    match (by_idle, held) {
+        (Some(at), Some(held)) => Some(at.max(held)),
+        (at, _) => at,
+    }
+}
+
 /// Ask the server to end, and see to it. A call that still uses it goes on.
 async fn stop(client: Arc<Client>) {
     if let Some(client) = Arc::into_inner(client) {
         let _ = client.cancel().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_connection_is_stopped_after_its_idle_time_unless_held() {
+        let now = Instant::now();
+        let idle = Some(Duration::from_secs(600));
+        assert_eq!(deadline(now, None, idle), Some(now + Duration::from_secs(600)));
+        assert_eq!(deadline(now, Some(now + Duration::from_secs(3600)), idle), Some(now + Duration::from_secs(3600)));
+        // A hold never makes it stop sooner.
+        assert_eq!(deadline(now, Some(now + Duration::from_secs(60)), idle), Some(now + Duration::from_secs(600)));
+        // Without an idle time it is never stopped, held or not.
+        assert_eq!(deadline(now, None, None), None);
+        assert_eq!(deadline(now, Some(now + Duration::from_secs(60)), None), None);
     }
 }
