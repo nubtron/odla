@@ -226,6 +226,14 @@ compact(){
     ok "the chat is there once and the calls are not" 'n LAST-LINE "● bash printf" " · compact"' 3/0/1
     keys C-e; ok "and off again, with the history" 'n " · compact" LAST-LINE' 0/3
     keys C-e '/clear' Enter; ok "/clear leaves a separator, also in compact view" 'n "New session. ─" " · compact"' 1/1
+    # Settings to approve stay, whole, in compact view: the choices under them
+    # name the diff. Ctrl+E toggles compact while they wait, too.
+    echo 'providers.openrouter = {api_key_command = "echo compact-key"}' >> "$T/home/init.lua"
+    keys '/model openrouter/z-ai/glm-5.3-flash' Enter; await 'n "Use the new ones"' 1
+    ok "settings to approve stay, whole, in compact view" 'n "Some settings changed since you approved them" "+ echo compact-key"' 1/1
+    keys C-e Down Enter; await 'n "glm-5.3-flash 1M "' 1
+    ok "Ctrl+E toggles while settings wait to be approved" 'n " · compact"' 0
+    keys C-e; ok "and again once they are answered" 'n " · compact"' 1
 }
 shell(){
     keys '!echo to-the-model; exit 3' Enter; ok "! runs a command" 'n "● ! echo to-the-model" "  to-the-model" "exit status: 3" "  Running"' 1/1/1/0

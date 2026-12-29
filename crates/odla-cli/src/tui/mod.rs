@@ -1526,6 +1526,14 @@ impl App {
                     }
                     return Ok(());
                 }
+                // The keys that only change what is shown work also while a
+                // prompt of ours waits for an answer, a picker or /reply
+                // included: they redraw what is behind it and touch nothing
+                // it owns. A dialog of an extension still gets every key.
+                if let Some(Binding::Action(action @ (Action::ToggleResults | Action::ToggleThinking | Action::ToggleCompact))) = self.keys.find(key).cloned() {
+                    self.act(action);
+                    return Ok(());
+                }
                 if self.picker.is_some() {
                     self.pick_key(key);
                     self.unstash();

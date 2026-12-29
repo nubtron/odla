@@ -62,7 +62,8 @@ pub enum Item {
     Separator(String),
     /// Lines that are cut off where they do not fit.
     List(Vec<Line<'static>>),
-    /// Settings to approve, all of which has to be seen.
+    /// Settings to approve, all of which has to be seen. Shown also in
+    /// compact view, as the choices under it refer to this diff.
     Changes(Vec<Line<'static>>),
     /// Whether what it gave is an error: shown also in compact view.
     Tool { name: String, about: View, dot: Style, output: Output, by_user: bool, error: bool },
@@ -79,8 +80,10 @@ impl Item {
         // talking about itself). Errors are not hidden there. A note may ask
         // to be shown there anyway, as the ones about summing up and a cache
         // miss do: they change what the conversation holds and costs.
+        // Settings waiting to be approved are shown whole there too, as the
+        // choices under them would name a diff that cannot be seen.
         if shows.compact {
-            return matches!(self, Self::Prompt(_) | Self::Reply { .. } | Self::Separator(_))
+            return matches!(self, Self::Prompt(_) | Self::Reply { .. } | Self::Separator(_) | Self::Changes(_))
                 || matches!(self, Self::Tool { error: true, .. })
                 || matches!(self, Self::Note(_, style, kept) if *kept || loud(*style));
         }
@@ -368,11 +371,14 @@ mod tests {
         // summing up and a cache miss are.
         assert!(!printed.add(Item::Note("summed up".into(), Style::new().fg(Color::DarkGray), true), 40, compact).is_empty());
         assert!(!printed.add(Item::Note("trying again".into(), Style::new().fg(Color::Yellow), false), 40, compact).is_empty());
+        // Settings waiting to be approved are shown whole: the choices under
+        // them name this diff, so hiding it would leave them unexplained.
+        assert_eq!(text(&printed.add(Item::Changes(vec![Line::raw("  + new")]), 40, compact)), ["", "  + new"]);
         // A call that did not fail stays hidden, with what it gave.
         assert!(printed.add(tool("x"), 40, compact).is_empty());
         let lines = text(&printed.lines(40, compact));
         assert!(lines.contains(&"● bash false".to_string()) && lines.contains(&"  exit status: 1".to_string()));
-        assert!(lines.contains(&"could not sum up".to_string()) && lines.contains(&"summed up".to_string()));
+        assert!(lines.contains(&"could not sum up".to_string()) && lines.contains(&"summed up".to_string()) && lines.contains(&"  + new".to_string()));
     }
 
     #[test]
