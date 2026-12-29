@@ -13,7 +13,7 @@ In the interactive prompt, where you can [change the keys](#keys):
 - **Ctrl+O** hides what tools gave and shows only the calls, or shows it again. The dot of a call that failed is red. What your own `!` commands print stays. Results start hidden, unless `show_results = true`
 in `~/.odla/init.lua`. See [What is shown](#what-is-shown).
 - **Ctrl+T** shows what the model thinks, dim and in italics, or hides it again, as at the start. See [What is shown](#what-is-shown).
-- **Ctrl+E** toggles compact view, the default: it shows the chat with only the tool calls that are running — Lua, bash and the like — and no finished calls or what they gave, as a view kept to the conversation and the current call while a long one runs. A call that just finished stays, grey, for ten seconds after it ends, until another runs; one that failed, and anything that reports an error or a warning stays shown, as do the notes that older messages were summed up and that a big cache miss reread its tokens at full price, and settings that wait to be approved, whole, as the choices under them name their diff. It is not `/compact`, which sums up the conversation. See [What is shown](#what-is-shown).
+- **Ctrl+E** toggles compact view, the default: it shows the chat with only the tool calls that are running — Lua, bash and the like — and no finished calls or what they gave and no thinking, as a view kept to the conversation and the current call while a long one runs. A call that just finished stays, grey, for ten seconds after it ends, until another runs; one that failed stays, with what it gave. Notes and lists stay shown, in any colour, as they are often the only answer a command gave, as do the notes that older messages were summed up and that a big cache miss reread its tokens at full price, and settings that wait to be approved, whole, as the choices under them name their diff. It is not `/compact`, which sums up the conversation. See [What is shown](#what-is-shown).
 - **`!git status`** runs a command and shows the model its output, with your next prompt or during the current turn. **`!!git status`** keeps it from the model. It runs at once, also while the agent works, for as long as it takes; **Esc** stops it. A prompt sent meanwhile to an idle agent waits for the output of a `!` command.
 - **`/reply`** answers the last reply part by part, also while the agent works. It shows the paragraphs and list items of that reply: type below the marked one, and go to others with ↑/↓, Tab or Page Up/Down. **Enter** sends all answers as one prompt, each below a quote of its part, and **Alt+Enter** queues them. **Esc** moves them to the prompt, to add to them there; Ctrl+C drops them.
 - **`/new`** or **`/clear`** starts a new session when idle. It leaves a separator (`── New session. ──`) in the scrollback, also
@@ -123,13 +123,14 @@ even the `…` that ends a call too long to show whole is printed. The model get
 all the same. While Ctrl+T shows the thinking, it says `thinking shown`; else
 only its last line is next to the spinner. While Ctrl+E is on, the status bar says
 `compact`. The chat stays — prompts and replies, including the one being written —
-but nothing else finished is shown — no thinking, no call that is done, and nothing
-tools gave — other than the separator a `/new` leaves where the session changed, a
-call that failed, with what it gave, notes that warn or report an error, in yellow
-or red, so that what went wrong is not hidden, and the notes that older messages were
-summed up and that a cache miss reread its tokens at full price, as they change what
-the conversation holds and costs. Settings that wait to be approved are shown
-whole there too, as the choices under them name what changed. Ctrl+O, Ctrl+T
+but finished calls are not shown — no call that is done, other than one that
+failed, with what it gave, and nothing tools gave — and no thinking is shown.
+Notes and lists stay, in any colour, as they are often the only answer a command
+gave or the feedback on a key, as do the separator a `/new` leaves where the
+session changed, settings that wait to be approved, whole, as the choices under
+them name what changed, and the notes that older messages were summed up and
+that a cache miss reread its tokens at full price, as they change what the
+conversation holds and costs. Ctrl+O, Ctrl+T
 and Ctrl+E work also while a picker, a question or settings to approve are
 open, so what is behind them can be shown or hidden without answering first. What
 is drawn of the work is what is running — the calls of the model,

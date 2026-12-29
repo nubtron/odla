@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 
 use odla_core::view::View;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::{VIEW_ROWS, BAND, about_lines, approval, cut, dim, markdown, prompt_lines, thought_lines, text::{clean, wrap}, view};
@@ -54,13 +54,13 @@ pub enum Item {
     Reply { text: String, shown: Option<String> },
     /// Markdown that the model thought.
     Thought(String),
-    /// A note of the interface. The last field is whether compact view shows
-    /// it too, as it does a warning or an error.
-    Note(String, Style, bool),
+    /// A note of the interface.
+    Note(String, Style),
     /// A rule with words in it, where a new session begins. Shown also in
     /// compact view, so what was before stays apart from what comes after.
     Separator(String),
-    /// Lines that are cut off where they do not fit.
+    /// Lines that are cut off where they do not fit. Shown also in compact
+    /// view, as a list is often the answer to a command.
     List(Vec<Line<'static>>),
     /// Settings to approve, all of which has to be seen. Shown also in
     /// compact view, as the choices under it refer to this diff.
@@ -74,18 +74,14 @@ impl Item {
         if matches!(self, Self::Reply { shown: Some(shown), .. } if shown.is_empty()) {
             return false;
         }
-        // In compact view the chat stays; calls, thinking and notes do not,
-        // other than what went wrong: a failed call, and a note in yellow or
-        // red, which is a warning or an error (the dim ones are the interface
-        // talking about itself). Errors are not hidden there. A note may ask
-        // to be shown there anyway, as the ones about summing up and a cache
-        // miss do: they change what the conversation holds and costs.
-        // Settings waiting to be approved are shown whole there too, as the
-        // choices under them would name a diff that cannot be seen.
+        // In compact view only what it exists to hide is hidden: the
+        // thinking, and calls that finished without failing, with what
+        // they gave. Everything else stays -- notes of any colour, lists,
+        // settings to approve -- as it is often the answer to a command
+        // or the feedback on a key. Naming each kind that stays has meant
+        // hunting down the ones hidden by mistake, one by one.
         if shows.compact {
-            return matches!(self, Self::Prompt(_) | Self::Reply { .. } | Self::Separator(_) | Self::Changes(_))
-                || matches!(self, Self::Tool { error: true, .. })
-                || matches!(self, Self::Note(_, style, kept) if *kept || loud(*style));
+            return !matches!(self, Self::Thought(_) | Self::Tool { error: false, .. });
         }
         shows.thinking || !matches!(self, Self::Thought(_))
     }
@@ -99,7 +95,7 @@ impl Item {
             }
             Self::Reply { text, shown } => markdown::render(shown.as_ref().unwrap_or(text), width),
             Self::Thought(text) => thought_lines(text, width),
-            Self::Note(text, style, ..) => {
+            Self::Note(text, style) => {
                 clean(text).lines().flat_map(|line| wrap(&Line::styled(line.to_owned(), *style), width, &[])).collect()
             }
             Self::Separator(text) => {
@@ -168,11 +164,6 @@ impl Item {
                 }
             }
     }
-}
-
-/// Whether a note warns or reports an error, by its color: yellow or red.
-fn loud(style: Style) -> bool {
-    matches!(style.fg, Some(Color::Red | Color::LightRed | Color::Yellow | Color::LightYellow))
 }
 
 #[derive(Default)]
@@ -250,6 +241,8 @@ fn spaced(before: Option<&Item>, item: &Item, width: usize, shows: Shows) -> Vec
 
 #[cfg(test)]
 mod tests {
+    use ratatui::style::Color;
+
     use super::*;
 
     const HIDDEN: Shows = Shows { results: false, thinking: false, compact: false };
@@ -340,10 +333,11 @@ mod tests {
         assert_eq!(text(&printed.add(Item::Prompt("hi".into()), 40, compact)), ["", "› hi"]);
         assert!(printed.add(tool("x"), 40, compact).is_empty());
         assert!(printed.add(Item::Thought("soon".into()), 40, compact).is_empty());
-        assert!(printed.add(Item::Note("noted".into(), Style::new(), false), 40, compact).is_empty());
+        // A note stays, in any colour: it may be the only answer a command gave.
+        assert_eq!(text(&printed.add(Item::Note("noted".into(), Style::new()), 40, compact)), ["", "noted"]);
         // Not even the note that earlier output is gone.
         printed.dropped = true;
-        assert_eq!(text(&printed.lines(40, compact)), ["done", "", "› hi"]);
+        assert_eq!(text(&printed.lines(40, compact)), ["done", "", "› hi", "", "noted"]);
         // The rest is still there, once compact is off.
         let lines = text(&printed.lines(40, SHOWN));
         assert!(lines[0].starts_with("Earlier output"));
@@ -365,12 +359,14 @@ mod tests {
         let mut printed = Printed::default();
         // What a failed call gave is the error, so it is shown there too.
         assert_eq!(text(&printed.add(failed("exit status: 1"), 40, compact)), ["● bash false", "  exit status: 1"]);
-        // A warning or an error is a yellow or red note; a dim one is not shown.
-        assert_eq!(text(&printed.add(Item::Note("could not sum up".into(), Style::new().fg(Color::Red), false), 40, compact)), ["", "could not sum up"]);
-        // A dim note that asks to be kept is shown there too, as the ones about
-        // summing up and a cache miss are.
-        assert!(!printed.add(Item::Note("summed up".into(), Style::new().fg(Color::DarkGray), true), 40, compact).is_empty());
-        assert!(!printed.add(Item::Note("trying again".into(), Style::new().fg(Color::Yellow), false), 40, compact).is_empty());
+        // Notes stay whatever their colour: colour is not importance, and a
+        // dim or plain one may be the only sign-in page or answer shown.
+        assert_eq!(text(&printed.add(Item::Note("could not sum up".into(), Style::new().fg(Color::Red)), 40, compact)), ["", "could not sum up"]);
+        assert_eq!(text(&printed.add(Item::Note("summed up".into(), Style::new().fg(Color::DarkGray)), 40, compact)), ["", "summed up"]);
+        assert_eq!(text(&printed.add(Item::Note("trying again".into(), Style::new().fg(Color::Yellow)), 40, compact)), ["", "trying again"]);
+        assert_eq!(text(&printed.add(Item::Note("signed out".into(), Style::new()), 40, compact)), ["", "signed out"]);
+        // A list stays too, as /skills answers with one.
+        assert_eq!(text(&printed.add(Item::List(vec![Line::raw("/try-me")]), 40, compact)), ["", "/try-me"]);
         // Settings waiting to be approved are shown whole: the choices under
         // them name this diff, so hiding it would leave them unexplained.
         assert_eq!(text(&printed.add(Item::Changes(vec![Line::raw("  + new")]), 40, compact)), ["", "  + new"]);
@@ -378,7 +374,7 @@ mod tests {
         assert!(printed.add(tool("x"), 40, compact).is_empty());
         let lines = text(&printed.lines(40, compact));
         assert!(lines.contains(&"● bash false".to_string()) && lines.contains(&"  exit status: 1".to_string()));
-        assert!(lines.contains(&"could not sum up".to_string()) && lines.contains(&"summed up".to_string()) && lines.contains(&"  + new".to_string()));
+        assert!(lines.contains(&"could not sum up".to_string()) && lines.contains(&"summed up".to_string()) && lines.contains(&"/try-me".to_string()) && lines.contains(&"  + new".to_string()));
     }
 
     #[test]
@@ -422,7 +418,7 @@ mod tests {
             reply("old"),
             tool("x"),
             Item::Reply { text: "one".into(), shown: Some("ONE".into()) },
-            Item::Note("note".into(), Style::new(), false),
+            Item::Note("note".into(), Style::new()),
             reply("two"),
             tool("x"),
             Item::Prompt("next".into()),
@@ -447,7 +443,7 @@ mod tests {
     fn keeps_a_limited_amount() {
         let mut printed = Printed::default();
         for at in 0..100 {
-            printed.add(Item::Note(format!("{at} {}", "x".repeat(KEPT / 10)), Style::new(), false), 80, SHOWN);
+            printed.add(Item::Note(format!("{at} {}", "x".repeat(KEPT / 10)), Style::new()), 80, SHOWN);
         }
         assert!(printed.size <= KEPT && printed.items.len() > 5);
         let lines = text(&printed.lines(KEPT, SHOWN));
