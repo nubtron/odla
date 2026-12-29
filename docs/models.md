@@ -2,9 +2,12 @@
 
 Most models need no settings: their limits come from rig's catalog, and one it
 does not list is taken to have a 1M context. `~/.odla/init.lua` changes that
-without a rebuild. It is read at each start and by `/model`. To start with one, copy
-[`init.lua.example`](../init.lua.example) there, which has the common settings commented
-out. It may look like this:
+without a rebuild. It is read at each start and by `/model`. Unknown fields in
+model, provider and agent settings are ignored, with a warning at startup, so
+versions can share a file. Invalid values for known fields still fail.
+
+To start with one, copy [`init.lua.example`](../init.lua.example) there, which
+has the common settings commented out. It may look like this:
 
 ```lua
 default_model = "codex/gpt-6.2-sol"

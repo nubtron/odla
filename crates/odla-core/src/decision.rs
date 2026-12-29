@@ -37,7 +37,6 @@ pub enum Format {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Endpoint {
     pub url: String,
     pub format: Format,

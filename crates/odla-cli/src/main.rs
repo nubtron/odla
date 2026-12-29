@@ -540,7 +540,7 @@ async fn odla() -> anyhow::Result<()> {
     if interactive && !is_child() && cli.woken.is_none() && !tui::approval::at_start(Some((&cwd, session))).await? {
         return Ok(());
     }
-    let config = config::Config::load()?;
+    let (config, warnings) = config::Config::load_with_warnings()?;
     let types = config.agents()?;
     let agent = cli.agent.or(cli.scout.then(|| config::SCOUT.into()));
     let type_model = match &agent {
@@ -562,6 +562,7 @@ async fn odla() -> anyhow::Result<()> {
         }),
     };
     let mut shared = Shared::new(&cwd, interactive, types, config.mcp_idle_after(), agent, cli.exclude_tools)?;
+    shared.problems.extend(warnings);
     shared.shows = tui::Shows { results: cli.show_results || (!cli.hide_results && config.show_results()), thinking: cli.show_thinking, compact: cli.compact || !cli.hide_compact };
     shared.host.set_compact_view(shared.shows.compact);
     let (mcp, host) = (Arc::clone(&shared.mcp), shared.host.clone());
