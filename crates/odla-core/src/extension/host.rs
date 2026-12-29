@@ -430,7 +430,9 @@ impl Host {
         ensure!(!self.is_busy() && !self.has_jobs(), "something runs in the background");
         ensure!(self.shared.idle.is_empty(), "an extension waits for something, such as a trigger");
         ensure!(tmux::running(&session).await.is_empty(), "a command runs in another pane");
-        ensure!(!tmux::pane().is_some_and(|pane| tmux::agents_work(&pane)), "another agent works for this one");
+        if let Some(pane) = tmux::pane() {
+            ensure!(!tmux::agents_work(&pane).await?, "another agent works for this one");
+        }
         Ok(())
     }
 

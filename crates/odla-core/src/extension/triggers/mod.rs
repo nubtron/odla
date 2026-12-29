@@ -127,6 +127,8 @@ struct Now {
     journal: Option<Journal>,
     /// Another odla has the same session open, and runs its triggers.
     elsewhere: bool,
+    /// The journal is being opened on a thread, by whoever got there first.
+    opening: bool,
     all: All,
     tasks: BTreeMap<String, Task>,
     /// When each one last looked, and in a few words what it got if that was not it.
@@ -237,7 +239,7 @@ impl Extension for Triggers {
 
     fn tools(&self, host: &Host) -> Vec<Arc<dyn Tool>> {
         let state = || Arc::clone(&self.0);
-        vec![Arc::new(Create(state(), host.clone())), Arc::new(Delete(state(), host.clone())), Arc::new(List(state()))]
+        vec![Arc::new(Create(state(), host.clone())), Arc::new(Delete(state(), host.clone())), Arc::new(List(state(), host.clone()))]
     }
 
     fn commands(&self) -> &'static [CommandSpec] {
@@ -245,6 +247,7 @@ impl Extension for Triggers {
     }
 
     async fn command(&self, _: &str, arguments: &str, host: &Host) -> anyhow::Result<String> {
+        self.0.ensure_opened(host).await?;
         let (action, name) = arguments.split_once(char::is_whitespace).unwrap_or((arguments, ""));
         let name = name.trim();
         match (action, name) {
@@ -347,16 +350,31 @@ impl State {
         let mut now = self.now.lock().unwrap();
         let path = journal::beside(&file);
         // This closes the journal there was, which may be the same.
-        *now = Now { cwd: cwd.into(), path, ..Now::default() };
+        *now = Now { cwd: cwd.into(), path: path.clone(), ..Now::default() };
         if now.path.exists() {
-            note(host, self.open(&mut now, host));
+            // Opening can wait on a lock a just-started program still holds,
+            // and that wait must not stall the interface, which this thread
+            // is. It is a moment here, and only here: what is held is
+            // finished on another thread.
+            match Journal::open_try(&path) {
+                Ok(Some(opened)) => note(host, self.apply_opened(&mut now, opened, host)),
+                Ok(None) => {
+                    now.opening = true;
+                    self.show(&now, host);
+                    drop(now);
+                    self.spawn_open(path, host.clone());
+                    return;
+                }
+                Err(error) => note(host, Err(error)),
+            }
         }
         self.show(&now, host);
     }
 
-    /// Open the journal, and go on with the triggers in it.
-    fn open(self: &Arc<Self>, now: &mut Now, host: &Host) -> anyhow::Result<()> {
-        match Journal::open(&now.path)? {
+    /// Put an opened journal in `now`, and go on with the triggers in it.
+    fn apply_opened(self: &Arc<Self>, now: &mut Now, opened: Opened, host: &Host) -> anyhow::Result<()> {
+        now.opening = false;
+        match opened {
             Opened::Elsewhere(all) => {
                 now.elsewhere = true;
                 now.all = all;
@@ -366,6 +384,7 @@ impl State {
             }
             Opened::Here(journal, all) => {
                 now.journal = Some(journal);
+                now.elsewhere = false;
                 now.all = all;
                 for name in now.all.keys().cloned().collect::<Vec<_>>() {
                     if matches!(now.all[&name].phase, Phase::Running { .. }) {
@@ -375,7 +394,105 @@ impl State {
                 }
             }
         }
+        // Whoever waits for the opening to land.
+        self.changed.send_replace(());
         Ok(())
+    }
+
+    /// Open the journal on a thread, for when its lock was held just now.
+    fn spawn_open(self: &Arc<Self>, path: PathBuf, host: Host) {
+        let me = Arc::clone(self);
+        let inside = host.clone();
+        host.spawn(async move {
+            let opened = tokio::task::spawn_blocking({
+                let path = path.clone();
+                move || Journal::open(&path)
+            })
+            .await;
+            let opened = match opened {
+                Ok(Ok(opened)) => opened,
+                Ok(Err(error)) => {
+                    me.clear_opening(&path);
+                    return inside.note(format!("Triggers: {error:#}"));
+                }
+                Err(error) => {
+                    me.clear_opening(&path);
+                    return inside.note(format!("Triggers: {error:#}"));
+                }
+            };
+            let mut now = me.now.lock().unwrap();
+            // Another session, or one opened meanwhile, has it.
+            if now.path != path || now.journal.is_some() {
+                return;
+            }
+            note(&inside, me.apply_opened(&mut now, opened, &inside));
+            me.show(&now, &inside);
+        });
+    }
+
+    fn clear_opening(&self, path: &Path) {
+        let mut now = self.now.lock().unwrap();
+        if now.path == path {
+            now.opening = false;
+        }
+    }
+
+    /// Open the journal if it is not open yet, waiting for an opening
+    /// already under way instead of starting another.
+    async fn ensure_opened(self: &Arc<Self>, host: &Host) -> anyhow::Result<()> {
+        enum Next {
+            Done,
+            Wait(watch::Receiver<()>),
+            Open(PathBuf),
+        }
+        loop {
+            // Subscribe while still holding `now`, so an opening that lands
+            // between looking and waiting is not waited for in vain.
+            let next = {
+                let mut now = self.now.lock().unwrap();
+                if now.journal.is_some() || now.elsewhere || now.path.as_os_str().is_empty() {
+                    Next::Done
+                } else if now.opening {
+                    Next::Wait(self.changed.subscribe())
+                } else {
+                    now.opening = true;
+                    Next::Open(now.path.clone())
+                }
+            };
+            match next {
+                Next::Done => return Ok(()),
+                Next::Wait(mut changed) => {
+                    if changed.changed().await.is_err() {
+                        return Ok(());
+                    }
+                }
+                Next::Open(path) => {
+                    let opened = tokio::task::spawn_blocking({
+                        let path = path.clone();
+                        move || Journal::open(&path)
+                    })
+                    .await;
+                    let opened = match opened {
+                        Ok(Ok(opened)) => opened,
+                        Ok(Err(error)) => {
+                            self.clear_opening(&path);
+                            return Err(error);
+                        }
+                        Err(error) => {
+                            self.clear_opening(&path);
+                            return Err(error.into());
+                        }
+                    };
+                    let mut now = self.now.lock().unwrap();
+                    if now.path == path && now.journal.is_none() {
+                        self.apply_opened(&mut now, opened, host)?;
+                    } else if now.path == path {
+                        now.opening = false;
+                    }
+                    return Ok(());
+                }
+            }
+        }
     }
 
     /// Set the trigger `name`, in place of the one there is.
@@ -405,11 +522,9 @@ impl State {
                 Err(_) => found = format!(" The first look takes longer than {} s, so its result is not known.", FIRST.as_secs()),
             }
         }
+        self.ensure_opened(host).await?;
         let mut now = self.now.lock().unwrap();
         ensure!(now.path == path, "the session was left meanwhile");
-        if now.journal.is_none() && !now.elsewhere {
-            self.open(&mut now, host)?;
-        }
         let replaced = now.all.contains_key(name);
         self.record(&mut now, name, What::Created { spec: spec.clone() })?;
         let known = seen.as_ref().map(Vec::len);
@@ -1391,7 +1506,7 @@ impl Tool for Delete {
             name: String,
         }
         match parse::<Args>(arguments) {
-            Ok(args) => match self.0.delete(&args.name, &self.1) {
+            Ok(args) => match self.0.ensure_opened(&self.1).await.and_then(|()| self.0.delete(&args.name, &self.1)) {
                 Ok(()) => ToolOutput::ok("Deleted"),
                 Err(error) => ToolOutput::error(error.to_string()),
             },
@@ -1400,7 +1515,7 @@ impl Tool for Delete {
     }
 }
 
-struct List(Arc<State>);
+struct List(Arc<State>, Host);
 
 #[async_trait]
 impl Tool for List {
@@ -1417,6 +1532,9 @@ impl Tool for List {
     }
 
     async fn run(&self, _: Value, _: &ToolCtx) -> ToolOutput {
+        if let Err(error) = self.0.ensure_opened(&self.1).await {
+            return ToolOutput::error(error.to_string());
+        }
         let path = self.0.now.lock().unwrap().path.clone();
         let journal = if path.exists() { format!("\nJournal, one JSON object per line: {}", path.display()) } else { String::new() };
         ToolOutput::ok(self.0.list() + &journal)

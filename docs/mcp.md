@@ -60,7 +60,9 @@ It is then `"!security find-generic-password -s brave -w"`.
 What a command prints is kept in memory, never in a file, until odla ends or
 reloads. So one that asks you, as `op read` may, does so once, also when a server
 starts again. Scouts and other agents get it from the odla that started them. If a
-server does not start with a value that was kept, the command runs again.
+server does not start with a value that was kept, the command runs again. A command
+that prints nothing within three minutes is stopped, so one that hangs does not hold
+its lock — and everyone waiting for it — for ever.
 
 Atlassian lets odla register itself, as does Datadog, whose sign-in page
 is at another address and whose answer carries no `iss`; such an answer is

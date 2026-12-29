@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -93,6 +93,10 @@ const FIRST_LOOK: Duration = Duration::from_millis(50);
 const LAST_LOOK: Duration = Duration::from_secs(1);
 /// Between two looks at what runs for long.
 const RARELY: Duration = Duration::from_secs(10);
+/// How long a tmux call may take. It only asks the server for metadata, which
+/// takes milliseconds; a server that does not answer is wedged, and waiting
+/// for it would only hang whoever called.
+const TIMEOUT: Duration = Duration::from_secs(2);
 
 /// An agent that this one can start, as a tool.
 pub struct Kind {
@@ -170,7 +174,10 @@ pub fn quote(text: &OsStr) -> Vec<u8> {
 }
 
 async fn tmux(args: &[&str]) -> anyhow::Result<String> {
-    let output = Command::new("tmux").args(args).kill_on_drop(true).output().await.context("running tmux")?;
+    let output = timeout(TIMEOUT, Command::new("tmux").args(args).kill_on_drop(true).output())
+        .await
+        .map_err(|_| anyhow!("tmux took more than {} s", TIMEOUT.as_secs()))?
+        .context("running tmux")?;
     if !output.status.success() {
         bail!("tmux {}: {}", args[0], String::from_utf8_lossy(&output.stderr).trim());
     }
@@ -428,11 +435,11 @@ pub(crate) async fn working_agents(owner: &str) -> anyhow::Result<Vec<AgentPane>
     Ok(if working { agents } else { Vec::new() })
 }
 
-/// Whether [`working_agents`] would find any. It takes a few milliseconds.
-pub fn agents_work(owner: &str) -> bool {
-    let [only, format] = agents_format();
-    let panes = std::process::Command::new("tmux").args(["list-panes", "-a", "-f", &only, "-F", &format]).output();
-    panes.is_ok_and(|panes| tree(&String::from_utf8_lossy(&panes.stdout), owner).1)
+/// Whether [`working_agents`] would find any. It takes a few milliseconds,
+/// and fails rather than hang if tmux does not answer: what that means is
+/// the caller's to say.
+pub async fn agents_work(owner: &str) -> anyhow::Result<bool> {
+    Ok(!working_agents(owner).await?.is_empty())
 }
 
 /// Which panes, and what about each, for [`tree`].

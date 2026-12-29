@@ -314,7 +314,10 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                 Some(Err(_)) | None => return Ok(()),
             },
             event = app.agent.next() => match event {
-                Some(event) => app.event(event),
+                Some(event) => {
+                    app.awaited = matches!(event, Event::Idle(Outcome::Done)) && app.pane.is_awaited().await;
+                    app.event(event)
+                }
                 None => anyhow::bail!("the agent stopped unexpectedly"),
             },
             () = until(next) => {
@@ -527,6 +530,10 @@ struct App {
     setup: Setup,
     keys: Keys,
     pane: Pane,
+    /// Whether an agent started by this one still works, looked up before
+    /// the `Idle` that asks: looking means asking tmux, which must not
+    /// block this thread for as long as tmux takes to answer.
+    awaited: bool,
     agent: Agent,
     session: PathBuf,
     /// A reload that waits until this session is free.
@@ -686,6 +693,7 @@ impl App {
             setup,
             keys,
             pane,
+            awaited: false,
             agent,
             session: path,
             reload: None,
@@ -1570,7 +1578,7 @@ impl App {
                 }
                 let result = match outcome {
                     // With these, there will be another reply.
-                    Outcome::Done if self.setup.shared.host.has_jobs() || self.pane.is_awaited() => None,
+                    Outcome::Done if self.setup.shared.host.has_jobs() || self.awaited => None,
                     Outcome::Done => Some(format!("done {}", self.session.display())),
                     Outcome::Aborted => {
                         self.note("Stopped.", Style::new().fg(Color::Yellow));

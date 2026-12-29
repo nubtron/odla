@@ -77,8 +77,14 @@ impl Pane {
 
     /// Whether an agent that was started here works. Then there will be another
     /// reply, which matters only when someone waits for it.
-    pub fn is_awaited(&self) -> bool {
-        tmux::is_child() && self.0.as_deref().is_some_and(tmux::agents_work)
+    pub async fn is_awaited(&self) -> bool {
+        if !tmux::is_child() {
+            return false;
+        }
+        match &self.0 {
+            Some(pane) => tmux::agents_work(pane).await.unwrap_or(false),
+            None => false,
+        }
     }
 
     /// The work ended, with a result if there is one for who waits for it.

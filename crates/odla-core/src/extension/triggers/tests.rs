@@ -315,8 +315,15 @@ async fn it_goes_on_when_the_session_is_opened_again() {
 
     // Another one with the same session leaves them alone.
     let mut second = one(dir.path());
-    let notes = std::iter::from_fn(|| second.events.try_recv().ok()).filter(|event| matches!(event, Event::Note(_)));
-    assert_eq!(notes.count(), 1);
+    // The first odla holds the journal, so this one hears that from the
+    // opening that finishes on a thread, not at once.
+    let mut notes = 0;
+    second.until(|one| {
+        while let Ok(event) = one.events.try_recv() {
+            notes += matches!(event, Event::Note(_)) as usize;
+        }
+        notes == 1
+    }).await;
     assert!(second.command("").await.contains("and runs them") && second.command("run list").await.contains("Another odla"));
     assert!(second.set(json!({"name": "x", "at": "+1s", "prompt": "y"})).await.is_error);
     assert!(second.commands.try_recv().is_err());
