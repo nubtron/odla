@@ -92,7 +92,8 @@ Type `/reload` to rebuild and install from the checkout that built
 the running binary, even when your session is in another directory. It includes
 uncommitted changes and updates the same Cargo-installed binary as
 `cargo publish-local`. On success, Odla says `Reloaded Odla.` and resumes the same
-session in the same terminal with the current model and thinking effort. If Cargo fails, Odla
+session in the same terminal with the current model and thinking effort, without
+printing the history again. If Cargo fails, Odla
 shows the diagnostics and stays open. While Cargo runs, a spinner and elapsed
 time replace the input bar. Press Esc to cancel.
 
