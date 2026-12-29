@@ -8,6 +8,7 @@
 //! compiled a second time for them, which is 2 MB.
 
 pub(crate) mod auth;
+pub mod broker;
 mod config;
 pub(crate) mod keys;
 
@@ -71,6 +72,16 @@ pub struct Server {
     pub config: ServerConfig,
     /// How long it may be idle before it is stopped; `None` is never.
     idle: Option<Duration>,
+    /// The idle time all servers were loaded with, for a broker's own load.
+    idle_after: Option<Duration>,
+    /// Whether a local server goes through a broker shared with other odlas
+    /// of this build. False in the broker itself, which connects directly.
+    broker: bool,
+    /// The lease on its broker, and what its tools were when last listed.
+    broker_lease: Mutex<Option<broker::Lease>>,
+    broker_tools: Mutex<Option<Arc<Vec<Tool>>>>,
+    /// Do not try the broker again until this, after it failed to answer.
+    broker_retry: Mutex<Option<Instant>>,
     cwd: PathBuf,
     connection: Mutex<Option<Connection>>,
     /// The last of what the program wrote to stderr.
@@ -98,20 +109,35 @@ impl Connection {
 
 /// A server that is running, for one call.
 pub struct Connected {
-    client: Arc<Client>,
+    backend: Backend,
     /// Those that the user does not hide.
     pub tools: Arc<Vec<Tool>>,
+}
+
+enum Backend {
+    Direct(Arc<Client>),
+    Broker { from: broker::FromServer, instructions: Option<String> },
 }
 
 impl Servers {
     /// `idle_after`: how long a server may be idle before it is stopped, if ever;
     /// a server's own `idleMinutes` goes over it. See [`ServerConfig::idle`].
     pub fn load(cwd: &Path, idle_after: Option<Duration>) -> Self {
+        Self::load_with(cwd, idle_after, true)
+    }
+
+    /// As [`load`](Self::load), for the broker process: its servers connect
+    /// directly, as there is nobody further to share them with.
+    pub(crate) fn load_for_broker(cwd: &Path, idle_after: Option<Duration>) -> Self {
+        Self::load_with(cwd, idle_after, false)
+    }
+
+    fn load_with(cwd: &Path, idle_after: Option<Duration>, broker: bool) -> Self {
         let (servers, problems) = config::load(&paths::mcp());
         let sign_in_hook = Arc::default();
         let server = |(name, config): (String, ServerConfig)| {
             let idle = config.idle(idle_after);
-            (name.clone(), Arc::new(Server { name, config, idle, cwd: cwd.to_owned(), connection: Mutex::default(), complaints: Arc::default(), last_error: std::sync::Mutex::default(), sign_in_hook: Arc::clone(&sign_in_hook) }))
+            (name.clone(), Arc::new(Server { name, config, idle, idle_after, broker, broker_lease: Mutex::default(), broker_tools: Mutex::default(), broker_retry: Mutex::default(), cwd: cwd.to_owned(), connection: Mutex::default(), complaints: Arc::default(), last_error: std::sync::Mutex::default(), sign_in_hook: Arc::clone(&sign_in_hook) }))
         };
         Self { servers: servers.into_iter().map(server).collect(), problems, sign_in_hook }
     }
@@ -206,7 +232,15 @@ impl Server {
     /// if it is running.
     pub fn tool_list(&self) -> Option<Vec<(String, String)>> {
         let held = self.connection.try_lock().ok()?;
-        let connection = held.as_ref().filter(|connection| connection.alive())?;
+        let Some(connection) = held.as_ref().filter(|connection| connection.alive()) else {
+            drop(held);
+            let cached = self.broker_tools.try_lock().ok()?;
+            let tools = cached.as_ref()?;
+            return Some(tools.iter().map(|tool| {
+                let about = tool.description.as_deref().or(tool.title.as_deref()).unwrap_or_default();
+                (tool.name.to_string(), about.split_whitespace().collect::<Vec<_>>().join(" "))
+            }).collect());
+        };
         Some(connection.tools.iter().map(|tool| {
             let about = tool.description.as_deref().or(tool.title.as_deref()).unwrap_or_default();
             (tool.name.to_string(), about.split_whitespace().collect::<Vec<_>>().join(" "))
@@ -215,7 +249,10 @@ impl Server {
 
     /// How many tools it has, if it runs.
     pub fn running(&self) -> Option<usize> {
-        Some(self.connection.try_lock().ok()?.as_ref().filter(|connection| connection.alive())?.tools.len())
+        if let Some(held) = self.connection.try_lock().ok().and_then(|held| held.as_ref().filter(|connection| connection.alive()).map(|connection| connection.tools.len())) {
+            return Some(held);
+        }
+        self.broker_tools.try_lock().ok().and_then(|tools| tools.as_ref().map(|tools| tools.len()))
     }
 
     /// Sign in, in the browser. See [`auth::login`].
@@ -251,6 +288,9 @@ impl Server {
     }
 
     async fn close(&self) {
+        // Dropping the lease tells the broker this odla has stopped using it;
+        // the server itself is the broker's to stop when its clients are done.
+        let _ = self.broker_lease.lock().await.take();
         *self.last_error.lock().unwrap() = None;
         if let Some(connection) = self.connection.lock().await.take() {
             stop(connection.client).await;
@@ -260,6 +300,10 @@ impl Server {
     /// Keep the server running for `seconds` from now, if it runs, however long it
     /// has been idle; 0 undoes a hold. It does not start it: that is a tool call.
     pub async fn hold(&self, seconds: u64) {
+        if let Some(from) = self.broker_from().await {
+            let _ = broker::request(&from, broker::Op::Hold { server: self.name.clone(), seconds }, Duration::from_secs(5)).await;
+            return;
+        }
         let mut held = self.connection.lock().await;
         let Some(connection) = held.as_mut().filter(|connection| connection.alive()) else { return };
         let now = Instant::now();
@@ -271,6 +315,9 @@ impl Server {
     /// time. False if it does not run, or a call uses it: then it is stopped in the
     /// usual way. The next tool call starts it again.
     pub async fn stop_if_idle(&self) -> bool {
+        if let Some(from) = self.broker_from().await {
+            return matches!(broker::request(&from, broker::Op::StopIfIdle { server: self.name.clone() }, Duration::from_secs(5)).await, Ok(broker::Reply::Stopped { stopped: true }));
+        }
         let connection = {
             let mut held = self.connection.lock().await;
             let unused = held.as_ref().is_some_and(|connection| connection.alive() && Arc::strong_count(&connection.client) == 1);
@@ -295,6 +342,11 @@ impl Server {
         let mut held = self.connection.lock().await;
         if held.as_ref().is_some_and(|connection| !connection.alive()) {
             *held = None;
+        }
+        if held.is_none()
+            && let Some(connected) = self.broker_connected().await?
+        {
+            return Ok(connected);
         }
         if held.is_none() {
             let mut started = timeout(STARTING, self.start()).await;
@@ -322,7 +374,73 @@ impl Server {
         }
         let connection = held.as_mut().expect("just set");
         connection.used = Instant::now();
-        Ok(Connected { client: Arc::clone(&connection.client), tools: Arc::clone(&connection.tools) })
+        Ok(Connected { backend: Backend::Direct(Arc::clone(&connection.client)), tools: Arc::clone(&connection.tools) })
+    }
+
+    /// The broker this server leases, if it is connected through one.
+    async fn broker_from(&self) -> Option<broker::FromServer> {
+        self.broker_lease.lock().await.as_ref().map(|lease| lease.from.clone())
+    }
+
+    async fn broker_suppress(&self) {
+        *self.broker_retry.lock().await = Some(Instant::now() + Duration::from_secs(60));
+    }
+
+    /// This server through its broker, started if it is not running there.
+    /// `None` when there is no broker to use, or it did not answer: the
+    /// caller then connects directly. A failure of the server itself,
+    /// reported by the broker, is an error either way.
+    async fn broker_connected(&self) -> anyhow::Result<Option<Connected>> {
+        if !self.broker || self.config.url.is_some() || self.config.command.is_none() {
+            return Ok(None);
+        }
+        if self.broker_retry.lock().await.is_some_and(|until| until > Instant::now()) {
+            return Ok(None);
+        }
+        let Some(from) = broker::from_server(&self.cwd, &self.name, self.idle_after, self.broker) else {
+            return Ok(None);
+        };
+        if broker::connect(&from).await.is_err() {
+            self.broker_suppress().await;
+            return Ok(None);
+        }
+        {
+            let mut lease = self.broker_lease.lock().await;
+            if lease.is_none() {
+                let mut opened = broker::lease(&from).await;
+                if opened.is_err() {
+                    // The broker may have stopped between being found and this lease.
+                    let _ = broker::connect(&from).await;
+                    opened = broker::lease(&from).await;
+                }
+                match opened {
+                    Ok(stream) => *lease = Some(broker::Lease { stream, from: from.clone() }),
+                    Err(_) => {
+                        drop(lease);
+                        self.broker_suppress().await;
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let reply = broker::request(&from, broker::Op::List { server: self.name.clone() }, STARTING + Duration::from_secs(15)).await;
+        match reply {
+            Ok(broker::Reply::Listed { tools, instructions }) => {
+                let tools = Arc::new(tools);
+                *self.broker_tools.lock().await = Some(Arc::clone(&tools));
+                *self.last_error.lock().unwrap() = None;
+                Ok(Some(Connected { backend: Backend::Broker { from, instructions }, tools }))
+            }
+            Ok(broker::Reply::Error { message: error }) => {
+                *self.last_error.lock().unwrap() = Some(error.clone());
+                Err(anyhow!(error).context(format!("connecting to `{}`", self.name)))
+            }
+            Ok(_) | Err(_) => {
+                let _ = self.broker_lease.lock().await.take();
+                self.broker_suppress().await;
+                Ok(None)
+            }
+        }
     }
 
     async fn start(&self) -> anyhow::Result<(Client, Vec<Tool>)> {
@@ -439,10 +557,20 @@ impl Server {
 
     /// Call `tool` of this server.
     pub async fn call(&self, connected: &Connected, tool: &str, arguments: JsonObject) -> anyhow::Result<CallToolResult> {
-        let request = CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments);
         let limit = self.config.timeout();
+        if let Backend::Broker { from, .. } = &connected.backend {
+            let reply = broker::request(from, broker::Op::Call { server: self.name.clone(), tool: tool.to_owned(), arguments }, limit + Duration::from_secs(15)).await;
+            return match reply {
+                Ok(broker::Reply::Called { result }) => Ok(result),
+                Ok(broker::Reply::Error { message }) => Err(anyhow!(message)),
+                Ok(_) => Err(anyhow!("the MCP broker refused the call")),
+                Err(error) => Err(anyhow!("the MCP broker: {error:#}; it may still have been done")),
+            };
+        }
+        let Backend::Direct(client) = &connected.backend else { unreachable!() };
+        let request = CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments);
         // Not tried again when it fails: the server may have done it already.
-        let result = timeout(limit, connected.client.call_tool(request)).await;
+        let result = timeout(limit, client.call_tool(request)).await;
         if let Some(connection) = &mut *self.connection.lock().await {
             connection.used = Instant::now();
         }
@@ -455,7 +583,10 @@ impl Server {
 impl Connected {
     /// What the server says about how to use it.
     pub fn instructions(&self) -> Option<String> {
-        self.client.peer_info()?.instructions.clone()
+        match &self.backend {
+            Backend::Direct(client) => client.peer_info().and_then(|info| info.instructions.clone()),
+            Backend::Broker { instructions, .. } => instructions.clone(),
+        }
     }
 }
 
