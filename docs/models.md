@@ -179,9 +179,9 @@ offers those that the catalog, or `efforts` in `init.lua`, lists for the model;
 for one that is in neither, `low`, `medium` and `high`. When a default or `--effort`
 is not among them, the next one up is used, or else the highest.
 
-Codex Sol models default to `high`; other models fall back to the top-level
-`default_effort` (`medium` unless changed). A model that is named by its [role](#roles)
-has the `effort` of the role instead, if set. `--effort` overrides the default at
+Codex Sol models and OpenCode Go's Muse Ember default to `high`; other
+models fall back to the top-level `default_effort` (`medium` unless changed). A
+model that is named by its [role](#roles) has the `effort` of the role instead, if set. `--effort` overrides the default at
 startup. `/model` uses the selected model's configured default, and `/effort`
 or Shift+Tab can change it for subsequent requests.
 

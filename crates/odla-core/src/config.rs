@@ -796,11 +796,13 @@ mod tests {
     }
 
     #[test]
-    fn effort_defaults_to_high_for_sol_and_medium_for_other_models() {
+    fn effort_defaults_to_high_for_sol_and_ember_and_medium_for_other_models() {
         let config = Config::built_in();
         for (name, effort) in [
             (config.default_model(), Effort::High),
             ("codex/gpt-6.1-sol", Effort::High),
+            ("opencode-go/muse-ember-1.1", Effort::High),
+            ("opencode-go/deepseek-v4.1-flash", Effort::Medium),
             ("codex/gpt-6.1-terra", Effort::Medium),
             ("openrouter/another-model", Effort::Medium),
         ] {
