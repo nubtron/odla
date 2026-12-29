@@ -596,7 +596,20 @@ where
         let more = if hidden > 0 { format!("{hidden} earlier calls, ") } else { String::new() };
         text += &format!("\n[Already done, and not undone: {more}{}]", done.join(", "));
     }
+    if !whole {
+        // The failure, and what came after the printed output, are not in `printed`'s cap.
+        text = capped(text, max);
+    }
     ToolOutput { images, ..ToolOutput::error(text) }
+}
+
+/// `text` cut to `max` like the output of a command, as [`printed`] cuts a file.
+fn capped(text: String, max: usize) -> String {
+    let mut output = Output::new(max);
+    if output.push(text.as_bytes()).is_err() {
+        return text;
+    }
+    output.finish().unwrap_or(text)
 }
 
 /// What was printed to the file at `path`, cut to `max` like the output of a command.
@@ -1359,6 +1372,11 @@ mod tests {
         assert!(error(dir.path(), "read('x', 1, 2)").await.contains("it takes path, then a table with limit, offset"));
         assert!(error(dir.path(), "parallel('x')").await.contains("job 1"));
         assert_eq!(ok(dir.path(), "local good, e = pcall(read, 'none') print(good, type(e))").await, "false\tstring\n");
+        // A failure itself is cut like what was printed, not appended whole after it.
+        let text = error(dir.path(), "error('begin' .. string.rep('x', 200000) .. 'end', 0)").await;
+        assert!(text.starts_with("[begin") && text.ends_with("end]") && text.contains("were cut here") && text.len() < MAX_PRINTED + 300, "{} {}", text.len(), text);
+        let text = error(dir.path(), "io.write(string.rep('y', 200000)) error('oops', 0)").await;
+        assert!(text.contains("were cut here") && text.len() < MAX_PRINTED + 400, "{} {}", text.len(), text);
     }
 
     #[tokio::test]
