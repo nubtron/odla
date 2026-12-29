@@ -5,7 +5,7 @@
 # Its parts do not depend on each other, so they run at the same time.
 if [ $# = 1 ]; then
     out=$(mktemp -d)
-    for part in key paste resize message lock timer busy missing; do "$0" "$1" $part > "$out/$part" 2>&1 & done
+    for part in key paste resize message lock timer busy missing broken; do "$0" "$1" $part > "$out/$part" 2>&1 & done
     wait; cat "$out"/*; rm -r "$out"; exit
 fi
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir -p "$T/one" "$T/two" "$T/home"
@@ -180,5 +180,13 @@ printf '#!/bin/sh\necho x >> "%s/builds"; cp "%s" "%s/new/"\necho '"'"'{"reason"
 say %0 "clear; PATH=$T/bin:\$PATH ODLA_RELOAD_FROM=$T/from $T/new/odla -c --reloaded --hide-compact"
 ok "a missing ghost is installed after a reload" "$(until_is 8 1 shown %0 'Building and installing')/$(until_is 5 yes sh -c "[ -x $T/new/odla-ghost ] && echo yes")" 1/yes
 sleep 1.5; ok "once, without another reload" "$(wc -l < "$T/builds" | tr -d ' ')/$(shown %0 'Reloaded Odla.')" 1/1; asleep %0
+;;
+broken)
+hello %0; asleep %0
+printf 'x = = 1\\n' > "$T/home/init.lua"
+X send-keys -t %0 x; ok "a mistake in init.lua does not end it" "$(until_is 5 odla runs %0)" odla
+ok "and it says so" "$(until_is 5 1 shown %0 'built-in settings instead')" 1
+ok "and the history is still there" "$(shown %0 '› hello')/$(shown %0 LAST-LINE)" 1/1
+X send-keys -t %0 BSpace; say %0 again; ok "and it goes on" "$(until_is 5 2 shown %0 LAST-LINE)" 2
 ;;
 esac

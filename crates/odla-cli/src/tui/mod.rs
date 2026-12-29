@@ -149,10 +149,11 @@ impl RawMode {
     }
 }
 
-impl Drop for RawMode {
-    fn drop(&mut self) {
+impl RawMode {
+    /// What `enter` turned on, off again.
+    fn restore(tmux: bool) {
         let mut out = stdout().lock();
-        if self.tmux {
+        if tmux {
             let _ = out.write_all(b"\x1b[>4;0m");
         } else {
             let _ = execute!(out, PopKeyboardEnhancementFlags);
@@ -160,7 +161,41 @@ impl Drop for RawMode {
         let _ = execute!(out, DisableBracketedPaste, cursor::Show);
         drop(out);
         let _ = terminal::disable_raw_mode();
+    }
+}
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        Self::restore(self.tmux);
         println!();
+    }
+}
+
+/// A woken odla starts in the terminal its sleeping self left: cursor hidden and
+/// bracketed paste on, as the ghost waited. If it ends before the interface
+/// starts and puts the terminal back itself, this does it instead.
+pub struct WakeGuard {
+    tmux: bool,
+    armed: bool,
+}
+
+impl WakeGuard {
+    pub fn new() -> Self {
+        Self { tmux: std::env::var_os("TMUX").is_some(), armed: true }
+    }
+
+    /// The interface has the terminal now, and puts it back itself.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for WakeGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            RawMode::restore(self.tmux);
+            println!();
+        }
     }
 }
 
@@ -215,7 +250,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     if let Some(error) = problem {
         app.note(&format!("{error:#}"), Style::new().fg(Color::Red));
     }
-    app.show_context();
+    app.show_context(!matches!(before, Before::Asleep(..)));
     match start {
         Start::New => {}
         Start::Open(session, history) => app.open(App::agent_config(&app.setup)?, *session, history),
@@ -235,6 +270,11 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
             app.take_done();
             app.width = width;
             screen.resume(live);
+            // What is wrong since sleeping is not on the terminal yet.
+            if !app.setup.shared.problems.is_empty() {
+                let problems = app.setup.shared.problems.join("\n");
+                app.note(&problems, Style::new().fg(Color::Yellow));
+            }
         }
     }
     if let Some(prompt) = prompt {
@@ -761,7 +801,7 @@ impl App {
     }
 
     /// Say which instruction files and skills are in use, under headings.
-    fn show_context(&mut self) {
+    fn show_context(&mut self, problems: bool) {
         fn section(lines: &mut Vec<Line<'static>>, title: &str, body: Vec<Line<'static>>) {
             if body.is_empty() {
                 return;
@@ -794,7 +834,7 @@ impl App {
         if !self.setup.trusted() && !left_out.is_empty() {
             self.note(&format!("Not used, as you do not trust this project: {left_out} (/trust changes that)"), Style::new().fg(Color::Yellow));
         }
-        if !self.setup.shared.problems.is_empty() {
+        if problems && !self.setup.shared.problems.is_empty() {
             self.note(&self.setup.shared.problems.join("\n"), Style::new().fg(Color::Yellow));
         }
     }
@@ -945,8 +985,10 @@ impl App {
 
     /// Go on with the same conversation in an agent with `config`.
     fn restart(&mut self, config: odla_core::agent::Config) -> anyhow::Result<()> {
-        let (session, history) = if self.session.exists() {
+        let (session, history) = if Session::has_header(&self.session) {
             Session::open(&self.session)?
+        } else if self.session.exists() {
+            (Session::fresh_at(&self.session, &self.setup.cwd), Vec::new())
         } else {
             (self.setup.new_session(), Vec::new())
         };
@@ -1951,7 +1993,7 @@ impl App {
             "new" => {
                 self.open(Self::agent_config(&self.setup)?, self.setup.new_session(), Vec::new());
                 self.separator("New session.");
-                self.show_context();
+                self.show_context(true);
             }
             "skills" => self.list_skills(),
             "mcp" => match argument.split_once(char::is_whitespace) {
@@ -2086,7 +2128,7 @@ impl App {
             return self.note(&format!("{error:#}"), Style::new().fg(Color::Red));
         }
         self.note(if self.setup.trusted() { "This project is trusted." } else { "This project is not trusted." }, dim());
-        self.show_context();
+        self.show_context(true);
     }
 
     fn answers_key(&mut self, key: KeyEvent) {

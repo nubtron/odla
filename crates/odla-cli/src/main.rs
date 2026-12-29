@@ -519,6 +519,9 @@ async fn odla() -> anyhow::Result<()> {
         None => {}
     }
 
+    // A woken odla starts in the terminal its sleeping self left (cursor hidden,
+    // bracketed paste on); put it back if it ends before the interface starts.
+    let mut wake_guard = cli.woken.is_some().then(tui::WakeGuard::new);
     let _lock = match &cli.woken {
         // SAFETY: only `odla-ghost` passes this, with files that are open for us.
         Some(woken) => unsafe { odla_core::sleep::wake(&woken.left, cli.caller)? },
@@ -542,8 +545,9 @@ async fn odla() -> anyhow::Result<()> {
         path => path,
     };
     let opened = path.map(|path| {
-        // A session a reload carries may not have a file yet.
-        if path.exists() { Session::open(&path) } else { Ok((Session::fresh_at(&path, &cwd), Vec::new())) }
+        // A session a reload carries may not have a file yet, or only one
+        // whose header was never written whole.
+        if Session::has_header(&path) { Session::open(&path) } else { Ok((Session::fresh_at(&path, &cwd), Vec::new())) }
     }).transpose().map_err(|error| {
         if error.is::<InUse>() { anyhow::anyhow!("{error} With --fork, you go on in a copy.") } else { error }
     })?;
@@ -554,7 +558,13 @@ async fn odla() -> anyhow::Result<()> {
     if interactive && !is_child() && cli.woken.is_none() && !tui::approval::at_start(Some((&cwd, session))).await? {
         return Ok(());
     }
-    let (config, warnings) = config::Config::load_with_warnings()?;
+    let (config, warnings) = match config::Config::load_with_warnings() {
+        Ok(found) => found,
+        // A sleeping session has nobody to fix the file, and must not end for it:
+        // go on with the built-in settings, and say why where problems are shown.
+        Err(error) if cli.woken.is_some() => (config::Config::built_in(), vec![format!("Using the built-in settings instead: {error:#}")]),
+        Err(error) => return Err(error),
+    };
     let types = config.agents()?;
     let agent = cli.agent.or(cli.scout.then(|| config::SCOUT.into()));
     let type_model = match &agent {
@@ -586,6 +596,9 @@ async fn odla() -> anyhow::Result<()> {
         None if cli.reloaded => tui::Before::Reload,
         None => tui::Before::Nothing,
     };
+    if interactive && let Some(guard) = &mut wake_guard {
+        guard.disarm();
+    }
     let result = start(setup, opened, cli.prompt, cli.draft, before, interactive, cli.resume.then_some(asked)).await;
     host.close().await;
     mcp.close().await;
