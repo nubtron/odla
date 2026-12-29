@@ -23,7 +23,7 @@ use rig_core::error::{ErrorKind, ErrorReport, ProviderError};
 use rig_core::http_client::{self, DynHttpClient, Exchange, HttpMiddleware};
 use rig_core::message::Message;
 use rig_core::operation::Completion;
-use rig_core::providers::auth::{AuthContext, DeviceCodeHandler, DeviceCodePrompt, FileTokenStore};
+use rig_core::providers::auth::{AuthContext, AuthError, DeviceCodeHandler, DeviceCodePrompt, FileTokenStore};
 use rig_core::providers::chatgpt::auth::{AuthSource, Authenticator};
 use rig_core::providers::openai::responses_api::SystemInstructionsPlacement;
 use rig_core::providers::openai::wire::OpenAIConfig;
@@ -150,12 +150,7 @@ pub enum Auth {
 impl Auth {
     async fn resolve(&self, http: &DynHttpClient) -> Result<AuthContext, ModelError> {
         match self {
-            Self::ChatGpt(auth) => auth.auth_context(http).await.map_err(|error| {
-                let offline = is_offline(&error);
-                let report = rig_core::client::signed_in::failed_sign_in(error);
-                let error = to_error(report, offline);
-                ModelError { message: format!("{}. Run `odla login`", error.message), ..error }
-            }),
+            Self::ChatGpt(auth) => auth.auth_context(http).await.map_err(chatgpt_sign_in_error),
             Self::ApiKey(key) => Ok(with_key(key.clone())),
             Self::Configured(key) => key.get().await.map(with_key).map_err(no_key),
         }
@@ -168,6 +163,18 @@ impl Auth {
             _ => Ok(false),
         }
     }
+}
+
+fn chatgpt_sign_in_error(error: AuthError) -> ModelError {
+    // rig gives missing and expired sign-ins the same message, with directions
+    // for an app that has a Settings screen.
+    if matches!(&error, AuthError::Message(text) if text.starts_with("ChatGPT sign-in required.")) {
+        return ModelError::fatal("ChatGPT sign-in required. Run `odla login` in a shell, then retry.");
+    }
+    let offline = is_offline(&error);
+    let message = format!("Could not check your ChatGPT sign-in: {error}");
+    let report = rig_core::client::signed_in::failed_sign_in(error);
+    ModelError { message, ..to_error(report, offline) }
 }
 
 fn with_key(key: String) -> AuthContext {
@@ -685,5 +692,30 @@ impl ModelClient for RigClient {
             time,
             message,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rig_core::providers::auth::MemoryTokenStore;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn missing_chatgpt_sign_in_points_to_odla_login() {
+        let auth = Auth::ChatGpt(Authenticator::new(AuthSource::OAuth, MemoryTokenStore::default(), DeviceCodeHandler::default(), false));
+        let error = auth.resolve(&rig_reqwest::shared()).await.unwrap_err();
+        assert_eq!(error.message, "ChatGPT sign-in required. Run `odla login` in a shell, then retry.");
+        assert!(matches!(error.retry, Retry::Never));
+    }
+
+    #[test]
+    fn a_temporary_chatgpt_auth_failure_does_not_ask_for_login() {
+        let transport = http_client::Error::transient(std::io::Error::other("connection reset"));
+        let error = chatgpt_sign_in_error(AuthError::Http(transport));
+        assert!(error.message.starts_with("Could not check your ChatGPT sign-in:"));
+        assert!(error.message.contains("connection reset"));
+        assert!(!error.message.contains("odla login"));
+        assert!(matches!(error.retry, Retry::Soon));
     }
 }
