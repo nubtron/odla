@@ -39,7 +39,8 @@ popup(){ O capture-pane -p | grep -cF -- "$1"; }
 
 echo 'show_results = true' > "$T/home/init.lua"
 [ "$2" != separate ] || echo 'defaults.tools = "separate"' >> "$T/home/init.lua"
-[ "$2" != progress ] || echo 'agents.scout = {} roles.scout = "openrouter/z-ai/small"' >> "$T/home/init.lua"
+# No agents.scout and no MCP server here: the built-in scout must be offered as it is.
+[ "$2" != progress ] || echo 'roles.scout = "openrouter/z-ai/small"' >> "$T/home/init.lua"
 if [ "$2" = types ]; then
     server="\"command\": \"python3\", \"args\": [\"-I\", \"$here/mock-mcp.py\", \"stdio\"]"
     echo "{\"mcpServers\": {\"open\": {$server}, \"private\": {$server, \"excludeAgents\": [\"reviewer\"]}, \"typo\": {$server, \"excludeAgents\": [\"reviwer\"]}}}" > "$T/home/mcp.json"
@@ -251,7 +252,7 @@ types)
 ok "a server that excludes an unknown type is for nobody" "$(until_is 5 1 shown 'there is no type of agent `reviwer`')" 1
 say 'lua:print("kinds", scout, type(reviewer)) reviewer("hello")'
 ok "an agent of the user's own type reports" "$(until_is 15 1 shown 'The agent you started')" 1; until_is 5 ready status >/dev/null
-ok "one that is built in needs a server for it" "$(X capture-pane -p -J -t %0 -S - | grep -cE '^ *kinds +nil +function$')" 1
+ok "the built-in scout is there without a server for it" "$(X capture-pane -p -J -t %0 -S - | grep -cE '^ *kinds +function: 0x[0-9a-f]+ +function$')" 1
 python3 -I - "$T/requests" > "$T/seen" <<'END'
 import json,sys
 all=[json.loads(line) for line in open(sys.argv[1])]

@@ -1,7 +1,7 @@
 # odla in tmux
 
 odla leaves to tmux what would otherwise need code and memory of its own. In a
-tmux pane, the model gets two more tools, `scout` once [set up](mcp.md#scouts), and your own
+tmux pane, the model gets two more tools, `scout` ([what it is for](mcp.md#scouts)), and your own
 [types of agents](agents.md):
 
 - `tmux_run` starts a command in a pane, for servers and long builds. The model does
