@@ -944,7 +944,12 @@ impl App {
     }
 
     fn note(&mut self, text: &str, style: Style) {
-        self.add(Item::Note(text.to_owned(), style));
+        self.add(Item::Note(text.to_owned(), style, false));
+    }
+
+    /// A note that compact view shows too, though it is neither yellow nor red.
+    fn note_kept(&mut self, text: &str, style: Style) {
+        self.add(Item::Note(text.to_owned(), style, true));
     }
 
     fn separator(&mut self, text: &str) {
@@ -1013,11 +1018,11 @@ impl App {
                     for part in content {
                         if let UserContent::Text(text) = part {
                             if branch_summary(&text.text).is_some() {
-                                self.note("The branch you left was summed up.", dim());
+                                self.note_kept("The branch you left was summed up.", dim());
                                 continue;
                             }
                             if is_summary(&text.text) {
-                                self.note("Earlier messages were summed up.", dim());
+                                self.note_kept("Earlier messages were summed up.", dim());
                                 // What follows in it is quoted for the model.
                                 break;
                             }
@@ -1332,7 +1337,7 @@ impl App {
                 }
                 self.cached = status::cached(&usage);
                 if let Some(miss) = miss {
-                    self.note(&status::missed(&miss), Style::new().fg(Color::Yellow));
+                    self.note_kept(&status::missed(&miss), Style::new().fg(Color::Yellow));
                 }
             }
             // The bar has the cost from the host.
@@ -1392,7 +1397,7 @@ impl App {
                     Why::Forgotten => " after a long break",
                     Why::NewTask => " for a new task",
                 };
-                self.note(&format!("Summed up the conversation{why}: {} → {} tokens.", size(before), size(after)), dim());
+                self.note_kept(&format!("Summed up the conversation{why}: {} → {} tokens.", size(before), size(after)), dim());
             }
             Event::Warning(text) => self.note(&text, Style::new().fg(Color::Yellow)),
             Event::Note(text) => self.note(&text, dim()),
