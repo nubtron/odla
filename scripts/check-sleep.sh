@@ -109,8 +109,11 @@ ok "nothing is shown twice" "$(shown %0 '› hello')/$(shown %0 LAST-LINE)/$(sho
 X send-keys -t %0 BSpace; say %0 again; ok "it goes on" "$(until_is 5 2 shown %0 LAST-LINE)" 2; until_is 5 ready status %0 > /dev/null
 say %0 '!!echo files-$(ls /dev/fd | wc -l | tr -d " ") sparing-$(env | grep -c MallocSpace)'; new=$(until_is 5 1 shown %0 '  files-' > /dev/null; X capture-pane -p -t %0 | grep -o '^  files-.*')
 ok "commands get nothing of it" "$new" "  files-5 sparing-0"
-X send-keys -t %0 C-o; until_is 5 1 shown %0 'results hidden' > /dev/null; asleep %0; X send-keys -t %0 x; until_is 5 1 shown %0 '› x' > /dev/null
-ok "results stay hidden" "$(shown %0 'results hidden')" 1; X send-keys -t %0 BSpace C-o; until_is 5 0 shown %0 'results hidden' > /dev/null
+X send-keys -t %0 C-o; asleep %0; X send-keys -t %0 x; until_is 5 1 shown %0 '› x' > /dev/null
+X send-keys -t %0 BSpace; before=$(shown %0 LAST-LINE); say %0 usetool; until_is 5 $((before + 1)) shown %0 LAST-LINE > /dev/null; until_is 5 ready status %0 > /dev/null
+ok "results stay hidden" "$(X capture-pane -p -J -t %0 -S - | grep -cE '^  [89] *$')" 0
+X send-keys -t %0 C-o; before=$(shown %0 LAST-LINE); say %0 usetool; until_is 5 $((before + 1)) shown %0 LAST-LINE > /dev/null; until_is 5 ready status %0 > /dev/null
+ok "and show again" "$([ $(X capture-pane -p -J -t %0 -S - | grep -cE '^  [89] *$') -ge 1 ] && echo yes)" yes
 asleep %0; X send-keys -t %0 C-d; until_is 5 "" pid %0 > /dev/null; say %0 "clear; stty -a | grep -oE -- '-?(icanon|echo) ' | xargs"
 ok "the terminal is as before after an exit" "$(until_is 5 1 shown %0 'icanon echo')/$(shown %0 '-icanon')/$(X display -p -t %0 '#{cursor_flag}')" 1/0/1
 ;;

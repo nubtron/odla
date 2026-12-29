@@ -103,7 +103,7 @@ const HELP: &str = "Esc stops the work.\n\
 !<command> runs a command and shows the model its output; !!<command> does not show it.\n\
 Esc Esc or /tree browses branches when idle; Alt+Enter there also sums up the one you leave.\n\
 /reply answers the last reply part by part, with each part quoted above its answer.\n\
-/new (or /clear)  /resume  /compact  /retry  /reload [all|force]  /reload-quick [all|force]  /model [provider/model or role]  /effort <level>  /unstash  /skills  /mcp  /trust  /quit\n\
+/new (or /clear)  /resume  /compact  /retry  /reload [all|force]  /reload-quick [all|force]  /model [provider/model or role]  /effort <level>  /unstash  /skills  /mcp  /trust  /stats  /quit\n\
 /fork-tmux goes on in a copy of this session too, in a new tmux pane.\n\
 /sleep takes less memory until the next key or message.\n\
 /diff and /log show the uncommitted changes and the whole session, in a tmux popup.\n\
@@ -1358,22 +1358,12 @@ impl App {
         if self.stash.is_some() {
             parts.push(vec![Span::styled("prompt stashed", dim())]);
         }
-        if !self.setup.shared.shows.results {
-            parts.push(vec![Span::styled("results hidden", dim())]);
-        }
         if self.setup.shared.shows.thinking {
             parts.push(vec![Span::styled("thinking shown", dim())]);
         }
-        if self.setup.shared.shows.compact {
-            parts.push(vec![Span::styled("compact", dim())]);
-        }
-        parts.extend(self.speed.span().map(|span| vec![span]));
-        parts.extend(self.context.map(|(used, _)| vec![Span::styled(status::tokens(used), dim())]));
-        parts.extend(self.cached.map(|percent| vec![Span::styled(format!("cache {percent}%"), dim())]));
         // Extensions are asked last and kept longest: in a narrow pane the
-        // plainer parts (cache, tokens, speed, the view toggles, in that
-        // order from the end) give way before what they report, such as
-        // how many jobs run, is cut off at the end of the bar.
+        // plainer parts (the view toggles) give way before what they report,
+        // such as how many jobs run, is cut off at the end of the bar.
         let mine: Vec<Vec<Span<'static>>> = self.statuses.values().map(|line| view::status(line).collect()).collect();
         let separator = || Span::styled(" · ", dim());
         let joined = |parts: &[Vec<Span<'static>>]| parts.iter().flat_map(|part| [separator()].into_iter().chain(part.iter().cloned())).collect::<Vec<Span<'static>>>();
@@ -1985,6 +1975,21 @@ impl App {
         }
     }
 
+    /// The token count, cache and speed of the last reply, as they were in the status bar.
+    fn stats(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some((used, _)) = self.context {
+            parts.push(format!("{} tokens", status::tokens(used)));
+        }
+        if let Some(percent) = self.cached {
+            parts.push(format!("cache {percent}%"));
+        }
+        if let Some(speed) = self.speed.text() {
+            parts.push(speed);
+        }
+        if parts.is_empty() { "No stats yet.".into() } else { parts.join(" \u{00b7} ") }
+    }
+
     fn run_command(&mut self, command: &str) -> anyhow::Result<bool> {
         let (name, argument) = command.trim().split_once(char::is_whitespace).unwrap_or((command.trim(), ""));
         let name = if name == "clear" { "new" } else { name };
@@ -2033,6 +2038,10 @@ impl App {
                 if self.answers.is_none() {
                     self.note("There is no reply to answer yet.", dim());
                 }
+            }
+            "stats" => {
+                anyhow::ensure!(argument.is_empty(), "Use /stats alone.");
+                self.note(&self.stats(), dim());
             }
             "jobs" => match argument.strip_prefix("stop").map(|number| number.trim().parse()) {
                 Some(Ok(number)) => {

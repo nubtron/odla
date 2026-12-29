@@ -53,9 +53,10 @@ without one, [set it](models.md#prices). A reply that you stop, as with Esc, is 
 counted, though its provider may charge for it: what it took is only known at its end. Next to
 it are the model with the size of its context window, the effort (`min`, `L`, `M`, `H`,
 `XH` or `Max`, in a hotter color the higher it is), and the directory with its Git
-branch, shortened when there is little room. Then come the output speed, the tokens
-in use, how much of the last request came from the provider's cache, and what
-extensions show. While the agent works, the speed is also next to the spinner.
+branch, shortened when there is little room. Then come what extensions show.
+`/stats` shows the tokens in use, how much of the last request came from the
+provider's cache, and the output speed of the last reply. While the agent works,
+the speed is also next to the spinner.
 Green estimates the rate of incoming output while it is streaming; during a pause
 it goes back to the last completed rate in grey. A completed rate normally times
 the stream, not the wait for the first output or the final usage report. When hidden
@@ -129,11 +130,11 @@ sends either one elsewhere, such as to an AI gateway.
 
 ## What is shown
 
-While Ctrl+O hides the results of tools, the status bar says `results hidden`, and not
-even the `…` that ends a call too long to show whole is printed. The model gets them
+While Ctrl+O hides the results of tools, not even
+the `…` that ends a call too long to show whole is printed. The model gets them
 all the same. While Ctrl+T shows the thinking, it says `thinking shown`; else
-only its last line is next to the spinner. While Ctrl+E is on, the status bar says
-`compact`. The chat stays — prompts and replies, including the one being written —
+only its last line is next to the spinner. While Ctrl+E is on, the chat stays —
+prompts and replies, including the one being written —
 but finished calls are not shown — no call that is done, other than one that
 failed, with what it gave, and nothing tools gave — and no thinking is shown.
 Notes and lists stay, in any colour, as they are often the only answer a command
@@ -248,8 +249,7 @@ each printed, and `/jobs stop 3` stops one; the model can do the same. While a j
 goes on after the model ended its turn, a dim line above the prompt says which job
 it waits for and for how long, counted up every second, so the pane does not look
 idle when a new turn is still to come; in a narrow pane the status bar gives up
-plainer parts — the cache, the token count, the view toggles — before the count
-of jobs. Jobs are a part of
-odla: they end when it exits or the session is left, and `/reload` waits for them. For
+plainer parts — the view toggles — before the count of jobs. Jobs are a part of odla:
+they end when it exits or the session is left, and `/reload` waits for them. For
 what should outlive it, there is [tmux](tmux.md). `odla "..."`, which does one thing and
 exits, waits for each call.

@@ -89,7 +89,8 @@ EOF
 basics(){
     ok "one status at start" 'n "glm-5.3-flash 1M "' 1
     keys "hello" Enter; idle 1; keys "usetool" Enter; idle 2
-    ok "the status has the context, the cost, the speed and the cache" 'all | grep -cE "^ +1% \\\$0.50 .*glm-5.3-flash 1M M · …/work · [0-9]+ tok/s · 20.1k · cache 75%"' 1
+    ok "the status has the context and the cost" 'all | grep -cE "^ +1% \\\$0.50 .*glm-5.3-flash 1M M ·"' 1
+    keys "/stats" Enter; ok "/stats shows the speed, the tokens and the cache" 'n "20.1k tokens" "cache 75%" "tok/s"' 1/1/1
     resize 38 24; resize 30 24; resize 100 24
     # Without joining rows: these are wrapped by odla, not by tmux.
     ok "text is wrapped again for the new width" '$X capture-pane -p -S - | grep -cF "wrap when the pane is narrow, with code in it."' 2
@@ -161,12 +162,12 @@ results(){
     keys "usetool" Enter; idle 1; keys '!echo of-the-user' Enter; await 'n "  of-the-user"' 1
     ok "results are shown" 'all | grep -cE "^  [89]$"' $each
     keys "a draft" C-o; ok "Ctrl+O hides them" 'all | grep -cE "^  ([0-9]|… .*)$"' 0
-    ok "but not the call, the reply, the draft or the user's own command" 'n "● bash printf" LAST-LINE "› a draft" "  of-the-user" " · results hidden"' 1/1/1/1/1
+    ok "but not the call, the reply, the draft or the user's own command" 'n "● bash printf" LAST-LINE "› a draft" "  of-the-user"' 1/1/1/1
     keys C-c; await 'n "› a draft"' 0; keys "usetool" Enter; idle 2; ok "nor are new ones shown" 'n "● bash printf" "  9" "earlier lines"' 2/0/0
-    keys C-o; ok "Ctrl+O shows all of them" 'all | grep -cE "^  [89]$"' $((2 * each)); ok "once" 'n "● bash printf" "› usetool" "results hidden"' 2/2/0
-    keys "slow one" Enter; await 'n "word0 "' 1; keys C-o; ok "also while the agent works" 'n "  9" "results hidden" "word0 "' 0/1/1
+    keys C-o; ok "Ctrl+O shows all of them" 'all | grep -cE "^  [89]$"' $((2 * each)); ok "once" 'n "● bash printf" "› usetool"' 2/2
+    keys "slow one" Enter; await 'n "word0 "' 1; keys C-o; ok "also while the agent works" 'n "  9" "word0 "' 0/1
     keys Escape; await 'n Stopped.' 1; keys "$reload" Enter
-    LIMIT=$build ok "it stays after a reload" 'n "Reloaded Odla." "results hidden"' 1/1
+    LIMIT=$build ok "after a reload" 'n "Reloaded Odla."' 1
     keys "usetool" Enter; idle 3; ok "for new results, too" 'n "  9"' 0
 }
 
@@ -188,8 +189,8 @@ compact(){
     # Compact is the default view; the harness starts odla with --hide-compact.
     local run0=$run; run=${run0/--hide-compact/}; leave; $X clear-history; start ""
     keys "usetool" Enter; idle 1
-    LIMIT=15 ok "compact is the default" 'n " · compact" LAST-LINE "● bash printf"' 1/1/0
-    keys C-e; ok "and Ctrl+E turns it off" 'n " · compact" "● bash printf" LAST-LINE' 0/1/1
+    LIMIT=15 ok "compact is the default" 'n LAST-LINE "● bash printf"' 1/0
+    keys C-e; ok "and Ctrl+E turns it off" 'n "● bash printf" LAST-LINE' 1/1
     run=$run0
     keys "usetool" Enter; idle 2; keys '!echo of-the-user' Enter; await 'n "  of-the-user"' 1
     ok "there is a history to hide" 'n "› usetool" "● bash printf" LAST-LINE "  of-the-user"' 2/2/2/1
@@ -197,11 +198,11 @@ compact(){
     if [ -n "$mode" ]; then keys -l 'call:bash {"command":"until [ -e go ]; do sleep .1; done; echo compact-over"}'; else keys -l 'lua:print(bash([[until [ -e go ]; do sleep .1; done; echo compact-over]]).output)'; fi
     keys Enter; await 'n "● bash until"' 1
     keys "a draft" C-e
-    ok "Ctrl+E shows the chat and only the call that is running" 'n "● bash until" "› a draft" " · compact" "● bash printf" "› usetool" LAST-LINE "  of-the-user"' 1/1/1/0/2/2/0
+    ok "Ctrl+E shows the chat and only the call that is running" 'n "● bash until" "› a draft" "● bash printf" "› usetool" LAST-LINE "  of-the-user"' 1/1/0/2/2/0
     # Record the output rather than polling for a frame that only lasts 150 ms.
     $X pipe-pane "cat > '$T/compact-frames'"
     touch "$T/work/go"; idle 3
-    ok "the chat stays and what tools gave is hidden" 'n LAST-LINE " · compact" "› a draft"; all | grep -cE "^  compact-over *$"' $'3/1/1\n0'
+    ok "the chat stays and what tools gave is hidden" 'n LAST-LINE "› a draft"; all | grep -cE "^  compact-over *$"' $'3/1\n0'
     ok "the finished call stays for a while" 'all | grep -cE "^● (bash until|lua print)"' 1
     LIMIT=15 ok "then it goes" 'all | grep -cE "^● (bash until|lua print)"' 0
     local faint=$'\033[2;90m● '
@@ -210,10 +211,10 @@ compact(){
     # Errors are not hidden in compact view: a failed command stays, with what it gave.
     keys C-c; await 'n "› a draft"' 0
     keys '!!echo compact-error; exit 3' Enter; await 'n "  compact-error" "exit status: 3"' 1/1
-    ok "a failed call stays in compact view, with what it gave" 'n " · compact" "● !! echo compact-error"' 1/1
+    ok "a failed call stays in compact view, with what it gave" 'n "● !! echo compact-error"' 1
     keys "a draft"
     keys C-e
-    ok "Ctrl+E off shows all of it again" 'n "● bash printf" "› usetool" LAST-LINE "› a draft" " · compact"' 2/2/3/1/0
+    ok "Ctrl+E off shows all of it again" 'n "● bash printf" "› usetool" LAST-LINE "› a draft"' 2/2/3/1
     ok "and the call that finished under it" 'all | grep -cE "^  compact-over *$"' $([ -n "$mode" ] && echo 1 || echo 2)
     keys C-e C-c; await 'n "› a draft"' 0; before=$(pid); keys "$reload" Enter
     LIMIT=$build ok "it stays after a reload" 'resumed "--session $T/home/"' 1
@@ -223,11 +224,12 @@ compact(){
     # must not show again, grey, as a recent one.
     # Wait for the new odla's first frame, not the old one's: the failed !!
     # call is in the old frame and not in the new one.
-    for i in $(seq 1 100); do screen=$($X capture-pane -p -J); case "$screen" in *"● !! echo compact-error"*) sleep .1;; *" · compact"*) break;; *) sleep .1;; esac; done
+    for i in $(seq 1 100); do screen=$($X capture-pane -p -J); case "$screen" in *"● !! echo compact-error"*) sleep .1;; *"glm-5.3-flash 1M"*) break;; *) sleep .1;; esac; done
     got=$($X capture-pane -p -J | grep -cE '^● (bash until|lua print)'); if [ "$got" = 0 ]; then echo "PASS no finished call shows again, grey, after a reload"; else echo "FAIL no finished call shows again, grey, after a reload: got '$got', want '0'"; $X capture-pane -p -S -; fi
-    ok "the chat is there once and the calls are not" 'n LAST-LINE "● bash printf" " · compact"' 3/0/1
-    keys C-e; ok "and off again, with the history" 'n " · compact" LAST-LINE' 0/3
-    keys C-e '/clear' Enter; ok "/clear leaves a separator, also in compact view" 'n "New session. ─" " · compact"' 1/1
+    ok "the chat is there once and the calls are not" 'n LAST-LINE "● bash printf"' 3/0
+    keys C-e; ok "and off again, with the history" 'n LAST-LINE' 3
+    keys C-e '/clear' Enter; ok "/clear leaves a separator, also in compact view" 'n "New session. ─"' 1
+    before=$(replies); keys "usetool" Enter; idle $((before + 1))
     keys "/effort off" Enter; ok "a note stays in compact view, whatever its colour" 'n "Use /effort minimal"' 1
     # Settings to approve stay, whole, in compact view: the choices under them
     # name the diff. Ctrl+E toggles compact while they wait, too.
@@ -235,8 +237,8 @@ compact(){
     keys '/model openrouter/z-ai/glm-5.3-flash' Enter; await 'n "Use the new ones"' 1
     ok "settings to approve stay, whole, in compact view" 'n "Some settings changed since you approved them" "+ echo compact-key"' 1/1
     keys C-e Down Enter; await 'n "glm-5.3-flash 1M "' 1
-    ok "Ctrl+E toggles while settings wait to be approved" 'n " · compact"' 0
-    keys C-e; ok "and again once they are answered" 'n " · compact"' 1
+    ok "Ctrl+E toggles while settings wait to be approved" '[ $(all | grep -cE "^  [89] *$") -ge 1 ] && echo yes' yes
+    keys C-e; ok "and again once they are answered" '[ $(all | grep -cE "^  [89] *$") -eq 0 ] && echo yes' yes
 }
 shell(){
     keys '!echo to-the-model; exit 3' Enter; ok "! runs a command" 'n "● ! echo to-the-model" "  to-the-model" "exit status: 3" "  Running"' 1/1/1/0
@@ -356,7 +358,7 @@ models(){
     ok "an unusable model leaves the active model unchanged" 'n "set ODLA_PICKER_UNCONFIGURED_API_KEY" "not-in-picker 1M M ·"' 1/1
     keys '/effort low' Enter 'with another model' Enter; idle 3; leave
     keys "clear; ${run% -m *} -c --hide-compact" Enter; ok "a session goes on with its model and effort" 'n "not-in-picker 1M L ·"' 1; await raw 1
-    ok "and its context and cost" 'all | grep -cE "^ +2% \\\$0.75 .*not-in-picker 1M L · .* · 20.1k *$"' 1
+    ok "and its context and cost" 'all | grep -cE "^ +2% \\\$0.75 .*not-in-picker 1M L · .*work *$"' 1
     keys '/model openrouter/picker-beta' Enter; await 'n "picker-beta 1M H ·"' 1; keys '/new' Enter; await 'n "New session."' 1
     keys '/resume' Enter; await 'n "Resume a session"' 1; keys Enter; ok "also after /resume" 'n "not-in-picker 1M L ·"' 1; leave
     start "" "-e max -c"; ok "what is asked for comes first" 'n "glm-5.3-flash 1M Max ·"' 1; leave
@@ -443,7 +445,7 @@ reload(){
     fi
     said=$(all | grep -cF "Reloaded Odla."); before=$(pid); keys S-Tab "$reload" Enter
     LIMIT=$build ok "reload finds its checkout and resumes the exact session" 'resumed "--session $T/home/"' 1
-    ok "with its context and cost" 'all | grep -cE "^ +1% \\\$0.50 .*glm-5.3-flash 1M . · .* · 20.[0-9]k *$"' 1
+    ok "with its context and cost" 'all | grep -cE "^ +1% \\\$0.50 .*glm-5.3-flash 1M . · .*work *$"' 1
     ok "reload replaces the installed Odla" '"$T/install/bin/odla" --version' "$("$B" --version)"
     ok "install leaves the old binary alone" 'cat "$T/install/bin/odle"' 'old odle'
     local was=$(installed); await raw 1
