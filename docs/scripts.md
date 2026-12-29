@@ -57,8 +57,9 @@ the model gets only the last state, while scripts and that file have all of them
 
 What a command starts with `&` goes on when the command ends, also when odla exits. At a
 `timeout`, only what the command waits for is stopped, and the note in `output` has the
-process ids of the rest. A program that resets its signals, as Node.js does, cannot be
-told apart and stops too. Stopping a call stops everything.
+process ids of the rest. A program started directly with `&` that resets its signals,
+as Node.js does, may not be recognized as a background job. Once a job is recognized,
+its child processes in the same process group go on too. Stopping a call stops everything.
 
 Lua globals, including functions and tables, last between scripts in the live
 session. The next script can use `sources` above, but not the local `repo`.
