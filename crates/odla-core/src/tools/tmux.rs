@@ -399,6 +399,7 @@ async fn place(owner: &str, cwd: &Path, script: &Path) -> anyhow::Result<String>
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgentPane {
     pub pane: String,
+    pub pid: Option<u32>,
     /// The name of its [`Kind`].
     pub kind: String,
     /// The start of its task.
@@ -438,7 +439,7 @@ pub fn agents_work(owner: &str) -> bool {
 fn agents_format() -> [String; 2] {
     // The task is last, as it can have a `|` in it.
     let format =
-        format!("#{{pane_id}}|#{{{OWNER}}}|#{{{STATUS}}}|#{{=4:{RESULT}}}|#{{?{SEEN},1,}}|#{{{AGENT}}}");
+        format!("#{{pane_id}}|#{{{OWNER}}}|#{{{STATUS}}}|#{{=4:{RESULT}}}|#{{?{SEEN},1,}}|#{{pane_pid}}|#{{{AGENT}}}");
     [format!("#{{{AGENT}}}"), format]
 }
 
@@ -448,8 +449,8 @@ fn tree(panes: &str, owner: &str) -> (Vec<AgentPane>, bool) {
     let mut found = Vec::new();
     let mut any = false;
     for line in panes.lines() {
-        let fields: Vec<&str> = line.splitn(6, '|').collect();
-        let [pane, of, status, result, seen, about] = fields[..] else { continue };
+        let fields: Vec<&str> = line.splitn(7, '|').collect();
+        let [pane, of, status, result, seen, pid, about] = fields[..] else { continue };
         if of != owner || pane == owner {
             continue;
         }
@@ -465,7 +466,7 @@ fn tree(panes: &str, owner: &str) -> (Vec<AgentPane>, bool) {
         any |= working;
         if working || !agents.is_empty() || matches!(state, AgentState::Done | AgentState::Failed) {
             let (kind, task) = about.split_once(' ').unwrap_or((about, ""));
-            found.push(AgentPane { pane: pane.into(), kind: kind.into(), task: task.into(), state, agents });
+            found.push(AgentPane { pane: pane.into(), pid: pid.parse().ok(), kind: kind.into(), task: task.into(), state, agents });
         }
     }
     // The order they were opened in, not that of the windows.
@@ -944,16 +945,16 @@ mod tests {
 
     #[test]
     fn agents_are_shown_while_they_or_theirs_work() {
-        // Id, owner, status, result, collected, kind and task.
-        let panes = "%10|%0|working|||agent a | b\n%2|%0|done-unseen|done|1|agent waits\n%3|%2||||scout starts\n\
-                     %4|%0|ready|fail||scout x\n%5|%0|ready|done|1|scout collected\n%6|%0|ready|||agent stopped\n\
-                     %8|%9|working|||agent of another\n";
+        // Id, owner, status, result, collected, pid, kind and task.
+        let panes = "%10|%0|working|||123|agent a | b\n%2|%0|done-unseen|done|1||agent waits\n%3|%2|||||scout starts\n\
+                     %4|%0|ready|fail|||scout x\n%5|%0|ready|done|1||scout collected\n%6|%0|ready||||agent stopped\n\
+                     %8|%9|working|||456|agent of another\n";
         let (agents, working) = tree(panes, "%0");
         let states: Vec<_> = agents.iter().map(|agent| (agent.pane.as_str(), agent.state)).collect();
         assert_eq!(states, [("%2", AgentState::Idle), ("%4", AgentState::Failed), ("%10", AgentState::Working)]);
         assert!(working);
-        assert_eq!((agents[0].agents[0].state, agents[2].task.as_str()), (AgentState::Starting, "a | b"));
-        assert!(!tree("%4|%0|ready|done||scout x\n", "%0").1);
+        assert_eq!((agents[0].agents[0].state, agents[2].pid, agents[2].task.as_str()), (AgentState::Starting, Some(123), "a | b"));
+        assert!(!tree("%4|%0|ready|done|||scout x\n", "%0").1);
         assert_eq!(about("scout", "find\n it;"), "scout find it");
     }
 

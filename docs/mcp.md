@@ -124,11 +124,12 @@ starts them. `/mcp` marks them, such as `not for main`, and puts them last; `odl
 
 ## Scouts
 
-A scout is an odla with a small model that looks something up and reports the facts with
-their sources. The searches fill its context, not yours. In tmux, the model gets
-`scout(task)` once there is a server that scouts have and `main` does not, or once
-`init.lua` sets something for `agents.scout`. Several can run at once. An agent can start
-scouts too, and gets their reports itself.
+A scout is an odla with a small model that finds something out and reports the facts:
+where things are and how they connect in a codebase, or what sources on the web say.
+The searching fills its context, not yours. In tmux, the model always gets `scout(task)`;
+servers that only scouts have are named in its description. Several can run at once, for
+separate questions. An agent can start scouts too, and gets their reports itself. What
+`init.lua` sets for `agents.scout` goes over the built-in scout, field by field.
 
 The model can ask a scout or another agent more with `agent_send`. It still knows what
 it found, also after its pane was closed, and its answer comes back like the first.
