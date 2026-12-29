@@ -196,10 +196,15 @@ compact(){
     keys Enter; await 'n "● bash until"' 1
     keys "a draft" C-e
     ok "Ctrl+E shows the chat and only the call that is running" 'n "● bash until" "› a draft" " · compact" "● bash printf" "› usetool" LAST-LINE "  of-the-user"' 1/1/1/0/2/2/0
+    # Record the output rather than polling for a frame that only lasts 150 ms.
+    $X pipe-pane "cat > '$T/compact-frames'"
     touch "$T/work/go"; idle 3
     ok "the chat stays and what tools gave is hidden" 'n LAST-LINE " · compact" "› a draft"; all | grep -cE "^  compact-over *$"' $'3/1/1\n0'
     ok "the finished call stays for a while" 'all | grep -cE "^● (bash until|lua print)"' 1
     LIMIT=15 ok "then it goes" 'all | grep -cE "^● (bash until|lua print)"' 0
+    local faint=$'\033[2;90m● '
+    ok "the finished call dims before it goes" 'grep -Fq -- "$faint" "$T/compact-frames" && echo yes' yes
+    $X pipe-pane
     # Errors are not hidden in compact view: a failed command stays, with what it gave.
     keys C-c; await 'n "› a draft"' 0
     keys '!!echo compact-error; exit 3' Enter; await 'n "  compact-error" "exit status: 3"' 1/1

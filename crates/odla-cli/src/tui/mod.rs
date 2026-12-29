@@ -88,6 +88,7 @@ const SPINNERS: usize = 8;
 /// How long the last finished call stays in compact view, grey, when no
 /// other call is running.
 const RECENT: Duration = Duration::from_secs(10);
+const RECENT_FADE: Duration = Duration::from_millis(150);
 const OUTPUT_ROWS: usize = 5;
 /// Of a command that the user ran, to see what it says.
 const SHELL_ROWS: usize = 50;
@@ -263,7 +264,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
         let idle = app.is_free() && app.leaving.is_none();
         app.tip.wait(idle, Instant::now());
         let wait = if dirty { Some(FRAME) } else { app.working.map(|_| SPIN).or_else(|| app.moves()) };
-        let next = wait.map(|wait| drawn + wait).into_iter().chain(app.reflow_at).chain(app.recent_at()).min();
+        let next = wait.map(|wait| drawn + wait).into_iter().chain(app.reflow_at).chain(app.recent_at).min();
         // All that happens is drawn.
         let sleep = app.setup.sleep_after.filter(|_| !dirty && app.can_sleep()).map(|after| drawn + after);
         tokio::select! {
@@ -385,7 +386,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                         Some(Err(_)) | None => return Ok(()),
                     },
                     // It is drawn above.
-                    () = until(app.reflow_at) => {}
+                    () = until(app.reflow_at.into_iter().chain(app.recent_at).min()) => {}
                     _ = hangup.recv() => return Ok(()),
                     _ = terminate.recv() => return Ok(()),
                 }
@@ -545,6 +546,8 @@ struct App {
     /// The last call that finished, with its name and when: shown grey in
     /// compact view while no other call runs, for RECENT.
     recent: Option<(String, View, Instant)>,
+    /// When the recent call as drawn will dim or disappear.
+    recent_at: Option<Instant>,
     /// The command that the user runs, and whether the model is told.
     shell: Option<(String, bool)>,
     /// Prompts sent that the agent has not taken up yet.
@@ -587,14 +590,25 @@ fn dim() -> Style {
     Style::new().fg(Color::DarkGray)
 }
 
-/// A finished call, grey all over.
-fn grey(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
-    lines.into_iter().map(|mut line| {
-        for span in &mut line.spans {
-            span.style = span.style.patch(dim());
-        }
-        line
-    }).collect()
+/// Style and deadline for this frame. Use faint rather than guessing the terminal's background.
+fn recent_frame(finished: Instant, now: Instant) -> Option<(Style, Instant)> {
+    let end = finished + RECENT;
+    let fade = end - RECENT_FADE;
+    if now < fade {
+        Some((dim(), fade))
+    } else if now < end {
+        Some((dim().add_modifier(Modifier::DIM), end))
+    } else {
+        None
+    }
+}
+
+/// The same tint for every span, keeping other styles like bold and links.
+fn tint(mut lines: Vec<Line<'static>>, style: Style) -> Vec<Line<'static>> {
+    for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
+        span.style = span.style.patch(style);
+    }
+    lines
 }
 
 /// Sets apart what the user types. The text has a fixed color too, to be readable on it in
@@ -654,6 +668,7 @@ impl App {
             doing: None,
             running: Vec::new(),
             recent: None,
+            recent_at: None,
             shell: None,
             pending: Vec::new(),
             working: None,
@@ -1112,21 +1127,8 @@ impl App {
         statuses.chain(self.panels.moves()).chain(dialog).min()
     }
 
-    /// The last finished call, while compact view still shows it: for RECENT
-    /// after it ended, and only while no other call runs.
-    fn recent_call(&self) -> Option<&(String, View, Instant)> {
-        let recent = self.recent.as_ref()?;
-        let shown = self.setup.shared.shows.compact && self.running.is_empty() && self.shell.is_none() && recent.2.elapsed() < RECENT;
-        shown.then_some(recent)
-    }
-
-    /// When the last finished call stops being shown, to wake the loop then.
-    fn recent_at(&self) -> Option<Instant> {
-        self.recent_call().map(|recent| recent.2 + RECENT)
-    }
-
     /// The rows below what is printed for good.
-    fn live(&self, width: usize, height: usize) -> Vec<Line<'static>> {
+    fn live(&mut self, width: usize, height: usize) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         let compact = self.setup.shared.shows.compact;
         if !self.printed.is_empty() {
@@ -1148,9 +1150,14 @@ impl App {
             lines.extend(about_lines(mark(*tell), &View::code("sh", command.as_str()).shortened(LINE_CHARS), width, Style::new().fg(Color::Yellow), self.setup.shared.shows.results));
             lines.push(Line::styled("  Running", dim()));
         }
-        if let Some((name, about, _)) = self.recent_call() {
-            // Grey, as it is finished: the calls that run are yellow.
-            lines.extend(grey(about_lines(name, about, width, dim(), self.setup.shared.shows.results)));
+        self.recent_at = None;
+        if compact && !self.asleep && self.running.is_empty() && self.shell.is_none()
+            && let Some((name, about, finished)) = &self.recent
+            && let Some((style, next)) = recent_frame(*finished, Instant::now())
+        {
+            lines.extend(tint(about_lines(name, about, width, dim(), self.setup.shared.shows.results), style));
+            // Keep the deadline of what was actually drawn, even if the write runs past it.
+            self.recent_at = Some(next);
         }
         for (kind, prompt) in &self.pending {
             let label = match kind {
@@ -2249,14 +2256,26 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_call_is_grey() {
-        let lines = grey(vec![Line::from(vec![
+    fn a_finished_call_dims_just_before_it_expires() {
+        let finished = Instant::now();
+        let end = finished + RECENT;
+        let fade = end - RECENT_FADE;
+        let faint = dim().add_modifier(Modifier::DIM);
+        assert_eq!(recent_frame(finished, fade - Duration::from_millis(1)), Some((dim(), fade)));
+        assert_eq!(recent_frame(finished, fade), Some((faint, end)));
+        assert_eq!(recent_frame(finished, end), None);
+        assert_eq!(recent_frame(finished, end + FRAME), None);
+    }
+
+    #[test]
+    fn a_fading_call_is_tinted_without_losing_its_styles() {
+        let faint = dim().add_modifier(Modifier::DIM);
+        let lines = tint(vec![Line::from(vec![
             Span::styled("● bash", Style::new().add_modifier(Modifier::BOLD)),
             Span::styled("ls", Style::new().fg(Color::Cyan)),
-        ])]);
-        let foregrounds: Vec<_> = lines[0].spans.iter().map(|span| span.style.fg).collect();
-        assert_eq!(foregrounds, [Some(Color::DarkGray), Some(Color::DarkGray)]);
-        assert!(lines[0].spans[0].style.add_modifier.contains(Modifier::BOLD));
+        ])], faint);
+        assert_eq!(lines[0].spans[0].style, faint.add_modifier(Modifier::BOLD));
+        assert_eq!(lines[0].spans[1].style, faint);
     }
 
     #[test]
