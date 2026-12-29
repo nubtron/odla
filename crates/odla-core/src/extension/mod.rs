@@ -6,6 +6,8 @@
 //! What it does for a session goes through that session's [`Host`].
 
 pub(crate) mod agents;
+#[cfg(debug_assertions)]
+mod answered;
 mod host;
 mod local;
 mod pr_guard;
@@ -17,6 +19,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
+use uuid::Uuid;
 
 pub use agents::{Agents, Delivery, Peer, restart_others, startup_wait};
 pub(crate) use host::{Held, hold};
@@ -25,7 +28,8 @@ pub(crate) use host::{Call, Running, State, from, go_to_background};
 
 use crate::agent::Event;
 use crate::dialog::WaitReason;
-use crate::message::ToolCall;
+use crate::mcp::auth::McpSignIn;
+use crate::message::{Message, ToolCall};
 use crate::model::{Effort, ModelError, Request, Turn};
 use crate::settings::Settings;
 use crate::tools::{Tool, ToolOutput};
@@ -44,6 +48,21 @@ pub enum Decision {
 pub struct CommandSpec {
     pub name: &'static str,
     pub about: &'static str,
+}
+
+/// A saved assistant message being rendered in the interface.
+#[derive(Clone, Copy, Debug)]
+pub struct ShownReply<'a> {
+    /// The message text as Markdown, with any changes by earlier extensions.
+    pub markdown: &'a str,
+    /// The entry in this session's file, both live and on replay.
+    pub id: Uuid,
+    /// The message requests tools, rather than just answering with text.
+    pub has_tool_calls: bool,
+    /// On replay, the earlier messages on the selected branch, in order,
+    /// including those not shown. Compacted history appears as a summary.
+    /// `None` when showing a live reply.
+    pub replay_before: Option<&'a [Arc<Message>]>,
 }
 
 /// All methods do nothing unless implemented.
@@ -101,12 +120,12 @@ pub trait Extension: Any + Send + Sync {
     /// all is easier to get from [`Event::Used`], which comes after this.
     fn model_replied(&self, _call: &ModelCall, _result: &Result<Turn, ModelError>, _host: &Host) {}
 
-    /// Other Markdown to show for a part of a reply, such as with links added. Extensions
-    /// after this one get that. The session and the model keep the original.
+    /// Other Markdown to show for a completed assistant message, such as with links
+    /// added. Extensions after this one get that. The session and model keep the original.
     ///
-    /// A part is one or more whole paragraphs, lists or the like, shown as soon as they
-    /// are complete, or again when a session is opened. The interface waits for this.
-    fn show_reply(&self, _markdown: &str, _host: &Host) -> Option<String> {
+    /// Called before the message goes into scrollback, also on replay. The host already
+    /// belongs to the session being shown. The interface waits for this, so be quick.
+    fn show_reply(&self, _reply: ShownReply<'_>, _host: &Host) -> Option<String> {
         None
     }
 
@@ -129,12 +148,25 @@ pub trait Extension: Any + Send + Sync {
     async fn user_command(&self, _command: &str, _host: &Host) -> Result<(), String> {
         Ok(())
     }
+
+    /// A sign-in to a server is waiting for its answer from a browser. Offered
+    /// once, with the server and the page to open. Take `sign_in.answer()` to
+    /// carry it — to a browser on another computer, say, through a helper —
+    /// and send the address it ends at, whole or from the path. The first to
+    /// take it wins; the listener on this computer and a paste race it. This
+    /// must be quick: spawn the carrying, as at `session_start`.
+    fn mcp_sign_in(&self, _sign_in: &mut McpSignIn, _host: &Host) {}
 }
 
 /// Makes an extension from its settings. `None` when it has no use here.
 type Load = fn(&Loader) -> anyhow::Result<Option<Arc<dyn Extension>>>;
 
 const BUILT_IN: &[(&str, Load)] = &[(agents::NAME, agents::load), (triggers::NAME, triggers::load), (pr_guard::NAME, pr_guard::load)];
+/// A stand-in that answers sign-ins from a socket, for `scripts/check-mcp.sh`.
+#[cfg(debug_assertions)]
+const TEST_HOOKS: &[(&str, Load)] = &[(answered::NAME, answered::load)];
+#[cfg(not(debug_assertions))]
+const TEST_HOOKS: &[(&str, Load)] = &[];
 
 /// Those that forbid something. When the file with the settings cannot be read, they
 /// are on, and see to it that nothing gets past them.
@@ -162,8 +194,8 @@ impl Loader<'_> {
 /// The extensions that are not turned off, and what is wrong with the others.
 pub fn load(settings: &Settings, interactive: bool, agent: Option<&str>) -> (Vec<Arc<dyn Extension>>, Vec<String>) {
     let mut found = Vec::new();
-    let mut problems = settings.problems(BUILT_IN.iter().chain(local::LOCAL).map(|(name, _)| *name));
-    for (name, load) in BUILT_IN.iter().chain(local::LOCAL) {
+    let mut problems = settings.problems(BUILT_IN.iter().chain(local::LOCAL).chain(TEST_HOOKS).map(|(name, _)| *name));
+    for (name, load) in BUILT_IN.iter().chain(local::LOCAL).chain(TEST_HOOKS) {
         if !settings.enabled(name, STRICT.contains(name)) {
             continue;
         }
@@ -204,10 +236,13 @@ async fn tool_result(all: &Loaded, call: &ToolCall, output: &mut ToolOutput) {
 }
 
 /// See [`Extension::show_reply`]. `None` when no extension changes it.
-pub(crate) fn show_reply(all: &Loaded, markdown: &str) -> Option<String> {
+pub(crate) fn show_reply(all: &Loaded, reply: ShownReply<'_>) -> Option<String> {
+    if reply.markdown.trim().is_empty() {
+        return None;
+    }
     let mut shown: Option<String> = None;
     for (extension, host) in all {
-        if let Some(changed) = extension.show_reply(shown.as_deref().unwrap_or(markdown), host) {
+        if let Some(changed) = extension.show_reply(ShownReply { markdown: shown.as_deref().unwrap_or(reply.markdown), ..reply }, host) {
             shown = Some(changed);
         }
     }

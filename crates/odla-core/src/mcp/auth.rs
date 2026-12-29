@@ -16,6 +16,7 @@ use rmcp::transport::auth::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::oneshot;
 use tokio::net::{TcpListener, TcpStream};
 
 use super::config::{OAuth, expand};
@@ -201,15 +202,60 @@ pub async fn manager(name: &str, url: &str, oauth: &OAuth, use_saved: bool) -> a
     Ok(manager)
 }
 
+/// A sign-in waiting for its answer from a browser, offered to extensions.
+/// One that takes the answer may carry the sign-in to a browser on another
+/// computer and hand back the address it ends at. See `Extension::mcp_sign_in`.
+/// Offered a sign-in's page, returns the channel to take its answer through, if it wants it.
+pub(crate) type SignInOffer = Box<dyn FnOnce(&str) -> Option<oneshot::Receiver<String>> + Send>;
+
+pub struct McpSignIn<'a> {
+    server: &'a str,
+    page: &'a str,
+    answer: Option<oneshot::Sender<String>>,
+}
+
+impl<'a> McpSignIn<'a> {
+    pub(crate) fn new(server: &'a str, page: &'a str, answer: oneshot::Sender<String>) -> Self {
+        Self { server, page, answer: Some(answer) }
+    }
+
+    /// The server being signed in to.
+    pub fn server(&self) -> &str {
+        self.server
+    }
+
+    /// The page to open in a browser.
+    pub fn page(&self) -> &str {
+        self.page
+    }
+
+    /// Take the answer, if an earlier extension has not. Send it the address
+    /// the browser ends at, whole or from the path: the path and query are enough.
+    pub fn answer(&mut self) -> Option<oneshot::Sender<String>> {
+        self.answer.take()
+    }
+
+    pub(crate) fn claimed(&self) -> bool {
+        self.answer.is_none()
+    }
+
+    /// The receiver, if the sender was taken.
+    pub(crate) fn into_receiver(self, receiver: oneshot::Receiver<String>) -> Option<oneshot::Receiver<String>> {
+        if self.answer.is_some() { None } else { Some(receiver) }
+    }
+}
+
 /// Sign in. `show` gets the page to open. The answer comes from the browser,
 /// or from `pasted`: the address that the browser ended at, for when it runs on
-/// another computer.
+/// another computer. An extension may instead take it (`extension` is offered
+/// the page and returns the channel to take, if it wants the sign-in).
 pub async fn login(
     name: &str,
     url: &str,
     oauth: &OAuth,
     show: &mut (dyn FnMut(&str) + Send),
     pasted: impl Future<Output = String>,
+    extension: Option<SignInOffer>,
 ) -> anyhow::Result<()> {
     let mut callback: Url = match &oauth.callback_url {
         Some(url) => url.parse().context("the callbackUrl is not an address")?,
@@ -261,21 +307,34 @@ pub async fn login(
     }
     let state = parameter(&page, "state").context("the sign-in page has no state")?;
     show(page.as_str());
+    // An extension may carry the sign-in to a browser elsewhere and hand the
+    // answer back. It races the listener and a paste, as they race each other:
+    // dropping its sender without sending only stops its branch.
+    let mut carried: futures::future::BoxFuture<'static, Option<String>> = match extension.and_then(|offer| offer(page.as_str())) {
+        Some(receiver) => Box::pin(async move { receiver.await.ok() }),
+        None => Box::pin(std::future::pending()),
+    };
     let answer = tokio::select! {
         answer = answer(&listener, &callback, &state) => answer?,
-        pasted = pasted => {
-            let answer: Url = pasted.trim().parse().context("that is not an address")?;
-            if parameter(&answer, "state").as_ref() != Some(&state) {
-                bail!("that address is not from this sign-in");
-            }
-            answer
-        }
+        pasted = pasted => checked_answer(&callback, &state, &pasted)?,
+        Some(sent) = carried.as_mut() => checked_answer(&callback, &state, &sent)?,
     };
     if let Some(error) = parameter(&answer, "error") {
         bail!("{}", parameter(&answer, "error_description").unwrap_or(error));
     }
     session.handle_callback_url(answer.as_str()).await?;
     Ok(())
+}
+
+/// An answer handed in from outside the browser on this computer: the address
+/// it ends at, whole or from the path. Only the one from this sign-in counts.
+fn checked_answer(callback: &Url, state: &str, text: &str) -> anyhow::Result<Url> {
+    let text = text.trim();
+    let answer: Url = text.parse().or_else(|_| callback.join(text)).context("that is not an address")?;
+    if parameter(&answer, "state").as_deref() != Some(state) {
+        bail!("that address is not from this sign-in");
+    }
+    Ok(answer)
 }
 
 fn parameter(url: &Url, name: &str) -> Option<String> {
@@ -310,4 +369,31 @@ async fn asked(mut stream: TcpStream, callback: &Url, state: &str) -> anyhow::Re
     stream.write_all(reply.as_bytes()).await?;
     stream.shutdown().await?;
     Ok(answer)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_is_checked() {
+        let callback: Url = "http://127.0.0.1:3000/callback".parse().unwrap();
+        let whole = checked_answer(&callback, "s", "http://127.0.0.1:3000/callback?code=c&state=s").unwrap();
+        assert_eq!(checked_answer(&callback, "s", "/callback?code=c&state=s").unwrap(), whole);
+        assert!(checked_answer(&callback, "s", "/callback?code=c&state=other").is_err());
+        assert!(checked_answer(&callback, "s", "/callback?code=c").is_err());
+    }
+
+    #[test]
+    fn a_sign_in_is_claimed_once() {
+        let (sender, receiver) = oneshot::channel();
+        let mut sign_in = McpSignIn::new("srv", "http://page", sender);
+        assert_eq!((sign_in.server(), sign_in.page()), ("srv", "http://page"));
+        assert!(sign_in.answer().is_some());
+        assert!(sign_in.answer().is_none());
+        assert!(sign_in.into_receiver(receiver).is_some());
+        let (sender, receiver) = oneshot::channel();
+        let sign_in = McpSignIn::new("srv", "http://page", sender);
+        assert!(!sign_in.claimed());
+        assert!(sign_in.into_receiver(receiver).is_none());
+    }
 }

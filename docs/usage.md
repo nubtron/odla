@@ -83,6 +83,9 @@ of the terminal's theme, but for the bar at the bottom. Code blocks have
 colors in Lua, shell, Rust, Python, SQL, JSON, YAML, TOML, diffs, and languages like
 JavaScript, Go, C and Java.
 
+While the model writes a reply, the terminal shows a preview near the prompt.
+The full reply goes into scrollback when that message finishes.
+
 Tables that are too wide wrap inside their cells. Where the columns would get too
 narrow to read, each row is shown as lines of `header: value` instead.
 When the terminal or tmux pane gets wider or narrower, the conversation is wrapped

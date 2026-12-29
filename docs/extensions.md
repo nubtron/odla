@@ -227,6 +227,16 @@ that runs running for so many seconds from now, instead of after its idle time; 
 undoes a hold. Neither it nor `host.stop_mcp(server)` starts one: `stop_mcp` stops it
 now if nothing is using it, and the next tool call starts it again.
 
+An extension can also carry a sign-in to an MCP server, for a browser that is
+not on this computer. When the user signs in, `mcp_sign_in(sign_in, host)` is
+asked once, with the server's name and the page to open. One that takes
+`sign_in.answer()` — to hand the page to a helper by a browser elsewhere, say,
+and take back the address it ends at — races the listener on this computer and
+the user's own paste, and the first answer odla accepts ends the sign-in. Send
+the address whole or from the path; the path and query are enough. The first
+extension to take it wins, and if none does, nothing changes. It is for
+compiled-in extensions, and the carrying itself must be spawned, never waited for.
+
 `host.set_env(env)` changes the environment of all commands of the session, also in tmux
 panes and with `!`, such as to use a project's virtual environment. `user_command` can
 refuse what the user runs with `!`.
@@ -240,11 +250,19 @@ instead: what `host.wake` or `host.queue` gave the last agent may be lost.
 A tool says with `show` how its calls look, and can give its result a `view`, as `edit`
 does with what it changed. `tool_result` can set that for the tools of others, too.
 
-`show_reply` changes how a reply looks, such as to make `owner/repo#123` a Markdown link,
-which a click opens. It gets the Markdown of each part that is complete and returns another,
-or `None` to leave it. Until then, the part is shown as it arrives. The session, the model and
-`/reply` keep the original, and `odla "..."` prints that. The interface waits for it, so it
-must be quick.
+`show_reply` changes how a reply looks, such as to make `owner/repo#123` a clickable
+Markdown link. It gets the whole saved assistant message's text as Markdown and returns
+other Markdown, or `None` to leave it alone. Until the message is saved, the terminal shows
+an untransformed preview. A stopped reply that was not saved is shown as-is. The session,
+the model and `/reply` keep the original, and `odla "..."` prints that.
+
+`ShownReply::id` is the same entry id live and on replay. `has_tool_calls` distinguishes
+a reply that asks to run tools from one that just answers. On replay, `replay_before` holds
+the preceding messages on the selected branch, including those too old to show. It is
+`None` live. If an extension follows the conversation in `on_event` and needs context
+at a particular reply, it can record that context by id when it sees `Event::Reply`.
+`host.session()` already refers to the session being shown. The interface waits for this
+hook, so don't read the session file or make network calls from it.
 
 `host.ask(view, choices)` asks the user for one of some choices. For anything else,
 `host.dialog()` gives an extension the place of the prompt and all keys, until it

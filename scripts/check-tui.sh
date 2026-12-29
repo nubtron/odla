@@ -278,6 +278,15 @@ reply(){
     ok "in one prompt" 'logged "narrow pane\\n\\nfirst answer\\n\\n> - second\\n\\nsecond answer"' 1; idle 2
     keys "slow one" Enter; await 'n "word0 "' 1; keys "/reply" Enter; await 'n "▌ Plan"' 1; keys "meanwhile" M-Enter
     ok "it works during a turn" 'n "⏳ > # Plan" "  meanwhile"' 1/1; keys Escape; await 'n Stopped.' 1
+    keys C-c "preview reply" Enter
+    ok "paragraphs show while the reply is still a preview" 'n PREVIEW-FIRST PREVIEW-SECOND' 1/1
+    ok "the preview is not yet a saved reply" 'logged PREVIEW-FIRST' 0
+    touch "$T/finish-reply"; idle 3
+    ok "the completed reply replaces the preview" 'n PREVIEW-FIRST PREVIEW-SECOND' 1/1
+    leave; $X new-window "sh"
+    tty=$($X display-message -p '#{pane_tty}' | sed 's#/dev/##')
+    start "" -c
+    ok "the same reply is shown on resume" 'n PREVIEW-FIRST PREVIEW-SECOND' 1/1
 }
 
 stash(){

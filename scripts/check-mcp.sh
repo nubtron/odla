@@ -36,6 +36,7 @@ cat > "$T/home/mcp.json" <<END
   "atlassian": {"url": "$url/dcr/mcp"},
   "slack": {"url": "$url/own/mcp", "oauth": {"clientId": "app", "clientSecret": "!echo s3cret", "scope": "read"}},
   "stale": {"url": "$url/stale/mcp", "oauth": {"clientId": "app", "clientSecret": "!echo s3cret", "scope": "read"}},
+  "rescued": {"url": "$url/own/mcp", "oauth": {"clientId": "app", "clientSecret": "!echo s3cret", "scope": "read"}},
   "noapp": {"url": "$url/own/mcp"},
   "looker": {$local_server, "excludeAgents": ["main"], "description": "Looks things up"}
 }}
@@ -114,10 +115,10 @@ ok "a sign-in that goes stale" "$(browser stale)" "Signed in."
 sleep 2.1
 ok "a stale sign-in is forgotten when it is used" "$(say 'lua:print(pcall(mcp.stale.search_issues{text = "x"}))' | grep -c 'sign in first')$(test -e "$T/home/mcp-auth/stale.json"; echo $?)" "11"
 
-$X new-session -d -x 200 -y 40 "$B --hide-compact"; sleep 1; shot(){ $X capture-pane -p -S - ; }
+$X new-session -d -x 200 -y 40 -e ODLA_TEST_SIGN_IN_SOCKET=$T/signin.sock "$B --hide-compact"; sleep 1; shot(){ $X capture-pane -p -S - ; }
 ok "servers at the start" "$(shot | grep -c 'atlassian, broken')" 1
 $X send-keys "/mcp" Enter; sleep .4; ok "/mcp" "$(shot | grep -cE '^(→ |  )(●|○) (slack .*own/mcp · signed in|atlassian .*dcr/mcp( · needs sign-in)?)$')" 2
-ok "/mcp shows those for other agents" "$(shot | grep -cE '^(→ |  )(●|○) looker .*stdio · not for main$')" 1
+$X send-keys End; sleep .4; for i in $(seq 20); do shot | grep -qE '^(→ |  )(●|○) looker .*stdio · not for main$' && break; sleep .2; done; ok "/mcp shows those for other agents" "$(shot | grep -cE '^(→ |  )(●|○) looker .*stdio · not for main$')" 1
 ok "a scout has them as its own" "$($X new-session -d -x 200 -y 40 -s scout "$B --agent scout --model $ODLA_MODEL --hide-compact"; sleep 1; $X send-keys -t scout /mcp Enter; sleep .4; $X capture-pane -p -t scout | grep -cE '^(→ |  )(●|○) looker .*stdio$'; $X kill-session -t scout)" 1
 mkdir "$T/only"; echo '{"mcpServers": {"looker": {"command": "x", "scout": true}}}' > "$T/only/mcp.json"
 ok "a server only for other agents is not none" "$($X new-session -d -x 200 -y 40 -s only "ODLA_HOME=$T/only $B --hide-compact"; sleep 1; $X send-keys -t only /mcp Enter; sleep .4; $X capture-pane -p -t only | grep -cE '^(→ |  )(●|○) looker  x · not for main$'; $X kill-session -t only)" 1
@@ -125,8 +126,10 @@ $X send-keys Escape; sleep .4; $X send-keys "/mcp" Enter; sleep .4; $X send-keys
 $X send-keys Escape; sleep .4; $X send-keys "/mcp" Enter Enter; sleep .4; ok "Enter on a server opens what can be done with it" "$(shot | grep -c '^→ Sign in$')" 1
 $X send-keys Escape; sleep .4; $X send-keys "/mcp slack" Enter; sleep .4; ok "/mcp <server> opens it" "$(shot | grep -c '^→ Sign out$')" 1
 $X send-keys Escape; sleep .4; $X send-keys "/mcp stale" Enter; sleep .4; ok "/mcp offers Sign in for a forgotten sign-in" "$(shot | grep -c '^→ Sign in$')" 1
+python3 "$here/mock-signin-helper.py" "$T/signin.sock" "$T/helper.log" & for i in $(seq 20); do test -S "$T/signin.sock" && break; sleep .2; done
+$X send-keys Escape; sleep .4; $X send-keys "/mcp login rescued" Enter; for i in $(seq 20); do shot | grep -q 'Signed in to rescued' && break; sleep .5; done; ok "an extension can answer a sign-in" "$(shot | grep -c 'Signed in to rescued')$(grep -c forwarded "$T/helper.log")" "11"
 $X send-keys Escape; sleep .4
-$X send-keys "/mcp login atlassian" Enter; sleep 1; ok "the page to sign in at" "$(shot | grep -c 'Sign in at this page')" 1
+$X send-keys "/mcp login atlassian" Enter; sleep 1; ok "the page to sign in at" "$(shot | grep -c 'dcr/authorize')" 1
 $X send-keys Escape; sleep .4; ok "Esc cancels" "$(shot | grep -c 'Not signed in.')" 1
 $X send-keys "/mcp login atlassian" Enter; sleep 1
 page=$(shot | tr -d '\n ' | sed "s#.*\($url/dcr/authorize.*\)Ifthebrowser.*#\1#"); to=$(curl -s -o /dev/null -w '%{redirect_url}' "$page")

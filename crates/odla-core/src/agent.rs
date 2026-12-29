@@ -21,7 +21,7 @@ use crate::compaction::{self, Job, Judge, KEEP, Log, PATIENT, Pending, Saved, To
 use crate::decision::DecisionModel;
 use crate::dialog::{Input, Step, WaitReason};
 use crate::duration;
-use crate::extension::{self, Call, CommandSpec, Extension, Hooks, Host, Loaded, Running, State};
+use crate::extension::{self, Call, CommandSpec, Extension, Hooks, Host, Loaded, Running, ShownReply, State};
 use crate::images;
 use crate::message::{Message, ToolCall, ToolFunction, ToolResultContent, UserContent};
 use crate::model::{Delta, Effort, ModelClient, ModelError, ReplyTime, Request, Turn, Usage, compaction_limit};
@@ -104,8 +104,8 @@ pub enum Event {
     /// Pending prompts removed without sending them to the model.
     PromptsCancelled(Vec<(PromptKind, String)>),
     Delta(Delta),
-    /// A model reply is complete, with its output timing.
-    Reply { usage: Usage, time: ReplyTime, miss: Option<CacheMiss> },
+    /// A model reply is complete and saved, with its entry id and output timing.
+    Reply { id: Uuid, message: Arc<Message>, usage: Usage, time: ReplyTime, miss: Option<CacheMiss> },
     /// A model was called, for the conversation or anything else. All that is spent
     /// is told here, once; what the provider does not report is missing in `usage`.
     Used { kind: CallKind, model: String, usage: Usage },
@@ -239,6 +239,23 @@ pub struct Agent {
 impl Agent {
     /// `history` is what [`Session::open`] returned, or empty.
     pub fn spawn(config: Config, session: Session, history: Vec<Message>) -> Self {
+        Self::spawn_inner(config, session, history, None::<fn(&Self, &Session, &[Arc<Message>])>)
+    }
+
+    /// Like [`Self::spawn`], with a callback to render the selected history. The
+    /// session is attached and extensions have started, but the worker has not run.
+    /// The history is in the same order as [`Session::ids`].
+    pub fn spawn_replaying(
+        config: Config, session: Session, history: Vec<Message>,
+        replay: impl FnOnce(&Self, &Session, &[Arc<Message>]),
+    ) -> Self {
+        Self::spawn_inner(config, session, history, Some(replay))
+    }
+
+    fn spawn_inner(
+        config: Config, session: Session, history: Vec<Message>,
+        replay: Option<impl FnOnce(&Self, &Session, &[Arc<Message>])>,
+    ) -> Self {
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (event_tx, events) = mpsc::unbounded_channel();
         let mut tools = config.tools.clone();
@@ -251,6 +268,7 @@ impl Agent {
         let mode = tools::without(&config.exclude_tools, &mut tools, config.tool_mode);
         let names: Vec<ToolSpec> = tools.iter().map(|tool| tool.spec()).collect();
         let shown = names.iter().map(|spec| spec.name.clone()).zip(tools.iter().cloned()).collect();
+        let agent = Self { commands, events, extra, tools: shown, extensions };
         let worker = Worker {
             specs: match mode {
                 ToolMode::Separate => names.clone(),
@@ -283,8 +301,13 @@ impl Agent {
             may_compact: true,
         };
         worker.share_state();
-        tokio::spawn(worker.run(command_rx));
-        Self { commands, events, extra, tools: shown, extensions }
+        let replayed = replay.is_some();
+        if let Some(replay) = replay {
+            worker.start_extensions();
+            replay(&agent, &worker.session, &worker.messages);
+        }
+        tokio::spawn(worker.run(command_rx, replayed));
+        agent
     }
 
     pub fn send(&self, command: Command) {
@@ -302,9 +325,9 @@ impl Agent {
         }
     }
 
-    /// What extensions want the user to see instead of `markdown`, a part of a reply.
-    pub fn show_reply(&self, markdown: &str) -> Option<String> {
-        extension::show_reply(&self.extensions, markdown)
+    /// What extensions want the user to see instead of the saved reply's Markdown.
+    pub fn show_reply(&self, reply: ShownReply<'_>) -> Option<String> {
+        extension::show_reply(&self.extensions, reply)
     }
 
     /// The commands that extensions add.
@@ -512,8 +535,14 @@ enum Compaction {
 }
 
 impl Worker {
-    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
+    fn start_extensions(&self) {
         self.hooks.session_start(&self.session.id, &self.config.cwd);
+    }
+
+    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>, replayed: bool) {
+        if !replayed {
+            self.start_extensions();
+        }
         // In `odla "..."`, the model waits for them itself.
         let _panes = self.config.patience.map(|_| AbortOnDropHandle::new(tokio::spawn(tmux::report(self.config.host.clone()))));
         let _agents = self.config.patience.map(|_| AbortOnDropHandle::new(tokio::spawn(tree::show(self.config.host.clone()))));
@@ -637,10 +666,10 @@ impl Worker {
         Ok(())
     }
 
-    fn push_reply(&mut self, message: Message, usage: &Usage) -> anyhow::Result<Option<CacheMiss>> {
+    fn push_reply(&mut self, message: Arc<Message>, usage: &Usage) -> anyhow::Result<Option<CacheMiss>> {
         self.set_used();
         let miss = self.session.append_reply(&message, usage)?;
-        self.messages.push(Arc::new(message));
+        self.messages.push(message);
         Ok(miss)
     }
 
@@ -1101,7 +1130,9 @@ impl Worker {
                 Message::Assistant(message) => message.tool_calls().cloned().collect(),
                 _ => Vec::new(),
             };
-            let miss = self.push_reply(turn.message, &turn.usage)?;
+            let message = Arc::new(turn.message);
+            let miss = self.push_reply(Arc::clone(&message), &turn.usage)?;
+            let id = self.session.last().expect("the reply was saved");
             self.replied = Some(SystemTime::now());
             if let Some(idle) = idle.take().filter(|idle| idle.as_secs() >= 60) {
                 self.log.write("resumed", json!({"idle": idle.as_secs(), "model": self.config.model_name,
@@ -1111,7 +1142,7 @@ impl Worker {
             self.share_state();
             // The session has it with the reply.
             self.config.host.count(CallKind::Reply, &self.config.model_name, &turn.usage);
-            self.emit(Event::Reply { usage: turn.usage, time: turn.time, miss });
+            self.emit(Event::Reply { id, message, usage: turn.usage, time: turn.time, miss });
             if turn.truncated {
                 self.emit(Event::Warning("The reply hit the model's output limit.".into()));
             }

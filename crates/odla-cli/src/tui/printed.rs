@@ -70,6 +70,9 @@ pub enum Item {
 
 impl Item {
     fn is_shown(&self, shows: Shows) -> bool {
+        if matches!(self, Self::Reply { shown: Some(shown), .. } if shown.is_empty()) {
+            return false;
+        }
         // In compact view the chat stays; calls, thinking and notes do not,
         // other than what went wrong: a failed call, and a note in yellow or
         // red, which is a warning or an error (the dim ones are the interface
@@ -423,6 +426,15 @@ mod tests {
         assert_eq!(printed.last_reply(), ["one", "two"]);
         let lines = text(&printed.lines(40, SHOWN));
         assert!(lines.contains(&"ONE".into()) && !lines.contains(&"one".into()));
+    }
+
+    #[test]
+    fn a_hidden_reply_can_still_be_quoted() {
+        let mut printed = Printed::default();
+        let item = Item::Reply { text: "original".into(), shown: Some(String::new()) };
+        assert!(printed.add(item, 40, SHOWN).is_empty());
+        assert!(printed.lines(40, SHOWN).is_empty());
+        assert_eq!(printed.last_reply(), ["original"]);
     }
 
     #[test]

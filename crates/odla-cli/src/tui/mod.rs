@@ -38,14 +38,14 @@ use crossterm::{cursor, execute, terminal};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use odla_core::agent::{Agent, Command, Event, Outcome, PromptKind, Why};
-use odla_core::message::{AssistantContent, Message, ToolCall, UserContent};
+use odla_core::message::{AssistantContent, AssistantMessage, Message, ToolCall, UserContent};
 use odla_core::mcp::Server;
 use odla_core::model::{Delta, Effort};
 use odla_core::config::{Config, ModelConfig};
 use odla_core::context;
 use odla_core::dialog::{Input as DialogInput, Step, WaitReason};
 use odla_core::duration;
-use odla_core::extension::{JOBS, restart_others, startup_wait, woken};
+use odla_core::extension::{JOBS, ShownReply, restart_others, startup_wait, woken};
 use odla_core::session::{InUse, Session, TreeNode, branch_message, branch_summary, is_summary, ran};
 use odla_core::settings::Settings;
 use odla_core::skills;
@@ -683,10 +683,10 @@ impl App {
         self.title = None;
         self.panels.clear();
         self.dialog = None;
-        self.replay(&history);
+        self.recent = None;
         self.session = session.path.clone();
         self.pane.session(&session);
-        self.agent = Agent::spawn(config, session, history);
+        self.agent = Agent::spawn_replaying(config, session, history, |agent, session, history| self.replay(agent, session, history));
         self.context = self.saved_context();
         self.cached = None;
         self.speed = Speed::default();
@@ -976,17 +976,13 @@ impl App {
         self.add(Item::Prompt(prompt.to_owned()));
     }
 
-    /// Print the reply's finished blocks, or all of it.
-    fn print_reply(&mut self, all: bool) {
-        let end = if all { self.reply.len() } else { markdown::last_block(&self.reply) };
-        let text: String = self.reply.drain(..end).collect();
-        // As for most deltas: no block is complete.
-        if text.trim().is_empty() {
-            return;
-        }
-        let shown = self.agent.show_reply(&text).map(|shown| clean(&shown));
+    fn add_reply(&mut self, text: String, shown: Option<String>) {
+        let shown = shown.map(|shown| clean(&shown));
         if !markdown::render(shown.as_ref().unwrap_or(&text), width()).is_empty() {
             self.add(Item::Reply { text, shown });
+        } else if shown.is_some() {
+            // An extension can hide a reply, but /reply still quotes the original.
+            self.add(Item::Reply { text, shown: Some(String::new()) });
         }
     }
 
@@ -999,9 +995,9 @@ impl App {
         }
     }
 
-    fn replay(&mut self, history: &[Message]) {
+    fn replay(&mut self, agent: &Agent, session: &Session, history: &[Arc<Message>]) {
         // Calls that failed, from their results: they stay shown in compact view.
-        let failed: Vec<String> = history.iter().flat_map(|message| match message {
+        let failed: Vec<String> = history.iter().flat_map(|message| match message.as_ref() {
             Message::User { content } => content.iter().filter_map(|part| match part {
                 UserContent::ToolResult(result) if result.is_error => Some(result.call.to_string()),
                 _ => None,
@@ -1012,8 +1008,8 @@ impl App {
         if skipped > 0 {
             self.note(&format!("{skipped} earlier messages are not shown."), dim());
         }
-        for (at, message) in history.iter().enumerate() {
-            match message {
+        for (at, (id, message)) in session.ids().iter().copied().zip(history).enumerate() {
+            match message.as_ref() {
                 Message::User { content } => {
                     for part in content {
                         if let UserContent::Text(text) = part {
@@ -1050,22 +1046,23 @@ impl App {
                 }
                 Message::Assistant(message) if at >= skipped => {
                     for part in &message.content {
-                        match part {
-                            AssistantContent::Text(text) => {
-                                self.reply = clean(&text.text);
-                                self.print_reply(true);
-                            }
-                            AssistantContent::Reasoning(reasoning) => {
-                                self.thought = clean(&reasoning.text);
-                                self.print_thought(true);
-                            }
-                            AssistantContent::ToolCall(call) => {
-                                let error = failed.iter().any(|id| *id == call.id.to_string());
-                                let dot = if error { Style::new().fg(Color::Red) } else { Style::new() };
-                                self.add_tool(call, dot, Output::Rows(Vec::new()), error);
-                            }
-                            _ => {}
+                        if let AssistantContent::Reasoning(reasoning) = part {
+                            self.thought = clean(&reasoning.text);
+                            self.print_thought(true);
                         }
+                    }
+                    let text = reply_markdown(message);
+                    let shown = agent.show_reply(ShownReply {
+                        markdown: &text, id, has_tool_calls: message.tool_calls().next().is_some(),
+                        replay_before: Some(&history[..at]),
+                    });
+                    self.add_reply(text, shown);
+                    for call in message.tool_calls() {
+                        let error = failed.iter().any(|id| *id == call.id.to_string());
+                        let dot = if error { Style::new().fg(Color::Red) } else { Style::new() };
+                        let name = odla_core::tools::lua::shown(call.function.name.as_str()).to_owned();
+                        let about = agent.show(call).shortened(LINE_CHARS);
+                        self.add(Item::Tool { name, about, dot, output: Output::Rows(Vec::new()), by_user: false, error });
                     }
                 }
                 _ => {}
@@ -1317,25 +1314,31 @@ impl App {
                     self.doing = None;
                     self.print_thought(true);
                 }
+                // Leave this in the live area until the whole message can be transformed.
                 self.reply.push_str(&clean(&text));
-                self.print_reply(false);
             }
             Event::Delta(Delta::Reasoning(text)) => {
                 self.speed.delta(&text);
-                // What it said before that is complete.
                 if !text.trim().is_empty() {
                     self.doing = None;
-                    self.print_reply(true);
                 }
                 self.thought.push_str(&clean(&text));
                 self.print_thought(false);
             }
             Event::Delta(Delta::Arguments(json)) => self.speed.delta(&json),
-            Event::Reply { usage, time, miss } => {
+            Event::Reply { id, message, usage, time, miss } => {
                 self.speed.reply(&usage, time);
                 self.doing = None;
-                self.print_reply(true);
+                self.reply = String::new();
                 self.print_thought(true);
+                if let Message::Assistant(message) = message.as_ref() {
+                    let text = reply_markdown(message);
+                    let shown = self.agent.show_reply(ShownReply {
+                        markdown: &text, id, has_tool_calls: message.tool_calls().next().is_some(),
+                        replay_before: None,
+                    });
+                    self.add_reply(text, shown);
+                }
                 if let Some(used) = usage.context_tokens() {
                     self.context = Some((used, self.setup.context_window()));
                 }
@@ -1437,8 +1440,9 @@ impl App {
                     self.unstash();
                 }
                 self.speed.drop_reply();
-                self.print_reply(true);
                 self.print_thought(true);
+                let partial = std::mem::take(&mut self.reply);
+                self.add_reply(partial, None);
                 self.doing = None;
                 self.running.clear();
                 if outcome != Outcome::Done && self.reload.take_if(|reload| reload.by_model).is_some() {
@@ -2062,18 +2066,9 @@ impl App {
             session.append(&message)?;
             history.push(message);
         }
-        // What extensions do belongs to the branch that is left.
-        self.model = None;
-        self.setup.shared.host.stop();
-        self.statuses.clear();
-        self.title = None;
-        self.panels.clear();
-        self.dialog = None;
         self.editor = Editor::new();
         self.note("Continuing from the session tree.", dim());
-        self.replay(&history);
-        self.agent = Agent::spawn(config, session, history);
-        self.context = self.saved_context();
+        self.open(config, session, history);
         if let Some(prompt) = node.prompt {
             self.editor.set(&prompt);
             self.update_menu();
@@ -2135,6 +2130,20 @@ fn prompt_lines(prompt: &str, width: usize, style: Style) -> Vec<Line<'static>> 
         lines.extend(wrap(&Line::from(vec![mark, Span::styled(line.to_owned(), style)]), width, &hang));
     }
     lines
+}
+
+/// Each separate text part starts a new block. Thinking and calls are not Markdown here.
+fn reply_markdown(message: &AssistantMessage) -> String {
+    let mut markdown = String::new();
+    for part in &message.content {
+        if let AssistantContent::Text(text) = part {
+            if !markdown.is_empty() {
+                markdown.push_str("\n\n");
+            }
+            markdown.push_str(&clean(&text.text));
+        }
+    }
+    markdown
 }
 
 /// What the model thinks, to tell apart from what it says.
@@ -2227,6 +2236,17 @@ fn home_relative(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_markdown_contains_all_and_only_the_assistants_text() {
+        let call = ToolCall::from_wire("call_1", odla_core::message::ToolFunction::new("bash".try_into().unwrap(), serde_json::json!({"command":"ignored"})));
+        let message = AssistantMessage::new(vec![
+            AssistantContent::text("First #8."),
+            AssistantContent::ToolCall(call),
+            AssistantContent::text("In owner/repo.\x1b[0m"),
+        ]);
+        assert_eq!(reply_markdown(&message), "First #8.\n\nIn owner/repo.");
+    }
 
     #[test]
     fn a_finished_call_is_grey() {
