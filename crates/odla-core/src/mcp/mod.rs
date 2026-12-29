@@ -22,7 +22,8 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, Implementation, JsonObject, ProtocolVersion, Tool,
+    CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ErrorCode, ErrorData, Implementation, JsonObject,
+    ProtocolVersion, Tool,
 };
 use rmcp::service::{ClientInitializeError, ClientLifecycleMode, RunningService, ServiceError, serve_client_with_lifecycle};
 use rmcp::transport::auth::AuthClient;
@@ -325,7 +326,17 @@ impl Server {
     }
 
     async fn start(&self) -> anyhow::Result<(Client, Vec<Tool>)> {
-        let mut opened = self.open(ClientLifecycleMode::Initialize).await?;
+        // Ask for the newest version that still has a handshake, not rmcp's
+        // default: that is 2026-07-28, which has none, and servers that only
+        // speak the handshake -- Datadog's, among others -- reject a version
+        // they do not know instead of answering with one they do.
+        let mut opened =
+            self.open(ClientLifecycleMode::Initialize, ProtocolVersion::LATEST_WITH_INITIALIZE).await?;
+        // Such a server says which versions it does support, so ask again
+        // for the newest of those that still has a handshake.
+        if let Some(version) = newest_supported_legacy(&opened, ProtocolVersion::LATEST_WITH_INITIALIZE) {
+            opened = self.open(ClientLifecycleMode::Initialize, version).await?;
+        }
         // The protocol of 2026-07-28 has no handshake. Older servers may hang
         // when they are asked for it, so it comes second.
         if let Err(error) = &opened
@@ -333,7 +344,7 @@ impl Server {
             && (self.config.url.is_some() || matches!(error, ClientInitializeError::JsonRpcError(_)))
         {
             let newer = ClientLifecycleMode::Discover { preferred_versions: vec![ProtocolVersion::V_2026_07_28] };
-            if let Ok(client) = self.open(newer).await? {
+            if let Ok(client) = self.open(newer, ProtocolVersion::V_2026_07_28).await? {
                 opened = Ok(client);
             }
         }
@@ -345,9 +356,13 @@ impl Server {
         Ok((client, tools))
     }
 
-    async fn open(&self, mode: ClientLifecycleMode) -> anyhow::Result<Result<Client, ClientInitializeError>> {
+    async fn open(
+        &self,
+        mode: ClientLifecycleMode,
+        version: ProtocolVersion,
+    ) -> anyhow::Result<Result<Client, ClientInitializeError>> {
         let Some(url) = &self.config.url else {
-            return Ok(serve_client_with_lifecycle(about_us(), self.spawn().await?, mode).await);
+            return Ok(serve_client_with_lifecycle(about_us(version), self.spawn().await?, mode).await);
         };
         let http = reqwest::Client::builder()
             .user_agent(concat!("odla/", env!("CARGO_PKG_VERSION")))
@@ -357,7 +372,7 @@ impl Server {
         // Without a sign-in, this sends requests as they are.
         let manager = auth::manager(&self.name, url, &self.config.oauth, !self.config.has_key()).await?;
         let transport = StreamableHttpClientTransport::with_client(AuthClient::new(http, manager), config);
-        Ok(serve_client_with_lifecycle(about_us(), transport, mode).await)
+        Ok(serve_client_with_lifecycle(about_us(version), transport, mode).await)
     }
 
     async fn headers(&self) -> anyhow::Result<HashMap<HeaderName, HeaderValue>> {
@@ -444,8 +459,30 @@ impl Connected {
     }
 }
 
-fn about_us() -> ClientConfig {
+fn about_us(version: ProtocolVersion) -> ClientConfig {
     ClientConfig::new(ClientCapabilities::default(), Implementation::new("odla", env!("CARGO_PKG_VERSION")))
+        .with_protocol_version(version)
+}
+
+/// The newest version with a handshake in the versions `error` says the
+/// server supports, when it rejected `asked` as one it does not know.
+fn newest_supported_legacy(
+    opened: &Result<Client, ClientInitializeError>,
+    asked: ProtocolVersion,
+) -> Option<ProtocolVersion> {
+    let Err(ClientInitializeError::JsonRpcError(error)) = opened else { return None };
+    let supported = supported(error)?;
+    supported
+        .into_iter()
+        .filter(|version| version.has_initialize() && version.as_str() < asked.as_str())
+        .max_by(|a, b| a.as_str().cmp(b.as_str()))
+}
+
+fn supported(error: &ErrorData) -> Option<Vec<ProtocolVersion>> {
+    if error.code != ErrorCode::UNSUPPORTED_PROTOCOL_VERSION {
+        return None;
+    }
+    serde_json::from_value(error.data.as_ref()?.get("supported")?.clone()).ok()
 }
 
 /// `path` with a leading `~/` expanded.

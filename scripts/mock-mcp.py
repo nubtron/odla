@@ -1,5 +1,7 @@
 """An MCP server for tests.
-  mock-mcp.py stdio [crash|many]   on stdin and stdout; `many` has 50 tools
+  mock-mcp.py stdio [crash|many|strict]
+                              on stdin and stdout; `many` has 50 tools; `strict` knows only
+                              protocol versions up to 2025-06-18 and rejects newer ones
   mock-mcp.py http <file>     writes its port to <file>. /open/mcp needs no sign-in; /dcr/mcp registers any app, like
                               Atlassian; /own/mcp takes only the app `app` with the secret `s3cret`, and has its sign-in
                               page at another address, like Slack; /far/mcp registers any app like /dcr/mcp, but its sign-in page
@@ -21,7 +23,9 @@ def call(name,a):
 def answer(m):
     if 'id' not in m: return None
     r=lambda x: {"jsonrpc":"2.0","id":m["id"],"result":x}; p=m.get("params") or {}
-    if m["method"]=="initialize": return r({"protocolVersion":p["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"1"},"instructions":"Mock instructions."})
+    if m["method"]=="initialize":
+        if "strict" in sys.argv and p["protocolVersion"]>"2025-06-18": return {"jsonrpc":"2.0","id":m["id"],"error":{"code":-32022,"message":"unsupported protocol version","data":{"supported":["2024-11-05","2025-03-26","2025-06-18"]}}}
+        return r({"protocolVersion":p["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"1"},"instructions":"Mock instructions."})
     if m["method"]=="tools/list": return r({"tools":TOOLS})
     if m["method"]=="tools/call": return r(call(p["name"],p.get("arguments") or {}))
     if m["method"]=="ping": return r({})
