@@ -6,8 +6,10 @@ model cannot be used, such as without its key, odla says so and uses the default
 or for `/resume` the current one.
 
 A session can be open in one odla at a time, as two would each go on without what the
-other adds. The lock goes with the process, so a crash leaves none behind. For a session
-that is open elsewhere, `/resume` and `--resume` offer to fork it, and `--continue` and
+other adds. The lock goes with the process, so a crash leaves none behind. A session file
+whose header was never written whole holds no conversation: `--continue` passes over it
+to the last saved session, and a reload carrying it starts it afresh. For a session that
+is open elsewhere, `/resume` and `--resume` offer to fork it, and `--continue` and
 `--session` do so with `--fork`: you go on in a copy with an id of its own. `--fork` also
 works when the session is not open, and [`/fork-tmux`](tmux.md) forks the current one.
 

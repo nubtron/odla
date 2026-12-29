@@ -648,7 +648,18 @@ impl Session {
     }
 
     pub fn latest_in(root: &Path, cwd: &Path) -> anyhow::Result<Option<PathBuf>> {
-        Ok(files(root, cwd)?.pop())
+        // A file with no whole header was never saved to: a crash between
+        // creating it and its first write, or a fork cut short.
+        Ok(files(root, cwd)?.into_iter().rev().find(|path| Self::has_header(path)))
+    }
+
+    /// Whether the file at `path` starts with a whole session header.
+    pub fn has_header(path: &Path) -> bool {
+        let Ok(file) = File::open(path) else { return false };
+        let mut line = String::new();
+        BufReader::new(file).read_line(&mut line).is_ok()
+            && line.ends_with('\n')
+            && matches!(serde_json::from_str::<Link>(&line), Ok(Link::Session { .. }))
     }
 
     /// What finds the session at `path` again from `cwd`: its id if it was started
@@ -920,11 +931,20 @@ impl Session {
         let file = private(OpenOptions::new().append(true).create_new(true)).open(&new.path)
             .with_context(|| format!("creating {}", new.path.display()))?;
         let mut file = std::io::BufWriter::new(file);
-        for line in [&header[..]].into_iter().chain(chain).chain(index.name).chain([&note[..]]) {
-            file.write_all(line)?;
-            file.write_all(b"\n")?;
+        let written = (|| -> anyhow::Result<()> {
+            for line in [&header[..]].into_iter().chain(chain).chain(index.name).chain([&note[..]]) {
+                file.write_all(line)?;
+                file.write_all(b"\n")?;
+            }
+            file.flush()?;
+            Ok(())
+        })();
+        // A cut-short fork is no session to open again; leave no file behind.
+        if written.is_err() {
+            drop(file);
+            let _ = fs::remove_file(&new.path);
         }
-        file.flush()?;
+        written?;
         Ok(new.path)
     }
 
@@ -985,12 +1005,15 @@ impl Session {
     /// Add an entry that is no part of the conversation, without the [`Session`]. `false`
     /// if there is no file, which comes with the first message.
     fn write_beside(path: &Path, entry: &Entry) -> anyhow::Result<bool> {
-        let file = match OpenOptions::new().append(true).open(path) {
+        let file = match OpenOptions::new().read(true).append(true).open(path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             file => file.with_context(|| format!("opening {}", path.display()))?,
         };
-        // It is just being made, and the header has to be first.
-        if file.metadata()?.len() == 0 {
+        // It is just being made, and the header has to be first: a header cut
+        // short has no whole first line, and writing after it would garble it.
+        let mut first = Vec::new();
+        BufReader::new(&file).read_until(b'\n', &mut first)?;
+        if !first.ends_with(b"\n") {
             return Ok(false);
         }
         let mut line = serde_json::to_vec(entry)?;
@@ -1032,18 +1055,43 @@ impl Session {
         if let Some(directory) = self.path.parent() {
             fs::create_dir_all(directory).with_context(|| format!("creating {}", directory.display()))?;
         }
-        let file = private(OpenOptions::new().read(true).append(true).create_new(true)).open(&self.path)
-            .with_context(|| format!("creating {}", self.path.display()))?;
-        let file = lock(file)?;
         let header = Entry::Session { version: VERSION, id: self.id.clone(), cwd: self.cwd.clone(), forked: None, starter: self.starter.clone() };
         let mut line = serde_json::to_vec(&header)?;
         line.push(b'\n');
-        if let Err(error) = Self::append_line(&file, &line) {
-            // A retry makes the file afresh, so the partial header must not stay.
+        // Not created here only if an earlier attempt, or a crash in one, left
+        // the file before its header was written whole. [`write`](Session::write)
+        // retries from `file: None`, so that alone must not block every later try.
+        let (file, created) = match private(OpenOptions::new().read(true).append(true).create_new(true)).open(&self.path) {
+            Ok(file) => (file, true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let file = private(OpenOptions::new().read(true).append(true)).open(&self.path)
+                    .with_context(|| format!("creating {}", self.path.display()))?;
+                (file, false)
+            }
+            Err(error) => return Err(error).with_context(|| format!("creating {}", self.path.display())),
+        };
+        // Not locked means another odla has it: not ours to take over or remove.
+        let locked = lock(file)?;
+        if !created {
+            let mut file = &*locked;
+            file.seek(SeekFrom::Start(0))?;
+            let mut first = Vec::new();
+            BufReader::new(file.try_clone()?).read_until(b'\n', &mut first)?;
+            if first.ends_with(b"\n") {
+                // A whole line is there already, header or not: never ours to take.
+                return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "File exists"))
+                    .with_context(|| format!("creating {}", self.path.display()));
+            }
+            file.set_len(0)?;
+        }
+        if let Err(error) = Self::append_line(&locked, &line) {
+            // Ours and empty: take it away so the next try can create it again,
+            // as a partial header must not stay. If even that fails, the next
+            // try finds it empty and starts here.
             let _ = fs::remove_file(&self.path);
             return Err(error);
         }
-        Ok(file)
+        Ok(locked)
     }
 }
 
@@ -1518,6 +1566,56 @@ mod tests {
         assert!(Session::find_in(root.path(), elsewhere, &id).is_err());
         let path = Session::name_in(root.path(), elsewhere, &session.path);
         assert_eq!(Session::find_in(root.path(), elsewhere, &path).unwrap(), session.path);
+    }
+
+    #[test]
+    fn a_header_that_will_not_write_leaves_no_file_behind() {
+        // A cwd that is not UTF-8 cannot be written into the header.
+        use std::os::unix::ffi::OsStrExt;
+        let root = tempfile::tempdir().unwrap();
+        let bad = std::ffi::OsStr::from_bytes(&[0xff]);
+        let mut session = Session::create_in(root.path(), Path::new(bad));
+        let path = session.path.clone();
+        let first = session.append(&Message::user("one")).unwrap_err();
+        assert!(!first.to_string().contains("File exists"), "{first}");
+        assert!(!path.exists());
+        // Tried again, it fails the same way, not with "File exists".
+        let second = session.append(&Message::user("one")).unwrap_err();
+        assert_eq!(second.to_string(), first.to_string());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_file_left_before_its_header_is_started_anyway() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/p");
+        for initial in [&b""[..], &b"{\"type\":\"sess"[..]] {
+            let mut session = Session::create_in(root.path(), cwd);
+            fs::create_dir_all(session.path.parent().unwrap()).unwrap();
+            fs::write(&session.path, initial).unwrap();
+            // Nothing may be written beside a header that is not whole.
+            assert!(!Session::set_name(&session.path, Some("x")).unwrap());
+            assert_eq!(fs::read(&session.path).unwrap(), initial);
+            session.append(&Message::user("one")).unwrap();
+            assert_eq!(Session::open(&session.path).unwrap().1, [Message::user("one")]);
+        }
+    }
+
+    #[test]
+    fn latest_passes_over_a_file_with_no_whole_header() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/p");
+        let mut session = Session::create_in(root.path(), cwd);
+        session.append(&Message::user("one")).unwrap();
+        let directory = directory(root.path(), cwd);
+        fs::write(directory.join("zzzz-empty.jsonl"), "").unwrap();
+        fs::write(directory.join("zzzzz-torn.jsonl"), "{\"type\":\"mess").unwrap();
+        assert_eq!(Session::latest_in(root.path(), cwd).unwrap(), Some(session.path.clone()));
+        // And a directory with only such a file has no latest.
+        let alone = Session::create_in(root.path(), Path::new("/q"));
+        fs::create_dir_all(alone.path.parent().unwrap()).unwrap();
+        fs::write(&alone.path, "").unwrap();
+        assert!(Session::latest_in(root.path(), Path::new("/q")).unwrap().is_none());
     }
 
     #[test]

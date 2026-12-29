@@ -984,8 +984,10 @@ impl App {
 
     /// Go on with the same conversation in an agent with `config`.
     fn restart(&mut self, config: odla_core::agent::Config) -> anyhow::Result<()> {
-        let (session, history) = if self.session.exists() {
+        let (session, history) = if Session::has_header(&self.session) {
             Session::open(&self.session)?
+        } else if self.session.exists() {
+            (Session::fresh_at(&self.session, &self.setup.cwd), Vec::new())
         } else {
             (self.setup.new_session(), Vec::new())
         };

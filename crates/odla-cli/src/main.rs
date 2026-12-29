@@ -544,8 +544,9 @@ async fn odla() -> anyhow::Result<()> {
         path => path,
     };
     let opened = path.map(|path| {
-        // A session a reload carries may not have a file yet.
-        if path.exists() { Session::open(&path) } else { Ok((Session::fresh_at(&path, &cwd), Vec::new())) }
+        // A session a reload carries may not have a file yet, or only one
+        // whose header was never written whole.
+        if Session::has_header(&path) { Session::open(&path) } else { Ok((Session::fresh_at(&path, &cwd), Vec::new())) }
     }).transpose().map_err(|error| {
         if error.is::<InUse>() { anyhow::anyhow!("{error} With --fork, you go on in a copy.") } else { error }
     })?;
