@@ -6,6 +6,8 @@
 //! What it does for a session goes through that session's [`Host`].
 
 pub(crate) mod agents;
+#[cfg(debug_assertions)]
+mod answered;
 mod host;
 mod local;
 mod pr_guard;
@@ -26,6 +28,7 @@ pub(crate) use host::{Call, Running, State, from, go_to_background};
 use crate::agent::Event;
 use crate::dialog::WaitReason;
 use crate::message::ToolCall;
+use crate::mcp::auth::McpSignIn;
 use crate::model::{Effort, ModelError, Request, Turn};
 use crate::settings::Settings;
 use crate::tools::{Tool, ToolOutput};
@@ -129,12 +132,25 @@ pub trait Extension: Any + Send + Sync {
     async fn user_command(&self, _command: &str, _host: &Host) -> Result<(), String> {
         Ok(())
     }
+
+    /// A sign-in to a server is waiting for its answer from a browser. Offered
+    /// once, with the server and the page to open. Take `sign_in.answer()` to
+    /// carry it — to a browser on another computer, say, through a helper —
+    /// and send the address it ends at, whole or from the path. The first to
+    /// take it wins; the listener on this computer and a paste race it. This
+    /// must be quick: spawn the carrying, as at `session_start`.
+    fn mcp_sign_in(&self, _sign_in: &mut McpSignIn, _host: &Host) {}
 }
 
 /// Makes an extension from its settings. `None` when it has no use here.
 type Load = fn(&Loader) -> anyhow::Result<Option<Arc<dyn Extension>>>;
 
 const BUILT_IN: &[(&str, Load)] = &[(agents::NAME, agents::load), (triggers::NAME, triggers::load), (pr_guard::NAME, pr_guard::load)];
+/// A stand-in that answers sign-ins from a socket, for `scripts/check-mcp.sh`.
+#[cfg(debug_assertions)]
+const TEST_HOOKS: &[(&str, Load)] = &[(answered::NAME, answered::load)];
+#[cfg(not(debug_assertions))]
+const TEST_HOOKS: &[(&str, Load)] = &[];
 
 /// Those that forbid something. When the file with the settings cannot be read, they
 /// are on, and see to it that nothing gets past them.
@@ -162,8 +178,8 @@ impl Loader<'_> {
 /// The extensions that are not turned off, and what is wrong with the others.
 pub fn load(settings: &Settings, interactive: bool, agent: Option<&str>) -> (Vec<Arc<dyn Extension>>, Vec<String>) {
     let mut found = Vec::new();
-    let mut problems = settings.problems(BUILT_IN.iter().chain(local::LOCAL).map(|(name, _)| *name));
-    for (name, load) in BUILT_IN.iter().chain(local::LOCAL) {
+    let mut problems = settings.problems(BUILT_IN.iter().chain(local::LOCAL).chain(TEST_HOOKS).map(|(name, _)| *name));
+    for (name, load) in BUILT_IN.iter().chain(local::LOCAL).chain(TEST_HOOKS) {
         if !settings.enabled(name, STRICT.contains(name)) {
             continue;
         }
