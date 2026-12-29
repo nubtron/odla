@@ -1,7 +1,7 @@
 //! Messages between the odlas that are open. Each listens on a socket named
 //! after its process, so who can be connected to is there, and an answer means
-//! that the message arrived. Nothing is kept in files, and nothing looks from
-//! time to time. tmux is not needed, but the id of a pane is an address.
+//! that the message arrived. Nothing is kept in files. tmux is not needed,
+//! but the id of a pane is an address.
 
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder};
@@ -29,6 +29,7 @@ use super::{CommandSpec, Extension, Host, Loader};
 use crate::agent::{Event, Outcome, PromptKind};
 use crate::dialog::WaitReason;
 use crate::mcp::keys;
+use crate::model::Delta;
 use crate::tools::{MAX_BYTES, Tool, ToolCtx, ToolOutput, ToolSpec, fit, parse, tmux, argument};
 use crate::session::{self, Session};
 use crate::paths;
@@ -41,6 +42,8 @@ const MAX_TEXT: usize = 32 * 1024;
 const MAX_LINE: u64 = 8 * MAX_BYTES as u64;
 /// How long another odla may take to answer.
 const PATIENCE: Duration = Duration::from_secs(2);
+/// Drawing the agent tree should not wait for a busy or restarting child.
+const ACTIVITY_WAIT: Duration = Duration::from_millis(100);
 /// How long one that restarts, as on `/reload`, is waited for.
 const RESTART: Duration = Duration::from_secs(3);
 /// How long an agent that is opened again may take to start.
@@ -80,6 +83,34 @@ pub enum Delivery {
     FollowUp,
 }
 
+/// A snapshot for the parent’s tree, not a message to its model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Activity {
+    Thinking,
+    Reading,
+    Searching,
+    RunningCommand,
+    Writing,
+    Summarizing,
+    #[serde(other)]
+    UsingTool,
+}
+
+impl Activity {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Thinking => "thinking",
+            Self::Reading => "reading files",
+            Self::Searching => "searching",
+            Self::RunningCommand => "running a command",
+            Self::Writing => "writing a reply",
+            Self::Summarizing => "summarizing",
+            Self::UsingTool => "using a tool",
+        }
+    }
+}
+
 /// What others are told about an odla.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -89,6 +120,9 @@ pub struct Peer {
     pub pane: Option<String>,
     pub cwd: PathBuf,
     pub working: bool,
+    /// Last activity of this turn, if the peer supplies it. No tool arguments or text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<Activity>,
     /// A human needs to answer, whether or not a turn is active.
     pub waiting: Option<WaitReason>,
     /// The start of the last prompt.
@@ -322,15 +356,30 @@ impl Extension for Agents {
                 now.turn.get_or_insert(by_user);
                 now.started = true;
                 now.me.working = true;
+                now.me.activity = Some(Activity::Thinking);
                 if *kind != PromptKind::Wake {
                     now.sent = 0;
                     now.me.about = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(ABOUT).collect();
                 }
             }
-            Event::Compacting => now.me.working = true,
+            Event::Compacting => {
+                now.me.working = true;
+                now.me.activity = Some(Activity::Summarizing);
+            }
+            Event::ToolStart(call) if now.me.working => {
+                now.me.activity = Some(match call.function.name.as_str() {
+                    "read" => Activity::Reading,
+                    "glob" | "mcp" => Activity::Searching,
+                    "bash" => Activity::RunningCommand,
+                    _ => Activity::UsingTool,
+                });
+            }
+            Event::Delta(Delta::Reasoning(_)) if now.me.working => now.me.activity = Some(Activity::Thinking),
+            Event::Delta(Delta::Text(_)) if now.me.working => now.me.activity = Some(Activity::Writing),
             Event::ToolEnd { call, .. } if call.function.name.as_str() == SEND => host.look_for_agents(),
             Event::Idle(outcome) => {
                 now.me.working = false;
+                now.me.activity = None;
                 if let (Some(parent), Some(by_user)) = (&self.0.parent, now.turn.take()) {
                     now.by_user |= by_user;
                     let keep = now.by_user;
@@ -485,6 +534,13 @@ async fn ask_within(patience: Duration, path: &Path, request: &Request) -> io::R
         Ok(serde_json::from_str(&line)?)
     })
     .await?
+}
+
+/// The agent opened by tmux execs odla in the pane's process. Ask only that
+/// socket, not every odla, and fall back to the pane's status if it cannot tell.
+pub(crate) async fn activity(dir: &Path, pid: u32, pane: &str) -> Option<Activity> {
+    let Reply::Peer(peer) = ask_within(ACTIVITY_WAIT, &socket(dir, pid), &Request::Who).await.ok()? else { return None };
+    if peer.working && peer.pane.as_deref() == Some(pane) { peer.activity } else { None }
 }
 
 /// What `command` prints, from the agent that started this one. `None` if there
@@ -922,9 +978,34 @@ mod tests {
     #[test]
     fn peer_wait_reasons_are_compatible() {
         let old: Peer = serde_json::from_value(json!({"working": true})).unwrap();
-        assert_eq!(old.waiting, None);
-        let new: Peer = serde_json::from_value(json!({"waiting": "another_reason"})).unwrap();
-        assert_eq!(new.waiting, Some(WaitReason::Dialog));
+        assert_eq!((old.waiting, old.activity), (None, None));
+        let new: Peer = serde_json::from_value(json!({"waiting": "another_reason", "activity": "another_activity"})).unwrap();
+        assert_eq!((new.waiting, new.activity), (Some(WaitReason::Dialog), Some(Activity::UsingTool)));
+    }
+
+    #[tokio::test]
+    async fn activity_is_only_visible_while_the_child_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut parent = one(dir.path(), pids().0, "a", None);
+        let child = one(dir.path(), pids().1, "b", Some("a"));
+        child.agents.0.now.lock().unwrap().me.pane = Some("%42".into());
+        let run = dir.path().join("run");
+        let current = || activity(&run, pids().1, "%42");
+        assert_eq!(current().await, None);
+        child.event(prompt(PromptKind::Steering));
+        assert_eq!(current().await, Some(Activity::Thinking));
+        assert_eq!(activity(&run, pids().1, "%43").await, None);
+        child.event(Event::Delta(Delta::Text("not yet a report".into())));
+        assert_eq!(current().await, Some(Activity::Writing));
+        assert!(parent.commands.try_recv().is_err());
+        child.event(Event::Idle(Outcome::Failed("no quota".into())));
+        assert!(parent.woken().await.ends_with("failed: no quota"));
+        assert_eq!(current().await, None);
+        child.event(prompt(PromptKind::Steering));
+        assert_eq!(current().await, Some(Activity::Thinking));
+        child.event(Event::Idle(Outcome::Aborted));
+        assert_eq!(current().await, None);
+        assert!(parent.commands.try_recv().is_err());
     }
 
     #[tokio::test]

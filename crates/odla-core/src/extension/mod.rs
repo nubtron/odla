@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-pub use agents::{Agents, Delivery, Peer, restart_others, startup_wait};
+pub use agents::{Activity, Agents, Delivery, Peer, restart_others, startup_wait};
 pub(crate) use host::{Held, hold};
 pub use host::{Host, JOBS, ModelCall, RoleModel, RunningCall, State as SessionState, Waiting, woken};
 pub(crate) use host::{Call, Running, State, from, go_to_background};
