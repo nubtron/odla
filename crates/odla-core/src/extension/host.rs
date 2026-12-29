@@ -26,6 +26,7 @@ use crate::decision::DecisionModel;
 use crate::dialog::{Choices, Dialog, Input, Step, WaitReason};
 use crate::extension::{Extension, LOOKING, Loaded};
 use crate::mcp::Servers;
+use crate::mcp::auth::McpSignIn;
 use crate::message::{ToolCall, ToolFunction};
 use crate::model::{Delta, Effort, ModelClient, ModelError, Pricing, Request, Turn, Usage};
 use crate::provider::{ModelInfo, RigClient};
@@ -203,7 +204,11 @@ impl Host {
 
     /// `mcp`: the servers of the session, which extensions then share with the model.
     pub fn with_mcp(info: InfoSource, mcp: Arc<Servers>) -> Self {
-        Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), info, mcp, calls: Mutex::default(), opened: Notify::new(), agents: Notify::new(), dialogs: Mutex::default(), dialog_turn: Arc::default(), asking: watch::Sender::new(0) }) }
+        let servers = Arc::clone(&mcp);
+        let host = Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), info, mcp, calls: Mutex::default(), opened: Notify::new(), agents: Notify::new(), dialogs: Mutex::default(), dialog_turn: Arc::default(), asking: watch::Sender::new(0) }) };
+        let offered = host.clone();
+        servers.set_sign_in_hook(Arc::new(move |sign_in| offered.mcp_sign_in(sign_in)));
+        host
     }
 
     /// Of the extension that has this.
@@ -271,6 +276,17 @@ impl Host {
             let one: Arc<dyn Any + Send + Sync> = Arc::clone(one) as _;
             one.downcast().ok()
         })
+    }
+    /// Offer a sign-in to the extensions, until one takes its answer. See
+    /// [`Extension::mcp_sign_in`].
+    pub(crate) fn mcp_sign_in(&self, sign_in: &mut McpSignIn) {
+        let Some(all) = self.shared.link.lock().unwrap().extensions.as_ref().and_then(Weak::upgrade) else { return };
+        for (extension, host) in all.iter() {
+            extension.mcp_sign_in(sign_in, host);
+            if sign_in.claimed() {
+                break;
+            }
+        }
     }
 
     /// Count a call of `model` that made no message, and save that in the session.
@@ -798,6 +814,39 @@ mod tests {
         // The host does not keep them.
         drop(hooks);
         assert!(host.extension::<One>().is_none());
+    }
+
+    #[test]
+    fn a_sign_in_is_offered_until_one_extension_takes_it() {
+        struct Passing(Arc<Mutex<Vec<&'static str>>>);
+        struct Taking(Arc<Mutex<Vec<&'static str>>>);
+        impl Extension for Passing {
+            fn name(&self) -> &'static str { "passing" }
+            fn mcp_sign_in(&self, sign_in: &mut McpSignIn, _host: &Host) {
+                self.0.lock().unwrap().push(self.name());
+                let _ = sign_in.server();
+            }
+        }
+        impl Extension for Taking {
+            fn name(&self) -> &'static str { "taking" }
+            fn mcp_sign_in(&self, sign_in: &mut McpSignIn, _host: &Host) {
+                self.0.lock().unwrap().push(self.name());
+                assert!(sign_in.answer().is_some());
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let host = Host::new(|_| None);
+        let _hooks = Hooks::new(&[Arc::new(Passing(seen.clone())), Arc::new(Taking(seen.clone())), Arc::new(Passing(seen.clone()))], &host, unbounded_channel().0);
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let mut sign_in = McpSignIn::new("srv", "http://page", sender);
+        host.mcp_sign_in(&mut sign_in);
+        assert_eq!(seen.lock().unwrap().as_slice(), ["passing", "taking"]);
+        assert!(sign_in.into_receiver(receiver).is_some());
+        // One that takes nothing leaves the answer where it was.
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let mut sign_in = McpSignIn::new("srv", "http://page", sender);
+        Host::new(|_| None).mcp_sign_in(&mut sign_in);
+        assert!(sign_in.into_receiver(receiver).is_none());
     }
 
     #[test]

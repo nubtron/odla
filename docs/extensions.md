@@ -227,6 +227,16 @@ that runs running for so many seconds from now, instead of after its idle time; 
 undoes a hold. Neither it nor `host.stop_mcp(server)` starts one: `stop_mcp` stops it
 now if nothing is using it, and the next tool call starts it again.
 
+An extension can also carry a sign-in to an MCP server, for a browser that is
+not on this computer. When the user signs in, `mcp_sign_in(sign_in, host)` is
+asked once, with the server's name and the page to open. One that takes
+`sign_in.answer()` — to hand the page to a helper by a browser elsewhere, say,
+and take back the address it ends at — races the listener on this computer and
+the user's own paste, and the first answer odla accepts ends the sign-in. Send
+the address whole or from the path; the path and query are enough. The first
+extension to take it wins, and if none does, nothing changes. It is for
+compiled-in extensions, and the carrying itself must be spawned, never waited for.
+
 `host.set_env(env)` changes the environment of all commands of the session, also in tmux
 panes and with `!`, such as to use a project's virtual environment. `user_command` can
 refuse what the user runs with `!`.

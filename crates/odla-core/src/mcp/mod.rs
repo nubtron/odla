@@ -7,7 +7,7 @@
 //! What other crates call returns boxed futures: otherwise all of rmcp would be
 //! compiled a second time for them, which is 2 MB.
 
-mod auth;
+pub(crate) mod auth;
 mod config;
 pub(crate) mod keys;
 
@@ -31,7 +31,7 @@ use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::RoleClient;
 use tokio::io::AsyncReadExt;
 use tokio::process::ChildStderr;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 use tokio::time::{Instant, sleep_until, timeout};
 
 pub use config::ServerConfig;
@@ -52,12 +52,17 @@ const COMPLAINTS: usize = 2000;
 
 type Client = RunningService<RoleClient, ClientConfig>;
 
+/// What sign-ins are offered to, once the host sets it: the extensions. See
+/// `extension::Extension::mcp_sign_in`.
+pub type SignInHook = Arc<dyn Fn(&mut auth::McpSignIn) + Send + Sync>;
+
 /// The servers in `mcp.json`.
 #[derive(Default)]
 pub struct Servers {
     servers: BTreeMap<String, Arc<Server>>,
     /// What is wrong with the file.
     pub problems: Vec<String>,
+    sign_in_hook: Arc<std::sync::Mutex<Option<SignInHook>>>,
 }
 
 pub struct Server {
@@ -71,6 +76,8 @@ pub struct Server {
     complaints: Arc<std::sync::Mutex<Vec<u8>>>,
     /// Why its last start failed, if it has not run since.
     last_error: std::sync::Mutex<Option<String>>,
+    /// Shared with the other servers of its load: set once, on `Servers`.
+    sign_in_hook: Arc<std::sync::Mutex<Option<SignInHook>>>,
 }
 
 struct Connection {
@@ -100,11 +107,18 @@ impl Servers {
     /// a server's own `idleMinutes` goes over it. See [`ServerConfig::idle`].
     pub fn load(cwd: &Path, idle_after: Option<Duration>) -> Self {
         let (servers, problems) = config::load(&paths::mcp());
+        let sign_in_hook = Arc::default();
         let server = |(name, config): (String, ServerConfig)| {
             let idle = config.idle(idle_after);
-            (name.clone(), Arc::new(Server { name, config, idle, cwd: cwd.to_owned(), connection: Mutex::default(), complaints: Arc::default(), last_error: std::sync::Mutex::default() }))
+            (name.clone(), Arc::new(Server { name, config, idle, cwd: cwd.to_owned(), connection: Mutex::default(), complaints: Arc::default(), last_error: std::sync::Mutex::default(), sign_in_hook: Arc::clone(&sign_in_hook) }))
         };
-        Self { servers: servers.into_iter().map(server).collect(), problems }
+        Self { servers: servers.into_iter().map(server).collect(), problems, sign_in_hook }
+    }
+
+    /// Offer sign-ins to this, which the host sets to its extensions. Each
+    /// server keeps the same one, also when it moves to another set.
+    pub fn set_sign_in_hook(&self, hook: SignInHook) {
+        *self.sign_in_hook.lock().unwrap() = Some(hook);
     }
 
     /// Take out those that the `agent` does not get. One that excludes a type that is
@@ -213,7 +227,17 @@ impl Server {
         if self.config.has_key() {
             bail!("`{}` signs in with the header in mcp.json", self.name);
         }
-        auth::login(&self.name, url, &self.config.oauth, show, pasted).await?;
+        let hook = self.sign_in_hook.lock().unwrap().clone();
+        let name = self.name.clone();
+        let carried = hook.map(|hook| {
+            Box::new(move |page: &str| {
+                let (answer, receiver) = oneshot::channel();
+                let mut sign_in = auth::McpSignIn::new(&name, page, answer);
+                hook(&mut sign_in);
+                sign_in.into_receiver(receiver)
+            }) as auth::SignInOffer
+        });
+        auth::login(&self.name, url, &self.config.oauth, show, pasted, carried).await?;
         self.close().await;
         Ok(())
     }
