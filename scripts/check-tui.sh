@@ -396,16 +396,17 @@ defaults = {compact_at = 40000$2${mode:+, tools = "separate"}}
 EOF
     }
     written(){ grep -c '"characters":' $T/home/compactions.jsonl; }
+    judged(){ grep -c '"event":"judged"' $T/home/compactions.jsonl; }
     set_up; start; keys "hello" Enter; idle 1; keys "usetool" Enter; idle 2; keys "bigtool yes" Enter; idle 3
     ok "a summary is written when a task is done" written 1; ok "and not yet used" 'n "Summed up"' 0
     keys "now something else" Enter; idle 4; ok "a new task starts from it" 'n "Summed up the conversation for a new task: 20k → "' 1
     ok "the session has it" 'logged MOCK-COMPACTION-SUMMARY' 1
-    leave; local asked=$(grep -c judged $T/home/compactions.jsonl); $X clear-history; set_up "compact_at_checkpoints = false" ", cache_minutes = 0.05"; start
+    leave; local asked=$(judged); $X clear-history; set_up "compact_at_checkpoints = false" ", cache_minutes = 0.05"; start
     keys "hello" Enter; idle 5; keys "usetool" Enter; idle 6; keys "bigtool yes" Enter; idle 7
     ok "one is written before the provider forgets" written 2; sleep 1; keys "back again" Enter; idle 8
     ok "and used after that" 'n "Summed up the conversation after a long break: 20k → "' 1
     ok "the log is private and has no text" 'ls -l $T/home/compactions.jsonl | cut -c1-10; grep -c bigtool $T/home/compactions.jsonl' $'-rw-------\n0'
-    ok "without questions when they are turned off" 'grep -c judged $T/home/compactions.jsonl' $asked
+    ok "without compaction questions when they are turned off" judged $asked
     leave; $X clear-history; set_up "compact_at_checkpoints = false; summarize_after = 0.03; summarize_after_unknown_cache_only = true"; start
     keys "hello" Enter; idle 9; keys "usetool" Enter; idle 10; keys "bigtool yes" Enter; idle 11
     ok "one is written after summarize_after" 'grep -c "\"on\":\"timer\"" $T/home/compactions.jsonl' 1; ok "all of it" written 3

@@ -109,6 +109,21 @@ A mistake in one of these turns off only the extension it is about, and is shown
   sandbox: what a script prints, such as a stranger's comment, goes to a model that can
   run commands.
 
+- `continuations` can suggest a one-shot trigger before the agent goes idle. For
+  example, after the agent pushes a CI change, the first run may still be pending.
+  In an ordinary interactive session with `trigger` available and a
+  [decision model](models.md#a-decision-model) set, the extension can ask it whether
+  the reply leaves a result pending and whether an external event could help. It
+  asks at most once per user prompt after tool use, and skips the check while an
+  odla background job already has a result to report later. A slow or unavailable
+  decision model does not stop the turn.
+
+  The configured provider sees bounded excerpts of the user prompt and assistant
+  reply, plus active trigger names, but not raw tool arguments or output. The
+  session records the suggestion if there is one. The main model chooses whether
+  to set a trigger; the extension does not set one or run commands. Set
+  `extensions.continuations = false` in `init.lua` to stop these automatic checks.
+
 - `agents` lets open odlas send each other messages, in tmux or not. `agents` and
   `/agents` list them, and `agent_send` writes to one by its tmux pane, its session, or
   as `parent`. An agent that odla started can be closed: a message to its session opens
@@ -140,6 +155,11 @@ does, change or block calls, work in the background, and give the agent somethin
 `host.wake(text)` at its next step, `host.queue(text)` once its work is done. `Event::Used`
 tells it the tokens and cost of every call of a model, with what the call was for,
 also of those that an extension makes with `host.model(role)` or `host.decision_model()`.
+
+`before_settle` sees the last reply to a user prompt before the agent goes idle.
+Return text to give the agent one more step, or `None` to leave it alone. The
+first suggestion wins and its reply is not checked again. New input or Esc
+cancels the hook; keep any checks short so an ordinary reply can end promptly.
 
 To see where tokens go, `model_called` gets each request as it is sent: the system prompt,
 the tools and all messages, with what the call is for, the model's price and its context

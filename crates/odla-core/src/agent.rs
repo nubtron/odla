@@ -21,7 +21,7 @@ use crate::compaction::{self, Job, Judge, KEEP, Log, PATIENT, Pending, Saved, To
 use crate::decision::DecisionModel;
 use crate::dialog::{Input, Step, WaitReason};
 use crate::duration;
-use crate::extension::{self, Call, CommandSpec, Extension, Hooks, Host, Loaded, Running, ShownReply, State};
+use crate::extension::{self, Call, CommandSpec, Extension, Hooks, Host, Loaded, Running, Settling, ShownReply, State};
 use crate::images;
 use crate::message::{Message, ToolCall, ToolFunction, ToolResultContent, UserContent};
 use crate::model::{Delta, Effort, ModelClient, ModelError, ReplyTime, Request, Turn, Usage, compaction_limit};
@@ -201,8 +201,9 @@ pub struct Config {
     /// Kept in the session, to go on with the same model later.
     pub model_name: String,
     pub compaction_model: Option<CompactionModel>,
-    /// Says where the conversation can be summed up. It is sent parts of it.
-    pub judge: Option<Arc<DecisionModel>>,
+    /// For judgments about parts of the conversation, if the user set one.
+    pub decisions: Option<Arc<DecisionModel>>,
+    pub compact_at_checkpoints: bool,
     /// How long after a reply to write a summary for later, whatever the provider remembers.
     pub summarize_after: Option<Duration>,
     /// Where to note what was summed up and why.
@@ -889,9 +890,13 @@ impl Worker {
         Some((after.saturating_sub(since(replied)), timer))
     }
 
+    fn checkpoint_judge(&self) -> Option<&Arc<DecisionModel>> {
+        self.config.decisions.as_ref().filter(|_| self.config.compact_at_checkpoints)
+    }
+
     /// Ask whether the task is done.
     fn judge_end(&mut self) {
-        let Some(model) = &self.config.judge else { return };
+        let Some(model) = self.checkpoint_judge() else { return };
         if self.context() < self.worth_it() || self.is_fresh(2) || !self.inbox.lock().unwrap().prompts.is_empty() {
             return;
         }
@@ -923,7 +928,7 @@ impl Worker {
             self.use_pending(Why::Forgotten).await?;
             return Ok(());
         }
-        let (Some(model), Some(prompt)) = (&self.config.judge, prompt) else { return Ok(()) };
+        let (Some(model), Some(prompt)) = (self.checkpoint_judge(), prompt) else { return Ok(()) };
         let judge = Judge { model: Arc::clone(model), log: self.log.clone() };
         let state = compaction::state(&self.messages[..self.messages.len() - 1]);
         let new = tokio::select! {
@@ -1070,6 +1075,7 @@ impl Worker {
         let (mut last_calls, mut times) = (Vec::new(), 0);
         // How many replies in a row made only one quick call.
         let mut single = 0;
+        let (mut settle_prompt, mut used_tools) = (None, false);
         loop {
             if self.cancel.is_cancelled() {
                 return Ok(Outcome::Aborted);
@@ -1097,10 +1103,16 @@ impl Worker {
                 let typed = (kind != PromptKind::Wake).then(|| text.clone());
                 if typed.is_some() {
                     self.config.host.prompted();
+                    used_tools = false;
                 }
                 self.emit(Event::Prompt { kind, text });
                 if starting {
                     self.use_early(typed.as_deref()).await?;
+                }
+                if typed.is_some() {
+                    settle_prompt = typed;
+                }
+                if starting {
                     break;
                 }
                 prompt = self.inbox.lock().unwrap().take(false);
@@ -1142,14 +1154,18 @@ impl Worker {
             self.share_state();
             // The session has it with the reply.
             self.config.host.count(CallKind::Reply, &self.config.model_name, &turn.usage);
-            self.emit(Event::Reply { id, message, usage: turn.usage, time: turn.time, miss });
+            self.emit(Event::Reply { id, message: Arc::clone(&message), usage: turn.usage, time: turn.time, miss });
             if turn.truncated {
                 self.emit(Event::Warning("The reply hit the model's output limit.".into()));
             }
             needs_reply = !calls.is_empty();
             if !needs_reply {
+                if let Some(prompt) = settle_prompt.take().filter(|_| !turn.truncated) {
+                    self.before_settle(&prompt, &message, id, used_tools).await;
+                }
                 continue;
             }
+            used_tools = true;
             let same = calls.iter().map(|call| (call.function.name.to_string(), call.function.arguments_json().to_string())).collect();
             times = if last_calls == same { times + 1 } else { 1 };
             last_calls = same;
@@ -1196,6 +1212,27 @@ impl Worker {
             if self.cancel.is_cancelled() || !self.compact_for_model().await {
                 return Ok(Outcome::Aborted);
             }
+        }
+    }
+
+    async fn before_settle(&self, prompt: &str, reply: &Message, reply_id: Uuid, used_tools: bool) {
+        let turn = Settling {
+            prompt, reply, used_tools, tools: &self.caller.names, decisions: self.config.decisions.as_deref(),
+            log: &self.log, reply_id,
+        };
+        let news = async {
+            while self.inbox.lock().unwrap().prompts.is_empty() {
+                self.news.notified().await;
+            }
+        };
+        let suggestion = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => None,
+            () = news => None,
+            suggestion = self.hooks.before_settle(turn) => suggestion,
+        };
+        if let Some(text) = suggestion {
+            self.inbox.lock().unwrap().prompts.push_back(Waiting::new(PromptKind::Wake, text));
         }
     }
 

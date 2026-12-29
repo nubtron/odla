@@ -133,23 +133,24 @@ mod tests {
     #[test]
     fn extensions_are_on_unless_turned_off() {
         for on in ["", "-- nothing yet", "extensions = nil", "extensions.triggers = true", "extensions.triggers = {every = 5}"] {
-            assert_eq!(loaded(on), (vec!["agents", "triggers"], vec![]), "{on}");
+            assert_eq!(loaded(on), (vec!["agents", "triggers", "continuations"], vec![]), "{on}");
         }
-        assert_eq!(loaded("extensions.triggers = false"), (vec!["agents"], vec![]));
+        assert_eq!(loaded("extensions.triggers = false"), (vec!["agents", "continuations"], vec![]));
+        assert_eq!(loaded("extensions.continuations = false"), (vec!["agents", "triggers"], vec![]));
         assert!(extension::load(&Settings::load_from(Path::new("/no/such/file")), true, None).1.is_empty());
     }
 
     #[test]
     fn the_guard_is_on_once_it_is_set_up() {
         for on in ["{allowed = {'a/b'}}", "{allowed = {}}", "{alowed = {'a/b'}}"] {
-            assert_eq!(loaded(&format!("extensions['pr-guard'] = {on}")), (vec!["agents", "triggers", "pr-guard"], vec![]), "{on}");
+            assert_eq!(loaded(&format!("extensions['pr-guard'] = {on}")), (vec!["agents", "triggers", "continuations", "pr-guard"], vec![]), "{on}");
         }
     }
 
     #[test]
     fn the_example_is_valid() {
         let [unchanged, used] = init::example();
-        assert_eq!(loaded(&unchanged), (vec!["agents", "triggers"], vec![]));
+        assert_eq!(loaded(&unchanged), (vec!["agents", "triggers", "continuations"], vec![]));
         assert_eq!(loaded(&used), (vec!["agents", "triggers", "pr-guard"], vec![]));
     }
 
@@ -186,16 +187,16 @@ mod tests {
             assert!(reload(text).unwrap_err().contains(said), "{text}");
         }
         // It stops nothing else.
-        assert_eq!(loaded("reload.form = 1"), (vec!["agents", "triggers"], vec![]));
+        assert_eq!(loaded("reload.form = 1"), (vec!["agents", "triggers", "continuations"], vec![]));
     }
 
     #[test]
     fn a_mistake_is_named_and_stays_where_it_is() {
         for (text, on, said) in [
-            ("extensions.triggers = {evry = 5}", vec!["agents"], "evry"),
-            ("extensions.triggers = {every = 0}", vec!["agents"], "1 or more"),
-            ("extensions.trigers = {every = 5}", vec!["agents", "triggers"], "no extension trigers"),
-            ("extensions.monitor = {every = 5}", vec!["agents", "triggers"], "now part of triggers"),
+            ("extensions.triggers = {evry = 5}", vec!["agents", "continuations"], "evry"),
+            ("extensions.triggers = {every = 0}", vec!["agents", "continuations"], "1 or more"),
+            ("extensions.trigers = {every = 5}", vec!["agents", "triggers", "continuations"], "no extension trigers"),
+            ("extensions.monitor = {every = 5}", vec!["agents", "triggers", "continuations"], "now part of triggers"),
             // It stays on, to refuse all, and says so itself.
             ("secrets = 'none'", vec!["pr-guard"], "Extensions are off"),
             ("extensions = = 1", vec!["pr-guard"], "Extensions are off"),

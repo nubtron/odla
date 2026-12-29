@@ -106,6 +106,7 @@
 --  limit = 20,         -- pause all after telling the model this often in an hour
 --}
 --extensions.agents = {limit = 20} -- messages to other agents until you say something
+--extensions.continuations = false -- leave out to suggest triggers when a decision model is set
 
 -- Off unless set: asks before a pull request to any other repository.
 --extensions["pr-guard"] = {allowed = {"me/my-project"}}

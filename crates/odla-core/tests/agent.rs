@@ -158,7 +158,7 @@ fn early(
     let dir = tempfile::tempdir().unwrap();
     let session = Session::create_in(&dir.path().join("sessions"), Path::new("/p"));
     let path = session.path.clone();
-    let config = Config { compaction_model, judge, tool_mode, extensions, ..config(model.clone(), dir.path()) };
+    let config = Config { compaction_model, decisions: judge, tool_mode, extensions, ..config(model.clone(), dir.path()) };
     Fixture { agent: Agent::spawn(config, session, Vec::new()), model, path, dir }
 }
 
@@ -167,7 +167,8 @@ fn config(model: Arc<Script>, cwd: &Path) -> Config {
         model,
         model_name: "a/model".into(),
         compaction_model: None,
-        judge: None,
+        decisions: None,
+        compact_at_checkpoints: true,
         summarize_after: None,
         compaction_log: Some(cwd.join("log")),
         tools: tools::builtin(false),
@@ -921,6 +922,92 @@ fn judge_of(host: Host, yes: &'static [&'static str]) -> (Arc<DecisionModel>, Ar
 }
 
 #[tokio::test]
+async fn a_pending_result_gets_one_continuation_suggestion_before_idle() {
+    let (judge, asked) = judge(&["pending", "watchable"]);
+    let (extensions, _) = odla_core::extension::load(&Default::default(), true, None);
+    let steps = vec![
+        Step::Call("bash", json!({"command": "echo private-tool-output"})),
+        Step::Say("Pushed. The first CI run is still in progress."),
+        Step::Call("bash", json!({"command": "echo follow-up"})),
+        Step::Say("I'll follow up when CI finishes."),
+    ];
+    let mut t = early(ToolMode::Separate, Script::new(1000, steps), extensions, None, Some(judge));
+    t.agent.send(Command::Prompt("Set up CI, merge it and push.".into()));
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Done);
+    let nudges: Vec<_> = events.iter().filter_map(|event| match event {
+        Event::Prompt { kind: PromptKind::Wake, text } => woken(text),
+        _ => None,
+    }).collect();
+    assert_eq!(nudges.len(), 1);
+    assert_eq!(nudges[0].0, "continuations");
+    assert!(nudges[0].1.contains("one-shot `trigger`"));
+    assert_eq!(t.model.requests.lock().unwrap().len(), 4);
+    assert!(!t.path.with_extension("triggers").exists(), "only the main model can act on the hint");
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["state"]["user_request"], "Set up CI, merge it and push.");
+    assert_eq!(asked[0]["state"]["proposed_reply"], "Pushed. The first CI run is still in progress.");
+    assert!(!asked[0].to_string().contains("private-tool-output"));
+    assert_eq!(asked[0]["questions"].as_object().unwrap().len(), 2);
+    let log = std::fs::read_to_string(t.dir.path().join("log")).unwrap();
+    assert!(log.contains(r#""suggested":true"#) && !log.contains("The first CI run"), "{log}");
+}
+
+#[tokio::test]
+async fn continuations_needs_work_tools_and_both_judgments() {
+    for (used_tools, interactive, triggers, yes, queries) in [
+        (false, true, true, &["pending", "watchable"][..], 0),
+        (true, false, false, &["pending", "watchable"][..], 0),
+        (true, true, false, &["pending", "watchable"][..], 0),
+        (true, true, true, &["watchable"][..], 1),
+        (true, true, true, &["pending"][..], 1),
+    ] {
+        let (judge, asked) = judge(yes);
+        let (mut extensions, _) = odla_core::extension::load(&Default::default(), interactive, None);
+        extensions.retain(|extension| triggers || extension.name() != "triggers");
+        let mut steps = Vec::new();
+        if used_tools {
+            steps.push(Step::Call("bash", json!({"command": "true"})));
+        }
+        steps.push(Step::Say("Done."));
+        let mut t = early(ToolMode::Separate, Script::new(1000, steps), extensions, None, Some(judge));
+        t.agent.send(Command::Prompt("Do the work.".into()));
+        let (events, outcome) = t.until_idle().await;
+        assert_eq!(outcome, Outcome::Done);
+        assert!(!events.iter().any(|e| matches!(e, Event::Prompt { kind: PromptKind::Wake, .. })));
+        assert_eq!(asked.lock().unwrap().len(), queries, "{used_tools} {interactive} {triggers} {yes:?}");
+    }
+}
+
+#[tokio::test]
+async fn new_input_cancels_the_settle_check() {
+    struct Slow(Arc<tokio::sync::Notify>);
+    #[async_trait]
+    impl Extension for Slow {
+        fn name(&self) -> &'static str { "slow" }
+
+        async fn before_settle(&self, turn: odla_core::extension::Settling<'_>, _: &Host) -> Option<String> {
+            if turn.prompt == "first" {
+                self.0.notify_one();
+                std::future::pending().await
+            } else {
+                None
+            }
+        }
+    }
+    let began = Arc::new(tokio::sync::Notify::new());
+    let mut t = start(vec![Step::Say("first reply"), Step::Say("second reply")], vec![Arc::new(Slow(began.clone()))]);
+    t.agent.send(Command::Prompt("first".into()));
+    tokio::time::timeout(Duration::from_secs(2), began.notified()).await.unwrap();
+    t.agent.send(Command::Prompt("second".into()));
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Done);
+    assert!(events.iter().any(|e| matches!(e, Event::Prompt { kind: PromptKind::Steering, text } if text == "second")));
+    assert_eq!(t.model.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn a_new_task_starts_from_a_summary_of_the_one_that_is_done() {
     for (yes, summaries, used) in [
         (&["finished", "new_task"][..], 1, vec![Why::NewTask]),
@@ -981,7 +1068,7 @@ async fn an_extension_sees_what_every_call_of_a_model_took() {
     let path = session.path.clone();
     let config = Config {
         compaction_model: Some(CompactionModel { client: writer, effort: Effort::Low }),
-        judge: Some(judge_of(host.clone(), &["finished"]).0),
+        decisions: Some(judge_of(host.clone(), &["finished"]).0),
         extensions: vec![accounts.clone()],
         host: host.clone(),
         ..config(model.clone(), dir.path())
@@ -1129,7 +1216,7 @@ fn reopen(t: &mut Fixture, writer: &Arc<Script>, judge: Option<Arc<DecisionModel
     let (session, history) = Session::open(&t.path).unwrap();
     let mut config = config(t.model.clone(), t.dir.path());
     config.compaction_model = Some(CompactionModel { client: writer.clone(), effort: Effort::Low });
-    config.judge = judge;
+    config.decisions = judge;
     t.agent = Agent::spawn(config, session, history);
 }
 

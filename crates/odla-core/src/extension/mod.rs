@@ -8,6 +8,7 @@
 pub(crate) mod agents;
 #[cfg(debug_assertions)]
 mod answered;
+mod continuations;
 mod host;
 mod local;
 mod pr_guard;
@@ -27,6 +28,7 @@ pub use host::{Host, JOBS, ModelCall, RoleModel, RunningCall, State as SessionSt
 pub(crate) use host::{Call, Running, State, from, go_to_background};
 
 use crate::agent::Event;
+use crate::decision::DecisionModel;
 use crate::dialog::WaitReason;
 use crate::mcp::auth::McpSignIn;
 use crate::message::{Message, ToolCall};
@@ -63,6 +65,18 @@ pub struct ShownReply<'a> {
     /// including those not shown. Compacted history appears as a summary.
     /// `None` when showing a live reply.
     pub replay_before: Option<&'a [Arc<Message>]>,
+}
+
+/// The last reply to a user prompt, just before the agent becomes idle.
+#[derive(Clone, Copy)]
+pub struct Settling<'a> {
+    pub prompt: &'a str,
+    pub reply: &'a Message,
+    pub used_tools: bool,
+    pub tools: &'a [String],
+    pub decisions: Option<&'a DecisionModel>,
+    pub(crate) log: &'a crate::compaction::Log,
+    pub(crate) reply_id: Uuid,
 }
 
 /// All methods do nothing unless implemented.
@@ -143,6 +157,12 @@ pub trait Extension: Any + Send + Sync {
 
     async fn tool_result(&self, _call: &ToolCall, _output: &mut ToolOutput) {}
 
+    /// Suggest one more step before going idle. The first suggestion wins. A new
+    /// prompt or cancellation cuts this short, and the suggestion is not judged again.
+    async fn before_settle(&self, _turn: Settling<'_>, _host: &Host) -> Option<String> {
+        None
+    }
+
     /// The user runs `command` with `!`. An error is shown instead of running it. The
     /// agent does not wait for this, but the command does, until the user stops it.
     async fn user_command(&self, _command: &str, _host: &Host) -> Result<(), String> {
@@ -161,7 +181,12 @@ pub trait Extension: Any + Send + Sync {
 /// Makes an extension from its settings. `None` when it has no use here.
 type Load = fn(&Loader) -> anyhow::Result<Option<Arc<dyn Extension>>>;
 
-const BUILT_IN: &[(&str, Load)] = &[(agents::NAME, agents::load), (triggers::NAME, triggers::load), (pr_guard::NAME, pr_guard::load)];
+const BUILT_IN: &[(&str, Load)] = &[
+    (agents::NAME, agents::load),
+    (triggers::NAME, triggers::load),
+    (continuations::NAME, continuations::load),
+    (pr_guard::NAME, pr_guard::load),
+];
 /// A stand-in that answers sign-ins from a socket, for `scripts/check-mcp.sh`.
 #[cfg(debug_assertions)]
 const TEST_HOOKS: &[(&str, Load)] = &[(answered::NAME, answered::load)];
@@ -322,6 +347,15 @@ impl Hooks {
         for (extension, _) in &*self.all {
             extension.before_request(request).await;
         }
+    }
+
+    pub async fn before_settle(&self, turn: Settling<'_>) -> Option<String> {
+        for (extension, host) in &*self.all {
+            if let Some(text) = extension.before_settle(turn, host).await {
+                return Some(from(extension.name(), &text));
+            }
+        }
+        None
     }
 
     /// See [`tool_call`].
