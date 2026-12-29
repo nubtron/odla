@@ -5,7 +5,7 @@
 # Its parts do not depend on each other, so they run at the same time.
 if [ $# = 1 ]; then
     out=$(mktemp -d)
-    for part in status jobs agent fork fork-tmux scout types popups separate resurrect; do "$0" "$1" $part > "$out/$part" 2>&1 & done
+    for part in status jobs agent fork fork-tmux scout progress types popups separate resurrect; do "$0" "$1" $part > "$out/$part" 2>&1 & done
     wait; cat "$out"/*; rm -r "$out"; exit
 fi
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir -p "$T/work" "$T/home"
@@ -39,6 +39,8 @@ popup(){ O capture-pane -p | grep -cF -- "$1"; }
 
 echo 'show_results = true' > "$T/home/init.lua"
 [ "$2" != separate ] || echo 'defaults.tools = "separate"' >> "$T/home/init.lua"
+# No agents.scout and no MCP server here: the built-in scout must be offered as it is.
+[ "$2" != progress ] || echo 'roles.scout = "openrouter/z-ai/small"' >> "$T/home/init.lua"
 if [ "$2" = types ]; then
     server="\"command\": \"python3\", \"args\": [\"-I\", \"$here/mock-mcp.py\", \"stdio\"]"
     echo "{\"mcpServers\": {\"open\": {$server}, \"private\": {$server, \"excludeAgents\": [\"reviewer\"]}, \"typo\": {$server, \"excludeAgents\": [\"reviwer\"]}}}" > "$T/home/mcp.json"
@@ -231,14 +233,26 @@ say "lua:bash('tmux kill-pane -t $worker') tmux_run('sleep 20')"; until_is 5 wor
 ok "its scouts are closed with it" "$(until_is 5 0 its)/$(X list-panes -a -F '#{pane_id}' | grep -cx "$worker")" 0/0
 until_is 5 ready status >/dev/null
 say 'lua:agent([==[lua:scout("slow one")]==])'
-ok "who works is shown below who started it" "$(until_is 10 1 lines '^└─ agent %[0-9]+ [a-z]+ · lua:scout')/$(until_is 10 1 lines '^   └─ scout %[0-9]+ working · slow one$')" 1/1
+ok "who works is shown below who started it" "$(until_is 10 1 lines '^└─ agent %[0-9]+ [a-z]+( \([^)]+\))? · lua:scout')/$(until_is 10 1 lines '^   └─ scout %[0-9]+ working( \([^)]+\))? · slow one$')" 1/1
 ok "until the work is done" "$(until_is 25 0 lines '^ *└─ ')" 0
+;;
+progress)
+say 'lua:scout([[lua:bash("tmux wait-for first")]]) scout([[lua:bash("tmux wait-for second")]])'
+phase(){ X capture-pane -p -J -t %0 | grep -cE '^.─ scout %[0-9]+ working \(running a command\)'; }
+report(){ shown 'The agent you started'; }
+ok "both scouts show activity in the parent" "$(until_is 10 2 phase)" 2
+ok "activity does not wake the parent" "$(report)/$(status)" 0/ready
+X wait-for -S first
+ok "only the other scout still shows activity" "$(until_is 10 1 report)/$(until_is 5 1 phase)" 1/1
+X wait-for -S second
+ok "both final reports arrive and the activity clears" "$(until_is 10 2 report)/$(until_is 5 0 phase)" 2/0
+ok "activity is not in the model transcript" "$(logged 'running a command')" 0
 ;;
 types)
 ok "a server that excludes an unknown type is for nobody" "$(until_is 5 1 shown 'there is no type of agent `reviwer`')" 1
 say 'lua:print("kinds", scout, type(reviewer)) reviewer("hello")'
 ok "an agent of the user's own type reports" "$(until_is 15 1 shown 'The agent you started')" 1; until_is 5 ready status >/dev/null
-ok "one that is built in needs a server for it" "$(X capture-pane -p -J -t %0 -S - | grep -cE '^ *kinds +nil +function$')" 1
+ok "the built-in scout is there without a server for it" "$(X capture-pane -p -J -t %0 -S - | grep -cE '^ *kinds +function: 0x[0-9a-f]+ +function$')" 1
 python3 -I - "$T/requests" > "$T/seen" <<'END'
 import json,sys
 all=[json.loads(line) for line in open(sys.argv[1])]

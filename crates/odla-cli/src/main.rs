@@ -445,10 +445,6 @@ impl Setup {
         }
         for (name, agent) in &*self.shared.types {
             let servers = Servers::describe(self.shared.other_mcp.iter().filter(|server| !server.config.excludes(name)));
-            // One that is built in has nothing to work with until there is a server for it.
-            if servers.is_empty() && !agent.by_user {
-                continue;
-            }
             let mut about = agent.about.clone().unwrap_or_default();
             if child {
                 // Its reply goes to its parent when its turn ends and none of these works.
