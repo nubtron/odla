@@ -62,8 +62,11 @@ reloads. So one that asks you, as `op read` may, does so once, also when a serve
 starts again. Scouts and other agents get it from the odla that started them. If a
 server does not start with a value that was kept, the command runs again.
 
-Atlassian lets odla register itself. Slack and Google take only an app that you or
-an administrator registered, with `http://127.0.0.1:<callbackPort>/callback` as its
+Atlassian lets odla register itself, as does Datadog, whose sign-in page
+is at another address and whose answer carries no `iss`; such an answer is
+accepted, and one with a wrong `iss` still is not. Slack and Google take only
+an app that you or an administrator registered, with
+`http://127.0.0.1:<callbackPort>/callback` as its
 redirect address (`callbackUrl` sets another). `scope` limits what odla may do.
 
 A server starts when one of its tools is first used, and stops after ten minutes
