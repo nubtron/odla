@@ -132,8 +132,9 @@ the conversation holds and costs. What
 is drawn of the work is what is running — the calls of the model,
 a `!` command of yours — next to the spinner, anything waiting for an answer and
 the prompt. When no call is running, the one that finished last stays, grey, for
-ten seconds after it ended, so it does not vanish the moment it ends. Turning
-Ctrl+E off shows all that happened meanwhile, kept as usual. All three stay that way
+ten seconds after it ended, dimming briefly before it disappears on terminals
+that support faint text. Turning Ctrl+E off shows all that happened meanwhile,
+kept as usual. All three stay that way
 after `/new`, `/reload` and sleeping. Each new odla starts without results and
 without thinking, unless `show_results = true` is set, but with compact on.
 
