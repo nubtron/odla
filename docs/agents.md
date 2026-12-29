@@ -31,6 +31,10 @@ while it reads the pages of strangers.
 - `exclude_tools` are the tools that it does not get. A name that odla does not know is
   an error.
 
+An agent started by another also gets `ask_user` (see [usage](usage.md)); leave it
+out with `exclude_tools` for one that should only report back, as the built-in
+`scout` does.
+
 What you set for `scout` goes over what is built in, field by field.
 
 MCP servers go to every type, unless one says otherwise with

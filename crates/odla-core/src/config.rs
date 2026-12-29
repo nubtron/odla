@@ -771,6 +771,8 @@ mod tests {
     fn a_type_of_agent_is_built_in_or_the_users() {
         let built_in = &Config::built_in().agents().unwrap()["scout"];
         assert!(!built_in.by_user && built_in.prompt.as_ref().unwrap().starts_with("You are a scout"));
+        // A scout reports back instead of asking the human.
+        assert!(built_in.exclude_tools.as_ref().unwrap().iter().any(|tool| tool == "ask_user"));
         let types = config(
             "agents.scout = {model = 'a/b'}\n\
              agents.reviewer = {about = 'Reviews.', exclude_tools = {'bash', 'scout'}}",

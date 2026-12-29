@@ -187,7 +187,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     let mut screen = Screen::new(stdout());
     let mut hangup = signal(SignalKind::hangup())?;
     let mut terminate = signal(SignalKind::terminate())?;
-    let asks = setup.unanswered() && !crate::is_child();
+    let asks = setup.unanswered() && !tmux::is_child();
     // Keys typed before the question can be seen are no answer to it.
     while asks && poll(Duration::ZERO)? {
         read()?;
