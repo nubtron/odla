@@ -146,7 +146,8 @@ jobs(){
     ok "and is shown" 'all | grep -c "^  job-is-over *$"' $([ -n "$mode" ] && echo 1 || echo 2); ok "and the status has no job" 'n " · 1 job"' 0
     rm $T/work/go; call "until [ -e go ]; do sleep .1; done"; await spin 1; keys "and this" Enter; idle 3
     keys "/reload" Enter; ok "a reload waits for jobs" 'n "Reloads when this session is free"' 1; keys Escape; await 'n "Reloads when"' 0
-    keys "/jobs stop 2" Enter; idle 4; ok "a job can be stopped" 'logged "failed after"' 1
+    keys "/jobs" Space; ok "a space after /jobs offers stop" 'n "/jobs stop" "Stop a background job"' 1/1
+    keys Tab "2" Enter; idle 4; ok "a job can be stopped" 'logged "failed after"' 1
     if [ -z "$mode" ]; then
         keys -l 'lua:local wait = "until [ -e both ]; do sleep .1; done" parallel({bash, wait}, {bash, wait}, {bash, wait})'; keys Enter
         ok "a spinner for each call that runs" 'all | grep -cE "^[◐◓◑◒]{3} [0-9]+s"' 1
@@ -323,7 +324,10 @@ stash(){
 }
 
 models(){
-    keys "usetool" Enter; idle 1; keys "/effort off" Enter; ok "/effort says what the model takes" 'n "Use /effort minimal, low, medium, high, xhigh or max."' 1
+    keys "usetool" Enter; idle 1; keys "/effort" Space; ok "a space after /effort offers the model's levels" 'n "/effort minimal" "/effort low" "/effort high" "the level in use"' 1/1/1/1
+    keys Tab; ok "Tab completes the first level" 'n "› /effort minimal"' 1
+    keys C-u "/effort" Space Down Tab Enter; await 'n "glm-5.3-flash 1M L ·"' 1
+    keys "/effort off" Enter; ok "/effort says what the model takes" 'n "Use /effort minimal, low, medium, high, xhigh or max."' 1
     keys "/effort low" Enter; await 'n "glm-5.3-flash 1M L ·"' 1
     keys "/model" Enter
     ok "built-in picker shows one model per Codex family" 'n codex/gpt-6.2-sol codex/gpt-6.3-astra codex/gpt-6.1-terra codex/gpt-6-luna codex/gpt-6.1-sol codex/gpt-6.2-astra' 1/1/1/1/0/0

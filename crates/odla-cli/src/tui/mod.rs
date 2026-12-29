@@ -1707,10 +1707,17 @@ impl App {
     fn update_menu(&mut self) {
         match self.editor.naming() {
             Some(name) => self.menu.get_or_insert_with(|| Menu::new(&self.setup.cwd, self.setup.trusted(), self.agent.commands())).filter(name),
-            // Only reload takes arguments that are worth offering by name.
-            None => match self.editor.arguing().filter(|(name, _)| matches!(*name, "reload" | "reload-quick")).map(|(name, argument)| (name.to_owned(), argument.to_owned())) {
-                Some((command, argument)) => self.menu.get_or_insert_with(|| Menu::new(&self.setup.cwd, self.setup.trusted(), self.agent.commands())).filter_argument(&command, &argument),
-                None => self.menu = None,
+            None => match self.editor.arguing().map(|(name, argument)| (name.to_owned(), argument.to_owned())) {
+                // The commands whose arguments are worth offering by name, with what each takes.
+                Some((ref command, ref argument)) if matches!(command.as_str(), "reload" | "reload-quick" | "effort" | "jobs") => {
+                    let items = match command.as_str() {
+                        "effort" => self.setup.efforts.iter().map(|effort| (effort.name().to_owned(), if *effort == self.setup.effort { "the level in use".to_owned() } else { String::new() })).collect(),
+                        "jobs" => vec![("stop".to_owned(), "Stop a background job, then its number".to_owned())],
+                        _ => [("all", "Build once, then reload every open session, each once it is free"), ("force", "Stop this session's work at once instead of waiting until it is free")].into_iter().map(|(name, about)| (name.to_owned(), about.to_owned())).collect(),
+                    };
+                    self.menu.get_or_insert_with(|| Menu::new(&self.setup.cwd, self.setup.trusted(), self.agent.commands())).filter_argument(command, argument, items)
+                }
+                _ => self.menu = None,
             },
         }
     }
@@ -1731,7 +1738,9 @@ impl App {
                 let name = menu.marked().unwrap_or_default().to_owned();
                 let command = menu.for_command().map(str::to_owned);
                 self.menu = None;
-                self.editor.set(&match command {
+                // `stop` is followed by a number that is still to type.
+                self.editor.set(&match command.as_deref() {
+                    Some("jobs") => format!("/jobs {name} "),
                     Some(command) => format!("/{command} {name}"),
                     None => format!("/{name} "),
                 });
