@@ -700,7 +700,7 @@ impl Session {
         Self::started_by_in(&paths::sessions(), starter, id)
     }
 
-    fn started_by_in(root: &Path, starter: &str, id: &str) -> anyhow::Result<Option<AgentSession>> {
+    pub(crate) fn started_by_in(root: &Path, starter: &str, id: &str) -> anyhow::Result<Option<AgentSession>> {
         // Nothing else, such as a path, is part of a file's name.
         if Uuid::parse_str(id).is_err() || !root.exists() {
             return Ok(None);

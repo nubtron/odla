@@ -143,6 +143,10 @@ An odla sees only the names and descriptions of the servers that others have, an
 starts them. `/mcp` marks them, such as `not for main`, and puts them last; `odla mcp` tries them and
 `odla mcp login` signs in.
 
+An agent that another started asks that one for what a server's `!` command prints, so the
+user is asked once. The other serves it only for a server that the asker's type gets, and
+only commands that are in `mcp.json` that way; it runs nothing else it is sent.
+
 ## Scouts
 
 A scout is an odla with a small model that finds something out and reports the facts:

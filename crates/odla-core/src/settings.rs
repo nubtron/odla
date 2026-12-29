@@ -126,7 +126,7 @@ mod tests {
     fn loaded(text: &str) -> (Vec<&'static str>, Vec<String>) {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), text).unwrap();
-        let (found, problems) = extension::load(&Settings::load_from(file.path()), true, None);
+        let (found, problems) = extension::load(&Settings::load_from(file.path()), true, None, &["main"]);
         (found.iter().map(|one| one.name()).collect(), problems)
     }
 
@@ -137,7 +137,7 @@ mod tests {
         }
         assert_eq!(loaded("extensions.triggers = false"), (vec!["agents", "continuations", "provider-colors"], vec![]));
         assert_eq!(loaded("extensions.continuations = false"), (vec!["agents", "triggers", "provider-colors"], vec![]));
-        assert!(extension::load(&Settings::load_from(Path::new("/no/such/file")), true, None).1.is_empty());
+        assert!(extension::load(&Settings::load_from(Path::new("/no/such/file")), true, None, &["main"]).1.is_empty());
     }
 
     #[test]

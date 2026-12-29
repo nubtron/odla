@@ -218,6 +218,8 @@ pub struct Loader<'a> {
     /// The type of agent that this odla is, such as `scout`, or one of `agents` in
     /// `init.lua`. `None` for an ordinary one.
     pub agent: Option<&'a str>,
+    /// The types of agents there are, `main` included.
+    pub types: &'a [&'a str],
 }
 
 impl Loader<'_> {
@@ -228,14 +230,14 @@ impl Loader<'_> {
 }
 
 /// The extensions that are not turned off, and what is wrong with the others.
-pub fn load(settings: &Settings, interactive: bool, agent: Option<&str>) -> (Vec<Arc<dyn Extension>>, Vec<String>) {
+pub fn load(settings: &Settings, interactive: bool, agent: Option<&str>, types: &[&str]) -> (Vec<Arc<dyn Extension>>, Vec<String>) {
     let mut found = Vec::new();
     let mut problems = settings.problems(BUILT_IN.iter().chain(local::LOCAL).chain(TEST_HOOKS).map(|(name, _)| *name));
     for (name, load) in BUILT_IN.iter().chain(local::LOCAL).chain(TEST_HOOKS) {
         if !settings.enabled(name, STRICT.contains(name)) {
             continue;
         }
-        match load(&Loader { settings, name, interactive, agent }) {
+        match load(&Loader { settings, name, interactive, agent, types }) {
             Ok(extension) => found.extend(extension),
             Err(error) => problems.push(format!("The extension {name} is off: {error:#}")),
         }

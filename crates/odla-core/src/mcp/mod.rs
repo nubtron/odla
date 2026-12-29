@@ -42,6 +42,12 @@ use config::expand;
 
 use crate::paths;
 
+/// Whether a server in the file at `path` that `agent`, of the `types` there are,
+/// gets uses `command` as a `!` command; see `ServerConfig::allows_key`.
+pub(crate) fn key_allowed_at(path: &Path, command: &str, agent: &str, types: &[&str]) -> bool {
+    config::load(path).0.values().any(|server| server.allows_key(command, agent, types))
+}
+
 #[cfg(test)]
 pub(crate) fn load_names(path: &Path) -> Vec<String> {
     config::load(path).0.into_keys().collect()
