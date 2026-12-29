@@ -84,6 +84,11 @@ pub fn jobs() -> PathBuf {
     home().join("jobs")
 }
 
+/// Tool output too long to show, saved to files and pruned as they grow old.
+pub fn output() -> PathBuf {
+    home().join("output")
+}
+
 /// Which projects the user trusts.
 pub fn trust() -> PathBuf {
     home().join("trust.json")
