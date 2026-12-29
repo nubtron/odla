@@ -54,7 +54,9 @@ pub enum Item {
     Reply { text: String, shown: Option<String> },
     /// Markdown that the model thought.
     Thought(String),
-    Note(String, Style),
+    /// A note of the interface. The last field is whether compact view shows
+    /// it too, as it does a warning or an error.
+    Note(String, Style, bool),
     /// A rule with words in it, where a new session begins. Shown also in
     /// compact view, so what was before stays apart from what comes after.
     Separator(String),
@@ -71,11 +73,13 @@ impl Item {
         // In compact view the chat stays; calls, thinking and notes do not,
         // other than what went wrong: a failed call, and a note in yellow or
         // red, which is a warning or an error (the dim ones are the interface
-        // talking about itself). Errors are not hidden there.
+        // talking about itself). Errors are not hidden there. A note may ask
+        // to be shown there anyway, as the ones about summing up and a cache
+        // miss do: they change what the conversation holds and costs.
         if shows.compact {
             return matches!(self, Self::Prompt(_) | Self::Reply { .. } | Self::Separator(_))
                 || matches!(self, Self::Tool { error: true, .. })
-                || matches!(self, Self::Note(_, style) if loud(*style));
+                || matches!(self, Self::Note(_, style, kept) if *kept || loud(*style));
         }
         shows.thinking || !matches!(self, Self::Thought(_))
     }
@@ -89,7 +93,7 @@ impl Item {
             }
             Self::Reply { text, shown } => markdown::render(shown.as_ref().unwrap_or(text), width),
             Self::Thought(text) => thought_lines(text, width),
-            Self::Note(text, style) => {
+            Self::Note(text, style, ..) => {
                 clean(text).lines().flat_map(|line| wrap(&Line::styled(line.to_owned(), *style), width, &[])).collect()
             }
             Self::Separator(text) => {
@@ -147,7 +151,7 @@ impl Item {
         let line = |line: &Line| size_of::<Row>() + line.spans.iter().map(|span| size_of::<Span>() + span.content.len()).sum::<usize>();
         size_of::<Self>()
             + match self {
-                Self::Prompt(text) | Self::Thought(text) | Self::Note(text, _) | Self::Separator(text) => text.len(),
+                Self::Prompt(text) | Self::Thought(text) | Self::Note(text, ..) | Self::Separator(text) => text.len(),
                 Self::Reply { text, shown } => text.len() + shown.as_ref().map_or(0, String::len),
                 Self::List(lines) | Self::Changes(lines) => lines.iter().map(line).sum(),
                 Self::Tool { name, about, output, .. } => {
@@ -330,7 +334,7 @@ mod tests {
         assert_eq!(text(&printed.add(Item::Prompt("hi".into()), 40, compact)), ["", "› hi"]);
         assert!(printed.add(tool("x"), 40, compact).is_empty());
         assert!(printed.add(Item::Thought("soon".into()), 40, compact).is_empty());
-        assert!(printed.add(Item::Note("noted".into(), Style::new()), 40, compact).is_empty());
+        assert!(printed.add(Item::Note("noted".into(), Style::new(), false), 40, compact).is_empty());
         // Not even the note that earlier output is gone.
         printed.dropped = true;
         assert_eq!(text(&printed.lines(40, compact)), ["done", "", "› hi"]);
@@ -356,14 +360,16 @@ mod tests {
         // What a failed call gave is the error, so it is shown there too.
         assert_eq!(text(&printed.add(failed("exit status: 1"), 40, compact)), ["● bash false", "  exit status: 1"]);
         // A warning or an error is a yellow or red note; a dim one is not shown.
-        assert_eq!(text(&printed.add(Item::Note("could not sum up".into(), Style::new().fg(Color::Red)), 40, compact)), ["", "could not sum up"]);
-        assert!(printed.add(Item::Note("summed up".into(), Style::new().fg(Color::DarkGray)), 40, compact).is_empty());
-        assert!(!printed.add(Item::Note("trying again".into(), Style::new().fg(Color::Yellow)), 40, compact).is_empty());
+        assert_eq!(text(&printed.add(Item::Note("could not sum up".into(), Style::new().fg(Color::Red), false), 40, compact)), ["", "could not sum up"]);
+        // A dim note that asks to be kept is shown there too, as the ones about
+        // summing up and a cache miss are.
+        assert!(!printed.add(Item::Note("summed up".into(), Style::new().fg(Color::DarkGray), true), 40, compact).is_empty());
+        assert!(!printed.add(Item::Note("trying again".into(), Style::new().fg(Color::Yellow), false), 40, compact).is_empty());
         // A call that did not fail stays hidden, with what it gave.
         assert!(printed.add(tool("x"), 40, compact).is_empty());
         let lines = text(&printed.lines(40, compact));
         assert!(lines.contains(&"● bash false".to_string()) && lines.contains(&"  exit status: 1".to_string()));
-        assert!(lines.contains(&"could not sum up".to_string()) && !lines.contains(&"summed up".to_string()));
+        assert!(lines.contains(&"could not sum up".to_string()) && lines.contains(&"summed up".to_string()));
     }
 
     #[test]
@@ -407,7 +413,7 @@ mod tests {
             reply("old"),
             tool("x"),
             Item::Reply { text: "one".into(), shown: Some("ONE".into()) },
-            Item::Note("note".into(), Style::new()),
+            Item::Note("note".into(), Style::new(), false),
             reply("two"),
             tool("x"),
             Item::Prompt("next".into()),
@@ -423,7 +429,7 @@ mod tests {
     fn keeps_a_limited_amount() {
         let mut printed = Printed::default();
         for at in 0..100 {
-            printed.add(Item::Note(format!("{at} {}", "x".repeat(KEPT / 10)), Style::new()), 80, SHOWN);
+            printed.add(Item::Note(format!("{at} {}", "x".repeat(KEPT / 10)), Style::new(), false), 80, SHOWN);
         }
         assert!(printed.size <= KEPT && printed.items.len() > 5);
         let lines = text(&printed.lines(KEPT, SHOWN));
