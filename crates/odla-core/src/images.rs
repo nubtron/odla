@@ -136,6 +136,38 @@ pub(crate) fn part(name: &str) -> UserContent {
     UserContent::image_url(format!("{SCHEME}{name}"), None, None)
 }
 
+/// Whether `reference` is a kept image, as [`part`] writes it.
+pub(crate) fn kept(reference: &str) -> bool {
+    reference.starts_with(SCHEME) || reference.starts_with(OLD_SCHEME)
+}
+
+/// A `data:` URL for what `reference` stands for: a kept image (`odla:<name>`,
+/// as `read` returns for an image), a path to an image file, kept as [`keep`]
+/// keeps it, or a `data:`/`http(s):` URL, which is itself.
+pub(crate) async fn data_url(reference: &str) -> io::Result<String> {
+    if reference.starts_with("data:") || reference.starts_with("http://") || reference.starts_with("https://") {
+        return Ok(reference.to_owned());
+    }
+    let bytes = if let Some(name) = reference.strip_prefix(SCHEME).or_else(|| reference.strip_prefix(OLD_SCHEME)) {
+        // A kept name, never a path out of the images directory.
+        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+            return Err(io::Error::other("that is not the name of a kept image"));
+        }
+        tokio::fs::read(paths::images().join(name)).await?
+    } else {
+        let name = keep(Path::new(reference)).await?;
+        tokio::fs::read(paths::images().join(name)).await?
+    };
+    let media = match kind(&bytes) {
+        Some(ImageMediaType::PNG) => "image/png",
+        Some(ImageMediaType::JPEG) => "image/jpeg",
+        Some(ImageMediaType::GIF) => "image/gif",
+        Some(ImageMediaType::WEBP) => "image/webp",
+        _ => return Err(io::Error::other("this is not an image")),
+    };
+    Ok(format!("data:{media};base64,{}", BASE64_STANDARD.encode(bytes)))
+}
+
 /// `message` as it is sent, with its images, or for a model that does not see
 /// them, with a note in their place.
 pub(crate) fn load(message: Arc<Message>, sees: bool) -> Arc<Message> {
