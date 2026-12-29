@@ -63,6 +63,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 c=codes.pop(q['code'],None); proof=base64.urlsafe_b64encode(hashlib.sha256(q['code_verifier'].encode()).digest()).rstrip(b'=').decode()
                 if not c or c['code_challenge']!=proof: return s.send(400,{"error":"invalid_grant"})
             else:
+                # The stale server's refresh tokens are all rejected, as a revoked sign-in's are.
+                if kind[0]=='stale': return s.send(400,{"error":"invalid_grant"})
                 time.sleep(.3)
                 with lock: known=renewals.pop(q['refresh_token'],None)
                 if not known: log.write("used twice\n"); return s.send(400,{"error":"invalid_grant"})

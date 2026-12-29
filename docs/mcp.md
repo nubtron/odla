@@ -44,7 +44,8 @@ opens the same for one server, and
 `/mcp login <server>` signs in without the list, also within a session. If the browser is on
 another computer, paste the address that it ends at. Sign-ins are kept
 [encrypted](sessions.md#secrets) in `~/.odla/mcp-auth`, are shared by all odlas, and renew
-themselves.
+themselves. When a server refuses a renewal, that sign-in is forgotten instead, so
+`/mcp` offers **Sign in** again rather than saying you are signed in.
 
 Do not write keys into `mcp.json`. `${NAME}` stands for an environment variable, and a
 value that starts with `!` for what a command prints, such as `op read` above, or the
