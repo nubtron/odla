@@ -51,6 +51,18 @@ impl Editor {
         (at_end && self.browsing.is_none() && !name.contains(char::is_whitespace)).then_some(name)
     }
 
+    /// The one word being typed as the argument of a `/name word` prompt, when
+    /// the cursor is at its end: what a command takes is offered there, where
+    /// the name being typed no longer is.
+    pub fn arguing(&self) -> Option<(&str, &str)> {
+        let [line] = self.area.lines() else { return None };
+        let rest = line.strip_prefix('/')?;
+        let (name, argument) = rest.split_once(char::is_whitespace)?;
+        let argument = argument.trim_start_matches(char::is_whitespace);
+        let at_end = self.area.cursor().1 == line.chars().count();
+        (at_end && self.browsing.is_none() && !argument.contains(char::is_whitespace)).then_some((name, argument))
+    }
+
     pub fn set(&mut self, text: &str) {
         self.area = area(text);
         self.browsing = None;
@@ -155,6 +167,10 @@ mod tests {
         for (text, name) in [("/", Some("")), ("/com", Some("com")), ("/com ", None), ("com", None), ("/a\nb", None)] {
             editor.set(text);
             assert_eq!(editor.naming(), name);
+        }
+        for (text, argument) in [("/", None), ("/com ", Some(("com", ""))), ("/com pen", Some(("com", "pen"))), ("/com pen ", None), ("/com  pen", Some(("com", "pen"))), ("com pen", None)] {
+            editor.set(text);
+            assert_eq!(editor.arguing(), argument);
         }
         editor.set("/com");
         press(&mut editor, KeyCode::Left);

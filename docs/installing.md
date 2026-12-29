@@ -112,6 +112,9 @@ Both also install `odla-ghost`, which a [sleeping](usage.md#sleeping) session ne
 is missing after a reload, as when the odla before did not know it, the new odla builds
 and installs it at once.
 
+Type `/reload` and a space and it offers `all` and `force`, with what each
+does; Tab completes the one marked, as it does a command name.
+
 `/reload all` or `/reload-quick all` builds once and then reloads all open sessions,
 each into the same conversation. One that works, or has a draft or an open list,
 does so once it is free, and one that sleeps wakes up for it. A stashed prompt is not waited for: it is in the editor

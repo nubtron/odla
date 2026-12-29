@@ -415,6 +415,10 @@ EOF
 
 reload(){
     configure; keys "hello" Enter; idle 1; keys "usetool" Enter; idle 2
+    keys "$reload" Space; ok "a space after reload offers all and force" 'n "$reload all" "every open session" "$reload force" "at once"' 1/1/1/1
+    keys Tab; ok "Tab completes all" 'n "› $reload all"' 1
+    keys C-u "$reload" Space Down Tab; ok "Down and Tab complete force" 'n "› $reload force"' 1
+    keys C-u
     if [ -x "$T/bin/cargo" ]; then
         touch "$T/hold-build"; keys "$reload" Enter
         ok "reload shows elapsed time" 'n "Reloading Odla · 1s"' 1
