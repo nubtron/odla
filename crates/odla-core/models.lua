@@ -99,6 +99,7 @@ providers["opencode-go"] = {
     }),
     ["muse-ember-1.1"] = {
       short_name = "Ember-1.1",
+      default_effort = "high",
       openai_route = "responses",
       context_window = 1048576,
       max_output_tokens = 270000,
