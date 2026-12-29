@@ -251,6 +251,10 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
         app.note(&format!("{error:#}"), Style::new().fg(Color::Red));
     }
     app.show_context(!matches!(before, Before::Asleep(..)));
+    // What is noted above is not the replay's. A process that replaces this one
+    // in the same terminal, as a reload does, drops the replay and keeps these:
+    // the terminal still has the history, printed by the process before it.
+    let noted = app.done.len();
     match start {
         Start::New => {}
         Start::Open(session, history) => app.open(App::agent_config(&app.setup)?, *session, history),
@@ -260,6 +264,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     match before {
         Before::Nothing => {}
         Before::Reload => {
+            app.done.drain(noted..);
             app.note("Reloaded Odla.", dim());
             if let Some((build, quick)) = reload::without_ghost(&app.setup.cwd) {
                 app.reload = Some(Reload { build, quick, all: false, force: false, by_model: false, only_ghost: true });
