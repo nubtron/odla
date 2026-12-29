@@ -813,7 +813,7 @@ async fn offered(excluded: &[&str]) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     let session = Session::create_in(&dir.path().join("sessions"), Path::new("/p"));
     let (path, model) = (session.path.clone(), Script::new(1000, vec![Step::Say("ok")]));
-    let (extensions, _) = odla_core::extension::load(&Default::default(), true, None);
+    let (extensions, _) = odla_core::extension::load(&Default::default(), true, None, &["main"]);
     let exclude_tools = excluded.iter().map(|name| name.to_string()).collect();
     let config = Config { tool_mode: ToolMode::Lua, exclude_tools, extensions, ..config(model.clone(), dir.path()) };
     let mut t = Fixture { agent: Agent::spawn(config, session, Vec::new()), model, path, dir };
@@ -939,7 +939,7 @@ fn judge_of(host: Host, yes: &'static [&'static str]) -> (Arc<DecisionModel>, Ar
 #[tokio::test]
 async fn a_pending_result_gets_one_continuation_suggestion_before_idle() {
     let (judge, asked) = judge(&["pending", "watchable"]);
-    let (extensions, _) = odla_core::extension::load(&Default::default(), true, None);
+    let (extensions, _) = odla_core::extension::load(&Default::default(), true, None, &["main"]);
     let steps = vec![
         Step::Call("bash", json!({"command": "echo private-tool-output"})),
         Step::Say("Pushed. The first CI run is still in progress."),
@@ -979,7 +979,7 @@ async fn continuations_needs_work_tools_and_both_judgments() {
         (true, true, true, &["pending"][..], 1),
     ] {
         let (judge, asked) = judge(yes);
-        let (mut extensions, _) = odla_core::extension::load(&Default::default(), interactive, None);
+        let (mut extensions, _) = odla_core::extension::load(&Default::default(), interactive, None, &["main"]);
         extensions.retain(|extension| triggers || extension.name() != "triggers");
         let mut steps = Vec::new();
         if used_tools {

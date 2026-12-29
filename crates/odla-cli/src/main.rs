@@ -185,7 +185,7 @@ impl Shared {
         let mut mcp = Servers::load(cwd, mcp_idle_after);
         let names: Vec<&str> = [MAIN].into_iter().chain(types.keys().map(String::as_str)).collect();
         let other_mcp = Arc::new(mcp.split(agent.as_deref().unwrap_or(MAIN), &names));
-        let (extensions, more) = extension::load(&Settings::load(), interactive, agent.as_deref());
+        let (extensions, more) = extension::load(&Settings::load(), interactive, agent.as_deref(), &names);
         let problems = mcp.problems.iter().cloned().chain(more).chain(approval::problem()).collect();
         let (mcp, types) = (Arc::new(mcp), Arc::new(types));
         let host = Host::with_mcp(model_info, Arc::clone(&mcp));

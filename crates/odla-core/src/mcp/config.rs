@@ -153,13 +153,31 @@ impl ServerConfig {
         found.is_some_and(|exposure| exposure == "hidden")
     }
 
+    /// The texts here that may start with `!`, whose command is then run for a key.
+    fn key_texts(&self) -> Vec<&String> {
+        let oauth = [&self.oauth.client_id, &self.oauth.client_secret].into_iter().flatten();
+        self.command.iter().chain(&self.args).chain(self.env.values()).chain(self.headers.values()).chain(oauth).collect()
+    }
+
+    /// What the `!` commands here print, without the `!`.
+    pub(crate) fn key_commands(&self) -> Vec<String> {
+        self.key_texts().into_iter().filter_map(|text| text.strip_prefix('!').map(str::to_owned)).collect()
+    }
+
+    /// Whether `agent`, of the `types` there are, may have what `command` prints
+    /// for this server. A server that excludes a type there is not is for nobody,
+    /// as in `Servers::split`.
+    pub(crate) fn allows_key(&self, command: &str, agent: &str, types: &[&str]) -> bool {
+        !self.excludes(agent)
+            && self.exclude_agents.iter().all(|name| types.contains(&name.as_str()))
+            && self.key_commands().iter().any(|own| own == command)
+    }
+
     /// Whether a command here printed something long ago, which may be why the
     /// server does not start. Those commands then run again.
     pub fn doubt_keys(&self) -> bool {
-        let oauth = [&self.oauth.client_id, &self.oauth.client_secret].into_iter().flatten();
-        let texts = self.command.iter().chain(&self.args).chain(self.env.values()).chain(self.headers.values()).chain(oauth);
         // All of them, so not with `any`.
-        texts.filter_map(|text| text.strip_prefix('!')).filter(|command| keys::doubt(command)).count() > 0
+        self.key_texts().into_iter().filter_map(|text| text.strip_prefix('!')).filter(|command| keys::doubt(command)).count() > 0
     }
 
     /// Whether a header signs in, so no other way is needed.
@@ -241,6 +259,27 @@ mod tests {
         assert_eq!(servers["plain"].idle(None), None);
         assert!(!servers.contains_key("negative"));
         assert!(problems.iter().any(|problem| problem.contains("idleMinutes")), "{problems:?}");
+    }
+
+    #[test]
+    fn a_key_command_belongs_to_the_agents_that_get_the_server() {
+        let (servers, problems) = read(
+            r#"{"mcpServers": {
+                "brave": {"command": "x", "excludeAgents": ["main"], "env": {"BRAVE_API_KEY": "!op read brave"}},
+                "gmail": {"url": "https://mcp.example.com/mcp", "excludeAgents": ["scout"], "headers": {"Authorization": "!op read gmail"}},
+                "typo": {"command": "x", "excludeAgents": ["scouts"], "env": {"K": "!op read typo"}},
+                "plain": {"command": "x", "env": {"K": "not a command"}}
+            }}"#,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        let types = ["main", "scout"];
+        let allows = |server: &str, command: &str, agent: &str| servers[server].allows_key(command, agent, &types);
+        assert_eq!(servers["brave"].key_commands(), ["op read brave"]);
+        assert!(allows("brave", "op read brave", "scout") && !allows("brave", "op read brave", "main"));
+        assert!(allows("gmail", "op read gmail", "main") && !allows("gmail", "op read gmail", "scout"));
+        // Excluding a type there is not is for nobody, and a command not there.
+        assert!(!allows("typo", "op read typo", "main") && !allows("typo", "op read typo", "scout"));
+        assert!(!allows("plain", "not a command", "main") && !allows("brave", "op read gmail", "scout"));
     }
 
     #[test]
