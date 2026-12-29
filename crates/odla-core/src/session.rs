@@ -985,7 +985,7 @@ impl Session {
     /// Add an entry that is no part of the conversation, without the [`Session`]. `false`
     /// if there is no file, which comes with the first message.
     fn write_beside(path: &Path, entry: &Entry) -> anyhow::Result<bool> {
-        let mut file = match OpenOptions::new().append(true).open(path) {
+        let file = match OpenOptions::new().append(true).open(path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             file => file.with_context(|| format!("opening {}", path.display()))?,
         };
@@ -995,8 +995,26 @@ impl Session {
         }
         let mut line = serde_json::to_vec(entry)?;
         line.push(b'\n');
-        file.write_all(&line).with_context(|| format!("writing {}", path.display()))?;
+        Self::append_line(&file, &line).with_context(|| format!("writing {}", path.display()))?;
         Ok(true)
+    }
+
+    /// Append `line` to `file`, the session file opened for appending.
+    fn append_line(file: &File, line: &[u8]) -> anyhow::Result<()> {
+        Self::append_line_with(file, |mut file| file.write_all(line))
+    }
+
+    /// Append to `file` with `write`, removing again what was written if that fails
+    /// part-way. Otherwise the next append goes onto the partial line, and the file
+    /// holds a corrupt line in its middle, which opening cannot drop as a torn last
+    /// line. The error of `write` is kept even if removing fails too.
+    fn append_line_with(file: &File, write: impl FnOnce(&File) -> std::io::Result<()>) -> anyhow::Result<()> {
+        let len = file.metadata()?.len();
+        if let Err(error) = write(file) {
+            let _ = file.set_len(len);
+            return Err(error.into());
+        }
+        Ok(())
     }
 
     fn write(&mut self, entry: &Entry) -> anyhow::Result<()> {
@@ -1005,8 +1023,8 @@ impl Session {
         if self.file.is_none() {
             self.file = Some(self.start()?);
         }
-        let mut file = &**self.file.as_ref().expect("just opened");
-        file.write_all(&line).with_context(|| format!("writing {}", self.path.display()))
+        let file = &**self.file.as_ref().expect("just opened");
+        Self::append_line(file, &line).with_context(|| format!("writing {}", self.path.display()))
     }
 
     /// Create the file with its header line.
@@ -1020,7 +1038,11 @@ impl Session {
         let header = Entry::Session { version: VERSION, id: self.id.clone(), cwd: self.cwd.clone(), forked: None, starter: self.starter.clone() };
         let mut line = serde_json::to_vec(&header)?;
         line.push(b'\n');
-        (&*file).write_all(&line)?;
+        if let Err(error) = Self::append_line(&file, &line) {
+            // A retry makes the file afresh, so the partial header must not stay.
+            let _ = fs::remove_file(&self.path);
+            return Err(error);
+        }
         Ok(file)
     }
 }
@@ -1046,6 +1068,32 @@ mod tests {
         let (_, messages) = Session::open(&path).unwrap();
         assert_eq!(messages, [Message::user("one"), Message::assistant("two")]);
         assert_eq!(Session::list_in(root.path(), cwd).unwrap()[0].title, "one");
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_partial_line_for_the_next_one() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/some/project");
+        let mut session = Session::create_in(root.path(), cwd);
+        session.append(&Message::user("one")).unwrap();
+        let path = session.path.clone();
+        let before = fs::read(&path).unwrap();
+        // A write that gets part of its line out and then fails, as a full disk does.
+        let partial = |mut file: &File| -> std::io::Result<()> {
+            file.write_all(b"{\"type\":\"mess")?;
+            Err(std::io::ErrorKind::Other.into())
+        };
+        assert!(Session::append_line_with(session.file.as_ref().unwrap(), partial).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        // write_beside writes through its own handle, so it is rolled back too.
+        let beside = OpenOptions::new().append(true).open(&path).unwrap();
+        assert!(Session::append_line_with(&beside, partial).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        Session::set_name(&path, Some("named")).unwrap();
+        session.append(&Message::assistant("two")).unwrap();
+        assert_eq!(Session::open(&path).unwrap().1, [Message::user("one"), Message::assistant("two")]);
+        assert_eq!(Session::list_in(root.path(), cwd).unwrap()[0].title, "named");
     }
 
     #[test]
