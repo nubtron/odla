@@ -32,7 +32,12 @@ class H(http.server.BaseHTTPRequestHandler):
         size=lambda url: "%dx%d"%struct.unpack('>II',base64.b64decode(url.split(',')[1])[16:24])
         if last['role']!='tool' and does.startswith('lua:'): asked=script(does[4:])
         if last['role']!='tool' and does.startswith('call:'): asked=dict(zip(("name","arguments"),does[5:].split(' ',1)))
-        if last['role']=='user' and said.endswith('please reload Odla'):
+        if last['role']=='user' and said.endswith('please reload Odla without quick'):
+            if lua and 'reload({quick=})' in q['tools'][0]['function']['description']:
+                asked=script("print(reload())")
+            elif any(x['function']['name']=='reload' for x in q.get('tools',[])):
+                asked={"name":"reload","arguments":"{}"}
+        elif last['role']=='user' and said.endswith('please reload Odla'):
             if lua and 'reload({quick=})' in q['tools'][0]['function']['description']:
                 asked=script("print(reload({quick=true}))")
             elif any(x['function']['name']=='reload' for x in q.get('tools',[])):

@@ -451,6 +451,8 @@ reload(){
     ok "/compact keeps the active model and effort" 'n "glm-5.3-flash 1M H ·"' 1
     keys 'please reload Odla' Enter; ok "the reload tool uses the same Cargo error path" 'n "Cargo install failed"' 2
     ok "a failed tool-triggered reload leaves the installed Odla unchanged" installed "$was"
+    keys 'please reload Odla without quick' Enter; ok "the reload tool without quick uses the same Cargo error path" 'n "Cargo install failed"' 3
+    ok "a failed tool-triggered reload without quick leaves the installed Odla unchanged" installed "$was"
     # The settings are read at each reload.
     leave; $X clear-history; start "unset ODLA_RELOAD_FROM; " -c
     set_reload(){ configure; printf 'reload = {from = "%s", command = [[%s]]}\n' "$T/install" "$1" >> "$T/home/init.lua"; }
