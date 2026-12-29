@@ -10,7 +10,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, anyhow, bail};
+use anyhow::{Context, anyhow};
 use mlua::chunk::ChunkMode;
 use mlua::{HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Table, Value, VmState};
 use serde::de::DeserializeOwned;
@@ -21,8 +21,6 @@ const MAX_TIME: Duration = Duration::from_secs(2);
 const MAX_MEMORY: usize = 32 * 1024 * 1024;
 /// Tables that are there from the start, to add to.
 const TABLES: [&str; 7] = ["agents", "defaults", "roles", "providers", "extensions", "keys", "reload"];
-/// What odla read before.
-const OLD: [&str; 2] = ["models.yaml", "config.yaml"];
 
 pub fn path() -> PathBuf {
     paths::home().join("init.lua")
@@ -42,12 +40,7 @@ pub(crate) fn load_raw(path: &Path) -> anyhow::Result<serde_json::Value> {
 fn load_with<T: DeserializeOwned + Default>(path: &Path, change: impl FnOnce(&Lua, &Table) -> mlua::Result<()>) -> anyhow::Result<T> {
     match approval::read(path) {
         Ok(text) => read_with(&text, change).with_context(|| format!("in {}", path.display())),
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            if let Some(old) = OLD.iter().map(|name| path.with_file_name(name)).find(|old| old.exists()) {
-                bail!("{} is no longer read: move its settings to {}, then remove it", old.display(), path.display());
-            }
-            Ok(T::default())
-        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(T::default()),
         Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
     }
 }
@@ -163,12 +156,13 @@ mod tests {
     }
 
     #[test]
-    fn the_old_files_are_not_passed_over() {
+    fn only_init_lua_is_read() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("init.lua");
         assert_eq!(load::<Json>(&path).unwrap(), Json::Null);
+        // Files odla read before init.lua are simply not read any more.
         fs::write(temp.path().join("config.yaml"), "secrets: plain").unwrap();
-        assert!(load::<Json>(&path).unwrap_err().to_string().contains("config.yaml is no longer read"));
+        assert_eq!(load::<Json>(&path).unwrap(), Json::Null);
         fs::write(&path, "a = 1").unwrap();
         assert_eq!(load::<Json>(&path).unwrap()["a"], 1);
     }
