@@ -31,7 +31,7 @@ model, **Shift+Tab** changes how much it thinks, and `/help` lists the commands.
 
 Settings are in `~/.odla/init.lua`: copy [`init.lua.example`](init.lua.example) there to
 start with. MCP servers are in `~/.odla/mcp.json`. Sessions and sign-ins are kept in
-`~/.odla`, too. If you have Odle installed, see [upgrading from Odle](docs/installing.md#upgrading-from-odle).
+`~/.odla`, too.
 
 ## Documentation
 

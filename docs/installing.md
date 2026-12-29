@@ -14,28 +14,6 @@ your `PATH`; `command -v odla` shows what your shell will run. This is a local
 install, not a crates.io publish. Plain `cargo build --release` does not replace
 the installed binary.
 
-## Upgrading from Odle
-
-Odla keeps its settings, sessions, triggers and sign-ins in `~/.odla`. If only
-`~/.odle` exists, Odla uses it until you move it. `ODLA_HOME` overrides the
-location; the old `ODLE_HOME` also works if `ODLA_HOME` is unset.
-
-1. Install `odla` and `odla-ghost` from a trusted checkout as above. Update any
-   scripts and custom `reload.command` to use the new commands and paths.
-2. Let work finish, record the session IDs shown by `/agents`, and quit every
-   open Odle or Odla session, including sleeping ones. Back up `~/.odle`, then
-   move it to `~/.odla` if the destination does not already exist. Don't merge
-   two state directories blindly. Update any absolute paths in settings or
-   trigger scripts that refer to the old location.
-3. From each session's working directory, use `odla --session <id>` to open the
-   exact conversation, or `odla --resume` to pick one. The key for existing sign-ins is
-   copied to the new keychain entry when needed; no sign-in files are rewritten.
-   Remove the old binaries only after verifying that your sessions work.
-
-If you only want to switch binaries, first leave the old state in place. Start
-Odla with the same state directory and run `/reload-quick all` from it. Avoid
-running `/reload all` from Odle: its builder looks for the old executable name.
-
 ## In a larger repository
 
 odla can be in any directory of another repository. Add it with `git subtree`, from the

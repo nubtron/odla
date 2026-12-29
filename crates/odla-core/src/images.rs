@@ -23,7 +23,6 @@ const MAX_SIDE: u32 = 2000;
 const MAX_BYTES: usize = 3_500_000;
 /// What a name starts with in a saved message.
 const SCHEME: &str = "odla:";
-const OLD_SCHEME: &str = "odle:";
 
 /// The kind of image that starts with these bytes, if models can see it.
 fn kind(bytes: &[u8]) -> Option<ImageMediaType> {
@@ -138,7 +137,7 @@ pub(crate) fn part(name: &str) -> UserContent {
 
 /// Whether `reference` is a kept image, as [`part`] writes it.
 pub(crate) fn kept(reference: &str) -> bool {
-    reference.starts_with(SCHEME) || reference.starts_with(OLD_SCHEME)
+    reference.starts_with(SCHEME)
 }
 
 /// A `data:` URL for what `reference` stands for: a kept image (`odla:<name>`,
@@ -148,7 +147,7 @@ pub(crate) async fn data_url(reference: &str) -> io::Result<String> {
     if reference.starts_with("data:") || reference.starts_with("http://") || reference.starts_with("https://") {
         return Ok(reference.to_owned());
     }
-    let bytes = if let Some(name) = reference.strip_prefix(SCHEME).or_else(|| reference.strip_prefix(OLD_SCHEME)) {
+    let bytes = if let Some(name) = reference.strip_prefix(SCHEME) {
         // A kept name, never a path out of the images directory.
         if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
             return Err(io::Error::other("that is not the name of a kept image"));
@@ -178,7 +177,7 @@ pub(crate) fn load(message: Arc<Message>, sees: bool) -> Arc<Message> {
     let content = content.iter().map(|part| {
         let UserContent::Image(image) = part else { return part.clone() };
         let DocumentSourceKind::Url(url) = &image.data else { return part.clone() };
-        let Some(name) = url.strip_prefix(SCHEME).or_else(|| url.strip_prefix(OLD_SCHEME)) else { return part.clone() };
+        let Some(name) = url.strip_prefix(SCHEME) else { return part.clone() };
         if !sees {
             return UserContent::text("[An image is left out, as this model does not see images]");
         }

@@ -15,7 +15,6 @@ use odla_core::tools::tmux::{self, RESULT, SEEN, STATUS, quote};
 
 /// Which session to open again after tmux restarts, in base64 of JSON.
 const RESUME: &str = "@odla_session_resurrect_v1";
-const OLD_RESUME: &str = "@odle_session_resurrect_v1";
 
 /// The tmux pane this process is in, if any. Dropping it clears what was set.
 pub struct Pane(Option<String>);
@@ -26,9 +25,6 @@ impl Pane {
     /// and report before it has the reply.
     pub fn new(works: bool) -> Self {
         let pane = Self(tmux::pane());
-        if let Some(id) = &pane.0 {
-            tmux::rename_options(id);
-        }
         if works {
             pane.working();
             return pane;
@@ -61,7 +57,7 @@ impl Pane {
         let file = session.path.canonicalize().ok().or_else(new).unwrap_or_else(|| session.path.clone());
         let marker = json!({"version": 1, "sessionId": session.id, "sessionFile": file, "cwd": session.cwd()});
         let marker = BASE64_URL_SAFE_NO_PAD.encode(marker.to_string());
-        self.tmux(|id| vec!["set", "-p", "-t", id, RESUME, &marker, ";", "set", "-pu", "-t", id, OLD_RESUME]);
+        self.tmux(|id| vec!["set", "-p", "-t", id, RESUME, &marker]);
     }
 
     pub fn working(&self) {
@@ -135,11 +131,13 @@ impl Pane {
 /// replaced by a reload, killed, or tmux is restoring its panes.
 pub fn left(cwd: &Path) -> Option<PathBuf> {
     let pane = tmux::pane()?;
-    let format = format!("#{{?{RESUME},#{{{RESUME}}},#{{{OLD_RESUME}}}}}");
+    let format = format!("#{{{RESUME}}}");
     let out = Command::new("tmux").args(["display", "-p", "-t", &pane, &format]).output().ok()?;
     let text = String::from_utf8(out.stdout).ok()?;
     let file = marker(&text, cwd)?;
-    let file = if file.exists() { file } else { paths::relocated_session(&file)? };
+    if !file.exists() {
+        return None;
+    }
     (!Session::in_use(&file)).then_some(file)
 }
 

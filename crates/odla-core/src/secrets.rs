@@ -23,7 +23,6 @@ use crate::settings::{Secrets, Settings};
 /// What encrypted text starts with.
 const SEALED: &str = "sealed:";
 const SERVICE: &str = "odla";
-const OLD_SERVICE: &str = "odle";
 const ACCOUNT: &str = "sign-ins";
 
 type Key = [u8; 32];
@@ -77,25 +76,17 @@ fn key(create: bool) -> anyhow::Result<Option<Key>> {
     }
     let mut found = look_up(SERVICE)?;
     if found.is_none() {
-        // Reuse the key so that existing sign-ins still open. Keep the old entry
-        // for rollback and for installations that still use it.
-        let previous = look_up(OLD_SERVICE)?;
-        let new = match previous {
-            Some(key) => key,
-            None if !create => return Ok(None),
-            None => {
-                let mut key = Key::default();
-                aws_lc_rs::rand::fill(&mut key)?;
-                key
-            }
-        };
-        let kept = keep(&STANDARD.encode(new));
+        if !create {
+            return Ok(None);
+        }
+        let mut key = Key::default();
+        aws_lc_rs::rand::fill(&mut key)?;
+        let kept = keep(&STANDARD.encode(key));
         // Another odla may have been first, so what counts is what is there.
         found = look_up(SERVICE)?;
         if found.is_none() {
             kept?;
         }
-        ensure!(previous.is_none() || found == previous, "the Odle and Odla keychain entries do not match");
     }
     Ok(found.map(|key| *KEY.get_or_init(|| key)))
 }

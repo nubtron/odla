@@ -38,7 +38,7 @@ fn an_image_is_read_when_it_is_sent() {
     unsafe { std::env::set_var("ODLA_HOME", home.path()) };
     std::fs::create_dir(home.path().join("images")).unwrap();
     std::fs::write(home.path().join("images/a.png"), b"\x89PNG").unwrap();
-    let image = |name: &str| UserContent::image_url(format!("odle:{name}"), None, None);
+    let image = |name: &str| UserContent::image_url(format!("odla:{name}"), None, None);
     let message = Arc::new(Message::User { content: vec![image("a.png"), image("gone.png")] });
 
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -64,6 +64,6 @@ fn an_image_is_read_when_it_is_sent() {
         assert_eq!(sent.contains("data:image/png;base64,iVBORw=="), sees != Some(false), "{sent}");
         assert_eq!(sent.contains("its file is gone"), sees != Some(false), "{sent}");
         assert_eq!(sent.matches("does not see images").count(), if sees == Some(false) { 2 } else { 0 });
-        assert!(!sent.contains("odle:"));
+        assert!(!sent.contains("odla:"));
     }
 }

@@ -1,6 +1,6 @@
 -- Settings of odla. Copy this file to ~/.odla/init.lua and edit it there:
 --
--- mkdir -p ~/.odle && cp -n init.lua.example ~/.odla/init.lua
+-- mkdir -p ~/.odla && cp -n init.lua.example ~/.odla/init.lua
 --
 -- All settings are commented out, so the copy changes nothing at first. Remove the `--`
 -- right before a setting to use it, up to its closing brace if it has several lines.
