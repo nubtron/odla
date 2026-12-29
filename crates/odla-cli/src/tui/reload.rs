@@ -165,21 +165,29 @@ impl Drop for Group {
     }
 }
 
-/// What starts another odla with `session` as it is in this one.
+impl Setup {
+    /// The options another odla needs to work like this one.
+    pub(crate) fn launch_arguments(&self, session: Option<&Path>) -> Vec<OsString> {
+        let mut arguments: Vec<OsString> = ["--model", &self.model.name, "--effort", self.effort.name()].map(Into::into).into();
+        if let Some(session) = session {
+            arguments.extend(["--session".into(), session.into()]);
+        }
+        arguments.extend(self.shared.arguments().map(Into::into));
+        if self.trust.is_some() {
+            arguments.push(self.trust_argument().into());
+        }
+        arguments.push(if self.shared.shows.results { "--show-results" } else { "--hide-results" }.into());
+        if self.shared.shows.thinking {
+            arguments.push("--show-thinking".into());
+        }
+        arguments.push(if self.shared.shows.compact { "--compact" } else { "--hide-compact" }.into());
+        arguments
+    }
+}
+
+/// What starts another odla with this session, even when it has no file yet.
 pub fn arguments(setup: &Setup, session: &Path) -> Vec<OsString> {
-    let mut arguments: Vec<OsString> = ["--model", &setup.model.name, "--effort", setup.effort.name()].map(Into::into).into();
-    // Even without a file: the next odla starts the session at this path.
-    arguments.extend(["--session".into(), session.into()]);
-    arguments.extend(setup.shared.arguments().map(Into::into));
-    if setup.trust.is_some() {
-        arguments.push(setup.trust_argument().into());
-    }
-    arguments.push(if setup.shared.shows.results { "--show-results" } else { "--hide-results" }.into());
-    if setup.shared.shows.thinking {
-        arguments.push("--show-thinking".into());
-    }
-    arguments.push(if setup.shared.shows.compact { "--compact" } else { "--hide-compact" }.into());
-    arguments
+    setup.launch_arguments(Some(session))
 }
 
 /// Returns only if replacing the process fails.

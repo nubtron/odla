@@ -245,11 +245,6 @@ fn describe(tool: &ToolSpec) -> String {
              tool) has all about one. Look there before you use a tool for the first time.",
             tool.description
         ),
-        "tmux_wait" => "- tmux_wait(pane, {timeout=}): wait until the command in a pane from tmux_run ends. Returns a \
-                        table like that of bash. For a pane with an agent, wait until it is done; output is its reply. \
-                        The timeout is in seconds, none if not given; reaching it raises an error, and the command \
-                        goes on."
-            .into(),
         _ => {
             let (required, optional) = parameters(tool);
             let mut names = required.clone();

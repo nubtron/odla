@@ -8,8 +8,8 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::bash::Output;
-use super::{MAX_PRINTED, MAX_WHOLE};
+use crate::tools::bash::Output;
+use crate::tools::{MAX_PRINTED, MAX_WHOLE};
 use crate::extension::agents::is_alive;
 use crate::paths;
 
@@ -24,9 +24,13 @@ pub struct Record {
     pane: u32,
 }
 
+fn dir() -> PathBuf {
+    paths::home().join("jobs")
+}
+
 /// The path of the records of `session`, without the server and the pane.
 pub fn prefix(session: &str) -> PathBuf {
-    let path = paths::jobs().join(format!("{session}."));
+    let path = dir().join(format!("{session}."));
     // The script may run in another directory.
     std::path::absolute(&path).unwrap_or(path)
 }
@@ -39,7 +43,7 @@ fn server() -> Option<u32> {
 /// That of `pane` in this tmux, which may not be there.
 pub fn of(session: &str, pane: &str) -> Option<Record> {
     let (server, pane) = (server()?, pane.strip_prefix('%')?.parse().ok()?);
-    Some(Record { dir: paths::jobs().join(format!("{session}.{server}.{pane}")), server, pane })
+    Some(Record { dir: dir().join(format!("{session}.{server}.{pane}")), server, pane })
 }
 
 /// All of `session`, also those of another tmux, in the order they were opened in.
@@ -51,7 +55,7 @@ pub fn all(session: &str) -> Vec<Record> {
 
 /// Each with its session.
 fn read() -> impl Iterator<Item = (String, Record)> {
-    fs::read_dir(paths::jobs()).into_iter().flatten().flatten().filter_map(|entry| {
+    fs::read_dir(dir()).into_iter().flatten().flatten().filter_map(|entry| {
         let name = entry.file_name().into_string().ok()?;
         let mut parts = name.rsplitn(3, '.');
         let (pane, server) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
@@ -62,7 +66,7 @@ fn read() -> impl Iterator<Item = (String, Record)> {
 /// Make the place for them, and remove those that nobody came back for.
 pub fn prepare() -> std::io::Result<()> {
     // Only the user can read what is in it.
-    DirBuilder::new().recursive(true).mode(0o700).create(paths::jobs())?;
+    DirBuilder::new().recursive(true).mode(0o700).create(dir())?;
     let is_old = |dir: &Path| {
         let changed = fs::metadata(dir).and_then(|meta| meta.modified());
         changed.is_ok_and(|changed| changed.elapsed().is_ok_and(|age| age > OLD))
@@ -106,9 +110,9 @@ impl Record {
     }
 
     /// Does nothing when there is no record.
-    pub fn set_replied(&self, replied: bool) {
+    pub async fn set_replied(&self, replied: bool) {
         let file = self.dir.join("replied");
-        let _ = if replied { fs::write(file, "") } else { fs::remove_file(file) };
+        let _ = if replied { tokio::fs::write(file, "").await } else { tokio::fs::remove_file(file).await };
     }
 
     /// What was printed, as [`Output`] gives it. A `whole` one is for a script.

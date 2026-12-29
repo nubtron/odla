@@ -17,27 +17,25 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio::time::{Instant, sleep, timeout};
 
-use super::bash::Output;
-use super::record::{self, Record};
-use super::{Env, MAX_PRINTED, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, in_cwd};
+mod pane;
+mod record;
+mod tree;
+
+use self::record::Record;
+use crate::agent::{Event, Outcome};
+use crate::tools::bash::Output;
+use crate::tools::{shell_quote as quote, Env, MAX_PRINTED, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, in_cwd};
 use crate::view::View;
-use crate::extension::{Host, from};
+use super::{CommandSpec, Extension, Host, from};
+use super::agents::{CHILD, FORK, forked_from, parent_session};
+use crate::settings::Settings;
 use crate::message::Message;
 use crate::session::{AgentSession, Session};
 use crate::{session, trust};
 
-/// Set for an agent that another one started, to the session of that one.
-const CHILD: &str = "ODLA_CHILD";
-const OLD_CHILD: &str = "ODLE_CHILD";
-/// Set for an agent that was started with the conversation of another one, to the
-/// session of that one. Its requests start like those of the other, so that the
-/// provider has most of them in its cache. That needs the same system prompt and
-/// tools, so it is offered `agent` too, which only says that it cannot be used.
-const FORK: &str = "ODLA_FORK";
-const OLD_FORK: &str = "ODLE_FORK";
 /// What such an agent is told between that conversation and its task.
 const FORKED: &str = "You are another agent now, started by the one in the conversation above with a copy of it.\n\
 It goes on itself with what the user asked for there, and with what runs in the background. Do only the task that \
@@ -58,23 +56,6 @@ pub const STATUS: &str = "@pi_agent_status";
 /// On the pane of an agent opened here: the name of its [`Kind`] and its task.
 const AGENT: &str = "@odla_agent";
 
-/// Carry tmux metadata through a reload from before the rename.
-pub fn rename_options(pane: &str) {
-    if !pane.starts_with('%') || !pane[1..].bytes().all(|byte| byte.is_ascii_digit()) {
-        return;
-    }
-    let mut command = std::process::Command::new("tmux");
-    for (i, new) in [OWNER, AGENT, RESULT, SEEN].into_iter().enumerate() {
-        if i != 0 {
-            command.arg(";");
-        }
-        let old = new.replacen("@odla_", "@odle_", 1);
-        let value = format!("#{{{old}}}");
-        let copy = format!("set -pF -t {pane} {new} '{value}'; set -pu -t {pane} {old}");
-        command.args(["if-shell", "-F", "-t", pane, &value, &copy]);
-    }
-    let _ = command.output();
-}
 /// Who a message about a pane is from, as [`crate::extension::woken`] tells.
 pub const NAME: &str = "tmux";
 /// How much of the task that has, in characters.
@@ -97,6 +78,7 @@ const LAST_LOOK: Duration = Duration::from_secs(1);
 const RARELY: Duration = Duration::from_secs(10);
 
 /// An agent that this one can start, as a tool.
+#[derive(Clone)]
 pub struct Kind {
     pub name: String,
     /// What to use it for. How to is added.
@@ -112,51 +94,240 @@ pub struct Kind {
     pub peer: bool,
 }
 
-/// The tools for the tmux pane this process is in; none outside tmux. `interactive`
-/// is when [`report`] tells the model what ended, so that it need not wait.
-pub fn tools(agents: Vec<Kind>, host: Host, interactive: bool) -> Vec<Arc<dyn Tool>> {
-    let Some(pane) = pane() else { return Vec::new() };
-    let opener = Opener { pane, opening: Arc::default(), host, interactive };
-    let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Run(opener.clone()))];
-    if !interactive {
-        tools.push(Arc::new(Wait(opener.clone())));
+pub const TOOL_NAMES: &[&str] = &["agent", "tmux_run", "tmux_wait"];
+
+const COMMANDS: &[CommandSpec] = &[
+    CommandSpec { name: "fork-tmux", about: "Go on in a copy of this session in a new tmux pane." },
+    CommandSpec { name: "diff", about: "Show the uncommitted changes in a tmux popup." },
+    CommandSpec { name: "log", about: "Show the whole session in a tmux popup." },
+];
+
+enum Update {
+    Session { id: String, file: PathBuf, cwd: PathBuf, start: Option<bool> },
+    Working,
+    Finished { outcome: Outcome, file: PathBuf, jobs: bool },
+    Idle,
+    Flush(oneshot::Sender<()>),
+    Exit(oneshot::Sender<()>),
+}
+
+/// The integration of this process with one tmux pane.
+#[derive(Clone)]
+pub struct Tmux {
+    connection: Arc<Connection>,
+    launch: Arc<Launch>,
+}
+
+struct Connection {
+    pane: String,
+    opening: Mutex<()>,
+    opened: Notify,
+    changed: Notify,
+    updates: Option<mpsc::UnboundedSender<Update>>,
+    initial_work: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Default)]
+struct Launch {
+    agents: Vec<Kind>,
+    fork: Vec<OsString>,
+}
+
+impl Tmux {
+    /// Start only when the user has enabled the integration and the pane is live.
+    /// The CLI asks here before it chooses what session to open.
+    pub async fn detect(interactive: bool, initial_work: bool) -> Option<Self> {
+        let id = pane()?;
+        if !Settings::load().enabled(NAME, false) {
+            return None;
+        }
+        let found = timeout(Duration::from_secs(1), tmux(&["display-message", "-p", "-t", &id, "#{pane_id}"])).await.ok()?.ok()?;
+        if found != id {
+            return None;
+        }
+        let updates = interactive.then(|| {
+            let (send, receive) = mpsc::unbounded_channel();
+            tokio::spawn(pane::update(id.clone(), receive));
+            send
+        });
+        Some(Self {
+            connection: Arc::new(Connection {
+                pane: id, opening: Mutex::new(()), opened: Notify::new(), changed: Notify::new(), updates,
+                initial_work: initial_work.into(),
+            }),
+            launch: Arc::default(),
+        })
     }
-    tools.extend(agents.into_iter().map(|kind| {
-        Arc::new(Agent { opener: opener.clone(), kind }) as _
-    }));
-    tools
+
+    /// Keep the pane and its observers when the session or model changes.
+    pub fn with_launch(&self, agents: Vec<Kind>, fork: Vec<OsString>) -> Self {
+        Self { connection: Arc::clone(&self.connection), launch: Arc::new(Launch { agents, fork }) }
+    }
+
+    pub fn pane(&self) -> &str {
+        &self.connection.pane
+    }
+
+    pub async fn resume(&self, cwd: &Path) -> Option<PathBuf> {
+        pane::left(self.pane(), cwd).await
+    }
+
+    pub async fn shutdown(&self) {
+        self.sync(Update::Exit).await;
+    }
+
+    /// Let a parent see the turn's pane result and its record before the reply arrives.
+    pub(super) async fn flush(&self) {
+        self.sync(Update::Flush).await;
+    }
+
+    async fn sync(&self, update: impl FnOnce(oneshot::Sender<()>) -> Update) {
+        if let Some(updates) = &self.connection.updates {
+            let (send, receive) = oneshot::channel();
+            if updates.send(update(send)).is_ok() {
+                let _ = receive.await;
+            }
+        }
+    }
+
+    fn update(&self, update: Update) {
+        if let Some(updates) = &self.connection.updates {
+            let _ = updates.send(update);
+        }
+    }
+
+    fn session(&self, host: &Host, cwd: &Path, start: Option<bool>) {
+        if self.connection.updates.is_some() && let Some((id, file)) = host.session() {
+            self.update(Update::Session { id, file, cwd: cwd.into(), start });
+        }
+    }
+
+    pub(super) fn changed(&self) {
+        self.connection.changed.notify_one();
+    }
+
+    pub(super) async fn pending_children(&self) -> bool {
+        working_agents(self.pane()).await.is_ok_and(|children| !children.is_empty())
+    }
 }
 
-/// The session that this agent was started with a copy of, if it was.
-pub fn forked_from() -> Option<String> {
-    std::env::var(FORK).or_else(|_| std::env::var(OLD_FORK)).ok()
-}
+#[async_trait]
+impl Extension for Tmux {
+    fn name(&self) -> &'static str {
+        NAME
+    }
 
-pub fn parent_session() -> Option<String> {
-    std::env::var(CHILD).or_else(|_| std::env::var(OLD_CHILD)).ok()
+    fn tools(&self, host: &Host) -> Vec<Arc<dyn Tool>> {
+        let interactive = self.connection.updates.is_some();
+        let opener = Opener { connection: Arc::clone(&self.connection), host: host.clone(), interactive };
+        let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Run(opener.clone()))];
+        if !interactive {
+            tools.push(Arc::new(Wait(opener.clone())));
+        }
+        if !interactive || host.extension::<super::Agents>().is_some() {
+            tools.extend(self.launch.agents.iter().cloned().map(|kind| {
+                Arc::new(Agent { opener: opener.clone(), kind }) as _
+            }));
+        }
+        tools
+    }
+
+    fn commands(&self) -> &'static [CommandSpec] {
+        if self.connection.updates.is_some() { COMMANDS } else { &[] }
+    }
+
+    async fn command(&self, name: &str, arguments: &str, host: &Host) -> anyhow::Result<String> {
+        ensure!(arguments.is_empty(), "Use /{name} without arguments.");
+        let cwd = host.cwd().context("There is no working directory.")?;
+        match name {
+            "diff" => pane::diff(self.pane(), &cwd).await?,
+            "log" => {
+                let (_, file) = host.session().context("There is nothing in this session yet.")?;
+                pane::log(self.pane(), &cwd, &file).await?;
+            }
+            "fork-tmux" => {
+                let (_, file) = host.session().context("There is nothing in this session yet.")?;
+                ensure!(tokio::fs::try_exists(&file).await?, "There is nothing in this session yet.");
+                let program = std::env::current_exe()?;
+                let copy = tokio::task::spawn_blocking({
+                    let cwd = cwd.clone();
+                    move || Session::copy(&file, &cwd)
+                }).await??;
+                let mut command = quote(program.as_os_str());
+                for word in self.launch.fork.iter().map(OsString::as_os_str).chain([OsStr::new("--session"), copy.as_os_str()]) {
+                    command.push(b' ');
+                    command.extend(quote(word));
+                }
+                if let Err(error) = split(self.pane(), &cwd, &command).await {
+                    let _ = tokio::fs::remove_file(&copy).await;
+                    return Err(error);
+                }
+            }
+            _ => unreachable!("only the registered commands run here"),
+        }
+        Ok(String::new())
+    }
+
+    fn session_start(&self, _: &str, cwd: &Path, host: &Host) {
+        if self.connection.updates.is_none() {
+            return;
+        }
+        let start = self.connection.initial_work.load(std::sync::atomic::Ordering::Relaxed);
+        self.session(host, cwd, Some(start));
+        host.observe(report(host.clone(), Arc::clone(&self.connection)));
+        host.observe(tree::show(host.clone(), Arc::clone(&self.connection)));
+    }
+
+    fn agent_replaced(&self, host: &Host) {
+        if let Some(cwd) = host.cwd() {
+            self.session(host, &cwd, None);
+        }
+    }
+
+    fn on_event(&self, event: &Event, host: &Host) {
+        if self.connection.updates.is_none() {
+            return;
+        }
+        match event {
+            Event::Prompt { .. } | Event::Compacting => {
+                self.connection.initial_work.store(false, std::sync::atomic::Ordering::Relaxed);
+                self.update(Update::Working);
+                self.changed();
+            }
+            Event::Idle(outcome) => {
+                if let Some((_, file)) = host.session() {
+                    self.update(Update::Finished { outcome: outcome.clone(), file, jobs: host.has_jobs() });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn wake_preview<'a>(&self, text: &'a str) -> &'a str {
+        text.lines().next().unwrap_or_default().trim_end_matches(" Its output:").trim_end_matches(" Its screen:")
+    }
+
+    fn foreground_idle(&self, _: &Host) {
+        self.update(Update::Idle);
+    }
+
+    async fn before_sleep(&self, host: &Host) -> anyhow::Result<()> {
+        self.flush().await;
+        let (session, _) = host.session().context("there is no session")?;
+        ensure!(running(&session).await.is_empty(), "a command runs in another pane");
+        ensure!(!agents_work(self.pane()).await, "another agent works for this one");
+        Ok(())
+    }
 }
 
 /// The id of the tmux pane this process is in.
-pub fn pane() -> Option<String> {
+fn pane() -> Option<String> {
     std::env::var_os("TMUX").filter(|tmux| !tmux.is_empty())?;
     std::env::var("TMUX_PANE").ok().filter(|pane| is_id(pane))
 }
 
 fn is_id(pane: &str) -> bool {
     pane.strip_prefix('%').is_some_and(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
-}
-
-/// `text` as one word of a shell command.
-pub fn quote(text: &OsStr) -> Vec<u8> {
-    let mut out = vec![b'\''];
-    for byte in text.as_bytes() {
-        match byte {
-            b'\'' => out.extend_from_slice(b"'\\''"),
-            _ => out.push(*byte),
-        }
-    }
-    out.push(b'\'');
-    out
 }
 
 async fn tmux(args: &[&str]) -> anyhow::Result<String> {
@@ -204,40 +375,35 @@ fn save(script: &[u8]) -> std::io::Result<PathBuf> {
 
 /// Run `command` in a pane next to `beside`, and go there. It is the user's own: it is
 /// not in the way of those opened for the model, and closes when the command ends.
-pub fn split(beside: &str, cwd: &Path, command: &[u8]) -> anyhow::Result<()> {
-    let tmux = |args: &[&OsStr]| -> anyhow::Result<String> {
-        let output = std::process::Command::new("tmux").args(args).output().context("running tmux")?;
-        ensure!(output.status.success(), "tmux: {}", String::from_utf8_lossy(&output.stderr).trim());
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-    };
-    let direction = tmux(&["display-message", "-p", "-t", beside, DIRECTION].map(OsStr::new))?;
+async fn split(beside: &str, cwd: &Path, command: &[u8]) -> anyhow::Result<()> {
+    let direction = tmux(&["display-message", "-p", "-t", beside, DIRECTION]).await?;
     // The user's, also when this odla is the agent of another.
     let mut text = exports(&Env::new());
-    text.extend_from_slice(format!("unset {FORK} {CHILD} {OLD_FORK} {OLD_CHILD}\nexec ").as_bytes());
+    text.extend_from_slice(format!("unset {FORK} {CHILD}\nexec ").as_bytes());
     text.extend_from_slice(command);
     text.push(b'\n');
     let script = save(&text)?;
-    let words = ["split-window", &direction, "-t", beside, "-c"].map(OsStr::new);
-    let result = tmux(&[&words[..], &[cwd.as_os_str(), OsStr::new("bash"), script.as_os_str()]].concat());
-    if result.is_err() {
-        let _ = std::fs::remove_file(&script);
+    let result = Command::new("tmux").args(["split-window", &direction, "-t", beside, "-c"])
+        .arg(cwd).arg("bash").arg(&script).kill_on_drop(true).output().await;
+    if !result.as_ref().is_ok_and(|output| output.status.success()) {
+        let _ = tokio::fs::remove_file(&script).await;
     }
-    result.map(drop)
+    let result = result.context("running tmux")?;
+    ensure!(result.status.success(), "tmux: {}", String::from_utf8_lossy(&result.stderr).trim());
+    Ok(())
 }
 
 /// Write a script that runs `command` as `bash` here would, for `job`.
-fn script(owner: &str, command: &[u8], job: &Job) -> std::io::Result<PathBuf> {
+fn script(command: &[u8], job: &Job) -> std::io::Result<PathBuf> {
     let mut text = exports(&job.env);
     // Exported above when this one is a fork.
-    text.extend_from_slice(format!("unset {FORK} {OLD_FORK} {OLD_CHILD}\n").as_bytes());
+    text.extend_from_slice(format!("unset {FORK}\n").as_bytes());
     if job.is_agent {
         text.extend_from_slice(format!("export {CHILD}=").as_bytes());
         text.extend(quote(OsStr::new(&job.session)));
         if job.is_fork {
             text.extend_from_slice(format!("\nexport {FORK}=\"${CHILD}\"").as_bytes());
         }
-        text.extend_from_slice(format!("\ntmux set -p -t \"$TMUX_PANE\" {AGENT} ").as_bytes());
-        text.extend(quote(OsStr::new(&job.about)));
         text.push(b'\n');
     }
     // tmux copies what a command prints, so that it still has a terminal. All of it is in
@@ -245,13 +411,7 @@ fn script(owner: &str, command: &[u8], job: &Job) -> std::io::Result<PathBuf> {
     // An agent draws on its screen, and stderr is for why it could not start.
     text.extend_from_slice(b"_odla_record=");
     text.extend(quote(record::prefix(&job.session).as_os_str()));
-    text.extend_from_slice(
-        format!(
-            "\n_odla_server=${{TMUX%,*}}; _odla_record=$_odla_record${{_odla_server##*,}}.${{TMUX_PANE#%}}; mkdir -p -m 700 \"$_odla_record\"\n\
-             tmux set -p -t \"$TMUX_PANE\" {OWNER} '{owner}'\n"
-        )
-        .as_bytes(),
-    );
+    text.extend_from_slice(b"\n_odla_server=${TMUX%,*}; _odla_record=$_odla_record${_odla_server##*,}.${TMUX_PANE#%}; mkdir -p -m 700 \"$_odla_record\"\n");
     let command = quote(OsStr::from_bytes(command));
     if job.is_agent {
         text.extend_from_slice(b"exec bash -c ");
@@ -307,12 +467,19 @@ fn about(kind: &str, task: &str) -> String {
 /// Run `command` in a new pane, in a window next to the one `owner` is in.
 async fn open(owner: &str, cwd: &Path, command: &[u8], job: &Job) -> anyhow::Result<String> {
     record::prepare()?;
-    let script = script(owner, command, job)?;
+    let script = script(command, job)?;
     let result = place(owner, cwd, &script).await;
     if result.is_err() {
         let _ = std::fs::remove_file(&script);
     }
     let pane = result?;
+    // Record ownership before returning the pane to the model. Its shell can
+    // still be starting when the model finishes the turn and looks for children.
+    let mut metadata = vec!["set", "-p", "-t", &pane, OWNER, owner];
+    if job.is_agent {
+        metadata.extend([";", "set", "-p", "-t", &pane, AGENT, &job.about]);
+    }
+    let _ = tmux(&metadata).await;
     if job.report {
         // It may have ended already. It is told only from here on.
         record::of(&job.session, &pane).context("tmux has no server")?.describe(&job.about)?;
@@ -324,15 +491,16 @@ async fn open(owner: &str, cwd: &Path, command: &[u8], job: &Job) -> anyhow::Res
 
 /// Close the agents with collected results that the odla in the pane `owner` no longer
 /// needs. When it is `quitting`, those are all. The pane of a command closes by itself.
-pub async fn tidy(owner: &str, quitting: bool) {
+async fn tidy(owner: &str, quitting: bool) {
     // With an agent go the panes that it opened.
     while close_unneeded(owner, if quitting { 0 } else { KEEP }).await.unwrap_or(false) {}
 }
 
 /// Leaves the last `keep` agents. Tells whether any pane was closed.
 async fn close_unneeded(owner: &str, keep: usize) -> anyhow::Result<bool> {
+    let finished = format!("#{{&&:#{{{RESULT}}},#{{!=:#{{{STATUS}}},working}}}}");
     let format =
-        format!("#{{pane_id}}|#{{session_id}}|#{{{OWNER}}}|#{{{SEEN}}}|#{{window_active}}#{{?session_attached,1,0}}|#{{?{RESULT},1,0}}");
+        format!("#{{pane_id}}|#{{session_id}}|#{{{OWNER}}}|#{{{SEEN}}}|#{{window_active}}#{{?session_attached,1,0}}|{finished}");
     let panes = tmux(&["list-panes", "-a", "-F", &format]).await?;
     let mut closed = false;
     for pane in unneeded(&panes, owner, keep) {
@@ -411,17 +579,16 @@ pub(crate) enum AgentState {
 /// The agents that work for the one in the pane `owner`, those that wait for
 /// their own, and those with a result that is not collected yet. None when
 /// nobody works.
-pub(crate) async fn working_agents(owner: &str) -> anyhow::Result<Vec<AgentPane>> {
+async fn working_agents(owner: &str) -> anyhow::Result<Vec<AgentPane>> {
     let [only, format] = agents_format();
     let (agents, working) = tree(&tmux(&["list-panes", "-a", "-f", &only, "-F", &format]).await?, owner);
     Ok(if working { agents } else { Vec::new() })
 }
 
 /// Whether [`working_agents`] would find any. It takes a few milliseconds.
-pub fn agents_work(owner: &str) -> bool {
+async fn agents_work(owner: &str) -> bool {
     let [only, format] = agents_format();
-    let panes = std::process::Command::new("tmux").args(["list-panes", "-a", "-f", &only, "-F", &format]).output();
-    panes.is_ok_and(|panes| tree(&String::from_utf8_lossy(&panes.stdout), owner).1)
+    tmux(&["list-panes", "-a", "-f", &only, "-F", &format]).await.is_ok_and(|panes| tree(&panes, owner).1)
 }
 
 /// Which panes, and what about each, for [`tree`].
@@ -466,9 +633,7 @@ fn tree(panes: &str, owner: &str) -> (Vec<AgentPane>, bool) {
 /// Opens panes for the odla in `pane`.
 #[derive(Clone)]
 struct Opener {
-    pane: String,
-    /// One at a time, so that two do not both open a window.
-    opening: Arc<Mutex<()>>,
+    connection: Arc<Connection>,
     host: Host,
     interactive: bool,
 }
@@ -477,10 +642,10 @@ impl Opener {
     async fn open(&self, cwd: &Path, command: &[u8], about: String, is_agent: bool, is_fork: bool, env: Env) -> ToolOutput {
         let session = self.host.session().map(|(id, _)| id).unwrap_or_default();
         let job = Job { session, about, is_agent, is_fork, report: self.interactive, env };
-        let _one = self.opening.lock().await;
-        let opened = open(&self.pane, cwd, command, &job).await;
-        self.host.opened().notify_one();
-        self.host.look_for_agents();
+        let _one = self.connection.opening.lock().await;
+        let opened = open(&self.connection.pane, cwd, command, &job).await;
+        self.connection.opened.notify_one();
+        self.connection.changed.notify_one();
         match opened {
             Ok(pane) => ToolOutput::ok(pane),
             Err(error) => ToolOutput::error(format!("Could not open a pane: {error:#}")),
@@ -490,8 +655,7 @@ impl Opener {
 
 /// Open the session of an agent that this one started again, in a new pane. It has
 /// nothing to do yet; `message` is what it will get. Returns the pane.
-pub(crate) async fn reopen(host: &Host, agent: &AgentSession, cwd: &Path, message: &str) -> anyhow::Result<String> {
-    let owner = pane().context("this odla is not in tmux")?;
+pub(super) async fn reopen(integration: &Tmux, host: &Host, agent: &AgentSession, cwd: &Path, message: &str) -> anyhow::Result<String> {
     // tmux would take the home directory instead of one that is not there.
     ensure!(agent.cwd.is_dir(), "its directory {} is gone", agent.cwd.display());
     let program = std::env::current_exe()?;
@@ -515,8 +679,10 @@ pub(crate) async fn reopen(host: &Host, agent: &AgentSession, cwd: &Path, messag
     let session = host.session().map(|(id, _)| id).unwrap_or_default();
     let about = about(agent.agent.as_deref().unwrap_or("agent"), message);
     let job = Job { session, about, is_agent: true, is_fork: agent.fork, report: true, env: Env::new() };
-    let pane = open(&owner, &agent.cwd, &command, &job).await?;
-    host.opened().notify_one();
+    let _one = integration.connection.opening.lock().await;
+    let pane = open(integration.pane(), &agent.cwd, &command, &job).await?;
+    integration.connection.opened.notify_one();
+    integration.changed();
     Ok(pane)
 }
 
@@ -532,22 +698,18 @@ async fn open_panes() -> anyhow::Result<String> {
 
 /// Note whether this agent, if it is one, has a reply. When its pane closes without
 /// one, the agent that started it is told.
-pub fn set_replied(replied: bool) {
-    if let (Some(session), Some(pane)) = (parent_session(), pane())
-        && let Some(record) = record::of(&session, &pane)
+async fn set_replied(pane: &str, replied: bool) {
+    if let Some(session) = parent_session()
+        && let Some(record) = record::of(&session, pane)
     {
-        record.set_replied(replied);
+        record.set_replied(replied).await;
     }
 }
 
 /// Tell the agent of `host` how each command that its session started in a pane
 /// ended, also one from before a restart. An agent reports itself, unless it is
 /// quit before. This only looks while something runs, and rarely if that is long.
-pub(crate) async fn report(host: Host) {
-    if pane().is_none() {
-        return;
-    }
-    let host = host.named(NAME);
+async fn report(host: Host, connection: Arc<Connection>) {
     let Some((session, _)) = host.session() else { return };
     let mut since = Instant::now();
     loop {
@@ -566,11 +728,11 @@ pub(crate) async fn report(host: Host) {
         }
         if jobs.iter().any(|job| job.end == End::Runs) {
             let pause = (since.elapsed() / 10).clamp(FIRST_LOOK, RARELY);
-            if timeout(pause, host.opened().notified()).await.is_err() {
+            if timeout(pause, connection.opened.notified()).await.is_err() {
                 continue;
             }
         } else {
-            host.opened().notified().await;
+            connection.opened.notified().await;
         }
         since = Instant::now();
     }
@@ -645,6 +807,10 @@ struct RunArgs {
 
 #[async_trait]
 impl Tool for Run {
+    fn shell_arguments(&self) -> &'static [&'static str] {
+        &["command"]
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "tmux_run".into(),
@@ -800,7 +966,8 @@ impl Tool for Wait {
         ToolSpec {
             name: "tmux_wait".into(),
             description: "Wait until the command in a pane from tmux_run ends, and return its output and exit code. \
-                          For a pane with an agent, wait until it is done and return its reply."
+                          For a pane with an agent, wait until it is done and return its reply. In Lua, returns a table like bash, \
+                          with the reply or command output in output. A timeout raises an error and leaves the pane running."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -888,15 +1055,17 @@ pub(crate) async fn set_seen(pane: &str) {
 }
 
 async fn state(pane: &str, record: &Record) -> anyhow::Result<State> {
-    let format = format!("#{{pane_dead}}|#{{{RESULT}}}");
+    let format = format!("#{{pane_dead}}|#{{{STATUS}}}|#{{{RESULT}}}");
     let line = tmux(&["list-panes", "-a", "-f", &format!("#{{==:#{{pane_id}},{pane}}}"), "-F", &format]).await?;
     // After that, as in `jobs`.
     if let Some(code) = record.code() {
         return Ok(State::Ended(code));
     }
-    match line.split_once('|') {
-        Some((_, result)) if !result.is_empty() => Ok(State::Result(result.to_owned())),
-        Some(("0", _)) => Ok(State::Working),
+    let mut fields = line.splitn(3, '|');
+    match (fields.next(), fields.next(), fields.next()) {
+        (Some("0"), Some("working"), _) => Ok(State::Working),
+        (_, _, Some(result)) if !result.is_empty() => Ok(State::Result(result.to_owned())),
+        (Some("0"), _, _) => Ok(State::Working),
         _ => bail!("the pane {pane} was closed, or its result was given before"),
     }
 }
@@ -960,7 +1129,7 @@ mod tests {
     fn a_pane_gets_the_changed_environment() {
         let env = Env::from([("ODLA_T".into(), Some("it's".into())), ("HOME".into(), None), ("a;b".into(), Some("x".into()))]);
         let job = Job { session: String::new(), about: String::new(), is_agent: false, is_fork: false, report: false, env };
-        let path = script("%1", b"true", &job).unwrap();
+        let path = script(b"true", &job).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         assert!(text.contains("\nexport ODLA_T='it'\\''s'\n") && text.contains("\nunset HOME\n"), "{text}");

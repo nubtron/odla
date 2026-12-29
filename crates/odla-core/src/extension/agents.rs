@@ -29,12 +29,25 @@ use super::{CommandSpec, Extension, Host, Loader};
 use crate::agent::{Event, Outcome, PromptKind};
 use crate::dialog::WaitReason;
 use crate::mcp::keys;
-use crate::tools::{MAX_BYTES, Tool, ToolCtx, ToolOutput, ToolSpec, fit, parse, tmux, argument};
+use super::tmux::{self, Tmux};
+use crate::tools::{MAX_BYTES, Tool, ToolCtx, ToolOutput, ToolSpec, fit, parse, argument};
 use crate::session::{self, Session};
 use crate::paths;
 use crate::view::View;
 
 pub const NAME: &str = "agents";
+
+/// The session that started this process, and the source for a copied conversation.
+pub(super) const CHILD: &str = "ODLA_CHILD";
+pub(super) const FORK: &str = "ODLA_FORK";
+
+pub fn parent_session() -> Option<String> {
+    std::env::var(CHILD).ok()
+}
+
+pub fn forked_from() -> Option<String> {
+    std::env::var(FORK).ok()
+}
 /// The most a message may hold. A report can be a little longer than
 /// [`MAX_BYTES`], and JSON escapes make it longer still.
 const MAX_TEXT: usize = 32 * 1024;
@@ -226,9 +239,7 @@ impl Agents {
     /// `host` is that of the extension that sends this, which the other is told. Gives
     /// what the other was doing when looked up, just before sending.
     pub async fn send(&self, host: &Host, to: &str, text: &str, delivery: Delivery) -> anyhow::Result<Peer> {
-        let peer = self.0.message(Some(host.name()), host, to, text, delivery).await?;
-        host.look_for_agents();
-        Ok(peer)
+        self.0.message(Some(host.name()), host, to, text, delivery).await
     }
 
     /// Let those that connect wait, for as long as the result is there.
@@ -261,13 +272,12 @@ pub fn load(loader: &Loader) -> anyhow::Result<Option<Arc<dyn Extension>>> {
     let settings: Settings = loader.settings()?;
     // Without a session that goes on, there is nobody to get a message.
     Ok(loader.interactive.then(|| {
-        let me = Peer { pane: tmux::pane(), ..Peer::default() };
         Arc::new(Agents(Arc::new(State {
             settings,
             dir: paths::run(),
             pid: std::process::id(),
-            parent: tmux::parent_session(),
-            now: Mutex::new(Now { me, ..Now::default() }),
+            parent: parent_session(),
+            now: Mutex::default(),
             opening: Default::default(),
         }))) as _
     }))
@@ -295,7 +305,7 @@ impl Extension for Agents {
     fn session_start(&self, session_id: &str, cwd: &Path, host: &Host) {
         let mut now = self.0.now.lock().unwrap();
         if now.me.session != session_id {
-            let me = Peer { session: session_id.into(), cwd: cwd.into(), pane: now.me.pane.take(), ..Peer::default() };
+            let me = Peer { session: session_id.into(), cwd: cwd.into(), pane: host.extension::<Tmux>().map(|tmux| tmux.pane().into()), ..Peer::default() };
             *now = Now { me, listening: now.listening.take(), started: now.started, ..Now::default() };
         }
         // Such as after `/reload`.
@@ -328,7 +338,6 @@ impl Extension for Agents {
                 }
             }
             Event::Compacting => now.me.working = true,
-            Event::ToolEnd { call, .. } if call.function.name.as_str() == SEND => host.look_for_agents(),
             Event::Idle(outcome) => {
                 now.me.working = false;
                 if let (Some(parent), Some(by_user)) = (&self.0.parent, now.turn.take()) {
@@ -337,7 +346,7 @@ impl Extension for Agents {
                     let state = Arc::clone(&self.0);
                     let jobs = host.has_jobs().then(|| host.list_jobs());
                     let session = host.session();
-                    host.spawn(tell_parent(state, parent.clone(), outcome.clone(), session, keep, jobs));
+                    host.spawn(tell_parent(state, parent.clone(), outcome.clone(), session, keep, jobs, host.extension::<Tmux>()));
                 }
             }
             _ => {}
@@ -384,13 +393,13 @@ fn listen(dir: &Path, pid: u32) -> anyhow::Result<Listening> {
 
 /// Let peers see an interactive startup prompt before the session can take messages.
 /// Do not start extensions or use settings that are still awaiting approval.
-pub async fn startup_wait<T>(cwd: &Path, session: Option<&str>, reason: WaitReason, answer: impl Future<Output = T>) -> T {
+pub async fn startup_wait<T>(cwd: &Path, session: Option<&str>, pane: Option<&str>, reason: WaitReason, answer: impl Future<Output = T>) -> T {
     let settings = crate::settings::Settings::load();
     if !settings.enabled(NAME, false) || settings.of::<Settings>(NAME).is_err() {
         return answer.await;
     }
     let Ok(listening) = listen_startup() else { return answer.await };
-    let peer = Peer { session: session.unwrap_or_default().into(), pane: tmux::pane(), cwd: cwd.into(), waiting: Some(reason), ..Peer::default() };
+    let peer = Peer { session: session.unwrap_or_default().into(), pane: pane.map(str::to_owned), cwd: cwd.into(), waiting: Some(reason), ..Peer::default() };
     let (_, holds) = mpsc::channel(1);
     tokio::select! {
         biased;
@@ -490,7 +499,7 @@ async fn ask_within(patience: Duration, path: &Path, request: &Request) -> io::R
 /// What `command` prints, from the agent that started this one. `None` if there
 /// is none, or if it cannot tell: it may have ended, or be of an older version.
 pub(crate) async fn ask_parent(command: &str, wrong: Option<&str>) -> Option<anyhow::Result<String>> {
-    let parent = tmux::parent_session()?;
+    let parent = parent_session()?;
     key_from(&paths::run(), std::process::id(), &parent, command, wrong).await
 }
 
@@ -506,22 +515,25 @@ async fn key_from(dir: &Path, own: u32, session: &str, command: &str, wrong: Opt
 /// Give the model what the agent `from` came to.
 async fn pass_on(report: Report, host: Host) {
     let Report { from, text, keep, .. } = report;
-    if let Some(pane) = from.pane.as_ref().filter(|_| !keep) {
+    if host.extension::<Tmux>().is_some() && let Some(pane) = from.pane.as_ref().filter(|_| !keep) {
         tmux::set_seen(pane).await;
     }
     host.report(&format!("The agent you started ({}) {text}", from.describe()));
 }
 
 /// `jobs` is what still runs in the background, and starts another turn later.
-async fn tell_parent(state: Arc<State>, parent: String, outcome: Outcome, session: Option<(String, PathBuf)>, keep: bool, jobs: Option<String>) {
+async fn tell_parent(state: Arc<State>, parent: String, outcome: Outcome, session: Option<(String, PathBuf)>, keep: bool, jobs: Option<String>, tmux: Option<Arc<Tmux>>) {
     let mut jobs: Vec<String> = jobs.into_iter().collect();
-    if let Some(pane) = state.me().pane && outcome == Outcome::Done {
-        // It goes on with their reports, and then there is more to tell.
-        if tmux::working_agents(&pane).await.is_ok_and(|agents| !agents.is_empty()) {
-            return;
-        }
-        if let Some((id, _)) = &session {
-            jobs.extend(tmux::running(id).await);
+    if let Some(tmux) = tmux {
+        tmux.flush().await;
+        if outcome == Outcome::Done {
+            // It goes on with their reports, and then there is more to tell.
+            if tmux.pending_children().await {
+                return;
+            }
+            if let Some((id, _)) = &session {
+                jobs.extend(tmux::running(id).await);
+            }
         }
     }
     let text = match outcome {
@@ -609,7 +621,7 @@ impl State {
 
     async fn find(&self, address: &str) -> anyhow::Result<(PathBuf, Peer)> {
         self.look(address).await?.with_context(|| {
-            format!("no open agent has the address `{address}`; agents lists them. One that you started and that was closed is opened again by its session")
+            format!("no open agent has the address `{address}`; agents lists them. Use the session ID to reach one that was opened in a different pane")
         })
     }
 
@@ -634,6 +646,7 @@ impl State {
     /// If `address` is the session of an agent that this one started and that was
     /// closed, open it again. `message` is what it will get.
     async fn ensure_open(&self, address: &str, message: &str, host: &Host) -> anyhow::Result<()> {
+        let Some(tmux) = host.extension::<Tmux>() else { return Ok(()) };
         let _one = self.opening.lock().await;
         if self.look(address).await?.is_some() {
             return Ok(());
@@ -641,7 +654,7 @@ impl State {
         let (me, id) = (self.me(), address.to_owned());
         let found = tokio::task::spawn_blocking(move || Session::started_by(&me.session, &id)).await??;
         let Some(agent) = found else { return Ok(()) };
-        let pane = tmux::reopen(host, &agent, &me.cwd, message).await.context("could not open it again")?;
+        let pane = tmux::reopen(&tmux, host, &agent, &me.cwd, message).await.context("could not open it again")?;
         let end = Instant::now() + START;
         while self.look(address).await?.is_none() {
             // Then it said why, which the model gets by itself.
@@ -675,7 +688,11 @@ impl State {
         self.now.lock().unwrap().count(by, self.settings.limit)?;
         self.ensure_open(to, text, host).await?;
         let by = by.map(str::to_owned);
-        self.send(to, |to, from| Request::Send { to, from, text: text.into(), delivery, by: by.clone() }).await
+        let peer = self.send(to, |to, from| Request::Send { to, from, text: text.into(), delivery, by: by.clone() }).await?;
+        if let Some(tmux) = host.extension::<Tmux>() {
+            tmux.changed();
+        }
+        Ok(peer)
     }
 
     async fn peers(&self) -> Vec<Peer> {
@@ -789,9 +806,15 @@ struct Args {
 #[async_trait]
 impl Tool for Send {
     fn spec(&self) -> ToolSpec {
-        // A fork is told so in its conversation; see `tmux::FORK`.
-        let parent = if self.0.parent.is_some() && tmux::forked_from().is_none() {
+        // A fork is told so in its conversation; see `FORK`.
+        let parent = if self.0.parent.is_some() && forked_from().is_none() {
             " Your last reply goes to your parent by itself: write to it only with a question, or what cannot wait."
+        } else {
+            ""
+        };
+        let reopen = if self.1.extension::<Tmux>().is_some() {
+            " An agent you started reports by itself when done. Ask it about its work by session ID, and if it was closed \
+             it is opened again in a new pane."
         } else {
             ""
         };
@@ -799,17 +822,14 @@ impl Tool for Send {
             name: SEND.into(),
             description: format!(
                 "Send a message to another agent that is open. It gets it with its next step, or as a new turn, and an \
-                 answer reaches you the same way: do other work or end your turn rather than wait for it. An agent \
-                 you started reports to you by itself when it is done. It still knows its work then: ask it more this \
-                 way, and get the answer like the first. If it was closed since, it is opened again in a new pane, with \
-                 all it knew.{parent}"
+                 answer reaches you the same way: do other work or end your turn rather than wait for it.{reopen}{parent}"
             ),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "to": {
                         "type": "string",
-                        "description": "Its tmux pane, such as %5, its session, or `parent` for the agent that started you. One that was closed only has its session"
+                        "description": "Its session ID, its tmux pane if available, or `parent` for the agent that started you."
                     },
                     "message": {"type": "string", "description": "It knows nothing of your conversation"},
                     "delivery": {

@@ -11,6 +11,7 @@ mod answered;
 mod host;
 mod local;
 mod pr_guard;
+pub mod tmux;
 pub mod triggers;
 
 use std::any::Any;
@@ -21,7 +22,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-pub use agents::{Agents, Delivery, Peer, restart_others, startup_wait};
+pub use agents::{Agents, Delivery, Peer, restart_others, startup_wait, forked_from, parent_session};
 pub(crate) use host::{Held, hold};
 pub use host::{Host, JOBS, ModelCall, RoleModel, RunningCall, State as SessionState, Waiting, woken};
 pub(crate) use host::{Call, Running, State, from, go_to_background};
@@ -129,6 +130,19 @@ pub trait Extension: Any + Send + Sync {
         None
     }
 
+    /// A shorter display of a prompt from this extension. The model sees it in full.
+    fn wake_preview<'a>(&self, text: &'a str) -> &'a str {
+        text
+    }
+
+    /// The front end has finished processing a turn and has no prompts pending.
+    fn foreground_idle(&self, _host: &Host) {}
+
+    /// Why the session must stay awake, if this extension still needs it.
+    async fn before_sleep(&self, _host: &Host) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     // The agent waits for these, one extension after another, until the user
     // stops the work.
 
@@ -137,7 +151,9 @@ pub trait Extension: Any + Send + Sync {
 
     /// The first extension to block a call wins.
     /// This can ask the user, with [`Host::ask`] or [`Host::dialog`].
-    async fn tool_call(&self, _call: &ToolCall, _host: &Host) -> Decision {
+    /// The tool is the registered implementation, when there is one. Lua itself
+    /// and MCP calls made by extensions have no registered tool here.
+    async fn tool_call(&self, _call: &ToolCall, _tool: Option<&dyn Tool>, _host: &Host) -> Decision {
         Decision::Allow
     }
 
@@ -191,10 +207,11 @@ impl Loader<'_> {
     }
 }
 
-/// The extensions that are not turned off, and what is wrong with the others.
+/// Load the extensions shared by all front ends. The CLI checks for tmux before
+/// it chooses a session, then attaches it along with these extensions.
 pub fn load(settings: &Settings, interactive: bool, agent: Option<&str>) -> (Vec<Arc<dyn Extension>>, Vec<String>) {
     let mut found = Vec::new();
-    let mut problems = settings.problems(BUILT_IN.iter().chain(local::LOCAL).chain(TEST_HOOKS).map(|(name, _)| *name));
+    let mut problems = settings.problems(BUILT_IN.iter().chain(local::LOCAL).chain(TEST_HOOKS).map(|(name, _)| *name).chain([tmux::NAME]));
     for (name, load) in BUILT_IN.iter().chain(local::LOCAL).chain(TEST_HOOKS) {
         if !settings.enabled(name, STRICT.contains(name)) {
             continue;
@@ -217,10 +234,10 @@ tokio::task_local! {
 }
 
 /// The call to run, if it is another one, or why it may not run.
-async fn tool_call(all: &Loaded, call: &ToolCall) -> Result<Option<Box<ToolCall>>, String> {
+async fn tool_call(all: &Loaded, call: &ToolCall, tool: Option<&dyn Tool>) -> Result<Option<Box<ToolCall>>, String> {
     let mut changed: Option<Box<ToolCall>> = None;
     for (extension, host) in all {
-        match LOOKING.scope((), extension.tool_call(changed.as_deref().unwrap_or(call), host)).await {
+        match LOOKING.scope((), extension.tool_call(changed.as_deref().unwrap_or(call), tool, host)).await {
             Decision::Allow => {}
             Decision::Block(reason) => return Err(reason),
             Decision::Change(call) => changed = Some(call),
@@ -325,8 +342,8 @@ impl Hooks {
     }
 
     /// See [`tool_call`].
-    pub async fn tool_call(&self, call: &ToolCall) -> Result<Option<Box<ToolCall>>, String> {
-        tool_call(&self.all, call).await
+    pub async fn tool_call(&self, call: &ToolCall, tool: Option<&dyn Tool>) -> Result<Option<Box<ToolCall>>, String> {
+        tool_call(&self.all, call, tool).await
     }
 
     pub async fn tool_result(&self, call: &ToolCall, output: &mut ToolOutput) {

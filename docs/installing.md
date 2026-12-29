@@ -32,9 +32,8 @@ location; the old `ODLE_HOME` also works if `ODLA_HOME` is unset.
    copied to the new keychain entry when needed; no sign-in files are rewritten.
    Remove the old binaries only after verifying that your sessions work.
 
-If you only want to switch binaries, first leave the old state in place. Start
-Odla with the same state directory and run `/reload-quick all` from it. Avoid
-running `/reload all` from Odle: its builder looks for the old executable name.
+If you want to keep using the old state directory, leave it in place in step 2
+and reopen the sessions from that directory in step 3.
 
 ## In a larger repository
 

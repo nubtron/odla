@@ -5,7 +5,7 @@
 # Its parts do not depend on each other, so they run at the same time.
 if [ $# = 1 ]; then
     out=$(mktemp -d)
-    for part in status jobs agent fork fork-tmux scout types popups separate resurrect; do "$0" "$1" $part > "$out/$part" 2>&1 & done
+    for part in status jobs agent fork fork-tmux scout types popups separate resurrect disabled policy; do "$0" "$1" $part > "$out/$part" 2>&1 & done
     wait; cat "$out"/*; rm -r "$out"; exit
 fi
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir -p "$T/work" "$T/home"
@@ -39,6 +39,7 @@ popup(){ O capture-pane -p | grep -cF -- "$1"; }
 
 echo 'show_results = true' > "$T/home/init.lua"
 [ "$2" != separate ] || echo 'defaults.tools = "separate"' >> "$T/home/init.lua"
+[ "$2" != policy ] || echo 'extensions["pr-guard"] = {allowed = {}}' >> "$T/home/init.lua"
 if [ "$2" = types ]; then
     server="\"command\": \"python3\", \"args\": [\"-I\", \"$here/mock-mcp.py\", \"stdio\"]"
     echo "{\"mcpServers\": {\"open\": {$server}, \"private\": {$server, \"excludeAgents\": [\"reviewer\"]}, \"typo\": {$server, \"excludeAgents\": [\"reviwer\"]}}}" > "$T/home/mcp.json"
@@ -54,9 +55,32 @@ if [ "$2" = scout ]; then
     mkdir "$T/bin"; printf '#!/bin/sh\necho "$TMUX_PANE $*" >> %s\nexec %s "$@"\n' "$T/calls" "$(command -v tmux)" > "$T/bin/tmux"; chmod +x "$T/bin/tmux"
     run="PATH=$T/bin:\$PATH $run"
 fi
-X send-keys -t %0 "clear; $run" Enter; until_is 5 ready status >/dev/null
+if [ "$2" = disabled ]; then
+    echo 'extensions.tmux = false' >> "$T/home/init.lua"
+    mkdir "$T/bin"
+    printf '#!/bin/sh\ntouch %s\nexit 1\n' "$T/tmux-called" > "$T/bin/tmux"
+    chmod +x "$T/bin/tmux"
+    run="PATH=$T/bin:\$PATH $run"
+    X set -p -t %0 @odla_session_resurrect_v1 previous
+fi
+X send-keys -t %0 "clear; $run" Enter
+[ "$2" = disabled ] || until_is 5 ready status >/dev/null
 
 case $2 in
+disabled)
+until_is 5 1 shown 'glm-5.3-flash' >/dev/null
+say 'lua:print((not tmux_run and not tmux_wait and not agent and agents) and bash("echo plain-tools-work").output)'
+plain_result(){ X capture-pane -p -J -t %0 -S - | grep -c '^ *plain-tools-work *$'; }
+ok "inside tmux without panes, Lua, bash and agent messaging are available" "$(until_is 5 2 plain_result)" 2
+say /help; until_is 5 1 shown 'Tab completes a name' >/dev/null
+ok "pane commands are absent from help" "$(shown '/fork-tmux')" 0
+X send-keys -t %0 C-d; until_is 5 1 shown 'odla --session' >/dev/null
+ok "the extension does not run tmux or alter a pane marker" "$([ ! -e "$T/tmux-called" ] && opt %0 @odla_session_resurrect_v1)" previous
+;;
+policy)
+say 'lua:print(pcall(tmux_run, "echo gh pr create"))'
+ok "pr-guard checks the shell arguments of pane jobs" "$(until_is 5 2 shown 'Pull requests are opened only with the tool create_pull_request')" 2
+;;
 status)
 ok "ready at the start" "$(until_is 5 ready status)" ready
 X select-window -t other; say "hello"; ok "done out of view" "$(until_is 5 done-unseen status)" done-unseen
@@ -79,6 +103,8 @@ raw(){ stty -a < /dev/$tty 2>/dev/null | grep -c -- -icanon; }
 files(){ ls "$T"/home/sessions/*/*.jsonl 2>/dev/null | wc -l | tr -d ' '; }
 shell=$(X display -p -t %0 '#{pane_pid}'); kill -9 "$(pgrep -P "$shell")"
 for _ in $(seq 50); do pgrep -P "$shell" >/dev/null || break; sleep .1; done
+# SIGKILL leaves the terminal in raw mode. Reset it for the shell that relaunches odla.
+stty sane < "/dev/$tty"
 X clear-history -t %0; X send-keys -t %0 "$run" Enter
 for _ in $(seq 100); do [ "$(raw)" = 1 ] && break; sleep .1; done
 say "again"; until_is 8 1 logged '"again"' >/dev/null; until_is 8 ready status >/dev/null
@@ -275,7 +301,7 @@ say "hello"; until_is 5 working status >/dev/null; until_is 5 ready status >/dev
 say "/diff"; ok "/diff shows the changes" "$(until_is 5 1 popup '+changed')" 1; O send-keys q; sleep .4
 ok "q closes it" "$(popup '+changed')" 0
 say "/log"; O send-keys -t 0 ""; until_is 5 1 popup ' Session ' >/dev/null; O send-keys g; sleep .3
-ok "/log shows the session from the start" "$(popup '› hello')" 1; O send-keys q; sleep .4
+ok "/log shows the session from the start" "$(popup '│› hello')" 1; O send-keys q; sleep .4
 ;;
 separate)
 say 'call:tmux_run {"command":"echo apart; exit 4"}'

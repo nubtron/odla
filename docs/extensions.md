@@ -7,6 +7,7 @@ These are parts of odla that can be turned off, or set up in
 extensions.triggers = {every = 60, sure_no = 0.25, judging = 30, judged = 100}
 -- `extensions.triggers = false` turns it off
 extensions.agents = {limit = 50}   -- messages; see below
+-- extensions.tmux = false       -- turn off the tmux integration
 extensions["pr-guard"] = {allowed = {"me/my-project"}} -- off unless set; see below
 ```
 
@@ -109,10 +110,13 @@ A mistake in one of these turns off only the extension it is about, and is shown
   sandbox: what a script prints, such as a stranger's comment, goes to a model that can
   run commands.
 
-- `agents` lets open odlas send each other messages, in tmux or not. `agents` and
-  `/agents` list them, and `agent_send` writes to one by its tmux pane, its session, or
-  as `parent`. An agent that odla started can be closed: a message to its session opens
-  it again in a new pane, with all it knew, its model and its directory. A message reaches the other with its next request, or starts a new turn,
+- [`tmux`](tmux.md) adds pane jobs, agent launches, popups, and session restoration
+  in a usable tmux pane.
+
+- `agents` lets open odlas send each other messages in any terminal. `agents` and
+  `/agents` list them, and `agent_send` writes to one by its session ID, its pane if available, or
+  as `parent`. With the [`tmux` extension](tmux.md), a message to a closed
+  child opens it in a new pane with its conversation, model, and directory. A message reaches the other with its next request, or starts a new turn,
   and is marked as not from you. With `delivery = "followUp"` it waits until the other is
   done with its work. An agent that odla started reports to its parent after
   each turn. The model can send 20 messages (`limit`) until you say something, so that
@@ -246,6 +250,16 @@ is not saved yet: at an exit, `/new`, `/resume` or `/reload`, or on going elsewh
 tree, but not when only the model changes. It has a second. An exit and a reload wait for it.
 Its counterpart is `session_start`. After a change of the model, `agent_replaced` comes
 instead: what `host.wake` or `host.queue` gave the last agent may be lost.
+
+Use `host.observe(work)` for a session observer that can be dropped during sleep.
+If the observed work needs the session to stay awake, return an error explaining
+why from `before_sleep`. `foreground_idle` runs once the front end has processed
+a turn and has no prompts left to send. For a prompt sent to the model,
+`wake_preview` can choose what text to show in the terminal.
+
+A tool that passes text to a shell declares those argument names with
+`Tool::shell_arguments`. Odla excludes those tools when `bash` is excluded, and
+`pr-guard` checks their shell arguments.
 
 A tool says with `show` how its calls look, and can give its result a `view`, as `edit`
 does with what it changed. `tool_result` can set that for the tools of others, too.

@@ -106,6 +106,7 @@
 --  limit = 20,         -- pause all after telling the model this often in an hour
 --}
 --extensions.agents = {limit = 20} -- messages to other agents until you say something
+--extensions.tmux = false        -- use Odla without the pane integration
 
 -- Off unless set: asks before a pull request to any other repository.
 --extensions["pr-guard"] = {allowed = {"me/my-project"}}

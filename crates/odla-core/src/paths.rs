@@ -57,11 +57,6 @@ pub fn run() -> PathBuf {
     home().join("run")
 }
 
-/// What was started in tmux panes, until the model is told how it ended.
-pub fn jobs() -> PathBuf {
-    home().join("jobs")
-}
-
 /// Which projects the user trusts.
 pub fn trust() -> PathBuf {
     home().join("trust.json")

@@ -1,8 +1,16 @@
 # odla in tmux
 
-odla leaves to tmux what would otherwise need code and memory of its own. In a
-tmux pane, the model gets two more tools, `scout` once [set up](mcp.md#scouts), and your own
-[types of agents](agents.md):
+Odla runs in a plain terminal. The built-in `tmux` extension adds pane features
+when Odla starts inside a live tmux pane and can run `tmux`. The setting below
+turns the integration off in `~/.odla/init.lua`.
+
+```lua
+extensions.tmux = false
+```
+
+With the extension on, the model gets `tmux_run` and, with the
+[`agents` extension](extensions.md), `agent`, [scouts](mcp.md#scouts) once set up,
+and your own [types of agents](agents.md).
 
 - `tmux_run` starts a command in a pane, for servers and long builds. The model does
   not wait: when the command ends, it is told the exit code and the output, during

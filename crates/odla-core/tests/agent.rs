@@ -1248,7 +1248,7 @@ impl Extension for Guard {
         request.system.push_str(" guarded");
     }
 
-    async fn tool_call(&self, _: &ToolCall, _: &Host) -> Decision {
+    async fn tool_call(&self, _: &ToolCall, _: Option<&dyn tools::Tool>, _: &Host) -> Decision {
         Decision::Block("not allowed".into())
     }
 }
@@ -1402,7 +1402,7 @@ impl Extension for NoWrites {
         "no-writes"
     }
 
-    async fn tool_call(&self, call: &ToolCall, _: &Host) -> Decision {
+    async fn tool_call(&self, call: &ToolCall, _: Option<&dyn tools::Tool>, _: &Host) -> Decision {
         if call.function.name.as_str() == "write" { Decision::Block("no writes".into()) } else { Decision::Allow }
     }
 }
@@ -1462,7 +1462,7 @@ impl Extension for Busy {
         }
     }
 
-    async fn tool_call(&self, call: &ToolCall, _: &Host) -> Decision {
+    async fn tool_call(&self, call: &ToolCall, _: Option<&dyn tools::Tool>, _: &Host) -> Decision {
         if self.hang {
             std::future::pending().await
         }
@@ -1848,7 +1848,7 @@ impl Extension for Elsewhere {
         "elsewhere"
     }
 
-    async fn tool_call(&self, call: &ToolCall, host: &Host) -> Decision {
+    async fn tool_call(&self, call: &ToolCall, _: Option<&dyn tools::Tool>, host: &Host) -> Decision {
         if call.function.arguments.contains_key("path") {
             let _waiting = host.waiting("approval in #ops");
             while !self.0.join("go").exists() {
@@ -1901,7 +1901,7 @@ impl Extension for Asks {
         "asks"
     }
 
-    async fn tool_call(&self, call: &ToolCall, host: &Host) -> Decision {
+    async fn tool_call(&self, call: &ToolCall, _: Option<&dyn tools::Tool>, host: &Host) -> Decision {
         let Some(about) = call.function.arguments.get("path").and_then(|path| path.as_str()) else { return Decision::Allow };
         match host.ask(about, Choices::buttons(["Yes", "No"]).keys("yn").at(1)).await {
             Some(0) => Decision::Allow,
@@ -2096,7 +2096,7 @@ impl Extension for NoCommands {
         "no-commands"
     }
 
-    async fn tool_call(&self, call: &ToolCall, _: &Host) -> Decision {
+    async fn tool_call(&self, call: &ToolCall, _: Option<&dyn tools::Tool>, _: &Host) -> Decision {
         if call.function.name.as_str() == "bash" { Decision::Block("no commands".into()) } else { Decision::Allow }
     }
 }
@@ -2111,7 +2111,7 @@ impl Extension for Origins {
         "origins"
     }
 
-    async fn tool_call(&self, call: &ToolCall, host: &Host) -> Decision {
+    async fn tool_call(&self, call: &ToolCall, _: Option<&dyn tools::Tool>, host: &Host) -> Decision {
         self.0.lock().unwrap().push((call.function.name.to_string(), host.in_script(), host.cwd()));
         Decision::Allow
     }

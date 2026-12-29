@@ -1,10 +1,11 @@
 //! The agents that work for this one, as a tree above the prompt.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::sleep;
 
-use super::tmux::{self, AgentPane, AgentState};
+use super::{Connection, AgentPane, AgentState, working_agents};
 use crate::extension::Host;
 use crate::view::{Line, Place, Span, Style, View};
 
@@ -15,16 +16,14 @@ const LOOKS: usize = 3;
 const PANEL: &str = "agents";
 
 /// Keep the tree up to date. tmux knows the agents, also after a reload, and is
-/// only asked while some work, from each [`Host::look_for_agents`] on.
-pub(crate) async fn show(host: Host) {
-    let Some(pane) = tmux::pane() else { return };
-    let host = host.named(tmux::NAME);
+/// only asked while some work, starting whenever a pane may have new work.
+pub(super) async fn show(host: Host, connection: Arc<Connection>) {
     // What the agent before this one showed may no longer be so.
     let mut last = None;
     loop {
         let mut looks = 0;
         while looks < LOOKS {
-            let tree = tmux::working_agents(&pane).await.unwrap_or_default();
+            let tree = working_agents(&connection.pane).await.unwrap_or_default();
             looks = if tree.is_empty() { looks + 1 } else { 0 };
             if last.as_ref() != Some(&tree) {
                 if tree.is_empty() {
@@ -36,7 +35,7 @@ pub(crate) async fn show(host: Host) {
             }
             sleep(EVERY).await;
         }
-        host.agents_may_work().notified().await;
+        connection.changed.notified().await;
     }
 }
 

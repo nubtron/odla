@@ -13,7 +13,6 @@ use serde_json::json;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 use crate::cache::CacheMiss;
@@ -28,7 +27,7 @@ use crate::model::{Delta, Effort, ModelClient, ModelError, ReplyTime, Request, T
 use crate::session::{Session, TreeNode, Used, ran_message};
 use crate::skills;
 use crate::view::{Line, Panel, View};
-use crate::tools::{self, Bash, Tool, ToolCtx, ToolMode, ToolOutput, ToolSpec, lua, tmux, tree};
+use crate::tools::{self, Bash, Tool, ToolCtx, ToolMode, ToolOutput, ToolSpec, lua};
 
 /// How much longer a call gets once something came in. Most end within that, and
 /// need not become jobs.
@@ -330,6 +329,14 @@ impl Agent {
         extension::show_reply(&self.extensions, reply)
     }
 
+    /// What to show of a prompt from an extension or a completed background call.
+    pub fn wake_preview<'a>(&self, (name, text): (&str, &'a str)) -> &'a str {
+        if name == crate::extension::JOBS {
+            return text.lines().next().unwrap_or_default().trim_end_matches(" Its result:");
+        }
+        self.extensions.iter().find(|(ext, _)| ext.name() == name).map_or(text, |(ext, _)| ext.wake_preview(text))
+    }
+
     /// The commands that extensions add.
     pub fn commands(&self) -> &[CommandSpec] {
         &self.extra
@@ -543,9 +550,6 @@ impl Worker {
         if !replayed {
             self.start_extensions();
         }
-        // In `odla "..."`, the model waits for them itself.
-        let _panes = self.config.patience.map(|_| AbortOnDropHandle::new(tokio::spawn(tmux::report(self.config.host.clone()))));
-        let _agents = self.config.patience.map(|_| AbortOnDropHandle::new(tokio::spawn(tree::show(self.config.host.clone()))));
         self.resume().await;
         // A prompt that is there already goes on with the conversation.
         if commands.is_empty() && self.ends_with_reply() {
@@ -598,8 +602,6 @@ impl Worker {
                     },
                 }
             }
-            // The user may have given one more to do in its own pane.
-            self.config.host.look_for_agents();
             // It was about the task before.
             self.judging = JoinSet::new();
             self.cancel = CancellationToken::new();
@@ -1382,7 +1384,7 @@ impl Caller {
         let changed = tokio::select! {
             biased;
             () = stop.cancelled() => return ToolOutput::error("[Cancelled before it ran]"),
-            changed = self.hooks.tool_call(call) => changed,
+            changed = self.hooks.tool_call(call, tool.map(Arc::as_ref)) => changed,
         };
         let changed = match changed {
             Ok(changed) => changed,

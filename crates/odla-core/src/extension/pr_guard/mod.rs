@@ -75,8 +75,8 @@ impl Extension for Guard {
         }
     }
 
-    async fn tool_call(&self, call: &ToolCall, host: &Host) -> Decision {
-        let to = match attempt(call) {
+    async fn tool_call(&self, call: &ToolCall, tool: Option<&dyn Tool>, host: &Host) -> Decision {
+        let to = match attempt(call, tool.map_or(&[], Tool::shell_arguments)) {
             None => return Decision::Allow,
             Some(Attempt::Repository) => return Decision::Block("The user does not allow new repositories or forks. Do not try another way.".into()),
             Some(Attempt::Command) => return Decision::Block(format!("Pull requests are opened only with the tool {TOOL}.")),
