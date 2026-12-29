@@ -566,7 +566,9 @@ fn is_offline(error: &(dyn std::error::Error + 'static)) -> bool {
 }
 
 fn to_error(report: ErrorReport, offline: bool) -> ModelError {
-    let overflow = is_overflow(&report.message);
+    // What the provider said, in its words, without the JSON it came in.
+    let message = clean_message(&report);
+    let overflow = is_overflow(&message) || is_overflow(&report.message);
     let now = SystemTime::now();
     let mut wait = report.retry_after(now);
     let code = report.code.as_deref();
@@ -587,7 +589,51 @@ fn to_error(report: ErrorReport, offline: bool) -> ModelError {
         wait = resets.map(|at| (SystemTime::UNIX_EPOCH + Duration::from_secs(at)).duration_since(now).unwrap_or_default());
         retry = Retry::Never;
     }
-    ModelError { message: report.message, retry, quick, overflow, wait, usage: None }
+    ModelError { message, retry, quick, overflow, wait, usage: None }
+}
+
+/// `report`'s message with a provider error body replaced by the words in
+/// it: rig's message carries the body verbatim, JSON and all, and a 429
+/// that is retried five times would dump it five times. The status leads,
+/// so the common failures read the same whatever shape a provider sent.
+fn clean_message(report: &ErrorReport) -> String {
+    let text = report.provider_response_json().ok().flatten().and_then(|body| said(&body));
+    let Some(text) = text.map(|text| text.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|text| !text.is_empty()) else {
+        return report.message.clone();
+    };
+    let mut message = match report.provider_response_status() {
+        Some(status) => {
+            let number = status.as_u16();
+            let reason = status.canonical_reason().unwrap_or_default();
+            if text.eq_ignore_ascii_case(reason) || text.starts_with(&format!("{number} ")) {
+                if text.eq_ignore_ascii_case(reason) { format!("{number} {reason}") } else { text }
+            } else if text.starts_with(reason) {
+                format!("{number} {text}")
+            } else if reason.is_empty() {
+                format!("{number}: {text}")
+            } else {
+                format!("{number} {reason}: {text}")
+            }
+        }
+        None => text,
+    };
+    if let Some(id) = report.provider_request_id().filter(|id| !message.contains(id)) {
+        // rig appended this to its message; keep it, it is what support asks for.
+        message += &format!(" (request id: {id})");
+    }
+    message
+}
+
+/// The words in a provider error body, for the shapes they come in:
+/// `error.message` (OpenAI, Anthropic, OpenRouter, Gemini), an `error`
+/// string, a bare `message`, RFC 7807 `detail` or `title`, and the first
+/// of an `errors` list.
+fn said(body: &Value) -> Option<String> {
+    const WHERE: &[&str] = &["/error/message", "/errors/0/message", "/error", "/message", "/errors/0/detail", "/detail", "/errors/0/title", "/title", "/response/error/message"];
+    WHERE.iter().find_map(|at| match body.pointer(at) {
+        Some(Value::String(text)) if !text.trim().is_empty() => Some(text.clone()),
+        _ => None,
+    })
 }
 
 /// Providers have no common code for a request that is too long, only words.
@@ -757,6 +803,30 @@ mod tests {
         let error = auth.resolve(&rig_reqwest::shared()).await.unwrap_err();
         assert_eq!(error.message, "ChatGPT sign-in required. Run `odla login` in a shell, then retry.");
         assert!(matches!(error.retry, Retry::Never));
+    }
+
+    #[test]
+    fn a_provider_error_body_is_shown_in_its_words_without_the_json() {
+        let report = |status, body: &str| ErrorReport {
+            kind: ErrorKind::Http,
+            retryable: true,
+            message: format!("status {status}: {body}"),
+            code: None,
+            http_status: Some(status),
+            refusal: false,
+            source_chain: Vec::new(),
+            request_id: None,
+            provider_response: Some(rig_core::ProviderResponseError::without_status(body.to_owned())),
+        };
+        let busy = to_error(report(429, r#"{"error":{"message":"Slow down,\n please.","type":"rate_limit_error"}}"#), false);
+        assert_eq!(busy.message, "429 Too Many Requests: Slow down, please.");
+        assert!(matches!(busy.retry, Retry::Busy));
+        // A title that only repeats the status is not said twice.
+        let listed = to_error(report(429, r#"{"errors":[{"status":"429","title":"Too Many Requests"}]}"#), false);
+        assert_eq!(listed.message, "429 Too Many Requests");
+        // No words in the body: rig's message stands.
+        let bare = to_error(report(503, "\"\\u00e9chec\""), false);
+        assert_eq!(bare.message, "status 503: \"\\u00e9chec\"");
     }
 
     #[test]
