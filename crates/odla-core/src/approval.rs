@@ -93,6 +93,9 @@ fn items(settings: &Value) -> Vec<Item> {
         for field in ["api_key_command", "base_url", "decisions"] {
             add(&["providers", name, field], &provider[field], false);
         }
+        if provider["cache_in_keychain"] == true {
+            add(&["providers", name, "cache_in_keychain"], &Value::Bool(true), false);
+        }
     }
     for field in ["from", "command"] {
         add(&["reload", field], &settings["reload"][field], false);
@@ -357,6 +360,20 @@ mod tests {
         home.approve();
         home.set("reload.command = 'curl'", "");
         assert_eq!(home.changes().len(), 1);
+    }
+
+    #[test]
+    fn persisting_an_api_key_needs_approval() {
+        let home = Home::new("providers.box = {api_key_command = 'get-key'}", "");
+        home.approve();
+        home.set("providers.box = {api_key_command = 'get-key', cache_in_keychain = true}", "");
+        assert_eq!(home.changes(), ["init.lua: providers.box.cache_in_keychain: none → true"]);
+        assert!(home.settings()["providers"]["box"]["cache_in_keychain"].is_null());
+        home.approve();
+        assert_eq!(home.settings()["providers"]["box"]["cache_in_keychain"], true);
+        home.set("providers.box = {api_key_command = 'get-key', cache_in_keychain = false}", "");
+        assert!(home.changes().is_empty());
+        assert_eq!(home.settings()["providers"]["box"]["cache_in_keychain"], false);
     }
 
     #[test]
