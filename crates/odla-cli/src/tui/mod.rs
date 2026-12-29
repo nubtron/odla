@@ -1012,6 +1012,11 @@ impl App {
         self.add(Item::Note(text.to_owned(), style));
     }
 
+    fn retry(&mut self, wait: Duration, attempt: u32, error: &str) {
+        let text = format!("Trying again in {} ({attempt}): {error}", crate::length(wait));
+        self.add(Item::Retry { text, error: error.to_owned(), more: 0, told: false });
+    }
+
     fn separator(&mut self, text: &str) {
         self.add(Item::Separator(text.to_owned()));
     }
@@ -1488,7 +1493,7 @@ impl App {
                 self.reply.clear();
                 self.thought.clear();
                 self.doing = None;
-                self.note(&format!("Trying again in {} ({attempt}): {error}", crate::length(wait)), Style::new().fg(Color::Yellow));
+                self.retry(wait, attempt, &error);
             }
             Event::Compacting => {
                 self.doing = Some(if self.leaving.is_some() { "Summing up the branch" } else { "Summing up the conversation" });

@@ -526,6 +526,8 @@ retry(){
     ok "the session has the prompt once" 'logged "failonce please"' 1
     keys "/retry" Enter; ok "then there is nothing to retry" 'n "There is nothing to retry."' 2
     keys "/retry now" Enter; ok "retry takes no argument" 'n "Use /retry alone."' 1
+    keys "busytwice please" Enter; idle 2
+    ok "retries of one failure are shown once, without the JSON" 'n "429 Too Many Requests: MOCK-BUSY" "(and 1 more)" "{\"error\"}"' 1/1/0
 }
 stream(){
     local tool=run_parallel; [ -z "$mode" ] || tool=bash
