@@ -91,14 +91,19 @@ providers.openai = {
   },
 }
 
--- Endpoints and limits from https://opencode.ai/inference/go/v1/models.
+-- Endpoints, limits and list prices from https://opencode.ai/inference/go/v1/models.
+-- It lists no cache-write price for these models, so that repeats `input`, as it does for Ember.
 local go_chat = {openai_route = "chat", efforts = {"low", "high", "max"}, images = true}
 providers["opencode-go"] = {
   api_key_env = "OPENCODE_API_KEY",
   models = {
-    ["glm-5.3-flash"] = extend(go_chat, {context_window = 1000000, max_output_tokens = 131072}),
+    ["glm-5.3-flash"] = extend(go_chat, {
+      context_window = 1000000, max_output_tokens = 131072,
+      price = {input = 0.15, output = 0.5, cache_read = 0.03, cache_write = 0.15},
+    }),
     ["deepseek-v4.1-flash"] = extend(go_chat, {
       short_name = "DS-4.1-flash", context_window = 1000000, max_output_tokens = 384000,
+      price = {input = 0.15, output = 0.6, cache_read = 0.003, cache_write = 0.15},
     }),
     ["muse-ember-1.1"] = {
       short_name = "Ember-1.1",

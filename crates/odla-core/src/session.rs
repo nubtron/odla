@@ -17,7 +17,7 @@ use crate::cache::{CacheMiss, Previous};
 use crate::config::SCOUT;
 use crate::extension::{from, woken};
 use crate::message::{Message, UserContent};
-use crate::model::{Cost, Effort, Usage};
+use crate::model::{Cost, Effort, Pricing, Usage};
 use crate::{paths, skills};
 
 pub const VERSION: u32 = 1;
@@ -938,11 +938,11 @@ impl Session {
     }
 
     /// Append a reply of the model. Tells if its request missed the cache.
-    pub fn append_reply(&mut self, message: &Message, usage: &Usage) -> anyhow::Result<Option<CacheMiss>> {
+    pub fn append_reply(&mut self, message: &Message, usage: &Usage, price: Option<Pricing>) -> anyhow::Result<Option<CacheMiss>> {
         let id = self.add(message, usage.input_tokens.and(Some(*usage)), Vec::new())?;
         let model = self.used.as_ref().map(|used| used.model.as_str());
         let Some(now) = Previous::new(self.previous.as_deref(), usage, model, &id) else { return Ok(None) };
-        let miss = self.previous.as_ref().and_then(|previous| previous.miss(&now, usage));
+        let miss = self.previous.as_ref().and_then(|previous| previous.miss(&now, usage, price));
         self.previous = Some(Box::new(now));
         Ok(miss)
     }
@@ -1231,7 +1231,7 @@ mod tests {
         let used = |model: &str| Some(Used { model: model.into(), effort: Effort::Low });
         let reply = |session: &mut Session, input, cached| {
             let usage = Usage::new().input_tokens(input).cached_input_tokens(cached);
-            session.append_reply(&Message::assistant("reply"), &usage).unwrap().map(|miss| (miss.tokens, miss.model_changed))
+            session.append_reply(&Message::assistant("reply"), &usage, None).unwrap().map(|miss| (miss.tokens, miss.model_changed))
         };
         session.used = used("a/one");
         // The first has nothing to read, and this provider may not have a cache.
@@ -1263,7 +1263,7 @@ mod tests {
         assert!(!path.exists());
         session.append(&Message::user("one")).unwrap();
         assert_eq!(known(&path), (None, None));
-        session.append_reply(&Message::assistant("two"), &usage(100, 0.5)).unwrap();
+        session.append_reply(&Message::assistant("two"), &usage(100, 0.5), None).unwrap();
         session.append(&Message::user("three")).unwrap();
         Session::spent(&path, CallKind::Ask, "a/b", &usage(7, 0.25)).unwrap();
         assert_eq!(known(&path), (Some((100, 2)), Some(0.75)));
@@ -1272,7 +1272,7 @@ mod tests {
         let (mut branch, _) = Session::tree(&path).unwrap()[0].select(&path).unwrap();
         assert_eq!((branch.reported, branch.cost), (None, Some(0.75)));
         branch.append(&Message::user("other")).unwrap();
-        branch.append_reply(&Message::assistant("reply"), &usage(60, 1.0)).unwrap();
+        branch.append_reply(&Message::assistant("reply"), &usage(60, 1.0), None).unwrap();
         assert_eq!(known(&path), (Some((60, 2)), Some(1.75)));
 
         // A fork starts with the context, and pays only for itself.
@@ -1297,17 +1297,17 @@ mod tests {
         let model = |name: &str| Some(Used { model: name.into(), effort: Effort::Low });
         session.used = model("a/one");
         session.append(&Message::user("one")).unwrap(); // Line 2, after the header.
-        session.append_reply(&Message::assistant("two"), &usage(0.5)).unwrap();
+        session.append_reply(&Message::assistant("two"), &usage(0.5), None).unwrap();
         session.used = model("a/two");
         session.append(&Message::user("left")).unwrap();
-        session.append_reply(&Message::assistant("too"), &usage(1.0)).unwrap();
+        session.append_reply(&Message::assistant("too"), &usage(1.0), None).unwrap();
         Session::spent(&path, CallKind::Branch, "a/b", &usage(2.0)).unwrap();
         // Back to the first reply, which is a line in the file, too.
         let (mut session, _) = Session::tree(&path).unwrap()[1].select(&path).unwrap();
         session.append(&Message::user("other")).unwrap();
         Session::set_name(&path, Some("name")).unwrap();
         session.compact(&summary_message("S"), 3).unwrap();
-        session.append_reply(&Message::assistant("last"), &usage(4.0)).unwrap();
+        session.append_reply(&Message::assistant("last"), &usage(4.0), None).unwrap();
         // Another odla is writing this.
         OpenOptions::new().append(true).open(&path).unwrap().write_all("{\"type\":\"é".as_bytes().split_last().unwrap().1).unwrap();
 
@@ -1339,7 +1339,7 @@ mod tests {
         // What a fork has from the other session is not paid twice.
         let fork = Session::fork_in(root.path(), &path, Path::new("/p"), None).unwrap();
         let (mut forked, _) = Session::open(&fork).unwrap();
-        forked.append_reply(&Message::assistant("own"), &usage(8.0)).unwrap();
+        forked.append_reply(&Message::assistant("own"), &usage(8.0), None).unwrap();
         let own: Vec<_> = read(&fork).iter().filter(|entry| !entry.copied).map(|entry| short(entry).4).collect();
         assert_eq!(own, [8.0]);
 

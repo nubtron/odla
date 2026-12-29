@@ -123,7 +123,9 @@ providers["my-gateway"] = {
 
 Set `OPENCODE_API_KEY` or `providers["opencode-go"].api_key_command`. Use
 `/model opencode-go/muse-ember-1.1`, `opencode-go/deepseek-v4.1-flash`, or
-`opencode-go/glm-5.3-flash`. Muse Ember uses Responses and offers `minimal`
+`opencode-go/glm-5.3-flash`. Their list prices are set in Odla's `models.lua`,
+as [below](#prices), because a cache miss line can only name its extra cost when
+the price is known. Muse Ember uses Responses and offers `minimal`
 through `max`; DeepSeek and GLM use Chat Completions and offer `low`, `high`,
 and `max`. The models can be added to `selectable_models` to show in the picker.
 

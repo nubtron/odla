@@ -61,7 +61,8 @@ it goes back to the last completed rate in grey. A completed rate normally times
 the stream, not the wait for the first output or the final usage report. When hidden
 reasoning or buffering makes that unreliable, `tok/s avg` includes the whole request.
 When 20k tokens or more that should have come from the cache did not, a line says
-so, and why if that is known.
+so, why if that is known, and what the miss cost extra over reading those tokens
+from the cache, when the price is known.
 The session file keeps the token counts and cost of each reply, as `usage`, and other
 calls that cost something as entries of the type `spent`. Older versions of Odla cannot
 open a session that has those.
