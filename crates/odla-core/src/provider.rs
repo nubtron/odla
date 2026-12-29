@@ -116,7 +116,7 @@ impl Key {
     pub(crate) async fn get(&self) -> anyhow::Result<String> {
         let mut held = self.held.lock().await;
         if held.is_none() {
-            *held = Some(self.ask().await?);
+            *held = Some(self.ask(None).await?);
         }
         Ok(held.clone().expect("just set"))
     }
@@ -126,15 +126,15 @@ impl Key {
         let mut held = self.held.lock().await;
         // Unless another request got a new one meanwhile.
         if held.as_deref().is_none_or(|key| key == refused) {
-            *held = Some(self.ask().await.context("the key was refused, and there is no new one")?);
+            *held = Some(self.ask(Some(refused.to_owned())).await.context("the key was refused, and there is no new one")?);
         }
         Ok(held.clone().filter(|key| key != refused))
     }
 
-    async fn ask(&self) -> anyhow::Result<String> {
+    async fn ask(&self, refused: Option<String>) -> anyhow::Result<String> {
         // A command that gets the key may wait for the user.
         let config = self.config.clone();
-        tokio::task::spawn_blocking(move || config.api_key()).await?
+        tokio::task::spawn_blocking(move || config.api_key(refused.as_deref())).await?
     }
 }
 
@@ -374,7 +374,7 @@ impl RigClient {
             Auth::ChatGpt(authenticator(false, |_| {}))
         } else {
             // Now, so that a missing key is an error before the first request.
-            let held = Some(config.api_key()?).into();
+            let held = Some(config.api_key(None)?).into();
             Auth::Configured(Arc::new(Key { config: config.clone(), held }))
         };
         let base_url = var(&variable(&config.provider, "BASE_URL")).or_else(|| config.base_url.clone());

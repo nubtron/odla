@@ -94,6 +94,15 @@ the provider answers 401, as it does to a token that expired. If that gives anot
 key, the request is sent once more with it, and you see nothing of this. A key from
 the variable stays the same until Odla restarts.
 
+Set `cache_in_keychain = true` on a provider to store the command's key in the
+system keychain on the machine running Odla (macOS Keychain or Linux Secret
+Service). Models from the same provider share it across sessions and restarts.
+The environment variable still wins and is never cached. A missing entry, a
+change to the command, or a cached key rejected with HTTP 401 makes Odla get a
+key again. This is opt-in: after the first 1Password approval, Odla can reuse the
+key without asking 1Password again. Set the option to `false` to stop using the
+cache; delete the `odla-api-keys` entries from the system keychain to erase it.
+
 Claude's API gets the key in `x-api-key` and Gemini's in `x-goog-api-key`. A gateway
 may want `Authorization: Bearer` for these too, which `bearer = true` sends instead:
 

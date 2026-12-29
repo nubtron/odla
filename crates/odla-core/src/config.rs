@@ -16,6 +16,7 @@ use crate::decision::Endpoint;
 use crate::init;
 use crate::model::{Effort, ServiceTier, Verbosity};
 use crate::provider::Protocol;
+use crate::secrets::ApiKeyCache;
 use crate::tools::{self, ToolMode};
 
 const BUILT_IN: &str = include_str!("../models.lua");
@@ -127,6 +128,7 @@ struct Provider {
     api_key_env: Option<String>,
     /// A shell command that prints the key, for when the variable is not set.
     api_key_command: Option<String>,
+    cache_in_keychain: Option<bool>,
     /// Send the key as `Authorization: Bearer`, also where the vendor has a header
     /// of its own for it.
     bearer: Option<bool>,
@@ -153,6 +155,7 @@ impl Provider {
         self.base_url = over.base_url.or(self.base_url.take());
         self.api_key_env = over.api_key_env.or(self.api_key_env.take());
         self.api_key_command = over.api_key_command.or(self.api_key_command.take());
+        self.cache_in_keychain = over.cache_in_keychain.or(self.cache_in_keychain);
         self.bearer = over.bearer.or(self.bearer);
         self.format = over.format.or(self.format);
         self.session_header = over.session_header.or(self.session_header.take());
@@ -265,6 +268,7 @@ pub struct ModelConfig {
     pub base_url: Option<String>,
     pub api_key_env: String,
     pub api_key_command: Option<String>,
+    cache_in_keychain: bool,
     pub bearer: bool,
     pub format: Option<Protocol>,
     pub session_header: Option<String>,
@@ -279,13 +283,21 @@ impl ModelConfig {
         self.limits.short_name.as_deref().unwrap_or_else(|| self.model.rsplit('/').next().unwrap_or(&self.model))
     }
 
-    /// The provider's key. Waits for the command that prints it, if there is one.
-    pub fn api_key(&self) -> anyhow::Result<String> {
+    /// The provider's key. May wait for the command or the keychain.
+    pub fn api_key(&self, refused: Option<&str>) -> anyhow::Result<String> {
         let name = &self.api_key_env;
         if let Some(key) = std::env::var(name).ok().filter(|key| !key.is_empty()) {
             return Ok(key);
         }
         let command = self.api_key_command.as_ref().with_context(|| format!("set {name} to use {}", self.provider))?;
+        if !self.cache_in_keychain {
+            return self.key_from_command(command);
+        }
+        ApiKeyCache::new(&self.provider, command).get(refused, || self.key_from_command(command))
+            .with_context(|| format!("the API key of {} (cache_in_keychain)", self.provider))
+    }
+
+    fn key_from_command(&self, command: &str) -> anyhow::Result<String> {
         let output = Command::new("sh").arg("-c").arg(command).stdin(Stdio::null()).output()
             .with_context(|| format!("running the api_key_command of {}", self.provider))?;
         let key = String::from_utf8(output.stdout).unwrap_or_default().trim().to_owned();
@@ -461,6 +473,7 @@ impl Config {
             base_url: set.base_url,
             api_key_env: set.api_key_env.unwrap_or_else(|| variable(provider, "API_KEY")),
             api_key_command: set.api_key_command,
+            cache_in_keychain: set.cache_in_keychain.unwrap_or_default(),
             bearer: set.bearer.unwrap_or_default(),
             format: set.format,
             session_header: set.session_header,
@@ -657,14 +670,22 @@ mod tests {
         let mut model = config.decision_model().unwrap().unwrap();
         assert_eq!(model.model, "typesafe/jev-1.16");
         assert!(model.decisions.as_ref().unwrap().url.starts_with("https://openrouter.ai/"));
-        assert_eq!(model.api_key().unwrap(), "a-key");
+        assert_eq!(model.api_key(None).unwrap(), "a-key");
         for (command, said) in [("echo secret words", "printed no key"), ("echo secret; echo why >&2; false", "why")] {
             model.api_key_command = Some(command.into());
-            let error = format!("{:#}", model.api_key().unwrap_err());
+            let error = format!("{:#}", model.api_key(None).unwrap_err());
             assert!(error.contains(said) && !error.contains("secret"), "{error}");
         }
         model.api_key_command = None;
-        assert!(model.api_key().unwrap_err().to_string().contains("ODLA_TEST_UNSET"));
+        assert!(model.api_key(None).unwrap_err().to_string().contains("ODLA_TEST_UNSET"));
+    }
+
+    #[test]
+    fn command_key_caching_is_opt_in_for_each_provider() {
+        let config = config("providers.a = {cache_in_keychain = true}").unwrap();
+        assert!(config.model("a/one").unwrap().cache_in_keychain);
+        assert!(config.model("a/two").unwrap().cache_in_keychain);
+        assert!(!config.model("b/one").unwrap().cache_in_keychain);
     }
 
     #[test]

@@ -129,8 +129,9 @@ Some settings run commands, get your keys or limit what agents may do. When one 
 changes in `init.lua` or `mcp.json`, odla shows the old and new values at the next start, `/reload`
 or `/model`, and asks. Until you agree, what you approved before stays in use. These are:
 
-- in `init.lua`: `api_key_command`, `base_url` and `decisions` of providers, `reload`, `keys`
-  that run a `!command`, `secrets = "plain"`, `exclude_tools` of agents, and `pr-guard`
+- in `init.lua`: `api_key_command`, `base_url`, `decisions` and `cache_in_keychain`
+  of providers, `reload`, `keys` that run a `!command`, `secrets = "plain"`,
+  `exclude_tools` of agents, and `pr-guard`
 - in `mcp.json`: all of each server
 
 To remove a command, or to set a limit where there was none, needs no question. The first
