@@ -25,7 +25,9 @@ work on the same files, which the model is told. `/resume` lists a fork by the f
 prompt you gave it, so not before there is one.
 
 An [extension](extensions.md) can name a session. `/resume` then shows the name in place of
-the first prompt, also for forks made after that.
+the first prompt, also for forks made after that. What `/resume` shows is kept beside the
+session file in a `.title` file, so listing sessions need not read them all; deleting it
+is harmless. A session file that cannot be read is left out of the list.
 
 Odla reads both `AGENTS.md` and `CLAUDE.md` in `~/.odla`, `~/.agents` and
 `~/.claude`. In a trusted project it then reads both in each directory from the

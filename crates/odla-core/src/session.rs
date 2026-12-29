@@ -257,17 +257,49 @@ fn files(root: &Path, cwd: &Path) -> anyhow::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-/// The name of the session, or else what the user first asked. `None` when the file holds
-/// no prompt. Of a fork, only what it was asked itself counts.
-fn title(path: &Path) -> anyhow::Result<Option<String>> {
+/// What the list shows, saved beside the session file: the first prompt, and the last
+/// name given to it. Listing every session then reads this instead of every file.
+/// Not an entry of the session, so it is only a cache: [`Session::set_name`] removes
+/// it when the name changes, and a missing or unreadable one is found by reading.
+#[derive(Serialize, Deserialize)]
+struct SavedTitle {
+    prompt: String,
+    name: Option<String>,
+}
+
+impl SavedTitle {
+    fn path(session: &Path) -> PathBuf {
+        session.with_extension("title")
+    }
+
+    fn read(session: &Path) -> Option<Self> {
+        serde_json::from_slice(&fs::read(Self::path(session)).ok()?).ok()
+    }
+
+    fn write(&self, session: &Path) -> anyhow::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(Self::path(session))?;
+        Ok(file.write_all(&serde_json::to_vec(self)?)?)
+    }
+
+    fn remove(session: &Path) {
+        let _ = fs::remove_file(Self::path(session));
+    }
+}
+
+/// The first prompt of the session and the last name given to it. Of a fork, only what
+/// it was asked itself counts as its prompt. Whole lines only, as in [`whole_lines`]:
+/// a last line cut short -- by another odla writing it, or a crash in a multibyte
+/// character -- is left out, and a line that cannot be decoded is skipped.
+fn title_parts(path: &Path) -> anyhow::Result<(Option<String>, Option<String>)> {
     let (mut before, mut prompt, mut name) = (None, None, None);
-    for line in BufReader::new(File::open(path)?).lines() {
-        let line = line?;
+    for line in whole_lines(path)? {
+        let Ok((_, line)) = line else { break };
         // The last name counts, so all lines are read, but few are decoded.
-        if prompt.is_some() && !line.starts_with(NAME) {
+        if prompt.is_some() && !line.starts_with(NAME.as_bytes()) {
             continue;
         }
-        let (id, message) = match serde_json::from_str(&line) {
+        let (id, message) = match serde_json::from_slice(&line) {
             Ok(Entry::Name { title }) => {
                 name = title;
                 continue;
@@ -291,7 +323,25 @@ fn title(path: &Path) -> anyhow::Result<Option<String>> {
             });
         }
     }
-    Ok(prompt.map(|prompt| name.unwrap_or(prompt)))
+    Ok((prompt, name))
+}
+
+/// The title for the list: the saved one beside the session if there is one, else what
+/// reading the file finds, saved for the next list. `None` when the file holds no
+/// prompt or cannot be read; the list leaves such a session out rather than fail.
+fn listed_title(path: &Path) -> Option<String> {
+    if let Some(saved) = SavedTitle::read(path) {
+        return Some(saved.name.unwrap_or(saved.prompt));
+    }
+    let before = fs::metadata(path).ok().map(|meta| meta.len());
+    let (prompt, name) = title_parts(path).ok()?;
+    let prompt = prompt?;
+    // Save only what the scan saw. If the file grew while it was read, another odla
+    // appended to it, and a name it gave may not be in what was saved.
+    if before.is_some() && fs::metadata(path).is_ok_and(|meta| Some(meta.len()) == before) {
+        let _ = SavedTitle { prompt: prompt.clone(), name: name.clone() }.write(path);
+    }
+    Some(name.unwrap_or(prompt))
 }
 
 /// How the line of an [`Entry::Name`] starts.
@@ -755,8 +805,9 @@ impl Session {
     pub fn list_in(root: &Path, cwd: &Path) -> anyhow::Result<Vec<Summary>> {
         let mut found = Vec::new();
         for path in files(root, cwd)? {
-            let modified = fs::metadata(&path)?.modified()?;
-            if let Some(title) = title(&path)? {
+            // A file that cannot be read is left out, not a reason to fail the list.
+            let Ok(modified) = fs::metadata(&path).and_then(|meta| meta.modified()) else { continue };
+            if let Some(title) = listed_title(&path) {
                 found.push(Summary { path, modified, title });
             }
         }
@@ -1041,6 +1092,9 @@ impl Session {
     /// Call the session in the file at `path` this in the list, or `None` for its first
     /// prompt. `false` if there is no file yet. This process has it open: see [`lock`].
     pub(crate) fn set_name(path: &Path, name: Option<&str>) -> anyhow::Result<bool> {
+        // Removed first, so a crash between this and the writing leaves no saved
+        // title to be stale, only none to be found by reading again.
+        SavedTitle::remove(path);
         Self::write_beside(path, &Entry::Name { title: name.map(str::to_owned) })
     }
 
@@ -1219,6 +1273,85 @@ mod tests {
         session.append(&Message::assistant("two")).unwrap();
         assert_eq!(Session::open(&path).unwrap().1, [Message::user("one"), Message::assistant("two")]);
         assert_eq!(Session::list_in(root.path(), cwd).unwrap()[0].title, "named");
+    }
+
+    #[test]
+    fn a_torn_last_line_that_is_not_utf8_does_not_break_the_list() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/p");
+        let mut session = Session::create_in(root.path(), cwd);
+        session.append(&Message::user("héllo 🌍")).unwrap();
+        // Cut off in the middle of a character that takes several bytes.
+        OpenOptions::new().append(true).open(&session.path).unwrap()
+            .write_all(b"\\xff\\xf0\\x9f").unwrap();
+        let mut other = Session::create_in(root.path(), cwd);
+        other.append(&Message::user("other")).unwrap();
+
+        let list = Session::list_in(root.path(), cwd).unwrap();
+        assert_eq!(list.len(), 2);
+        let title = |path: &Path| list.iter().find(|one| one.path == path).map(|one| one.title.as_str());
+        assert_eq!(title(&session.path), Some("héllo 🌍"));
+        assert_eq!(title(&other.path), Some("other"));
+        // The scan that found it saved it, so the next list need not read the file.
+        assert!(session.path.with_extension("title").exists());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_does_not_break_the_list() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/p");
+        let mut session = Session::create_in(root.path(), cwd);
+        session.append(&Message::user("one")).unwrap();
+        let dir = directory(root.path(), cwd);
+        fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink("nothing", dir.join("missing.jsonl")).unwrap();
+        fs::create_dir(dir.join("folder.jsonl")).unwrap();
+
+        let list = Session::list_in(root.path(), cwd).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].path.as_path(), list[0].title.as_str()), (session.path.as_path(), "one"));
+    }
+
+    #[test]
+    fn a_bad_line_in_the_middle_does_not_hide_a_later_name() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/p");
+        let mut session = Session::create_in(root.path(), cwd);
+        let path = session.path.clone();
+        session.append(&Message::user("one")).unwrap();
+        OpenOptions::new().append(true).open(&path).unwrap().write_all(b"\\xff garbage\\n").unwrap();
+        session.append(&Message::assistant("two")).unwrap();
+        Session::set_name(&path, Some("named")).unwrap();
+
+        assert_eq!(Session::list_in(root.path(), cwd).unwrap()[0].title, "named");
+    }
+
+    #[test]
+    fn a_saved_title_saves_reading_the_file_and_a_name_clears_it() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/p");
+        let mut session = Session::create_in(root.path(), cwd);
+        let path = session.path.clone();
+        session.append(&Message::user("one")).unwrap();
+        let title = || Session::list_in(root.path(), cwd).unwrap()[0].title.clone();
+        let saved = path.with_extension("title");
+        assert_eq!(title(), "one");
+        let saved_title = SavedTitle::read(&path).unwrap();
+        assert_eq!((saved_title.prompt.as_str(), saved_title.name), ("one", None));
+
+        // A name replaces the saved title, and clearing it brings the prompt back.
+        session.append(&Message::assistant("two")).unwrap();
+        Session::set_name(&path, Some("named")).unwrap();
+        assert!(!saved.exists());
+        assert_eq!(title(), "named");
+        assert!(saved.exists());
+        Session::set_name(&path, None).unwrap();
+        assert_eq!(title(), "one");
+
+        // An unreadable saved title falls back to reading the file.
+        fs::write(&saved, b"junk").unwrap();
+        assert_eq!(title(), "one");
+        assert_eq!(SavedTitle::read(&path).unwrap().prompt, "one");
     }
 
     #[test]
@@ -1535,7 +1668,7 @@ mod tests {
         assert_eq!(messages, expected);
         session.compact(&summary_message("all"), 3).unwrap();
         assert_eq!(Session::open(&session.path).unwrap().1, [summary_message("all")]);
-        assert_eq!(title(&session.path).unwrap().as_deref(), Some("a"));
+        assert_eq!(listed_title(&session.path).as_deref(), Some("a"));
         assert_eq!(last_reply(&session.path).unwrap(), "");
         session.append(&Message::assistant("the reply")).unwrap();
         session.append(&Message::user("e")).unwrap();
