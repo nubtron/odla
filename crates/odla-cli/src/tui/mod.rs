@@ -264,7 +264,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
         let idle = app.is_free() && app.leaving.is_none();
         app.tip.wait(idle, Instant::now());
         let wait = if dirty { Some(FRAME) } else { app.working.map(|_| SPIN).or_else(|| app.moves()) };
-        let next = wait.map(|wait| drawn + wait).into_iter().chain(app.reflow_at).chain(app.recent_at).min();
+        let next = wait.map(|wait| drawn + wait).into_iter().chain(app.reflow_at).chain(app.recent_at).chain(app.jobs_at).min();
         // All that happens is drawn.
         let sleep = app.setup.sleep_after.filter(|_| !dirty && app.can_sleep()).map(|after| drawn + after);
         tokio::select! {
@@ -386,7 +386,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                         Some(Err(_)) | None => return Ok(()),
                     },
                     // It is drawn above.
-                    () = until(app.reflow_at.into_iter().chain(app.recent_at).min()) => {}
+                    () = until(app.reflow_at.into_iter().chain(app.recent_at).chain(app.jobs_at).min()) => {}
                     _ = hangup.recv() => return Ok(()),
                     _ = terminate.recv() => return Ok(()),
                 }
@@ -550,6 +550,8 @@ struct App {
     recent: Option<(String, View, Instant)>,
     /// When the recent call as drawn will dim or disappear.
     recent_at: Option<Instant>,
+    /// When the waiting-for-jobs line is drawn again, to count up.
+    jobs_at: Option<Instant>,
     /// The command that the user runs, and whether the model is told.
     shell: Option<(String, bool)>,
     /// Prompts sent that the agent has not taken up yet.
@@ -672,6 +674,7 @@ impl App {
             running: Vec::new(),
             recent: None,
             recent_at: None,
+            jobs_at: None,
             shell: None,
             pending: Vec::new(),
             working: None,
@@ -1166,6 +1169,26 @@ impl App {
             };
             lines.extend(prompt_lines(&format!("{label} {prompt}"), width, dim()));
         }
+        // The turn is over but a job goes on and will wake the agent: say so,
+        // where the idle prompt alone would look like nothing is left to come.
+        self.jobs_at = None;
+        if !self.asleep && self.working.is_none() && self.shell.is_none()
+            && self.dialog.is_none() && self.picker.is_none() && self.answers.is_none()
+            && self.question.is_none() && self.approval.is_none()
+            && self.setup.shared.host.has_jobs()
+        {
+            // A call in a script resolves to the script's job, so a job is
+            // shown once, by its number, not once per part.
+            let mut shown: Vec<u32> = Vec::new();
+            for call in self.setup.shared.host.calls() {
+                let Some(number) = call.job else { continue };
+                if shown.contains(&number) { continue; }
+                shown.push(number);
+                let text = format!("Waiting for job {number} · {} · {}", duration::human(call.since.elapsed()), call.about);
+                lines.push(cut(Line::styled(text, dim()), width));
+            }
+            self.jobs_at = Some(Instant::now() + Duration::from_secs(1));
+        }
         if let Some(since) = self.building.or(self.working) {
             let elapsed = since.elapsed();
             let frame = SPINNER[(elapsed.as_millis() / SPIN.as_millis()) as usize % SPINNER.len()];
@@ -1278,15 +1301,26 @@ impl App {
         parts.extend(self.speed.span().map(|span| vec![span]));
         parts.extend(self.context.map(|(used, _)| vec![Span::styled(status::tokens(used), dim())]));
         parts.extend(self.cached.map(|percent| vec![Span::styled(format!("cache {percent}%"), dim())]));
-        parts.extend(self.statuses.values().map(|line| view::status(line).collect()));
+        // Extensions are asked last and kept longest: in a narrow pane the
+        // plainer parts (cache, tokens, speed, the view toggles, in that
+        // order from the end) give way before what they report, such as
+        // how many jobs run, is cut off at the end of the bar.
+        let mine: Vec<Vec<Span<'static>>> = self.statuses.values().map(|line| view::status(line).collect()).collect();
         let separator = || Span::styled(" · ", dim());
-        let after: Vec<Span> = parts.into_iter().flat_map(|part| [separator()].into_iter().chain(part)).collect();
-
-        spans.push(separator());
-        let taken: usize = spans.iter().chain(&after).map(Span::width).sum();
+        let joined = |parts: &[Vec<Span<'static>>]| parts.iter().flat_map(|part| [separator()].into_iter().chain(part.iter().cloned())).collect::<Vec<Span<'static>>>();
+        let width_of = |parts: &[Vec<Span<'static>>]| parts.iter().map(|part| 3 + part.iter().map(Span::width).sum::<usize>()).sum::<usize>();
+        let left: usize = spans.iter().map(Span::width).sum();
+        while left + width_of(&parts) + width_of(&mine) > width && parts.pop().is_some() {}
+        let taken = left + width_of(&parts) + width_of(&mine);
         let branch = self.branch.as_deref().map(clean);
-        spans.extend(status::place(&clean(&home_relative(&self.setup.cwd)), branch.as_deref(), width.saturating_sub(taken)));
-        spans.extend(after);
+        let room = width.saturating_sub(taken + 3);
+        let place: Vec<Span> = status::place(&clean(&home_relative(&self.setup.cwd)), branch.as_deref(), room);
+        if place.iter().map(Span::width).sum::<usize>() <= room && !place.is_empty() {
+            spans.push(separator());
+            spans.extend(place);
+        }
+        spans.extend(joined(&parts));
+        spans.extend(joined(&mine));
         Line::from(spans)
     }
 

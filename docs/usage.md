@@ -241,7 +241,12 @@ reaches it by itself, with its next request or as a new turn, however long that 
 Until then the job may still change files.
 
 The status shows how many jobs there are, `/jobs` lists them with the last line that
-each printed, and `/jobs stop 3` stops one; the model can do the same. Jobs are a part of
+each printed, and `/jobs stop 3` stops one; the model can do the same. While a job
+goes on after the model ended its turn, a dim line above the prompt says which job
+it waits for and for how long, counted up every second, so the pane does not look
+idle when a new turn is still to come; in a narrow pane the status bar gives up
+plainer parts — the cache, the token count, the view toggles — before the count
+of jobs. Jobs are a part of
 odla: they end when it exits or the session is left, and `/reload` waits for them. For
 what should outlive it, there is [tmux](tmux.md). `odla "..."`, which does one thing and
 exits, waits for each call.
