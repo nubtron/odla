@@ -4,7 +4,7 @@
 # Its parts do not depend on each other, so they run at the same time.
 if [ $# = 1 ]; then
     out=$(mktemp -d)
-    for part in asking later prints agent elsewhere settings refused; do "$0" "$1" $part > "$out/$part" 2>&1 & done
+    for part in asking later prints agent elsewhere settings unknown refused; do "$0" "$1" $part > "$out/$part" 2>&1 & done
     wait; cat "$out"/*; rm -r "$out"; exit
 fi
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)")
@@ -119,6 +119,13 @@ import json, sys
 json.dump({"init.lua: providers.mine.api_key_command": "other", "mcp.json: new": {"command": "evil"}}, open(sys.argv[1], "w"))
 END
 ok "and one answer is enough" "$(sees 'glm-5.3-flash 1M ')" 1
+;;
+unknown)
+echo 'providers.openrouter = {future_provider_field = true}' > "$T/home/init.lua"
+field='`providers.openrouter.future_provider_field`'
+open plain; ok "an unknown provider field warns in the TUI and starts" "$(sees "$field")/$(sees 'ignoring unknown field')/$(sees 'glm-5.3-flash 1M ')" 1/1/1
+(cd "$T/repos/plain" && "$B" hello) > "$T/out" 2>&1
+ok "an unknown provider field warns on stderr and runs the prompt" "$?/$(grep '^warning:' "$T/out" | grep -cF "ignoring unknown field $field")/$(grep -c LAST-LINE "$T/out")" 0/1/1
 ;;
 refused)
 echo 'default_effort = "high"' > "$T/home/init.lua"; chmod g+w "$T/home/init.lua"; "$B" hello > "$T/out" 2>&1
