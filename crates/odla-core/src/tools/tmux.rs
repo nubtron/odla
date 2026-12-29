@@ -31,13 +31,11 @@ use crate::{session, trust};
 
 /// Set for an agent that another one started, to the session of that one.
 const CHILD: &str = "ODLA_CHILD";
-const OLD_CHILD: &str = "ODLE_CHILD";
 /// Set for an agent that was started with the conversation of another one, to the
 /// session of that one. Its requests start like those of the other, so that the
 /// provider has most of them in its cache. That needs the same system prompt and
 /// tools, so it is offered `agent` too, which only says that it cannot be used.
 const FORK: &str = "ODLA_FORK";
-const OLD_FORK: &str = "ODLE_FORK";
 /// What such an agent is told between that conversation and its task.
 const FORKED: &str = "You are another agent now, started by the one in the conversation above with a copy of it.\n\
 It goes on itself with what the user asked for there, and with what runs in the background. Do only the task that \
@@ -129,11 +127,23 @@ pub fn tools(agents: Vec<Kind>, host: Host, interactive: bool) -> Vec<Arc<dyn To
 
 /// The session that this agent was started with a copy of, if it was.
 pub fn forked_from() -> Option<String> {
-    std::env::var(FORK).or_else(|_| std::env::var(OLD_FORK)).ok()
+    std::env::var(FORK).ok()
 }
 
 pub fn parent_session() -> Option<String> {
-    std::env::var(CHILD).or_else(|_| std::env::var(OLD_CHILD)).ok()
+    std::env::var(CHILD).ok()
+}
+
+/// Whether another agent started this one, as a fork of its conversation or not.
+/// Nobody may be looking at its pane.
+pub fn is_child() -> bool {
+    parent_session().is_some()
+}
+
+/// Whether another agent started this one as an agent of its own, not as a fork of
+/// its conversation: its last reply goes to that agent, not to the user.
+pub fn started_by_another() -> bool {
+    is_child() && forked_from().is_none()
 }
 
 /// The id of the tmux pane this process is in.
@@ -213,7 +223,7 @@ pub fn split(beside: &str, cwd: &Path, command: &[u8]) -> anyhow::Result<()> {
     let direction = tmux(&["display-message", "-p", "-t", beside, DIRECTION].map(OsStr::new))?;
     // The user's, also when this odla is the agent of another.
     let mut text = exports(&Env::new());
-    text.extend_from_slice(format!("unset {FORK} {CHILD} {OLD_FORK} {OLD_CHILD}\nexec ").as_bytes());
+    text.extend_from_slice(format!("unset {FORK} {CHILD}\nexec ").as_bytes());
     text.extend_from_slice(command);
     text.push(b'\n');
     let script = save(&text)?;
@@ -229,7 +239,7 @@ pub fn split(beside: &str, cwd: &Path, command: &[u8]) -> anyhow::Result<()> {
 fn script(owner: &str, command: &[u8], job: &Job) -> std::io::Result<PathBuf> {
     let mut text = exports(&job.env);
     // Exported above when this one is a fork.
-    text.extend_from_slice(format!("unset {FORK} {OLD_FORK} {OLD_CHILD}\n").as_bytes());
+    text.extend_from_slice(format!("unset {FORK}\n").as_bytes());
     if job.is_agent {
         text.extend_from_slice(format!("export {CHILD}=").as_bytes());
         text.extend(quote(OsStr::new(&job.session)));

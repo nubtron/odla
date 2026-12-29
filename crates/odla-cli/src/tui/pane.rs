@@ -36,7 +36,7 @@ impl Pane {
         pane.tmux(|id| {
             let mut args = vec!["set", "-p", "-t", id, STATUS, "ready"];
             // After a reload, the agent that started this one may still ask for it.
-            if tmux::parent_session().is_none() {
+            if !tmux::is_child() {
                 args.extend([";", "set", "-pu", "-t", id, RESULT]);
             }
             args
@@ -78,7 +78,7 @@ impl Pane {
     /// Whether an agent that was started here works. Then there will be another
     /// reply, which matters only when someone waits for it.
     pub fn is_awaited(&self) -> bool {
-        tmux::parent_session().is_some() && self.0.as_deref().is_some_and(tmux::agents_work)
+        tmux::is_child() && self.0.as_deref().is_some_and(tmux::agents_work)
     }
 
     /// The work ended, with a result if there is one for who waits for it.
@@ -163,7 +163,7 @@ impl Drop for Pane {
         self.tmux(|id| {
             let mut args = vec!["set", "-pu", "-t", id, STATUS, ";", "set", "-pu", "-t", id, RESUME];
             // The agent that started this one may not have read it yet.
-            if tmux::parent_session().is_none() {
+            if !tmux::is_child() {
                 args.extend([";", "set", "-pu", "-t", id, RESULT]);
             }
             args

@@ -24,7 +24,7 @@ use odla_core::model::{Delta, Effort};
 use odla_core::provider::{self, ModelInfo, RigClient};
 use odla_core::session::{self, InUse, Session, Starter, Used};
 use odla_core::skills;
-use odla_core::tools::tmux::{Kind, forked_from, parent_session};
+use odla_core::tools::tmux::{Kind, forked_from, is_child, parent_session, started_by_another};
 use odla_core::tools::{self, Tool};
 use odla_core::trust;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -254,11 +254,6 @@ fn not_restored(used: &Used, error: &anyhow::Error) -> String {
     format!("Could not go on with {}, which this session used: {error:#}", used.model)
 }
 
-/// Whether another agent started this one. Nobody may be looking at its pane.
-fn is_child() -> bool {
-    parent_session().is_some()
-}
-
 /// What an agent is started with.
 struct Setup {
     model: ModelConfig,
@@ -407,6 +402,10 @@ impl Setup {
         tools.push(Arc::new(tools::History(host())));
         if self.shared.interactive {
             tools.push(Arc::new(tools::Jobs(host())));
+        }
+        // The user is with this one in chat. An agent started by another is in a pane
+        // nobody may be looking at, and peers can see that it is waiting for an answer.
+        if self.shared.interactive && started_by_another() {
             tools.push(Arc::new(tools::AskUser(host())));
         }
         tools.push(Arc::new(tools::Status(host())));
@@ -431,7 +430,7 @@ impl Setup {
         let program = std::env::current_exe()?.to_str().context("odla's path is not text")?.to_owned();
         let command = |more: &[&str]| [&[program.as_str(), "-i"], more].concat().into_iter().map(str::to_owned).collect();
         // A fork gets the same descriptions as its parent, and is told in other ways.
-        let child = is_child() && forked_from().is_none();
+        let child = started_by_another();
         let mut agents = Vec::new();
         if !child {
             agents.push(Kind {
@@ -541,7 +540,7 @@ async fn odla() -> anyhow::Result<()> {
     if interactive && !is_child() && cli.woken.is_none() && !tui::approval::at_start(Some((&cwd, session))).await? {
         return Ok(());
     }
-    let config = config::Config::load()?;
+    let (config, warnings) = config::Config::load_with_warnings()?;
     let types = config.agents()?;
     let agent = cli.agent.or(cli.scout.then(|| config::SCOUT.into()));
     let type_model = match &agent {
@@ -563,6 +562,7 @@ async fn odla() -> anyhow::Result<()> {
         }),
     };
     let mut shared = Shared::new(&cwd, interactive, types, config.mcp_idle_after(), agent, cli.exclude_tools)?;
+    shared.problems.extend(warnings);
     shared.shows = tui::Shows { results: cli.show_results || (!cli.hide_results && config.show_results()), thinking: cli.show_thinking, compact: cli.compact || !cli.hide_compact };
     shared.host.set_compact_view(shared.shows.compact);
     let (mcp, host) = (Arc::clone(&shared.mcp), shared.host.clone());

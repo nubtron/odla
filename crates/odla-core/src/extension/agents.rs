@@ -790,7 +790,7 @@ struct Args {
 impl Tool for Send {
     fn spec(&self) -> ToolSpec {
         // A fork is told so in its conversation; see `tmux::FORK`.
-        let parent = if self.0.parent.is_some() && tmux::forked_from().is_none() {
+        let parent = if tmux::started_by_another() {
             " Your last reply goes to your parent by itself: write to it only with a question, or what cannot wait."
         } else {
             ""

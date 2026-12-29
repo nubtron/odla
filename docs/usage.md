@@ -28,10 +28,15 @@ in `~/.odla/init.lua`. See [What is shown](#what-is-shown).
 After five minutes idle with an empty prompt, odla shows a random grey 💡 tip in the
 input bar. It disappears when you press a key or paste; shortcut tips use your key bindings.
 
-When the model needs an answer to go on, it can open an `ask_user` dialog. Type a
-reply and press Enter, or dismiss it with Esc. `/agents` shows when another odla is
-waiting for an answer, an approval or a trust decision, even during startup. It does
-not show what the dialog says. Ordinary questions in the chat do not change this status.
+The agent you are talking to asks in the chat, and goes on when you reply. An agent
+that another one started can instead open an `ask_user` dialog in its own pane:
+nobody may be looking at it, and there its last reply would go only to the agent
+that started it. Type an answer and press Enter, or dismiss it with Esc; to ask the
+agent that started it, it has `agent_send` to `parent`. The built-in `scout` is not
+given `ask_user`: it reports back instead of asking. `/agents` shows when another
+odla is waiting for an answer, an approval or a trust decision, even during startup.
+It does not show what the dialog says. Ordinary questions in the chat do not change
+this status.
 
 At the start, after `/new` and after `/trust`, odla lists under bold headings the
 instruction files it uses (one indented line for each), how many skills it found, and
