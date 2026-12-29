@@ -638,7 +638,7 @@ impl Session {
     }
 
     /// The entry of each message in use, oldest first.
-    pub(crate) fn ids(&self) -> &[Uuid] {
+    pub fn ids(&self) -> &[Uuid] {
         &self.ids
     }
 

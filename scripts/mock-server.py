@@ -67,6 +67,13 @@ class H(http.server.BaseHTTPRequestHandler):
                 if 'ponder on' in t:
                     for i in range(200): c({"reasoning":" more%d"%i});time.sleep(.05)
                 c({"content":"MOCK-PONDERED\n\nLAST-LINE"});c({},"stop")
+            elif does=='preview reply':
+                c({"content":"PREVIEW-FIRST\n\nPREVIEW-SECOND\n\n"})
+                # Wait until the test has seen both paragraphs in the live area.
+                path=os.path.join(os.path.dirname(sys.argv[1]),'finish-reply')
+                until=time.monotonic()+15
+                while not os.path.exists(path) and time.monotonic()<until: time.sleep(.05)
+                c({"content":"LAST-LINE"});c({},"stop")
             elif 'slow' in t:
                 for i in range(200): c({"content":"word%d "%i});time.sleep(.05)
                 c({},"stop")

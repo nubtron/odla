@@ -10,7 +10,7 @@ use serde_json::json;
 use odla_core::agent::{Agent, CallKind, Command, CompactionModel, Config, Event, Outcome, PromptKind, Why};
 use odla_core::decision::DecisionModel;
 use odla_core::dialog::{Area, Choices, Input, Key, Step as DialogStep};
-use odla_core::extension::{CommandSpec, Decision, Extension, Host, ModelCall, RunningCall, SessionState, woken};
+use odla_core::extension::{CommandSpec, Decision, Extension, Host, ModelCall, RunningCall, SessionState, ShownReply, woken};
 use odla_core::message::{AssistantContent, AssistantMessage, Message, ToolCall, UserContent};
 use odla_core::model::{Delta, Effort, ModelClient, ModelError, Pricing, ReplyTime, Request, Retry, Turn, Usage};
 use odla_core::session::{self, Session};
@@ -19,6 +19,7 @@ use odla_core::view::View;
 
 enum Step {
     Say(&'static str),
+    Message(Vec<AssistantContent>),
     Call(&'static str, serde_json::Value),
     Calls(Vec<(&'static str, serde_json::Value)>),
     Fail(Retry),
@@ -74,6 +75,15 @@ impl ModelClient for Script {
             Step::Say(text) => {
                 on(Delta::Text(text.into()));
                 AssistantContent::text(text)
+            }
+            Step::Message(parts) => {
+                for part in &parts {
+                    if let AssistantContent::Text(text) = part {
+                        on(Delta::Text(text.text.clone()));
+                    }
+                }
+                let message = Message::Assistant(AssistantMessage::new(parts));
+                return Ok(Turn { message, usage, time: ReplyTime::Streamed(Duration::ZERO), truncated: false });
             }
             Step::Call(name, arguments) => {
                 let function = rig_core::message::ToolFunction::new(name.try_into().unwrap(), arguments);
@@ -2252,26 +2262,71 @@ async fn a_name_given_at_the_start_is_saved_with_the_first_message() {
     assert_eq!(list[0].title, "mine");
 }
 
-/// Puts its text behind each reply that has an `x`.
-struct Shows(&'static str);
+/// Adds text only when it can see both parts of the reply.
+struct Shows(&'static str, Mutex<Option<(String, PathBuf)>>);
 
 #[async_trait]
 impl Extension for Shows {
     fn name(&self) -> &'static str {
-        "shows"
+        self.0
     }
 
-    fn show_reply(&self, markdown: &str, _: &Host) -> Option<String> {
-        markdown.contains('x').then(|| format!("{markdown}{}", self.0))
+    fn session_start(&self, _: &str, _: &Path, host: &Host) {
+        *self.1.lock().unwrap() = host.session();
+    }
+
+    fn show_reply(&self, reply: ShownReply<'_>, host: &Host) -> Option<String> {
+        assert_eq!(*self.1.lock().unwrap(), host.session());
+        (reply.markdown.contains("#8") && reply.markdown.contains("owner/repo"))
+            .then(|| format!("{}{}", reply.markdown, self.0))
     }
 }
 
 #[tokio::test]
-async fn extensions_change_what_is_shown_of_a_reply_but_not_what_is_saved() {
-    let mut t = start(vec![Step::Say("x")], vec![Arc::new(Shows("1")), Arc::new(Shows("2"))]);
-    t.turn("go").await;
-    assert_eq!(t.agent.show_reply("x").as_deref(), Some("x12"));
-    assert_eq!(t.agent.show_reply("y"), None);
-    let Message::Assistant(reply) = &t.saved()[1] else { panic!("no reply") };
-    assert!(matches!(&reply.content[0], AssistantContent::Text(text) if text.text == "x"));
+async fn extensions_show_whole_replies_live_and_with_the_right_session_on_replay() {
+    let text = "#8 is ready.\n\nIn owner/repo.";
+    let (mut t, host) = impatient_with(
+        vec![Arc::new(Shows("1", Mutex::default())), Arc::new(Shows("2", Mutex::default()))],
+        ToolMode::Separate, LONG,
+        vec![Step::Message(vec![AssistantContent::text("#8 is ready."), AssistantContent::text("In owner/repo.")])],
+    );
+    t.agent.send(Command::Prompt("go".into()));
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Done);
+    let [Event::Reply { id, message, .. }] = events.iter().filter(|e| matches!(e, Event::Reply { .. })).collect::<Vec<_>>()[..] else {
+        panic!("expected one completed reply")
+    };
+    let Message::Assistant(reply) = message.as_ref() else { panic!("no reply") };
+    assert_eq!(reply.content.len(), 2);
+    let shown = ShownReply { markdown: text, id: *id, has_tool_calls: false, replay_before: None };
+    let expected = format!("{text}12");
+    assert_eq!(t.agent.show_reply(shown).as_deref(), Some(expected.as_str()));
+    assert_eq!(t.agent.show_reply(ShownReply { markdown: "#8", ..shown }), None);
+    assert_eq!(&t.saved()[1], message.as_ref());
+
+    let (mut saved, _) = Session::open(&t.path).unwrap();
+    assert_eq!(saved.ids()[1], *id);
+    saved.append(&Message::user("not on the branch that is replayed")).unwrap();
+    let tree = Session::tree(&t.path).unwrap();
+    let (session, history) = tree[1].select(&t.path).unwrap();
+    let other = Session::create_in(t.dir.path(), Path::new("/p"));
+    t.agent = Agent::spawn(Config { host: host.clone(), ..config(t.model.clone(), t.dir.path()) }, other, Vec::new());
+    host.stop();
+    t.agent = Agent::spawn_replaying(
+        Config {
+            host: host.clone(),
+            extensions: vec![Arc::new(Shows("1", Mutex::default())), Arc::new(Shows("2", Mutex::default()))],
+            ..config(t.model.clone(), t.dir.path())
+        },
+        session, history,
+        |agent, session, history| {
+            assert_eq!(host.session(), Some((session.id.clone(), t.path.clone())));
+            assert_eq!(session.ids()[1], *id);
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0].as_ref(), &Message::user("go"));
+            assert_eq!(history[1].as_ref(), message.as_ref());
+            let shown = ShownReply { replay_before: Some(&history[..1]), ..shown };
+            assert_eq!(agent.show_reply(shown).as_deref(), Some(expected.as_str()));
+        },
+    );
 }
