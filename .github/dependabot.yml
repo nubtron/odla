@@ -1,0 +1,15 @@
+# Dependabot opens pull requests that update the Cargo dependencies of the
+# workspace, whose Cargo.toml and Cargo.lock are at the root.
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    # One pull request a week for the minor and patch updates, rather than one
+    # for each crate. Major updates, which may need code changes, come alone.
+    groups:
+      cargo-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
