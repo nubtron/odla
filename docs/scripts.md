@@ -48,7 +48,9 @@ A call that fails raises an error, and the results of the others are gone. With
 `{errors = true}` as the last argument, it gives `{error = "..."}` in its place instead.
 
 A command can return up to 16 MiB to Lua. If the output is longer, `result.truncated`
-is true and `result.path` names a temporary file with the whole output. The script's
+is true and `result.path` names a file in `~/.odla/output` with the whole output, up to
+64 MiB; past that the file holds the first 64 MiB and the output says so. Files there
+are pruned after thirty days, and oldest first when they pass 512 MiB in all. The script's
 own output to the model is limited to 12 KiB for each script, or 50 KiB if it reads a file that is not an image,
 and to 2,000 lines. Of longer output, either kind, the start and the end are kept, a third and two
 thirds of the limit. A line between them says how much was cut, from which line on, and
