@@ -139,6 +139,7 @@ jobs(){
     call "until [ -e go ]; do sleep .1; done; echo job-is-over"; await 'n "● bash until"' 1
     keys "look at this" Enter; ok "a message does not wait for a call" 'logged "goes on in the background as job 1, as a message came in"' 1
     idle 1; ok "which goes on, as the status says" 'n "/work · " " · 1 job"' 1/1
+    ok "and the wait is shown while it goes on" 'n "Waiting for job 1 ·"' 1
     keys "/jobs" Enter; ok "jobs are listed" 'n "Job 1 ("' 1; ok "with what they printed" 'n "  printed nothing so far"' 1
     touch $T/work/go; idle 2; ok "its result starts a turn" 'logged "Job 1 ("' 1
     # In Lua, once for the command and once for the script.
