@@ -1,7 +1,7 @@
 #!/bin/bash
 # Checks MCP servers, local and remote, and signing in to them, against mocks.
 # Usage: scripts/check-mcp.sh path/to/odla
-here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir "$T/work" "$T/home" "$T/apart" "$T/tools" "$T/many" "$T/brief"; cd "$T/work" || exit
+here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir "$T/work" "$T/home" "$T/apart" "$T/tools" "$T/many" "$T/brief" "$T/strict"; cd "$T/work" || exit
 # Keeps odla from opening the browser.
 export SSH_CONNECTION=test ODLA_HOME=$T/home; unset TMUX
 python3 -I "$here/mock-server.py" "$T/port" & model=$!; python3 -I "$here/mock-mcp.py" http "$T/mcp" & mcp=$!; disown -a
@@ -76,6 +76,9 @@ ok "as a separate tool" "$(ODLA_HOME=$T/apart say 'call:mcp {"server":"open","to
 cp "$here/mock-mcp.py" "$T/brief"
 echo "{\"mcpServers\": {\"brief\": {\"command\": \"python3\", \"args\": [\"-I\", \"$T/brief/mock-mcp.py\", \"stdio\", \"brief\"], \"idleMinutes\": 0.02}}}" > "$T/brief/mcp.json"
 ok "a server idle for its idleMinutes stops and starts again" "$(ODLA_HOME=$T/brief say 'lua:mcp.brief.search_issues{text = "a"} local n = function() return tonumber(bash("pgrep -f \"stdio brie[f]\" | wc -l").output) end local running = n() bash("sleep 3") local stopped = n() print(mcp.brief.search_issues{text = "a"}.data.found[1], running, stopped, n())')" $'a\t1\t0\t1'
+cp "$here/mock-mcp.py" "$T/strict"
+echo "{\"mcpServers\": {\"strict\": {\"command\": \"python3\", \"args\": [\"-I\", \"$T/strict/mock-mcp.py\", \"stdio\", \"strict\"]}}}" > "$T/strict/mcp.json"
+ok "a server that rejects unknown protocol versions" "$(ODLA_HOME=$T/strict say 'lua:print(mcp.strict.search_issues{text = "s"}.data.found[1])')" "s"
 export ODLA_HOME=$T/many; decisions the-key; slow='"why is it slow, looking at the page"'
 ok "many tools are not all listed" "$(say 'lua:print(mcp.help("many"))' | tail -1 | sed 's/ Ask.*each:/ .../')" "It has 50 tools. ... logs (3)"
 ok "a word finds some of many" "$(say 'lua:print(mcp.help("many", "logs"))' | cut -d'{' -f1 | tr '\n' ' ')" "list_logs search_logs clear_logs "
