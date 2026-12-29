@@ -21,6 +21,7 @@ use odla_core::settings::Settings;
 use odla_core::decision::DecisionModel;
 use odla_core::mcp::{Server, Servers};
 use odla_core::model::{Delta, Effort};
+use odla_core::paths;
 use odla_core::provider::{self, ModelInfo, RigClient};
 use odla_core::session::{self, InUse, Session, Starter, Used};
 use odla_core::skills;
@@ -300,7 +301,7 @@ fn model_info(model: &ModelConfig) -> Option<ModelInfo> {
 /// this process 8 MB for as long as it runs. Empty when the other one fails.
 fn model_infos<'a>(models: impl IntoIterator<Item = &'a ModelConfig>) -> Vec<Option<ModelInfo>> {
     let names = models.into_iter().flat_map(|model| [&model.vendor, &model.model]);
-    let output = std::env::current_exe().and_then(|program| std::process::Command::new(program).args(["__model", "--"]).args(names).output());
+    let output = paths::executable().and_then(|program| std::process::Command::new(program).args(["__model", "--"]).args(names).output());
     let text = output.map(|output| String::from_utf8_lossy(&output.stdout).into_owned()).unwrap_or_default();
     text.lines().map(ModelInfo::from_json).collect()
 }
@@ -441,7 +442,7 @@ impl Setup {
         if self.shared.agent.is_some() {
             return Ok(Vec::new());
         }
-        let program = std::env::current_exe()?.to_str().context("odla's path is not text")?.to_owned();
+        let program = paths::executable()?.to_str().context("odla's path is not text")?.to_owned();
         let command = |more: &[&str]| [&[program.as_str(), "-i"], more].concat().into_iter().map(str::to_owned).collect();
         // A fork gets the same descriptions as its parent, and is told in other ways.
         let child = started_by_another();

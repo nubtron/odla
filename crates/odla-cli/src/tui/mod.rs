@@ -41,6 +41,7 @@ use odla_core::agent::{Agent, Command, Event, Outcome, PromptKind, Why};
 use odla_core::message::{AssistantContent, AssistantMessage, Message, ToolCall, UserContent};
 use odla_core::mcp::Server;
 use odla_core::model::{Delta, Effort};
+use odla_core::paths;
 use odla_core::config::{Config, ModelConfig};
 use odla_core::context;
 use odla_core::dialog::{Input as DialogInput, Step, WaitReason};
@@ -2050,7 +2051,7 @@ impl App {
     fn fork_tmux(&self) -> anyhow::Result<()> {
         let pane = tmux::pane().context("This opens a tmux pane, and odla is not in tmux.")?;
         anyhow::ensure!(self.session.exists(), "There is nothing in this session yet.");
-        let program = std::env::current_exe()?;
+        let program = paths::executable()?;
         let copy = Session::copy(&self.session, &self.setup.cwd)?;
         let command = reload::arguments(&self.setup, &copy).iter().fold(quote(program.as_os_str()), |mut command, word| {
             command.push(b' ');

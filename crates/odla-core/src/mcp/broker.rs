@@ -153,9 +153,7 @@ fn hash_file(path: &Path) -> Option<String> {
 /// The running binary's path, without the ` (deleted)` a replaced one gets
 /// on Linux: it cannot be executed or read by that name.
 fn exe_path() -> Option<PathBuf> {
-    let path = std::env::current_exe().ok()?;
-    let text = path.to_string_lossy().into_owned();
-    Some(text.strip_suffix(" (deleted)").map_or_else(|| path.clone(), |stripped| stripped.into()))
+    paths::executable().ok()
 }
 
 static EXE_HASH: OnceLock<Option<String>> = OnceLock::new();

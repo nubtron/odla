@@ -27,7 +27,7 @@ use crate::view::View;
 use crate::extension::{Host, from};
 use crate::message::Message;
 use crate::session::{AgentSession, Session};
-use crate::{session, trust};
+use crate::{paths, session, trust};
 
 /// Set for an agent that another one started, to the session of that one.
 const CHILD: &str = "ODLA_CHILD";
@@ -505,7 +505,7 @@ pub(crate) async fn reopen(host: &Host, agent: &AgentSession, cwd: &Path, messag
     let owner = pane().context("this odla is not in tmux")?;
     // tmux would take the home directory instead of one that is not there.
     ensure!(agent.cwd.is_dir(), "its directory {} is gone", agent.cwd.display());
-    let program = std::env::current_exe()?;
+    let program = paths::executable()?;
     let mut words = vec![program.as_os_str(), OsStr::new("-i")];
     if let Some(name) = &agent.agent {
         words.extend([OsStr::new("--agent"), OsStr::new(name)]);
