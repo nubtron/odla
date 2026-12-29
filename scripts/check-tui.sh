@@ -226,6 +226,7 @@ compact(){
     ok "the chat is there once and the calls are not" 'n LAST-LINE "● bash printf" " · compact"' 3/0/1
     keys C-e; ok "and off again, with the history" 'n " · compact" LAST-LINE' 0/3
     keys C-e '/clear' Enter; ok "/clear leaves a separator, also in compact view" 'n "New session. ─" " · compact"' 1/1
+    keys "/effort off" Enter; ok "a note stays in compact view, whatever its colour" 'n "Use /effort minimal"' 1
     # Settings to approve stay, whole, in compact view: the choices under them
     # name the diff. Ctrl+E toggles compact while they wait, too.
     echo 'providers.openrouter = {api_key_command = "echo compact-key"}' >> "$T/home/init.lua"
