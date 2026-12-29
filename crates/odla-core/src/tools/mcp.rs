@@ -98,7 +98,10 @@ impl Tool for Mcp {
         });
         match output {
             Ok(output) => output,
-            Err(error) => ToolOutput::error(format!("{error:#}")),
+            Err(error) => {
+                let text = format!("{error:#}");
+                ToolOutput::error(fit(text.clone(), ctx.whole).unwrap_or(text))
+            }
         }
     }
 }

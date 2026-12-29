@@ -52,8 +52,9 @@ is true and `result.path` names a file in `~/.odla/output` with the whole output
 64 MiB; past that the file holds the first 64 MiB and the output says so. Files there
 are pruned after thirty days, and oldest first when they pass 512 MiB in all. The script's
 own output to the model is limited to 12 KiB for each script, or 50 KiB if it reads a file that is not an image,
-and to 2,000 lines. Of longer output, either kind, the start and the end are kept, a third and two
-thirds of the limit. A line between them says how much was cut, from which line on, and
+and to 2,000 lines. A script's failure is cut to the same limit. Of longer output, either
+kind, the start and the end are kept, a third and two thirds of the limit. A line between
+them says how much was cut, from which line on, and
 which file has all of it. Of a line that was printed over with `\r`, as progress bars do,
 the model gets only the last state, while scripts and that file have all of them.
 

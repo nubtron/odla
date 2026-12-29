@@ -16,7 +16,7 @@ if "many" in sys.argv: TOOLS=[tool("get_thing_%d"%i,"Returns a thing") for i in 
 def call(name,a):
     text=lambda t,**k: {"content":[{"type":"text","text":t}],**k}
     if name=="search-issues": return text(json.dumps({"found":[a["text"]]*a.get("limit",1),"given":a}))
-    if name=="fail": return text("it broke",isError=True)
+    if name=="fail": return text("big-error-begin\n"+"x"*200000+"\nbig-error-end" if a.get("big") else "it broke",isError=True)
     if name=="picture": return {"content":[{"type":"image","data":base64.b64encode(b"png!").decode(),"mimeType":"image/png"}]}
     if name=="slow": time.sleep(1); return text("done")
     return text("deleted")
