@@ -8,6 +8,7 @@ extensions.triggers = {every = 60, sure_no = 0.25, judging = 30, judged = 100}
 -- `extensions.triggers = false` turns it off
 extensions.agents = {limit = 50}   -- messages; see below
 extensions["pr-guard"] = {allowed = {"me/my-project"}} -- off unless set; see below
+extensions["provider-colors"] = {openrouter = "#a277d6"} -- colour of a provider's models; see below
 ```
 
 A mistake in one of these turns off only the extension it is about, and is shown at the start
@@ -131,6 +132,15 @@ A mistake in one of these turns off only the extension it is about, and is shown
   refuses all pull requests. It goes by the text of a call, against accidents: a
   command put together from pieces, or in a file that is run, gets past it. What you run with `!` is up to you.
 
+- `provider-colors` colours each provider's models alike in the status bar and
+  in `/model`, so that the same model from two providers can be told apart:
+  Ember from OpenRouter is not Ember from OpenCode Go. Codex, OpenAI,
+  OpenRouter and OpenCode Go are picked by hand; any other provider gets a
+  colour from a palette by its name, the same in every session. Set one by
+  hand with a colour like `"#a277d6"`, as above, or turn it off with
+  `extensions["provider-colors"] = false` for the plain blue every model had.
+  A colour that is not like that turns only this extension off.
+
 To add one, implement `Extension` in a module of `crates/odla-core/src/extension`
 and add it to the list there. In a fork, use the directory `local` there, which odla
 itself never changes, so that merges have no conflicts. It is made by a function that gets a
@@ -160,6 +170,7 @@ and Markdown. The interface draws it, so an extension needs no change there.
 `host.panel(key, place, view)` keeps one above or below the prompt until
 `close_panel(key)`, such as a summary or the state of a monitor. Spinners and the
 time since something started move by themselves.
+`provider_color(provider)` in the trait says the colour a provider's models are shown in, such as in the status bar and `/model`; the first extension to give one wins, and `host.provider_color(provider)` asks them all. `provider-colors` is one such extension, and `host.extension::<ProviderColors>()` gives it to another extension.
 `host.status(line)` puts a few words in the status bar, and `host.title(title)` names the
 terminal's window or tab. `host.name_session(name)` names the session in `/resume`, for good
 or until it is changed; `None` goes back to the first prompt. A `Span` can be a `link` to a web page, in terminals that

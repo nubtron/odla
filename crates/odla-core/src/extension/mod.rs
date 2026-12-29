@@ -11,6 +11,7 @@ mod answered;
 mod host;
 mod local;
 mod pr_guard;
+mod provider_colors;
 pub mod triggers;
 
 use std::any::Any;
@@ -24,6 +25,7 @@ use uuid::Uuid;
 pub use agents::{Agents, Delivery, Peer, restart_others, startup_wait};
 pub(crate) use host::{Held, hold};
 pub use host::{Host, JOBS, ModelCall, RoleModel, RunningCall, State as SessionState, Waiting, woken};
+pub use provider_colors::ProviderColors;
 pub(crate) use host::{Call, Running, State, from, go_to_background};
 
 use crate::agent::Event;
@@ -33,6 +35,7 @@ use crate::message::{Message, ToolCall};
 use crate::model::{Effort, ModelError, Request, Turn};
 use crate::settings::Settings;
 use crate::tools::{Tool, ToolOutput};
+use crate::view::Color;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Decision {
@@ -129,6 +132,13 @@ pub trait Extension: Any + Send + Sync {
         None
     }
 
+    /// The colour `provider` (the part before `/` in a model name) is shown in,
+    /// such as in the status bar and the list of models. The first extension to
+    /// give one wins; `None` leaves it to the interface.
+    fn provider_color(&self, _provider: &str) -> Option<Color> {
+        None
+    }
+
     // The agent waits for these, one extension after another, until the user
     // stops the work.
 
@@ -161,7 +171,12 @@ pub trait Extension: Any + Send + Sync {
 /// Makes an extension from its settings. `None` when it has no use here.
 type Load = fn(&Loader) -> anyhow::Result<Option<Arc<dyn Extension>>>;
 
-const BUILT_IN: &[(&str, Load)] = &[(agents::NAME, agents::load), (triggers::NAME, triggers::load), (pr_guard::NAME, pr_guard::load)];
+const BUILT_IN: &[(&str, Load)] = &[
+    (agents::NAME, agents::load),
+    (triggers::NAME, triggers::load),
+    (pr_guard::NAME, pr_guard::load),
+    (provider_colors::NAME, provider_colors::load),
+];
 /// A stand-in that answers sign-ins from a socket, for `scripts/check-mcp.sh`.
 #[cfg(debug_assertions)]
 const TEST_HOOKS: &[(&str, Load)] = &[(answered::NAME, answered::load)];
