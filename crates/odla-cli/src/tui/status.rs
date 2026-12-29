@@ -1,4 +1,4 @@
-//! The status bar: how full the context is, the cost, model, effort, directory and speed.
+//! The status bar: how full the context is, the cost, model, effort and directory.
 
 use std::fs;
 use std::path::Path;
@@ -72,6 +72,11 @@ impl Speed {
 
     pub fn span(&self) -> Option<Span<'static>> {
         self.span_at(Instant::now())
+    }
+
+    /// The speed as words, for /stats.
+    pub fn text(&self) -> Option<String> {
+        self.span().map(|span| span.content.trim().to_owned())
     }
 
     fn span_at(&self, now: Instant) -> Option<Span<'static>> {
@@ -290,6 +295,7 @@ mod tests {
         assert_eq!(speed.span().unwrap().content, "2 tok/s");
         speed.reply(&Usage::new().output_tokens(4_400), ReplyTime::EndToEnd(Duration::from_secs(20)));
         assert_eq!(speed.span().unwrap().content, "220 tok/s avg");
+        assert_eq!(speed.text().as_deref(), Some("220 tok/s avg"));
     }
 
     #[test]

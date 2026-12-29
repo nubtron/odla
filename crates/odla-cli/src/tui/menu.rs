@@ -23,6 +23,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("reload-quick", "The same with a less optimised build, in seconds (all, force)"),
     ("sleep", "Take less memory until the next key or message"),
     ("jobs", "List what runs in the background, or stop one: stop <number>"),
+    ("stats", "Show the token count, the cache and the speed of the last reply"),
     ("diff", "Show the uncommitted changes in a tmux popup"),
     ("log", "Show the whole session in a tmux popup"),
     ("compact", "Sum up the conversation to free context"),
