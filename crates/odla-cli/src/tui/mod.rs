@@ -66,7 +66,7 @@ use picker::{Choice, Picker, ServerAction, ServerRow};
 use printed::{Item, Output, Printed, Row};
 pub use printed::Shows;
 use screen::Screen;
-pub use sleep::Woken;
+pub use sleep::{Woken, take_draft};
 use sleep::Seen;
 use status::Speed;
 use text::{clean, wrap};
@@ -473,13 +473,26 @@ async fn restart(raw: RawMode, app: &mut App, screen: &mut Screen<Stdout>, binar
     // Only what is in the editor goes along.
     app.keep_answers();
     app.unstash();
+    // Carried in a file with no name, made before anything is closed, so failing
+    // to carry it leaves this odla running instead of failing at the `exec`.
+    let draft = if app.editor.is_empty() {
+        None
+    } else {
+        match sleep::draft_file(&app.editor.text()) {
+            Ok(file) => Some(file),
+            Err(error) => {
+                app.note(&format!("Could not reload {}: {error}", binary.display()), dim());
+                return Ok(raw);
+            }
+        }
+    };
     screen.draw(terminal::size()?, &app.take_done(), &[])?;
     // The new process would take ours for the one from before.
     screen.title(None)?;
     drop(raw);
     app.setup.shared.host.close().await;
     app.setup.shared.mcp.close().await;
-    let error = reload::exec(binary, &app.setup, &app.session, &app.editor.text());
+    let error = reload::exec(binary, &app.setup, &app.session, draft.as_ref());
     let raw = RawMode::enter()?;
     app.note(&format!("Could not reload {}: {error}", binary.display()), Style::new().fg(Color::Red));
     Ok(raw)
