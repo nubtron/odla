@@ -172,7 +172,9 @@ too. Results from before `/reload`, `/resume` or sleeping do not come back; `/lo
 An idle session can leave its place to `odla-ghost`, a program that takes about 1 MB. The
 status bar then says `asleep`, and all else stays as it is. The first key brings odla back
 in a moment and is not lost, and so does a message from another agent or `/reload all`.
-Meanwhile no other odla can open the session, and `/agents` still lists it.
+Meanwhile no other odla can open the session, and `/agents` still lists it. If
+`~/.odla/init.lua` has a mistake by then, waking odla goes on with the built-in
+settings and shows the problem, rather than ending.
 
 That happens after 30 minutes without anything happening, and `/sleep` does it at once.
 For another time, set this in `~/.odla/init.lua`:
