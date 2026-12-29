@@ -211,6 +211,13 @@ compact(){
     keys C-e C-c; await 'n "› a draft"' 0; before=$(pid); keys "$reload" Enter
     LIMIT=$build ok "it stays after a reload" 'resumed "--session $T/home/"' 1
     resize 90 24; resize 80 24
+    # Checked at once, not with ok(): polling would wait out the grey's ten
+    # seconds and prove nothing. After a reload the last call of the history
+    # must not show again, grey, as a recent one.
+    # Wait for the new odla's first frame, not the old one's: the failed !!
+    # call is in the old frame and not in the new one.
+    for i in $(seq 1 100); do screen=$($X capture-pane -p -J); case "$screen" in *"● !! echo compact-error"*) sleep .1;; *" · compact"*) break;; *) sleep .1;; esac; done
+    got=$($X capture-pane -p -J | grep -cE '^● (bash until|lua print)'); if [ "$got" = 0 ]; then echo "PASS no finished call shows again, grey, after a reload"; else echo "FAIL no finished call shows again, grey, after a reload: got '$got', want '0'"; $X capture-pane -p -S -; fi
     ok "the chat is there once and the calls are not" 'n LAST-LINE "● bash printf" " · compact"' 3/0/1
     keys C-e; ok "and off again, with the history" 'n " · compact" LAST-LINE' 0/3
     keys C-e '/clear' Enter; ok "/clear leaves a separator, also in compact view" 'n "New session. ─" " · compact"' 1/1

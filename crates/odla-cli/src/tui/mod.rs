@@ -1071,6 +1071,10 @@ impl App {
                 _ => {}
             }
         }
+        // A call from the history is not the last finished one, though add_tool
+        // and add_shell stamped it as if it had just ended. In compact view it
+        // would show again, grey, for RECENT after a reload or a switch.
+        self.recent = None;
     }
 
     fn take_done(&mut self) -> Vec<Line<'static>> {
