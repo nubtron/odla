@@ -274,6 +274,18 @@ for i, answer in ipairs(decide(lines, {auth = "Is this code about signing in?"},
 end
 ```
 
+A decision model can also be shown images, where it takes them: an image part in
+the state, with a path to an image file, a `data:` or `https://` URL, or the name
+`read` gives for an image in Lua (`odla:<name>`, bare or as the part's URL). With
+System One the image is sent once, as an asset the state names; with OpenAI's format,
+as an `input_image` part of its own. Set `images = false` for a decision model that
+is not to be shown any:
+
+```lua
+local shot = read("screenshot.png").image
+local r = decide({screenshot = "odla:" .. shot}, {blank = "Is the page blank?"})
+```
+
 A question is a text, for yes or no, or `{ask=, options=}` or `{ask=, levels=}`. It
 is the same for every model, so another one takes only another name, such as
 `openrouter/openai/gpt-6-luna-decisions`, or `openai/gpt-6-luna` with an OpenAI key.

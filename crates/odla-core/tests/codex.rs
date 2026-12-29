@@ -653,6 +653,31 @@ async fn a_decision_model_gets_the_headers_of_its_provider() {
     assert!(head.contains("x-team: platform"), "{head}");
 }
 
+#[tokio::test]
+async fn a_decision_model_is_shown_an_image_file() {
+    let (url, served) = serve_once("200 OK", json!({"answers": {"fine": {"noul": 0.9}}}).to_string()).await;
+    let mut model = Config::built_in().model("openrouter/typesafe/jev-1.16").unwrap();
+    model.decisions.as_mut().unwrap().url = url;
+    model.api_key_command = Some("echo key".into());
+    // A PNG header and IHDR for a 1x1 image is all `keep` needs to leave it as it is.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shot.png");
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.extend_from_slice(&[0, 0, 0, 13]);
+    bytes.extend_from_slice(b"IHDR");
+    bytes.extend_from_slice(&1u32.to_be_bytes());
+    bytes.extend_from_slice(&1u32.to_be_bytes());
+    bytes.extend_from_slice(&[8, 2, 0, 0, 0]);
+    std::fs::write(&path, &bytes).unwrap();
+    let questions = serde_json::from_value(json!({"fine": "Is it fine?"})).unwrap();
+    let state = json!({"note": "a screen", "shot": {"type": "image_url", "image_url": {"url": path.display().to_string()}}});
+    DecisionModel::new(model, Host::new(|_| None)).unwrap().ask(&state, &questions).await.unwrap();
+    let sent = served.await.unwrap().1;
+    assert_eq!(sent["state"], json!({"note": "a screen", "shot": "image1"}), "{sent}");
+    assert_eq!(sent["assets"]["image1"]["format"], "png");
+    assert!(sent["assets"]["image1"]["data_base64"].as_str().unwrap().starts_with("iVBOR"), "{sent}");
+}
+
 #[test]
 fn a_header_that_cannot_be_sent_is_named_without_its_value() {
     for (name, value) in [("X-Token", "secret\n"), ("X Token", "secret")] {
