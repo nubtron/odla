@@ -130,6 +130,22 @@ impl CredentialStore for Store {
         self.remove().map(|_| ()).map_err(failed)
     }
 
+    async fn on_refresh_token_rejected(&self, credentials: &StoredCredentials) -> Result<(), AuthError> {
+        let rejected = credentials.token_response.as_ref().and_then(|token| serde_json::to_string(token).ok());
+        self.apart(move |store| {
+            // Forget the sign-in, if it is still the one that was rejected: a
+            // dead grant must not keep /mcp saying signed in, with no Sign in
+            // offered. One saved meanwhile, by a fresh sign-in, is left alone.
+            // The token response as saved stands for it: a fresh sign-in brings a new one.
+            // The refresh guard is still held here; apart does not take it again.
+            let current = store.read()?.and_then(|saved| saved.credentials.token_response).and_then(|token| serde_json::to_string(&token).ok());
+            if rejected.is_some() && current == rejected {
+                store.remove()?;
+            }
+            Ok(())
+        }).await.map_err(failed)
+    }
+
     /// One odla renews at a time. Many servers replace the renewal token
     /// each time, and take a second use of the old one for a theft. The system
     /// releases the lock when its holder ends in any way.

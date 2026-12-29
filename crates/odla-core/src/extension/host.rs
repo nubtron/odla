@@ -665,6 +665,28 @@ impl Host {
         self.run_mcp(json!({"server": server, "tool": tool, "arguments": arguments}))
     }
 
+    /// Keep this session's MCP server `server` running for `seconds` from now, if it
+    /// runs, instead of stopping it after its idle time; 0 undoes a hold. It does not
+    /// start it, which a tool call does.
+    pub fn hold_mcp<'a>(&'a self, server: &'a str, seconds: u64) -> BoxFuture<'a, anyhow::Result<()>> {
+        async move {
+            self.shared.mcp.get(server)?.hold(seconds).await;
+            Ok(())
+        }
+        .boxed()
+    }
+
+    /// Stop this session's MCP server `server` now, if it runs and nothing is using
+    /// it, as after its idle time. The next tool call starts it again. It does not
+    /// start it.
+    pub fn stop_mcp<'a>(&'a self, server: &'a str) -> BoxFuture<'a, anyhow::Result<()>> {
+        async move {
+            self.shared.mcp.get(server)?.stop_if_idle().await;
+            Ok(())
+        }
+        .boxed()
+    }
+
     pub(crate) fn has_mcp(&self) -> bool {
         !self.shared.mcp.is_empty()
     }
@@ -940,6 +962,8 @@ mod tests {
         assert_eq!(call("moved").await, "there is no MCP server `elsewhere`; there is none!");
         assert_eq!(call("nested").await, "An extension cannot call an MCP server while it looks at a call");
         assert!(host.mcp_tools("any").await.is_err());
+        assert!(host.hold_mcp("any", 60).await.is_err());
+        assert!(host.stop_mcp("any").await.is_err());
     }
 
     #[tokio::test]

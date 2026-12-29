@@ -47,6 +47,8 @@ pub struct ServerConfig {
     scout: bool,
     /// Seconds a call may take.
     timeout: Option<u64>,
+    /// Minutes a server may be idle before it is stopped; 0 is never. See `idle`.
+    idle_minutes: Option<f64>,
     enabled: Option<bool>,
     exposure: Option<String>,
     /// By name or pattern; `hidden` keeps a tool from the model.
@@ -116,6 +118,7 @@ fn check(name: &str, entry: Value) -> anyhow::Result<ServerConfig> {
         let url: reqwest::Url = url.parse().context("the `url` is not an address")?;
         ensure!(is_private(&url) || url.scheme() == "https", "the `url` has to start with https://");
     }
+    ensure!(config.idle_minutes.is_none_or(|minutes| minutes >= 0.0), "`idleMinutes` cannot be negative");
     Ok(config)
 }
 
@@ -127,6 +130,15 @@ fn is_private(url: &reqwest::Url) -> bool {
 impl ServerConfig {
     pub fn timeout(&self) -> Duration {
         Duration::from_secs(self.timeout.unwrap_or(TIMEOUT))
+    }
+
+    /// How long this server may be idle before it is stopped: its own `idleMinutes`
+    /// (0 is never), else `otherwise`, the session's time for all servers.
+    pub fn idle(&self, otherwise: Option<Duration>) -> Option<Duration> {
+        match self.idle_minutes {
+            Some(minutes) => crate::config::minutes(minutes),
+            None => otherwise,
+        }
     }
 
     pub fn excludes(&self, agent: &str) -> bool {
@@ -208,6 +220,27 @@ mod tests {
         assert_eq!((excludes("old"), excludes("new")), ((true, false), (false, true)));
         assert_eq!(read("{").1.len(), 1);
         assert_eq!(load(Path::new("/no/such/file")).1.len(), 0);
+    }
+
+    #[test]
+    fn an_idle_time_comes_from_the_server_else_the_default() {
+        let ten = Some(Duration::from_secs(600));
+        let (servers, problems) = read(
+            r#"{"mcpServers": {
+                "plain": {"command": "x"},
+                "hour": {"command": "x", "idleMinutes": 60},
+                "brief": {"command": "x", "idleMinutes": 0.5},
+                "kept": {"command": "x", "idleMinutes": 0},
+                "negative": {"command": "x", "idleMinutes": -1}
+            }}"#,
+        );
+        assert_eq!(servers["plain"].idle(ten), ten);
+        assert_eq!(servers["hour"].idle(ten), Some(Duration::from_secs(3600)));
+        assert_eq!(servers["brief"].idle(ten), Some(Duration::from_secs(30)));
+        assert_eq!(servers["kept"].idle(ten), None);
+        assert_eq!(servers["plain"].idle(None), None);
+        assert!(!servers.contains_key("negative"));
+        assert!(problems.iter().any(|problem| problem.contains("idleMinutes")), "{problems:?}");
     }
 
     #[test]

@@ -39,7 +39,8 @@ A mistake in one of these turns off only the extension it is about, and is shown
   Ask for it in the same way: "tell me when the tracker has a new issue". Its calls use the
   session's connection and sign-in, and extensions such as `pr-guard` see them. Each look
   starts anew, without globals of the last one. A server that is looked at more often than
-  every ten minutes does not stop.
+  its idle time (ten minutes, unless `idleMinutes` or `mcp_idle_after` sets it; see
+  [MCP servers](mcp.md)) does not stop.
 
   `only_if` filters each new line of a `watch`, or everything `wait_for` printed on each
   look, with how long it has been there. With a [decision model](models.md#a-decision-model)
@@ -221,7 +222,10 @@ block it, like one of the model; the user does not see it. `host.mcp_tools(serve
 the tools with what they say about themselves, such as whether they only read. Both start
 the server if it does not run, which can take a minute. In `tool_call` and `tool_result`
 only `mcp_tools` works, as a call there would be looked at in turn. Servers only for scouts
-are not among these, except in a scout.
+are not among these, except in a scout. `host.hold_mcp(server, seconds)` keeps a server
+that runs running for so many seconds from now, instead of after its idle time; `0`
+undoes a hold. Neither it nor `host.stop_mcp(server)` starts one: `stop_mcp` stops it
+now if nothing is using it, and the next tool call starts it again.
 
 `host.set_env(env)` changes the environment of all commands of the session, also in tmux
 panes and with `!`, such as to use a project's virtual environment. `user_command` can

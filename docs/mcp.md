@@ -11,7 +11,7 @@ any program.
   "mcpServers": {
     "jira": {"url": "https://mcp.atlassian.com/v1/mcp/authv2", "description": "Issues and wiki pages"},
     "slack": {
-      "url": "https://mcp.slack.com/mcp",
+      "url": "https://mcp.slack.com/mcp", "idleMinutes": 60,
       "oauth": {
         "clientId": "...", "clientSecret": "!op read op://vault/slack/secret",
         "callbackPort": 3118, "scope": "search:read.public channels:history"
@@ -44,7 +44,8 @@ opens the same for one server, and
 `/mcp login <server>` signs in without the list, also within a session. If the browser is on
 another computer, paste the address that it ends at. Sign-ins are kept
 [encrypted](sessions.md#secrets) in `~/.odla/mcp-auth`, are shared by all odlas, and renew
-themselves.
+themselves. When a server refuses a renewal, that sign-in is forgotten instead, so
+`/mcp` offers **Sign in** again rather than saying you are signed in.
 
 Do not write keys into `mcp.json`. `${NAME}` stands for an environment variable, and a
 value that starts with `!` for what a command prints, such as `op read` above, or the
@@ -66,7 +67,15 @@ an administrator registered, with `http://127.0.0.1:<callbackPort>/callback` as 
 redirect address (`callbackUrl` sets another). `scope` limits what odla may do.
 
 A server starts when one of its tools is first used, and stops after ten minutes
-without use. The model sees only the names and descriptions of servers, and looks
+without use. A server sets its own time with `idleMinutes` in its entry, in minutes:
+`0` is never, while the session is open. `mcp_idle_after` in `~/.odla/init.lua` sets
+it for all of them:
+
+```lua
+mcp_idle_after = 60 -- minutes; 0 is never
+```
+
+The model sees only the names and descriptions of servers, and looks
 their tools up:
 
 ```lua

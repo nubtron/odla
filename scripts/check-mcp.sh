@@ -1,7 +1,7 @@
 #!/bin/bash
 # Checks MCP servers, local and remote, and signing in to them, against mocks.
 # Usage: scripts/check-mcp.sh path/to/odla
-here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir "$T/work" "$T/home" "$T/apart" "$T/tools" "$T/many"; cd "$T/work" || exit
+here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir "$T/work" "$T/home" "$T/apart" "$T/tools" "$T/many" "$T/brief"; cd "$T/work" || exit
 # Keeps odla from opening the browser.
 export SSH_CONNECTION=test ODLA_HOME=$T/home; unset TMUX
 python3 -I "$here/mock-server.py" "$T/port" & model=$!; python3 -I "$here/mock-mcp.py" http "$T/mcp" & mcp=$!; disown -a
@@ -35,6 +35,7 @@ cat > "$T/home/mcp.json" <<END
   "fixed": {"url": "$url/dcr/mcp", "headers": {"Authorization": "!echo Bearer fixed"}},
   "atlassian": {"url": "$url/dcr/mcp"},
   "slack": {"url": "$url/own/mcp", "oauth": {"clientId": "app", "clientSecret": "!echo s3cret", "scope": "read"}},
+  "stale": {"url": "$url/stale/mcp", "oauth": {"clientId": "app", "clientSecret": "!echo s3cret", "scope": "read"}},
   "noapp": {"url": "$url/own/mcp"},
   "looker": {$local_server, "excludeAgents": ["main"], "description": "Looks things up"}
 }}
@@ -70,6 +71,9 @@ echo Bearer old > "$T/token"
 ok "a key that expired is read again" "$(say "lua:mcp.keyed.search_issues{text = 'a'} bash('echo Bearer fixed > $T/token') print(mcp.expiring.search_issues{text = 'b'}.data.found[1])")" "b"
 ok "an unknown server" "$(say 'lua:print(pcall(mcp.nope.x))' | grep -c 'no MCP server `nope`; there is atlassian, broken')" 1
 ok "as a separate tool" "$(ODLA_HOME=$T/apart say 'call:mcp {"server":"open","tool":"search-issues","arguments":{"text":"c"}}')" '{"found": ["c"], "given": {"text": "c"}}'
+cp "$here/mock-mcp.py" "$T/brief"
+echo "{\"mcpServers\": {\"brief\": {\"command\": \"python3\", \"args\": [\"-I\", \"$T/brief/mock-mcp.py\", \"stdio\", \"brief\"], \"idleMinutes\": 0.02}}}" > "$T/brief/mcp.json"
+ok "a server idle for its idleMinutes stops and starts again" "$(ODLA_HOME=$T/brief say 'lua:mcp.brief.search_issues{text = "a"} local n = function() return tonumber(bash("pgrep -f \"stdio brie[f]\" | wc -l").output) end local running = n() bash("sleep 3") local stopped = n() print(mcp.brief.search_issues{text = "a"}.data.found[1], running, stopped, n())')" $'a\t1\t0\t1'
 export ODLA_HOME=$T/many; decisions the-key; slow='"why is it slow, looking at the page"'
 ok "many tools are not all listed" "$(say 'lua:print(mcp.help("many"))' | tail -1 | sed 's/ Ask.*each:/ .../')" "It has 50 tools. ... logs (3)"
 ok "a word finds some of many" "$(say 'lua:print(mcp.help("many", "logs"))' | cut -d'{' -f1 | tr '\n' ' ')" "list_logs search_logs clear_logs "
@@ -106,6 +110,9 @@ ok "which is not used otherwise" "$(say 'lua:print(pcall(mcp.slack.fail))' | gre
 ok "but replaced" "$(browser slack)$(grep -c access_token "$T/home/mcp-auth/slack.json")" "Signed in.0"
 ok "sign out" "$("$B" mcp logout atlassian; "$B" mcp logout atlassian)" "Signed out.
 There was no sign-in."
+ok "a sign-in that goes stale" "$(browser stale)" "Signed in."
+sleep 2.1
+ok "a stale sign-in is forgotten when it is used" "$(say 'lua:print(pcall(mcp.stale.search_issues{text = "x"}))' | grep -c 'sign in first')$(test -e "$T/home/mcp-auth/stale.json"; echo $?)" "11"
 
 $X new-session -d -x 200 -y 40 "$B --hide-compact"; sleep 1; shot(){ $X capture-pane -p -S - ; }
 ok "servers at the start" "$(shot | grep -c 'atlassian, broken')" 1
@@ -117,6 +124,7 @@ ok "a server only for other agents is not none" "$($X new-session -d -x 200 -y 4
 $X send-keys Escape; sleep .4; $X send-keys "/mcp" Enter; sleep .4; $X send-keys "jira"; sleep .4; ok "/mcp searches what servers are for" "$(shot | grep -cE 'MCP servers  › jira|Issues of the team')" 2
 $X send-keys Escape; sleep .4; $X send-keys "/mcp" Enter Enter; sleep .4; ok "Enter on a server opens what can be done with it" "$(shot | grep -c '^→ Sign in$')" 1
 $X send-keys Escape; sleep .4; $X send-keys "/mcp slack" Enter; sleep .4; ok "/mcp <server> opens it" "$(shot | grep -c '^→ Sign out$')" 1
+$X send-keys Escape; sleep .4; $X send-keys "/mcp stale" Enter; sleep .4; ok "/mcp offers Sign in for a forgotten sign-in" "$(shot | grep -c '^→ Sign in$')" 1
 $X send-keys Escape; sleep .4
 $X send-keys "/mcp login atlassian" Enter; sleep 1; ok "the page to sign in at" "$(shot | grep -c 'Sign in at this page')" 1
 $X send-keys Escape; sleep .4; ok "Esc cancels" "$(shot | grep -c 'Not signed in.')" 1
