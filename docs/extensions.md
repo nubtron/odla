@@ -10,6 +10,7 @@ extensions.agents = {limit = 50}   -- messages; see below
 -- extensions.tmux = false       -- turn off the tmux integration
 extensions["pr-guard"] = {allowed = {"me/my-project"}} -- off unless set; see below
 extensions["provider-colors"] = {openrouter = "#a277d6"} -- colour of a provider's models; see below
+extensions["pane-names"] = {every = 5}   -- seconds between looks at the terminal panes; see below
 ```
 
 A mistake in one of these turns off only the extension it is about, and is shown at the start
@@ -170,6 +171,15 @@ A mistake in one of these turns off only the extension it is about, and is shown
   `extensions["provider-colors"] = false` for the plain blue every model had.
   A colour that is not like that turns only this extension off.
 
+- `pane-names` gives each terminal pane a human-readable name, such as what
+  runs there, the kind and task of the agent in it, or what its session is
+  about, where a bare id such as `%113` would mean little. It looks at the
+  panes every few seconds (`every`, as above), keeps a name after its pane
+  closes, and gets those of this session's closed job panes back from their
+  records, so that an old reply still says which pane it meant. The id stays
+  beside the name, and is what commands keep using. Without a terminal
+  workspace there are no panes to name.
+
 - `redact` hides secrets in tool results before the model sees them, so they
   reach neither the provider nor the session file. It is off unless set:
   `extensions.redact = true`, or a table with `values`, literal strings that
@@ -226,7 +236,7 @@ the pane, and cuts whole rows when a panel has no room left, saying how many lin
 went. `host.panel(key, place, view)` keeps one above or below the prompt until
 `close_panel(key)`, such as a summary or the state of a monitor. Spinners and the
 time since something started move by themselves.
-`provider_color(provider)` in the trait says the colour a provider's models are shown in, such as in the status bar and `/model`; the first extension to give one wins, and `host.provider_color(provider)` asks them all. `provider-colors` is one such extension, and `host.extension::<ProviderColors>()` gives it to another extension.
+`provider_color(provider)` in the trait says the colour a provider's models are shown in, such as in the status bar and `/model`; the first extension to give one wins, and `host.provider_color(provider)` asks them all. `provider-colors` is one such extension, and `host.extension::<ProviderColors>()` gives it to another extension. `pane_name(pane)` in the trait says a human-readable name for a terminal pane, such as `%5`; the first extension to give one wins, and `host.pane_name(pane)` asks them all. The interface shows it beside the id in the agents tree, in what opening a pane shows, and in shown replies, where core puts it after the id, so that no extension has to rewrite a reply to name a pane. Answer from what is gathered in the background, as `pane-names` does from the workspace's panes: the interface asks while it draws, so it must be quick.
 `host.status(line)` puts a few words in the status bar, and `host.title(title)` names the
 terminal's window or tab. `host.name_session(name)` names the session in `/resume`, for good
 or until it is changed; `None` goes back to the first prompt. A `Span` can be a `link` to a web page, in terminals that

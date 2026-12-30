@@ -99,6 +99,9 @@ fn look_up(service: &str) -> anyhow::Result<Option<Key>> {
 }
 
 fn lookup_password(service: &str, account: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    if cfg!(windows) {
+        bail!("the keychain is not available on Windows yet; use `secrets = \"plain\"` and `cache_in_keychain = false`");
+    }
     let output = if cfg!(target_os = "macos") {
         run("security", &["find-generic-password", "-s", service, "-a", account, "-w"], "")?
     } else {
@@ -120,6 +123,9 @@ fn keep(key: &str) -> anyhow::Result<()> {
 }
 
 fn store_password(service: &str, account: &str, password: &str, replace: bool) -> anyhow::Result<Output> {
+    if cfg!(windows) {
+        bail!("the keychain is not available on Windows yet; use `secrets = \"plain\"` and `cache_in_keychain = false`");
+    }
     if cfg!(target_os = "macos") {
         // All three values are constants or base64, so the interactive command needs no quoting.
         let update = if replace { "-U " } else { "" };

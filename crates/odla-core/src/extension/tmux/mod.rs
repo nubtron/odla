@@ -5,7 +5,6 @@ mod pane;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -99,7 +98,7 @@ impl TerminalWorkspace for Tmux {
                 return Ok(None);
             }
             output(Command::new("tmux").args(["split-window", &direction, "-t", &self.pane, "-P", "-F", "#{pane_id}", "-c"])
-                .arg(request.cwd).arg("bash").arg(script.as_os_str())).await?
+                .arg(request.cwd).arg(crate::sys::bash()).arg(script.as_os_str())).await?
         } else {
             let Some(opened) = place(&self.pane, request.cwd, &script, request.cancel).await? else {
                 return Ok(None);
@@ -178,7 +177,7 @@ impl TerminalWorkspace for Tmux {
     async fn popup(&self, title: &str, cwd: &Path, command: &[u8]) -> anyhow::Result<()> {
         let mut popup = Command::new("tmux")
             .args(["display-popup", "-E", "-w", "90%", "-h", "90%", "-t", &self.pane, "-T", title, "-d"]).arg(cwd)
-            .arg(OsStr::from_bytes(command)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+            .arg(unsafe { OsStr::from_encoded_bytes_unchecked(command) }).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
         tokio::spawn(async move { let _ = popup.wait().await; });
         Ok(())
     }
@@ -244,6 +243,7 @@ fn exports(env: &Env) -> Vec<u8> {
     let mut all: BTreeMap<OsString, Option<OsString>> = std::env::vars_os().map(|(name, value)| (name, Some(value))).collect();
     all.extend(env.iter().map(|(name, value)| (name.into(), value.as_ref().map(OsString::from))));
     for (name, value) in all {
+        let name = name.to_string_lossy();
         let bytes = name.as_bytes();
         let valid = bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
             && bytes.first().is_some_and(|byte| !byte.is_ascii_digit());
@@ -270,7 +270,7 @@ fn launch_script(command: &[u8], env: &Env, capture_to: Option<&Path>) -> Vec<u8
         text.extend(quote(directory.as_os_str()));
         text.push(b'\n');
         text.extend_from_slice(COPY);
-        text.extend(quote(OsStr::from_bytes(command)));
+        text.extend(quote(unsafe { OsStr::from_encoded_bytes_unchecked(command) })); // SAFETY: the bytes are a command string;
         text.extend_from_slice(KEEP_CODE);
     } else {
         text.extend_from_slice(command);
@@ -338,7 +338,7 @@ mod tests {
         let text = "it's $HOME `x` \"y\"\nz\\";
         let mut command = b"printf %s ".to_vec();
         command.extend(quote(OsStr::new(text)));
-        let output = std::process::Command::new("bash").arg("-c").arg(OsStr::from_bytes(&command)).output().unwrap();
+        let output = std::process::Command::new("bash").arg("-c").arg(unsafe { OsStr::from_encoded_bytes_unchecked(&command) }).output().unwrap();
         assert_eq!(String::from_utf8(output.stdout).unwrap(), text);
     }
 

@@ -5,9 +5,13 @@
 
 use std::fs::File;
 use std::io::{Read, Write, pipe};
+#[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(not(unix))]
+type RawFd = i32;
 use std::sync::Arc;
 
+#[cfg(unix)]
 use rustix::io::{FdFlags, fcntl_setfd};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -22,6 +26,7 @@ use crate::session;
 const PIPE: usize = 4096;
 
 /// The read ends of pipes holding `data`, already written into them.
+#[cfg(unix)]
 fn piped(data: &[u8]) -> anyhow::Result<Vec<OwnedFd>> {
     let mut files = Vec::new();
     if data.is_empty() {
@@ -65,6 +70,7 @@ where
 }
 
 /// Dropped if odla does not sleep in the end, and goes on as before.
+#[cfg(unix)]
 pub struct Leaving {
     pub left: Left,
     /// What others ask to know who is there, and the answer.
@@ -74,8 +80,16 @@ pub struct Leaving {
     _held: Option<agents::Held>,
 }
 
+#[cfg(not(unix))]
+pub struct Leaving {
+    pub left: Left,
+    pub question: String,
+    pub answer: String,
+}
+
 /// Fails with the reason when there is something to look after. From here on, others
 /// that connect wait. What came before may still have to be dealt with.
+#[cfg(unix)]
 pub async fn leave(host: &Host) -> anyhow::Result<Leaving> {
     host.rests().await?;
     let held = match host.extension::<Agents>() {
@@ -103,6 +117,22 @@ pub async fn leave(host: &Host) -> anyhow::Result<Leaving> {
 ///
 /// # Safety
 /// These have to be files that are open and that nothing else here has.
+#[cfg(not(unix))]
+pub async fn leave(_host: &Host) -> anyhow::Result<Leaving> {
+    anyhow::bail!("sleep is not supported on Windows")
+}
+
+#[cfg(not(unix))]
+pub unsafe fn wake(_left: &Left, _caller: Option<RawFd>) -> anyhow::Result<Option<Arc<File>>> {
+    anyhow::bail!("sleep is not supported on Windows")
+}
+
+/// Take back what was `left`, and `caller`, whose request woke this odla. Keep the
+/// result until the session is open.
+///
+/// # Safety
+/// These have to be files that are open and that nothing else here has.
+#[cfg(unix)]
 pub unsafe fn wake(left: &Left, caller: Option<RawFd>) -> anyhow::Result<Option<Arc<File>>> {
     // Not for the commands that we run.
     let take = |file: RawFd| -> anyhow::Result<OwnedFd> {

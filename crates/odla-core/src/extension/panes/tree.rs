@@ -36,7 +36,9 @@ pub(super) async fn show(host: Host, connection: Arc<Connection>) {
                 let instance = connection.workspace.instance();
                 async move { agents::activity(dir, pid, instance, pane).await.map(|activity| (pane, activity)) }
             })).await.into_iter().flatten().collect();
-            let view = view(&tree, &activities);
+            let mut names = BTreeMap::new();
+            named(&tree, &host, &mut names);
+            let view = view(&tree, &activities, &names);
             if last.as_ref() != Some(&view) {
                 if tree.is_empty() {
                     host.close_panel(PANEL);
@@ -60,13 +62,32 @@ fn with_sockets<'a>(tree: &'a [AgentPane], working: &mut Vec<(&'a str, u32)>) {
     }
 }
 
-fn view(tree: &[AgentPane], activities: &BTreeMap<&str, Activity>) -> View {
+fn view(tree: &[AgentPane], activities: &BTreeMap<&str, Activity>, names: &BTreeMap<String, String>) -> View {
     let mut lines = Vec::new();
-    add(&mut lines, tree, activities, "");
+    add(&mut lines, tree, activities, names, "");
     if lines.is_empty() { View::default() } else { View::drawing(lines) }
 }
 
-fn add(lines: &mut Vec<Line>, agents: &[AgentPane], activities: &BTreeMap<&str, Activity>, before: &str) {
+/// The names the extensions give the panes in `tree`, by pane id.
+fn named(tree: &[AgentPane], host: &Host, names: &mut BTreeMap<String, String>) {
+    for agent in tree {
+        if let Some(name) = host.pane_name(&agent.pane) {
+            names.insert(agent.pane.clone(), name);
+        }
+        named(&agent.agents, host, names);
+    }
+}
+
+/// The pane as the line shows it: its id, and its name after it, unless the
+/// name is only the kind and task the line already shows.
+fn pane_shown(agent: &AgentPane, names: &BTreeMap<String, String>) -> String {
+    match names.get(&agent.pane).filter(|name| !name.starts_with(&format!("{} ", agent.kind))) {
+        Some(name) => format!(" {} · {} ", agent.pane, name),
+        None => format!(" {} ", agent.pane),
+    }
+}
+
+fn add(lines: &mut Vec<Line>, agents: &[AgentPane], activities: &BTreeMap<&str, Activity>, names: &BTreeMap<String, String>, before: &str) {
     for (at, agent) in agents.iter().enumerate() {
         let (branch, below) = if at + 1 == agents.len() { ("└─ ", "   ") } else { ("├─ ", "│  ") };
         let (state, style) = match agent.state {
@@ -82,7 +103,7 @@ fn add(lines: &mut Vec<Line>, agents: &[AgentPane], activities: &BTreeMap<&str, 
             Span::new(before.to_owned(), Style::DIM),
             Span::new(branch.to_owned(), Style::ACCENT),
             Span::new(agent.kind.clone(), strong(Style::ACCENT)),
-            Span::new(format!(" {} ", agent.pane), Style::DIM),
+            Span::new(pane_shown(agent, names), Style::DIM),
             Span::new(state, strong(style)),
         ];
         if let Some(activity) = activities.get(agent.pane.as_str()) {
@@ -90,7 +111,7 @@ fn add(lines: &mut Vec<Line>, agents: &[AgentPane], activities: &BTreeMap<&str, 
         }
         spans.push(Span::new(format!(" · {}", agent.task), Style::PLAIN));
         lines.push(Line(spans));
-        add(lines, &agent.agents, activities, &format!("{before}{below}"));
+        add(lines, &agent.agents, activities, names, &format!("{before}{below}"));
     }
 }
 
@@ -104,7 +125,11 @@ mod tests {
     }
 
     fn shown(tree: &[AgentPane], activities: &BTreeMap<&str, Activity>) -> Vec<String> {
-        let [Block::Lines { lines, wraps: false }] = &view(tree, activities).0[..] else { panic!("not a drawing") };
+        shown_named(tree, activities, &BTreeMap::new())
+    }
+
+    fn shown_named(tree: &[AgentPane], activities: &BTreeMap<&str, Activity>, names: &BTreeMap<String, String>) -> Vec<String> {
+        let [Block::Lines { lines, wraps: false }] = &view(tree, activities, names).0[..] else { panic!("not a drawing") };
         let text = |span: &Span| match &span.content {
             Content::Text(text) => text.clone(),
             other => panic!("{other:?}"),
@@ -127,5 +152,9 @@ mod tests {
             "└─ scout %2 starting · look",
             "   └─ scout %4 failed · look",
         ]);
+        // A name that is the kind and task is already on the line; a window is not.
+        let names = BTreeMap::from([("%1".to_owned(), "4:chezmoi".to_owned()), ("%3".to_owned(), "scout look".to_owned())]);
+        assert_eq!(shown_named(&tree, &BTreeMap::new(), &names)[0], "├─ scout %1 · 4:chezmoi working · look");
+        assert_eq!(shown_named(&tree, &BTreeMap::new(), &names)[1], "│  └─ scout %3 done · look");
     }
 }

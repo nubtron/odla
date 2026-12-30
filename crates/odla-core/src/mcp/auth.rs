@@ -1,10 +1,9 @@
 //! Signing in to a server with OAuth. The protocol is rmcp's; what is here is
 //! where sign-ins are kept, and how the answer gets back from the browser.
 
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 
 use anyhow::{Context, bail};
@@ -88,7 +87,7 @@ impl Store {
     }
 
     fn write(&self, credentials: StoredCredentials) -> anyhow::Result<()> {
-        DirBuilder::new().recursive(true).mode(0o700).create(paths::mcp_auth())?;
+        crate::sys::private_dir(&paths::mcp_auth())?;
         let client = self.client.clone().or(self.read()?.and_then(|saved| saved.client));
         let secret = secrets::seal(&serde_json::to_string(&Saved { client, credentials })?, &self.url)?;
         // Another odla never sees half a file. Only the user can read it.
@@ -153,7 +152,7 @@ impl CredentialStore for Store {
     async fn acquire_refresh_guard(&self) -> Result<Option<CredentialRefreshGuard>, AuthError> {
         let path = self.path("lock");
         let lock = move || -> std::io::Result<File> {
-            let file = OpenOptions::new().create(true).append(true).mode(0o600).open(path)?;
+            let file = crate::sys::private(OpenOptions::new().create(true).append(true)).open(path)?;
             file.lock()?;
             Ok(file)
         };

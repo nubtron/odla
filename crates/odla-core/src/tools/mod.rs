@@ -2,7 +2,6 @@
 
 mod ask;
 mod ask_user;
-mod background;
 pub(crate) mod bash;
 mod decide;
 mod files;
@@ -13,7 +12,6 @@ mod session;
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -203,7 +201,7 @@ pub trait Tool: Send + Sync {
 /// `text` as one word of a shell command.
 pub fn shell_quote(text: &OsStr) -> Vec<u8> {
     let mut out = vec![b'\''];
-    for byte in text.as_bytes() {
+    for byte in text.as_encoded_bytes().iter() {
         match byte {
             b'\'' => out.extend_from_slice(b"'\\''"),
             _ => out.push(*byte),

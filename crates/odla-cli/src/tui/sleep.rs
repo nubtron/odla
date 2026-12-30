@@ -3,7 +3,9 @@
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Stdout, Write, stdout};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::time::Duration;
@@ -58,6 +60,12 @@ pub fn draft_file(text: &str) -> std::io::Result<File> {
 ///
 /// # Safety
 /// `fd` must be open, and nothing else here must have it.
+#[cfg(not(unix))]
+pub unsafe fn take_draft(_fd: i32) -> anyhow::Result<String> {
+    anyhow::bail!("--draft-fd is not supported on Windows")
+}
+
+#[cfg(unix)]
 pub unsafe fn take_draft(fd: i32) -> anyhow::Result<String> {
     // SAFETY: as above.
     let mut file = unsafe { File::from_raw_fd(fd) };
@@ -69,6 +77,12 @@ pub unsafe fn take_draft(fd: i32) -> anyhow::Result<String> {
     Ok(text)
 }
 
+#[cfg(not(unix))]
+fn set_cloexec(_file: &File, _on: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
 fn set_cloexec(file: &File, on: bool) -> std::io::Result<()> {
     // SAFETY: `file` is open.
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, i32::from(on) * libc::FD_CLOEXEC) } < 0 {
@@ -81,10 +95,19 @@ impl App {
     /// What this process alone knows would be lost. A draft is not: it goes along
     /// as --draft-fd, as /reload keeps it.
     pub fn can_sleep(&self) -> bool {
+        if cfg!(not(unix)) {
+            return false;
+        }
         self.is_idle() && self.stash.is_none() && self.reload.is_none() && self.restart.is_none() && self.session.exists()
     }
 
     /// Returns only if there is something to do instead, or with why it cannot be.
+    #[cfg(not(unix))]
+    pub async fn sleep(&mut self, _raw: &RawMode, _screen: &mut Screen<Stdout>, _inputs: &mut Inputs) -> anyhow::Result<()> {
+        anyhow::bail!("sleep is not supported on Windows")
+    }
+
+    #[cfg(unix)]
     pub async fn sleep(&mut self, raw: &RawMode, screen: &mut Screen<Stdout>, inputs: &mut Inputs) -> anyhow::Result<()> {
         ensure!(self.can_sleep(), "there is something open, or nothing in this session yet");
         let odla = paths::executable()?;

@@ -11,6 +11,7 @@ mod answered;
 mod continuations;
 mod host;
 mod local;
+mod pane_names;
 pub mod panes;
 mod pr_guard;
 mod provider_colors;
@@ -25,7 +26,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use rustix::process::{Pid, test_kill_process};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -173,6 +173,17 @@ pub trait Extension: Any + Send + Sync {
         None
     }
 
+    /// A human-readable name for the terminal pane `pane` (such as `%5`), where a
+    /// bare id would mean little: its window, what runs there, or the task of
+    /// the agent in it. The first extension to give one wins; `None` leaves the
+    /// id as it is. The interface asks while it draws, so this must be quick:
+    /// answer from what the extension has gathered in the background, such as
+    /// in `session_start`, not by asking tmux here. The session and the model
+    /// keep the id; only the showing gains the name.
+    fn pane_name(&self, _pane: &str, _host: &Host) -> Option<String> {
+        None
+    }
+
     // The agent waits for these, one extension after another, until the user
     // stops the work.
 
@@ -221,6 +232,7 @@ const BUILT_IN: &[(&str, Load)] = &[
     (pr_guard::NAME, pr_guard::load),
     (provider_colors::NAME, provider_colors::load),
     (redact::NAME, redact::load),
+    (pane_names::NAME, pane_names::load),
 ];
 /// A stand-in that answers sign-ins from a socket, for `scripts/check-mcp.sh`.
 #[cfg(debug_assertions)]
@@ -265,8 +277,7 @@ fn terminal_workspaces() -> impl Iterator<Item = (&'static str, terminal::Detect
 }
 
 fn process_running(pid: u32) -> bool {
-    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else { return false };
-    !matches!(test_kill_process(pid), Err(rustix::io::Errno::SRCH))
+    crate::sys::is_alive(pid)
 }
 
 /// Use the selected workspace adapter, or detect the first enabled one.
@@ -335,7 +346,10 @@ async fn tool_result(all: &Loaded, call: &ToolCall, output: &mut ToolOutput) {
     }
 }
 
-/// See [`Extension::show_reply`]. `None` when no extension changes it.
+/// See [`Extension::show_reply`]. `None` when no extension changes it. A pane
+/// id that an extension names with [`Extension::pane_name`] is shown with its
+/// name, after the extensions have had their say, so that no extension has to
+/// rewrite a reply to do it.
 pub(crate) fn show_reply(all: &Loaded, reply: ShownReply<'_>) -> Option<String> {
     if reply.markdown.trim().is_empty() {
         return None;
@@ -346,7 +360,40 @@ pub(crate) fn show_reply(all: &Loaded, reply: ShownReply<'_>) -> Option<String> 
             shown = Some(changed);
         }
     }
-    shown
+    let Some((_, host)) = all.first() else { return shown };
+    let base = shown.as_deref().unwrap_or(reply.markdown);
+    let named = expand_pane_names(base, |pane| host.pane_name(pane));
+    if named != base { Some(named) } else { shown }
+}
+
+/// `markdown` with each pane id that `name` names shown as `name (%id)`: the id
+/// stays, so that it can still be copied into a command. A `%` that is part of
+/// a word or of a number, as in `100%`, is not an id.
+pub(crate) fn expand_pane_names(markdown: &str, name: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(markdown.len());
+    let mut prev: Option<char> = None;
+    let mut rest = markdown;
+    while let Some(c) = rest.chars().next() {
+        if c == '%' && prev.is_none_or(|p| !(p.is_alphanumeric() || p == '%' || p == '_')) {
+            let digits = rest[1..].bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 0 {
+                let pane = &rest[..digits + 1];
+                if let Some(label) = name(pane).filter(|label| !label.is_empty() && label != pane) {
+                    out.push_str(&label);
+                    out.push_str(" (");
+                    out.push_str(pane);
+                    out.push(')');
+                    prev = Some(')');
+                    rest = &rest[digits + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+        prev = Some(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
 }
 
 /// The extensions of one agent, and the way for its events to the front end.
@@ -447,5 +494,20 @@ impl Hooks {
             extension.user_command(command, host).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand_pane_names;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn a_named_pane_is_shown_with_its_name_and_its_id() {
+        let names = BTreeMap::from([("%113".to_owned(), "intel-quota".to_owned())]);
+        let name = |pane: &str| names.get(pane).cloned();
+        assert_eq!(expand_pane_names("in %113, not %9", name), "in intel-quota (%113), not %9");
+        // A `%` that is part of a number or a word is not an id.
+        assert_eq!(expand_pane_names("100% and a%113 and %%113 and (%113)", name), "100% and a%113 and %%113 and (intel-quota (%113))");
     }
 }

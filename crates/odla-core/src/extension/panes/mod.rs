@@ -565,7 +565,15 @@ impl Opener {
             }?;
             opened.context("launch was cancelled")
         }).await.map_err(anyhow::Error::from).and_then(|result| result)
-            .map_or_else(|error| ToolOutput::error(format!("Could not open a pane: {error:#}")), ToolOutput::ok)
+            .map_or_else(
+                |error| ToolOutput::error(format!("Could not open a pane: {error:#}")),
+                // The text stays the id, for whoever is told to use it in a pane;
+                // what is shown gains the name an extension gives it, when it has one already.
+                |pane| match self.host.pane_name(&pane) {
+                    Some(label) => ToolOutput::ok(pane.clone()).shown(format!("{pane} · {label}").into()),
+                    None => ToolOutput::ok(pane),
+                },
+            )
     }
 }
 
@@ -655,6 +663,19 @@ enum End {
 struct Started {
     record: Record,
     end: End,
+}
+
+/// What `session` started in each pane of `workspace`, by pane id, also after
+/// the pane closed: `command ...` for a command, the kind and task for an agent.
+/// For another extension that names panes.
+pub(super) async fn job_abouts(session: &str, workspace: &dyn TerminalWorkspace) -> Vec<(String, String)> {
+    record::all(session)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|record| record.description.instance == workspace.instance())
+        .map(|record| (record.description.pane, record.description.about))
+        .collect()
 }
 
 async fn jobs(session: &str, workspace: &dyn TerminalWorkspace) -> anyhow::Result<Vec<Started>> {

@@ -1,8 +1,7 @@
 //! Saved pane output and completion state, independent of the terminal adapter.
 
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, File};
 use std::io::Read;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -42,7 +41,7 @@ fn prefix(session: &str) -> String {
 
 pub(super) fn prepare(session: &str, workspace: &dyn TerminalWorkspace) -> std::io::Result<TempDir> {
     let dir = dir()?;
-    DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    crate::sys::private_dir(&dir)?;
     for record in all_with_prefix("") {
         let old = fs::metadata(&record.dir).and_then(|meta| meta.modified())
             .is_ok_and(|changed| changed.elapsed().is_ok_and(|age| age > OLD));
