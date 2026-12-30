@@ -368,8 +368,8 @@ fn add_image(images: &Images, name: String, text: String) -> bool {
     fits
 }
 
-/// How a script ended, and whether its globals are gone.
-type End = (Result<(), String>, bool);
+/// How a script ended, whether its globals are gone, and its `os.exit` code if any.
+type End = (Result<(), String>, bool, Option<i32>);
 
 impl Runtime {
     /// For an agent that goes on with these messages.
@@ -437,7 +437,7 @@ fn start(tools: Vec<ToolSpec>, cwd: PathBuf) -> std::io::Result<Engine> {
                 Ok(state) if state.serve() => {}
                 Ok(_) => break,
                 Err(error) => match scripts.next() {
-                    Some(Message::Start(job)) => drop(job.end.send((Err(message(&error)), true))),
+                    Some(Message::Start(job)) => drop(job.end.send((Err(message(&error)), true, None))),
                     Some(_) => {}
                     None => break,
                 },
@@ -495,6 +495,7 @@ where
     // Images that the script got, and may show itself.
     let mut got = 0;
     let mut reset = runtime.lost.swap(false, Ordering::Relaxed).then_some("[Lua started anew: globals of scripts before this one are gone]\n");
+    let mut exit_code = None;
     let failure = loop {
         tokio::select! {
             biased;
@@ -502,7 +503,8 @@ where
             calls = batches.recv() => {
                 let Some(calls) = calls else {
                     break match (&mut end).await {
-                        Ok((result, full)) => {
+                        Ok((result, full, code)) => {
+                            exit_code = code;
                             reset = full.then_some("[Lua globals reset: retained memory exceeded 8 MiB]\n").or(reset);
                             result.err()
                         }
@@ -595,7 +597,8 @@ where
         // The failure, and what came after the printed output, are not in `printed`'s cap.
         text = capped(text, max);
     }
-    ToolOutput { images, ..ToolOutput::error(text) }
+    // As a bash command: `os.exit(2)` is exit code 2, not only a failure.
+    ToolOutput { images, exit_code, ..ToolOutput::error(text) }
 }
 
 /// `text` cut to `max` like the output of a command, as [`printed`] cuts a file.
@@ -790,7 +793,7 @@ impl Scripts {
                 Ok(Message::Stop(of)) if self.waiting.borrow().contains_key(&of) => {
                     let script = self.waiting.borrow_mut().remove(&of);
                     if let Some(script) = script {
-                        let _ = script.end.send((Err("stopped".into()), false));
+                        let _ = script.end.send((Err("stopped".into()), false, None));
                     }
                 }
                 Ok(message) => self.later.borrow_mut().push_back(message),
@@ -923,7 +926,7 @@ impl State {
                 if matches!(error, mlua::Error::SyntaxError { .. }) && job.code.contains("[[") && job.code.contains("]]") {
                     text += "\nA [[ string ends at the first ]]. Quote text that has ]] with [=[...]=]";
                 }
-                let _ = job.end.send((Err(text), false));
+                let _ = job.end.send((Err(text), false, None));
                 false
             }
         }
@@ -969,10 +972,11 @@ impl State {
         if let Ok(stdout) = place.get::<mlua::AnyUserData>("stdout") {
             let _ = stdout.call_method::<()>("close", ());
         }
+        let code = running.exit.get();
         drop((running, coroutine, place));
         // Others that are paused would lose more than their globals.
         let full = (self.lua.gc_collect().is_err() || self.lua.used_memory() > MAX_KEPT) && self.scripts.waiting.borrow().is_empty();
-        let _ = end.send((result, full));
+        let _ = end.send((result, full, code));
         full
     }
 }
@@ -1421,6 +1425,8 @@ mod tests {
         assert_eq!(ok(dir.path(), generator).await, "1 2 3 ");
         assert_eq!(ok(dir.path(), "print(1) pcall(os.exit) print(2)").await, "1\n");
         assert!(error(dir.path(), "coroutine.wrap(function() os.exit(4) end)() print(2)").await.starts_with("[The script ended with os.exit(4)"));
+        let output = script(dir.path(), "print('x') os.exit(3)", &CancellationToken::new()).await;
+        assert_eq!((output.exit_code, output.is_error), (Some(3), true), "{}", output.text);
     }
 
     #[tokio::test]
