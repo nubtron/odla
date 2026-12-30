@@ -291,9 +291,9 @@ impl SavedTitle {
 /// it was asked itself counts as its prompt. Whole lines only, as in [`whole_lines`]:
 /// a last line cut short -- by another odla writing it, or a crash in a multibyte
 /// character -- is left out, and a line that cannot be decoded is skipped.
-fn title_parts(path: &Path) -> anyhow::Result<(Option<String>, Option<String>)> {
+fn title_parts(file: impl Read) -> (Option<String>, Option<String>) {
     let (mut before, mut prompt, mut name) = (None, None, None);
-    for line in whole_lines(path)? {
+    for line in read_whole_lines(file) {
         let Ok((_, line)) = line else { break };
         // The last name counts, so all lines are read, but few are decoded.
         if prompt.is_some() && !line.starts_with(NAME.as_bytes()) {
@@ -323,7 +323,17 @@ fn title_parts(path: &Path) -> anyhow::Result<(Option<String>, Option<String>)> 
             });
         }
     }
-    Ok((prompt, name))
+    (prompt, name)
+}
+
+/// The welcome screen only needs a preview. Don't scan a large transcript or
+/// cache a partial result: a later name may be beyond the part we read.
+fn preview_title(path: &Path) -> Option<String> {
+    if let Some(saved) = SavedTitle::read(path) {
+        return Some(saved.name.unwrap_or(saved.prompt));
+    }
+    let (prompt, name) = title_parts(File::open(path).ok()?.take(64 * 1024));
+    name.or(prompt)
 }
 
 /// The title for the list: the saved one beside the session if there is one, else what
@@ -334,7 +344,7 @@ fn listed_title(path: &Path) -> Option<String> {
         return Some(saved.name.unwrap_or(saved.prompt));
     }
     let before = fs::metadata(path).ok().map(|meta| meta.len());
-    let (prompt, name) = title_parts(path).ok()?;
+    let (prompt, name) = title_parts(File::open(path).ok()?);
     let prompt = prompt?;
     // Save only what the scan saw. If the file grew while it was read, another odla
     // appended to it, and a name it gave may not be in what was saved.
@@ -347,7 +357,7 @@ fn listed_title(path: &Path) -> Option<String> {
 /// The name the session at `path` was given, or else what the user first asked.
 /// `None` when the file holds no prompt or cannot be read.
 pub(crate) fn title(path: &Path) -> Option<String> {
-    let (prompt, name) = title_parts(path).ok()?;
+    let (prompt, name) = title_parts(File::open(path).ok()?);
     name.or(prompt)
 }
 
@@ -404,15 +414,19 @@ pub enum EntryKind {
 /// may be writing it, so a last line cut short is left out.
 fn whole_lines(path: &Path) -> anyhow::Result<impl Iterator<Item = anyhow::Result<(usize, Vec<u8>)>> + use<>> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    Ok(read_whole_lines(file))
+}
+
+fn read_whole_lines(file: impl Read) -> impl Iterator<Item = anyhow::Result<(usize, Vec<u8>)>> {
     let (mut file, mut at) = (BufReader::new(file), 0);
-    Ok(std::iter::from_fn(move || {
+    std::iter::from_fn(move || {
         let mut line = Vec::new();
         at += 1;
         match file.read_until(b'\n', &mut line) {
             Ok(_) => line.ends_with(b"\n").then_some(Ok((at, line))),
             Err(error) => Some(Err(error.into())),
         }
-    }))
+    })
 }
 
 /// All messages, summaries and other calls in the file at `path`, oldest first and on all
@@ -512,7 +526,7 @@ pub fn last_reply(path: &Path) -> anyhow::Result<String> {
 }
 
 /// When the entry was made: version 7 ids say so.
-pub(crate) fn time(entry: Uuid) -> Option<SystemTime> {
+pub fn time(entry: Uuid) -> Option<SystemTime> {
     let (seconds, nanos) = entry.get_timestamp()?.to_unix();
     Some(SystemTime::UNIX_EPOCH + Duration::new(seconds, nanos))
 }
@@ -802,16 +816,25 @@ impl Session {
     }
 
     pub fn list_in(root: &Path, cwd: &Path) -> anyhow::Result<Vec<Summary>> {
-        let mut found = Vec::new();
-        for path in files(root, cwd)? {
-            // A file that cannot be read is left out, not a reason to fail the list.
-            let Ok(modified) = fs::metadata(&path).and_then(|meta| meta.modified()) else { continue };
-            if let Some(title) = listed_title(&path) {
-                found.push(Summary { path, modified, title });
-            }
-        }
-        found.sort_by_key(|summary| std::cmp::Reverse(summary.modified));
-        Ok(found)
+        Ok(Self::by_date(root, cwd)?.filter_map(|(path, modified)| {
+            Some(Summary { title: listed_title(&path)?, path, modified })
+        }).collect())
+    }
+
+    /// The welcome screen must not read whole transcripts just to find a title.
+    pub fn recent(cwd: &Path) -> anyhow::Result<Vec<Summary>> {
+        Ok(Self::by_date(&paths::sessions(), cwd)?.take(3).filter_map(|(path, modified)| {
+            Some(Summary { title: preview_title(&path)?, path, modified })
+        }).collect())
+    }
+
+    fn by_date(root: &Path, cwd: &Path) -> anyhow::Result<impl Iterator<Item = (PathBuf, SystemTime)> + use<>> {
+        let mut found: Vec<_> = files(root, cwd)?.into_iter().filter_map(|path| {
+            let modified = fs::metadata(&path).ok()?.modified().ok()?;
+            Some((path, modified))
+        }).collect();
+        found.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
+        Ok(found.into_iter())
     }
 
     /// Read one entry at a time; the picker needs no raw tool results.
@@ -1323,6 +1346,19 @@ mod tests {
         Session::set_name(&path, Some("named")).unwrap();
 
         assert_eq!(Session::list_in(root.path(), cwd).unwrap()[0].title, "named");
+    }
+
+    #[test]
+    fn a_preview_does_not_save_a_partial_title() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = Session::create_in(root.path(), Path::new("/p"));
+        session.append(&Message::user("one")).unwrap();
+        session.append(&Message::assistant("x".repeat(100_000))).unwrap();
+        let path = &session.path;
+        Session::set_name(path, Some("named")).unwrap();
+        assert_eq!(preview_title(path).as_deref(), Some("one"));
+        assert_eq!(listed_title(path).as_deref(), Some("named"));
+        assert_eq!(preview_title(path).as_deref(), Some("named"));
     }
 
     #[test]

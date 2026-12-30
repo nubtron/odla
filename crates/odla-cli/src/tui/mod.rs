@@ -26,7 +26,7 @@ mod view;
 use std::collections::BTreeMap;
 use std::io::{Stdout, Write, stdout};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -99,7 +99,7 @@ const HELP: &str = "Esc stops the work.\n\
 !<command> runs a command and shows the model its output; !!<command> does not show it.\n\
 Esc Esc or /tree browses branches when idle; Alt+Enter there also sums up the one you leave.\n\
 /reply answers the last reply part by part, with each part quoted above its answer.\n\
-/new (or /clear)  /resume  /compact  /retry  /reload [all|force]  /reload-quick [all|force]  /model [provider/model or role]  /effort <level>  /unstash  /skills  /mcp  /trust  /stats  /quit\n\
+/new (or /clear)  /resume  /compact  /retry  /reload [all|force]  /reload-quick [all|force]  /model [provider/model or role]  /effort <level>  /unstash  /context  /skills  /mcp  /trust  /stats  /quit\n\
 /sleep takes less memory until the next key or message.\n\
 /<skill> <what to do> uses a skill. Tab completes a name after /.";
 
@@ -247,7 +247,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     // After a reload the terminal still has it, and an agent that another one started
     // has nobody to greet.
     if matches!((&start, &before), (Start::New, Before::Nothing)) && !is_child() {
-        app.add(Item::Logo);
+        app.logo(prompt.is_none() && draft.is_none());
     }
     app.show_context(!matches!(before, Before::Asleep(..)));
     // What is noted above is not the replay's. A process that replaces this one
@@ -565,6 +565,8 @@ struct App {
     asleep: bool,
     editor: Editor,
     tip: Tip,
+    /// A few session titles, dropped at the first key.
+    welcome: Option<OnceLock<Vec<(String, String)>>>,
     /// A prompt put aside while something else is sent first.
     stash: Option<String>,
     picker: Option<Picker>,
@@ -675,11 +677,6 @@ fn tint(mut lines: Vec<Line<'static>>, style: Style) -> Vec<Line<'static>> {
     lines
 }
 
-/// Sets apart what the user types. The text has a fixed color too, to be readable on it in
-/// any theme. A light terminal gets the same: the `client_theme` of tmux can be wrong, and
-/// an answer of the terminal itself would come in between the keys.
-const BAND: Style = Style::new().fg(Color::Rgb(230, 235, 242)).bg(Color::Rgb(32, 36, 45));
-
 fn width() -> usize {
     terminal::size().map_or(80, |(width, _)| width.max(1).into())
 }
@@ -709,6 +706,7 @@ impl App {
             asleep: false,
             editor: Editor::new(),
             tip: Tip::default(),
+            welcome: None,
             stash: None,
             picker: None,
             answers: None,
@@ -808,35 +806,16 @@ impl App {
         Setup::new(model, config, effort, self.setup.cwd.clone(), self.setup.shared.clone(), self.setup.trust)
     }
 
-    /// Say which instruction files and skills are in use, under headings.
+    /// Show counts at startup; /context names the files and servers behind them.
     fn show_context(&mut self, problems: bool) {
-        fn section(lines: &mut Vec<Line<'static>>, title: &str, body: Vec<Line<'static>>) {
-            if body.is_empty() {
-                return;
-            }
-            if !lines.is_empty() {
-                lines.push(Line::default());
-            }
-            lines.push(Line::styled(title.to_owned(), Style::new().add_modifier(Modifier::BOLD)));
-            lines.extend(body);
-        }
-
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        let files: Vec<Line<'static>> = context::load(&self.setup.cwd, self.setup.trusted()).iter().map(|file| Line::raw(format!("  {}", clean(&home_relative(&file.path))))).collect();
-        section(&mut lines, "Instructions:", files);
+        let files = context::load(&self.setup.cwd, self.setup.trusted());
         let skills = skills::load(&self.setup.cwd, self.setup.trusted());
-        if !skills.found.is_empty() {
-            let body = vec![Line::from(vec![Span::raw(format!("  {}", skills.found.len())), Span::styled(" (/skills lists them)", dim())])];
-            section(&mut lines, "Skills:", body);
-        }
-        let servers: Vec<&str> = self.setup.shared.mcp.iter().map(|server| server.name.as_str()).collect();
-        if !servers.is_empty() {
-            let body = vec![Line::from(vec![Span::raw(format!("  {}", clean(&servers.join(", ")))), Span::styled(" (/mcp shows them)", dim())])];
-            section(&mut lines, "MCP servers:", body);
-        }
-        if !lines.is_empty() {
-            self.add(Item::List(lines));
-        }
+        let counts = [("Instructions", files.len()), ("Skills", skills.found.len()), ("MCP", self.setup.shared.mcp.iter().count())];
+        let counts = counts.into_iter().filter(|(_, n)| *n > 0).map(|(name, n)| format!("{name}: {n}")).collect::<Vec<_>>().join(" · ");
+        self.add(Item::Workspace {
+            path: clean(&home_relative(&self.setup.cwd)).replace('\n', " "),
+            branch: self.branch.as_deref().map(clean), counts,
+        });
         self.show_problems(&skills.problems);
         let left_out = trust::files(&self.setup);
         if !self.setup.trusted() && !left_out.is_empty() {
@@ -848,6 +827,20 @@ impl App {
         if problems && let Some(waiting) = approval::waiting() {
             self.add(Item::Changes(waiting));
         }
+    }
+
+    fn list_context(&mut self) {
+        let files = context::load(&self.setup.cwd, self.setup.trusted());
+        let servers = self.setup.shared.mcp.iter().map(|server| server.name.as_str()).collect::<Vec<_>>();
+        let mut lines = vec![Line::styled(format!("Instructions: {}", files.len()), Color::Cyan)];
+        lines.extend(files.iter().map(|file| Line::raw(format!("  {}", clean(&home_relative(&file.path))))));
+        let count = skills::load(&self.setup.cwd, self.setup.trusted()).found.len();
+        lines.push(Line::styled(format!("Skills: {count}  /skills"), dim()));
+        lines.push(Line::styled(format!("MCP servers: {}  /mcp", servers.len()), dim()));
+        if !servers.is_empty() {
+            lines.push(Line::raw(format!("  {}", clean(&servers.join(", ")))));
+        }
+        self.add(Item::List(lines));
     }
 
     fn show_problems(&mut self, problems: &[String]) {
@@ -1024,6 +1017,45 @@ impl App {
 
     // Printing
 
+    fn logo(&mut self, welcome: bool) {
+        self.add(Item::Logo { big: self.setup.logo == odla_core::config::Logo::Big });
+        self.welcome = welcome.then(OnceLock::new);
+    }
+
+    fn welcome(&self, width: usize, height: usize) -> Vec<Line<'static>> {
+        let Some(recent) = &self.welcome else { return Vec::new() };
+        let pair = |mut left: Line<'static>, right: &str| {
+            let room = width.saturating_sub(right.len() + 2);
+            if room == 0 { return cut(left, width); }
+            left = cut(left, room);
+            left.spans.push(Span::styled(format!("{right:>space$}", space = width - left.width()), dim()));
+            left
+        };
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        let mut rows = vec![Line::default(), pair(Line::from(Span::styled("Recent sessions", bold)), "/resume")];
+        if height >= 29 {
+            let recent = recent.get_or_init(|| {
+                let sessions = Session::recent(&self.setup.cwd).unwrap_or_default();
+                sessions.into_iter().map(|session| {
+                    let title = clean(&session.title).split_whitespace().collect::<Vec<_>>().join(" ");
+                    (title.chars().take(100).collect(), picker::age(session.modified))
+                }).collect()
+            });
+            for (i, (title, age)) in recent.iter().enumerate() {
+                let link = if i + 1 == recent.len() { "╰─ " } else if i == 0 { "╭─ " } else { "├─ " };
+                rows.push(pair(Line::from(vec![Span::styled(link, Color::Cyan), Span::raw(title.clone())]), age));
+            }
+            rows.push(Line::default());
+            rows.push(Line::styled("Shortcuts", bold));
+        }
+        rows.push(pair(Line::from("Choose a model"), "/model"));
+        if let Some(key) = self.keys.of(Action::NextEffort) {
+            rows.push(pair(Line::from("Change effort"), &key));
+        }
+        rows.push(pair(Line::from("Browse commands"), "/help"));
+        rows
+    }
+
     fn add(&mut self, item: Item) {
         self.done.extend(self.printed.add(item, width(), self.setup.shared.shows));
     }
@@ -1058,16 +1090,16 @@ impl App {
     }
 
     fn print_prompt(&mut self, prompt: &str) {
-        self.add(Item::Prompt(prompt.to_owned()));
+        self.add(Item::Prompt(prompt.to_owned(), duration::clock(std::time::SystemTime::now())));
     }
 
-    fn add_reply(&mut self, text: String, shown: Option<String>) {
+    fn add_reply(&mut self, text: String, shown: Option<String>, more: bool) {
         let shown = shown.map(|shown| clean(&shown));
         if !markdown::render(shown.as_ref().unwrap_or(&text), width()).is_empty() {
-            self.add(Item::Reply { text, shown });
+            self.add(Item::Reply { text, shown, more });
         } else if shown.is_some() {
             // An extension can hide a reply, but /reply still quotes the original.
-            self.add(Item::Reply { text, shown: Some(String::new()) });
+            self.add(Item::Reply { text, shown: Some(String::new()), more });
         }
     }
 
@@ -1127,7 +1159,7 @@ impl App {
                             let prompt = skills::typed(&text.text);
                             self.editor.remember(prompt);
                             if at >= skipped {
-                                self.print_prompt(prompt);
+                                self.add(Item::Prompt(prompt.to_owned(), odla_core::session::time(id).and_then(duration::clock)));
                             }
                         }
                     }
@@ -1144,7 +1176,7 @@ impl App {
                         markdown: &text, id, has_tool_calls: message.tool_calls().next().is_some(),
                         replay_before: Some(&history[..at]),
                     });
-                    self.add_reply(text, shown);
+                    self.add_reply(text, shown, message.tool_calls().next().is_some());
                     for call in message.tool_calls() {
                         let error = failed.iter().any(|id| *id == call.id.to_string());
                         let dot = if error { Style::new().fg(Color::Red) } else { Style::new() };
@@ -1204,17 +1236,13 @@ impl App {
     fn live(&mut self, width: usize, height: usize) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         let compact = self.setup.shared.shows.compact;
-        if !self.printed.is_empty() {
-            lines.push(Line::default());
-        }
         if !self.reply.is_empty() {
-            lines.extend(self.reply_shown.render(&self.reply, width, height));
-            lines.push(Line::default());
+            let body = self.reply_shown.render(&self.reply, printed::body_width(width), height);
+            lines.extend(printed::timeline(body, width, true));
         }
         let thinks = self.setup.shared.shows.thinking && !compact;
         if thinks && !self.thought.trim().is_empty() {
             lines.extend(thought_lines(&self.thought, width));
-            lines.push(Line::default());
         }
         for (call, about, since) in &self.running {
             let mut call_lines = about_lines(odla_core::tools::lua::shown(call.function.name.as_str()), about, width, Style::new().fg(Color::Yellow), self.setup.shared.shows.results);
@@ -1288,7 +1316,6 @@ impl App {
                 spans.push(Span::styled(format!(" · {}", thought.trim().trim_matches('*')), yellow));
             }
             lines.push(cut(Line::from(spans), width));
-            lines.push(Line::default());
         }
         if self.reload.as_ref().is_some_and(|reload| !reload.by_model || self.working.is_none()) {
             lines.push(cut(Line::styled("Reloads when this session is free", dim()), width));
@@ -1318,31 +1345,44 @@ impl App {
             lines.extend(question.lines(width));
             return lines;
         }
-        let above = self.panels.lines(Place::Above, width, height);
-        if !above.is_empty() {
-            lines.extend(above);
-            lines.push(Line::default());
+        if width >= 32 && height >= 23 && self.working.is_none() && self.editor.is_empty() {
+            lines.extend(self.welcome(width, height));
         }
-        // No empty line over the prompt: the blocks above end with one as a separator.
-        while lines.last().is_some_and(|line| line.width() == 0) {
-            lines.pop();
-        }
+        lines.extend(self.panels.lines(Place::Above, width, height));
         let room = width.saturating_sub(2).max(1);
-        for (at, line) in self.editor.lines(room as u16).into_iter().enumerate() {
-            let mut spans = vec![Span::styled(if at == 0 { "› " } else { "  " }, Style::new().fg(Color::Cyan))];
+        let editor = self.editor.lines(room as u16);
+        // On very short screens give the editor priority over the rules and panels.
+        let below = if let Some(menu) = &self.menu {
+            menu.lines(width, height.saturating_sub(editor.len() + 4))
+        } else {
+            self.panels.lines(Place::Below, width, height)
+        };
+        let rules = height >= editor.len() + below.len() + 4;
+        let rule = || Line::styled("─".repeat(width), dim());
+        if rules {
+            lines.push(rule());
+        }
+        for (at, line) in editor.into_iter().enumerate() {
+            let mut spans = vec![Span::styled(if at == 0 { "› " } else { "  " }, Color::Cyan)];
             spans.extend(line.spans);
             if at == 0 && self.editor.is_empty() {
-                spans.extend(self.tip.span());
+                if let Some(tip) = self.tip.span() {
+                    spans.push(tip);
+                } else {
+                    let hint = if self.working.is_some() { "Steer odla…" } else { "Ask odla…" };
+                    spans.push(Span::styled(hint, dim()));
+                    let used: usize = spans.iter().map(Span::width).sum();
+                    if width >= used + 8 {
+                        spans.push(Span::styled(format!("{:>space$}", "/help", space = width - used), dim()));
+                    }
+                }
             }
-            lines.push(cut(Line::from(spans), width).style(BAND));
+            lines.push(cut(Line::from(spans), width));
         }
-        if let Some(menu) = &self.menu {
-            // Leave room for the name being typed and the status.
-            lines.extend(menu.lines(width, height.saturating_sub(3)));
-        } else {
-            // The menu needs the room while it is open.
-            lines.extend(self.panels.lines(Place::Below, width, height));
+        if rules {
+            lines.push(rule());
         }
+        lines.extend(below);
         lines.push(cut(self.status(width), width));
         lines
     }
@@ -1352,10 +1392,11 @@ impl App {
             return Line::styled("Press Ctrl+C again to exit", dim());
         }
         let effort = (!self.setup.efforts.is_empty()).then_some(self.setup.effort);
-        let mut spans = status::bar(self.context, self.setup.shared.host.state().cost);
-        spans.push(Span::raw(" "));
+        let usage = status::usage(self.context, self.setup.shared.host.state().cost);
         let color = self.setup.shared.host.provider_color(&self.setup.model.provider).and_then(view::color);
-        spans.extend(status::model(self.setup.model.short_name(), self.setup.context_window(), effort, color));
+        let mut spans = status::model(self.setup.model.short_name(), self.setup.context_window(), effort, color);
+        let room_for_label = usage.width() + 2 < width;
+        let width = if room_for_label { width - usage.width() - 2 } else { width };
 
         let mut parts = Vec::new();
         if self.asleep {
@@ -1386,7 +1427,12 @@ impl App {
         }
         spans.extend(joined(&parts));
         spans.extend(joined(&mine));
-        Line::from(spans)
+        let mut line = cut(Line::from(spans), width);
+        if room_for_label {
+            line.spans.push(Span::raw(" ".repeat(width + 2 - line.width())));
+            line.spans.push(usage);
+        }
+        line
     }
 
     // What the agent does
@@ -1454,7 +1500,7 @@ impl App {
                         markdown: &text, id, has_tool_calls: message.tool_calls().next().is_some(),
                         replay_before: None,
                     });
-                    self.add_reply(text, shown);
+                    self.add_reply(text, shown, message.tool_calls().next().is_some());
                 }
                 if let Some(used) = usage.context_tokens() {
                     self.context = Some((used, self.setup.context_window()));
@@ -1563,7 +1609,7 @@ impl App {
                 let partial = std::mem::take(&mut self.reply);
                 self.reply_shown.clear();
                 self.tool_input = None;
-                self.add_reply(partial, None);
+                self.add_reply(partial, None, false);
                 self.doing = None;
                 self.running.clear();
                 if outcome != Outcome::Done && self.reload.take_if(|reload| reload.by_model).is_some() {
@@ -1600,6 +1646,9 @@ impl App {
     // What the user does
 
     fn input(&mut self, input: Input) -> anyhow::Result<()> {
+        if matches!(input, Input::Key(_) | Input::Paste(_)) {
+            self.welcome = None;
+        }
         match input {
             Input::Key(key) if key.kind != KeyEventKind::Release => {
                 self.tip = Tip::default();
@@ -1911,6 +1960,7 @@ impl App {
     }
 
     fn start_working(&mut self) {
+        self.welcome = None;
         if self.working.is_none() {
             self.working = Some(Instant::now());
             self.branch = status::branch(&self.setup.cwd);
@@ -2002,9 +2052,10 @@ impl App {
             "new" => {
                 self.open(Self::agent_config(&self.setup)?, self.setup.new_session(), Vec::new());
                 self.separator("New session.");
-                self.add(Item::Logo);
+                self.logo(true);
                 self.show_context(true);
             }
+            "context" => self.list_context(),
             "skills" => self.list_skills(),
             "mcp" => match argument.split_once(char::is_whitespace) {
                 Some(("login", server)) => self.login = Some(Arc::clone(self.setup.shared.server(server.trim())?)),
@@ -2292,7 +2343,7 @@ fn about_lines(name: &str, about: &View, width: usize, dot: Style, results: bool
     let hang = [Span::raw("  ")];
     let mut lines = Vec::new();
     let mut parts = view::parts(about, width.saturating_sub(2).max(1));
-    let mark = Span::styled("● ", dot);
+    let mark = Span::styled(if name.starts_with('!') { "● " } else { "├ " }, dot);
     // A drawing has to stay in one piece, so it goes below the name.
     let drawn = parts.iter().any(|(_, wraps)| !wraps);
     if parts.is_empty() || drawn {
@@ -2301,8 +2352,7 @@ fn about_lines(name: &str, about: &View, width: usize, dot: Style, results: bool
     let most = if drawn { VIEW_ROWS } else { OUTPUT_ROWS };
     for (at, (mut line, wraps)) in parts.into_iter().enumerate() {
         if at == 0 {
-            let bold = Style::new().add_modifier(Modifier::BOLD);
-            let name = if line.spans.is_empty() { Span::raw(name.to_owned()) } else { Span::styled(format!("{name} "), bold) };
+            let name = Span::styled(if line.spans.is_empty() { name.to_owned() } else { format!("{name} ") }, dim());
             line.spans.splice(0..0, [mark.clone(), name]);
         } else {
             line.spans.insert(0, Span::raw("  "));

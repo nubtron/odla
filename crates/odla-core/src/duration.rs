@@ -1,6 +1,12 @@
 //! How long something took, written as the two largest units: `7m 32s`.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+
+/// Time of day in the system time zone, also for entries from a previous session.
+pub fn clock(at: SystemTime) -> Option<String> {
+    let time = jiff::Timestamp::try_from(at).ok()?;
+    Some(jiff::tz::TimeZone::system().to_datetime(time).strftime("%H:%M").to_string())
+}
 
 /// Such as `5s`, `7m 32s`, `1h 02m` and `2d 03h`. Below a second is `0s`, and
 /// a second unit of nothing is left out, so an exact minute is `12m`.

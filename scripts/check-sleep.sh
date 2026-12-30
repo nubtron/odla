@@ -36,7 +36,7 @@ ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', wan
 # until_is <seconds> <want> <command...>: what the command prints, once it is that or time is up.
 until_is(){ local end=$((SECONDS+$1)) want=$2 got; shift 2; while got=$("$@"); [ "$got" != "$want" ] && [ $SECONDS -lt $end ]; do sleep .05; done; echo "$got"; }
 shown(){ X capture-pane -p -J -t "$1" -S - | grep -cF -- "$2"; }
-wrapped(){ X capture-pane -p -t %0 -S - | grep -c '^narrow, with code in it\.'; }
+wrapped(){ X capture-pane -p -t %0 -S - | grep -c '^   narrow, with code in it\.'; }
 status(){ X show-options -pqv -t "$1" @pi_agent_status | sed 's/done-unseen/ready/'; }
 # Of the odla or the ghost that a shell in the pane started.
 pid(){ pgrep -P "$(X display -p -t "$1" '#{pane_pid}')"; }
