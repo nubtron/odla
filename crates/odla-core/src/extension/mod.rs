@@ -11,6 +11,7 @@ mod answered;
 mod continuations;
 mod host;
 mod local;
+mod loop_guard;
 mod pane_names;
 pub mod panes;
 mod pr_guard;
@@ -329,6 +330,7 @@ const BUILT_IN: &[(&str, Load)] = &[
     (agents::NAME, agents::load),
     (triggers::NAME, triggers::load),
     (continuations::NAME, continuations::load),
+    (loop_guard::NAME, loop_guard::load),
     (topic::NAME, topic::load),
     (recap::NAME, recap::load),
     (pr_guard::NAME, pr_guard::load),

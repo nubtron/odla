@@ -143,6 +143,12 @@ with `host.spawn` is not held to this: a panic there ends only that work.
   to set a trigger; the extension does not set one or run commands. Set
   `extensions.continuations = false` in `init.lua` to stop these automatic checks.
 
+- `loop-guard` stops a model that runs scripts that do nothing, such as `print('starting')`,
+  instead of what it says it does. From the second such reply in a row on, the model is told
+  that nothing happened and how to call what it has. The fifth ends the turn, and you are told
+  why. It goes by the text of the scripts, without another model: only those that print or
+  return nothing but constants count. `extensions["loop-guard"] = false` turns it off.
+
 - [`tmux`](tmux.md) is the built-in terminal adapter. In a usable tmux pane it
   enables Odla's shared pane jobs, agent launches, popups, and session restoration.
 
@@ -267,6 +273,8 @@ directory. `host.set_model(name)` changes the model like `/model`, to a `provide
 [role](models.md#roles), once the work in progress is done. Wait for it with `.await` in a
 command or in `host.spawn`, not in a tool, which is part of that work. Then `host.wake`
 reaches the new model, and an error says why there is none, as always in `odla "..."`.
+`host.end_turn(reason)`, in `tool_call` or `tool_result`, ends the turn as failed once the
+running calls have their results, which the model sees with the next prompt.
 In `tool_call`, `host.in_script()` says whether a Lua script made the call, not
 the model itself.
 

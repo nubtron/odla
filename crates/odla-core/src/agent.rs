@@ -1211,6 +1211,9 @@ impl Worker {
             // After the results, as in pi: not every provider takes them within.
             content.extend(shown.iter().map(|name| images::part(name)));
             self.push_with(Message::User { content }, made)?;
+            if let Some(reason) = self.config.host.take_end().filter(|_| !self.cancel.is_cancelled()) {
+                anyhow::bail!(reason);
+            }
             if self.cancel.is_cancelled() || !self.compact_for_model().await {
                 return Ok(Outcome::Aborted);
             }

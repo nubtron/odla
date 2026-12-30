@@ -486,6 +486,28 @@ async fn a_busy_provider_that_asks_for_no_wait_gets_longer_pauses() {
 }
 
 #[tokio::test]
+async fn scripts_that_do_nothing_are_stopped() {
+    let run = |script: &str| Step::Call("run_parallel", json!({"scripts": [script]}));
+    let mut steps: Vec<Step> = ["print('go')", "print('x')", "return 1", "print('starting')", "print('try')"].map(run).into();
+    // The next turn starts to count anew, and a script that does something does too.
+    steps.extend(["print('a')", "print(bash('echo work').output)", "print('b')", "print('c')"].map(run));
+    steps.push(Step::Say("done"));
+    let (extensions, problems) = odla_core::extension::load(&Default::default(), false, None, &["main"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let mut t = early(ToolMode::Lua, Script::new(100_000, steps), extensions, None, None);
+    let told = |messages: &[Message]| -> Vec<bool> {
+        messages.iter().filter(|message| format!("{message:?}").contains("ToolResult")).map(|message| result(message).0.contains("This did nothing")).collect()
+    };
+    let Outcome::Failed(error) = t.turn("go").await.0 else { panic!("it was not stopped") };
+    assert!(error.contains("in 5 replies in a row"), "{error}");
+    assert_eq!(told(&t.saved()), [false, true, true, true, true]);
+
+    let before = t.saved().len();
+    assert_eq!(t.turn("go on").await.0, Outcome::Done);
+    assert_eq!(told(&t.saved()[before..]), [false, false, false, true]);
+}
+
+#[tokio::test]
 async fn the_same_call_again_and_again_is_stopped() {
     let same = || Step::Call("bash", json!({"command": "echo same"}));
     let mut steps: Vec<Step> = (0..20).map(|_| same()).collect();
