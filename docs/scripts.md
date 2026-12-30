@@ -150,6 +150,19 @@ such as the progress of a long job. Views have styled text, Markdown, code, labe
 fields, and charts: `line`, `scatter`, `bar` and `spark`. The model reads all about
 them in `odla://ui.md` ([here](../crates/odla-core/src/tools/ui.md)) when it needs that.
 
+Reach for one when the work calls for it, not only when asked: several things to judge one by one,
+a choice that needs a preview of each option, a form, or a confirmation before a batch of changes
+or deletions. A script can filter and sort first — with `decide` scoring, say — and show only the
+borderline cases. A dialog that refreshes itself with `ui.next(0.5)` is a small dashboard: poll
+with `bash` or an MCP server, redraw a chart, pause with space, `q` to leave. A script worth
+keeping is a file: `dofile` it again for the next pull request or test run.
+
+For a single question, or facts better searched than watched, chat is still the place. A script
+that asks always leaves a way out (`q`, Esc, Ctrl+C) and returns what was answered so far. It
+checks with `ui.snapshot()` that a view is not clipped before asking, and keeps the rows above
+anything clickable still, so a click lands where it was drawn. Whatever a panel showed, the reply
+afterwards says, as a panel is gone when its script ends.
+
 The keys you press cost no turns, and the model sees only what the script returns. While a
 dialog is open, the script does not become a [job](usage.md#long-calls). Its first line says that
 it is from the agent's script, unlike the questions of odla itself. Ctrl+C closes it, and that
