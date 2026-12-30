@@ -1276,7 +1276,7 @@ impl App {
                 PromptKind::Steering => "⎈",
                 PromptKind::FollowUp | PromptKind::Wake => "⏳",
             };
-            lines.extend(prompt_lines(&format!("{label} {prompt}"), width, dim()));
+            lines.extend(prompt_lines(&format!("{label} {prompt}"), width, dim(), &[Span::raw("  ")]));
         }
         // The turn is over but a job goes on and will wake the agent: say so,
         // where the idle prompt alone would look like nothing is left to come.
@@ -2305,13 +2305,12 @@ fn cut(line: Line<'static>, width: usize) -> Line<'static> {
     row
 }
 
-fn prompt_lines(prompt: &str, width: usize, style: Style) -> Vec<Line<'static>> {
-    let hang = [Span::raw("  ")];
+fn prompt_lines(prompt: &str, width: usize, style: Style, hang: &[Span<'static>]) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     for line in clean(prompt).lines() {
         // Quotes, as from /reply, stand back behind what the user says.
         let style = if line.starts_with('>') { dim() } else { style };
-        lines.extend(wrap(&Line::styled(line.to_owned(), style), width, &hang));
+        lines.extend(wrap(&Line::styled(line.to_owned(), style), width, hang));
     }
     lines
 }
