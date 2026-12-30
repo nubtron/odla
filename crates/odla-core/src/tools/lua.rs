@@ -198,7 +198,7 @@ pub fn spec(tools: &[ToolSpec]) -> ToolSpec {
         ),
         parameters: json!({
             "type": "object",
-            "properties": {"scripts": {"type": "array", "items": {"type": "string"}, "description": "All that can run now, a script for each independent thing"}},
+            "properties": {"scripts": {"type": "array", "items": {"type": "string"}, "description": "All that can run now, a script in Lua for each independent thing"}},
             "required": ["scripts"]
         }),
     }
@@ -923,6 +923,10 @@ impl State {
                 // Easily missed in quoted code, such as `a[b[0]]`.
                 if matches!(error, mlua::Error::SyntaxError { .. }) && job.code.contains("[[") && job.code.contains("]]") {
                     text += "\nA [[ string ends at the first ]]. Quote text that has ]] with [=[...]=]";
+                }
+                // Such as `git status`, which has nothing that a script would.
+                if matches!(error, mlua::Error::SyntaxError { .. }) && !job.code.contains(['(', '=', '\n']) {
+                    text += "\nA script is Lua. Run a shell command with print(bash(\"...\"))";
                 }
                 let _ = job.end.send((Err(text), false));
                 false

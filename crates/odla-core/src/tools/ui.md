@@ -70,6 +70,56 @@ A text, a part, or a list of parts below each other:
 - `{fields = {{"Label", "value"}, ...}, title=, back=}`: values beside their labels.
 - `{chart=, series=, x=, y=, height=}`
 
+## Drawings
+
+Never type the rows of a drawing as whole strings: their edges will not line up. Put each thing at
+its column and row on a grid, and change only the numbers for the next frame:
+
+```lua
+local function canvas(width, height)
+  local rows, c = {}, {}
+  for y = 1, height do
+    rows[y] = {}
+    for x = 1, width do rows[y][x] = " " end
+  end
+  function c.text(x, y, text, style)
+    for _, code in utf8.codes(text) do
+      if rows[y] and rows[y][x] then rows[y][x] = {text = utf8.char(code), style = style} end
+      x = x + 1
+    end
+  end
+  function c.box(x, y, w, h, style)
+    c.text(x, y, "┌" .. ("─"):rep(w - 2) .. "┐", style)
+    for at = y + 1, y + h - 2 do c.text(x, at, "│", style) c.text(x + w - 1, at, "│", style) end
+    c.text(x, y + h - 1, "└" .. ("─"):rep(w - 2) .. "┘", style)
+  end
+  function c.parts(...)
+    local parts = {}
+    for y, row in ipairs(rows) do parts[y] = {line = row, wrap = false} end
+    for _, part in ipairs{...} do parts[#parts + 1] = part end
+    return parts
+  end
+  return c
+end
+
+local depth = 0
+repeat
+  local c = canvas(30, 8)
+  c.box(10, 1, 14, 8)
+  c.box(11, 2 + depth, 12, 3, "accent")
+  c.text(14, 3 + depth, "piston")
+  c.text(1, 3, "fuel ──►", "good")
+  ui.show(c.parts({text = "q quit", style = "dim"}))
+  depth = (depth + 1) % 4
+until ui.next(0.3) ~= "timeout"
+```
+
+- Use characters of one column: letters, `─│┌┐└┘├┤┬┴┼`, `▁▂▃▄▅▆▇█░▒▓`, `▲▼◄►●○`. Emoji take two and move the rest of the row.
+- Fit it to `ui.width` and `ui.height`, with room for what is below it. Color tells parts apart better than more lines.
+- For something that moves, `ui.next(seconds)` is the clock. Keep each frame the same size, move things in
+  several small steps, and let the user pause and step through it.
+- Label the parts in the drawing, and don't say the same again below it.
+
 ## Charts
 
 `series` is a list of `{name, values}`, in the order to show them. Values are a number, a list of numbers,
