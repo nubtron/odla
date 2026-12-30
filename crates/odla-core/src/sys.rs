@@ -388,6 +388,10 @@ pub mod ipc {
                 use tokio::net::windows::named_pipe::ServerOptions;
                 let name = pipe_name(path);
                 let server = ServerOptions::new().create(&name)?;
+                // Peers are found by listing the socket files a listener
+                // left in the run directory; a named pipe is not one, so
+                // leave the file it would have had as the marker instead.
+                let _ = std::fs::File::create(path);
                 Ok(Self { kind: ListenerKind::Pipe(tokio::sync::Mutex::new(Some(server))), name })
             }
             #[cfg(not(any(unix, windows)))]
@@ -410,12 +414,19 @@ pub mod ipc {
             {
                 use tokio::net::windows::named_pipe::ServerOptions;
                 let ListenerKind::Pipe(pending) = &self.kind else { return unsupported() };
-                // One instance at a time: take it, connect it, then put the
-                // next one waiting. (Creating the next early can hand the
-                // client to an instance nobody is connecting.)
-                let mut server = pending.lock().await.take().ok_or_else(|| io::Error::new(io::ErrorKind::Other, "the listener was drained"))?;
+                // One instance at a time: take it, connect it, and only
+                // create the next one when the next accept asks, once this
+                // one is safely handed off. (Creating it early can both
+                // hand a client to an instance nobody is connecting and,
+                // past the instance limit, lose the connected stream.)
+                let mut server = {
+                    let mut pending = pending.lock().await;
+                    if pending.is_none() {
+                        *pending = Some(ServerOptions::new().create(&self.name)?);
+                    }
+                    pending.take().expect("just filled")
+                };
                 server.connect().await?;
-                *pending.lock().await = Some(ServerOptions::new().create(&self.name)?);
                 Ok((Stream { kind: StreamKind::Server(server) }, ()))
             }
             #[cfg(not(any(unix, windows)))]
