@@ -1338,7 +1338,7 @@ impl App {
         let compact = self.setup.shared.shows.compact;
         if !self.reply.is_empty() {
             let body = self.reply_shown.render(&self.reply, printed::body_width(width), height);
-            lines.extend(printed::timeline(body, width, true));
+            lines.extend(printed::timeline(body, width, true, false));
         }
         let thinks = self.setup.shared.shows.thinking && !compact;
         if thinks && !self.thought.trim().is_empty() {
@@ -2537,7 +2537,7 @@ fn reply_markdown(message: &AssistantMessage) -> String {
 
 /// What the model thinks, to tell apart from what it says.
 fn thought_lines(text: &str, width: usize) -> Vec<Line<'static>> {
-    let mut lines = printed::timeline(markdown::render(text, printed::body_width(width)), width, true);
+    let mut lines = printed::timeline(markdown::render(text, printed::body_width(width)), width, true, false);
     for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
         span.style = span.style.patch(dim().add_modifier(Modifier::ITALIC));
     }
