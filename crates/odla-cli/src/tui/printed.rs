@@ -73,6 +73,8 @@ pub enum Item {
     Changes(Vec<Line<'static>>),
     /// Whether what it gave is an error: shown also in compact view.
     Tool { name: String, about: View, dot: Style, output: Output, by_user: bool, error: bool },
+    /// Work that was not a call of this agent coming back: an agent or a command in a pane, or a call in the background. Its head is the sentence it was told with, and what it gave goes under it as a call's result is shown: hidden with the results, and shown in compact view when it failed. It stays in compact view otherwise, with its head: it is often the answer this turn was waiting for, and its body is in the session it came from.
+    Report { head: String, dot: Style, text: String, markdown: bool, error: bool },
 }
 
 impl Item {
@@ -133,6 +135,26 @@ impl Item {
                 wrap(line, width, &[Span::raw(" ".repeat(indent))])
             }).collect(),
             Self::Changes(lines) => approval::wrapped(lines, width),
+            Self::Report { head, dot, text, markdown, error } => {
+                let head = clean(head).replace('\n', " ");
+                let mut lines = wrap(&Line::from(vec![Span::styled("● ", *dot), Span::styled(head, Style::default())]), width, &[Span::raw("  ")]);
+                // Hidden with the results, as a call's are; a failed report's body is the error, so it shows in compact view too.
+                if !shows.results && !(*error && shows.compact) {
+                    return lines;
+                }
+                let room = width.saturating_sub(2).max(1);
+                let body: Vec<Line<'static>> = if *markdown {
+                    markdown::render(text, room).into_iter().map(|mut line| { line.spans.insert(0, Span::raw("  ")); line }).collect()
+                } else {
+                    clean(text).lines().flat_map(|line| wrap(&Line::styled(format!("  {line}"), dim()), width, &[Span::raw("  ")])).collect()
+                };
+                let hidden = body.len().saturating_sub(VIEW_ROWS);
+                lines.extend(body.into_iter().take(VIEW_ROWS).map(|line| cut(line, width)));
+                if hidden > 0 {
+                    lines.push(Line::styled(format!("  \u{2026} {hidden} more lines"), dim()));
+                }
+                lines
+            }
             Self::Tool { name, about, dot, output, by_user, error } => {
                 let mut lines = about_lines(name, about, width, *dot, shows.results);
                 // The user ran a command to see what it says. A failed call
@@ -171,6 +193,7 @@ impl Item {
                 Self::Retry { text, error, .. } => text.len() + error.len(),
                 Self::Reply { text, shown } => text.len() + shown.as_ref().map_or(0, String::len),
                 Self::List(lines) | Self::Changes(lines) => lines.iter().map(line).sum(),
+                Self::Report { head, text, .. } => head.len() + text.len(),
                 Self::Tool { name, about, output, .. } => {
                     name.len() + about.size() + match output {
                         Output::Rows(rows) => rows.iter().map(|row| line(&row.line)).sum(),
@@ -497,6 +520,27 @@ mod tests {
         assert!(printed.add(item, 40, SHOWN).is_empty());
         assert!(printed.lines(40, SHOWN).is_empty());
         assert_eq!(printed.last_reply(), ["original"]);
+    }
+
+    #[test]
+    fn a_report_keeps_its_body_with_the_results() {
+        let report = |text: &str, markdown: bool, error: bool| Item::Report {
+            head: "The scout in the pane %3 (look) ended with exit code 0.".into(),
+            dot: Style::new(), text: text.into(), markdown, error,
+        };
+        let head = "\u{25cf} The scout in the pane %3 (look) ended";
+        // Without the results only the head shows, wrapped as a note's is.
+        assert_eq!(text(&report("one\ntwo", false, false).lines(40, HIDDEN)), [head, "  with exit code 0."]);
+        assert_eq!(text(&report("one\ntwo", false, false).lines(40, SHOWN)), [head, "  with exit code 0.", "  one", "  two"]);
+        // Markdown is rendered; a long one is cut with how much went.
+        assert_eq!(text(&report("**one** two", true, false).lines(40, SHOWN)).last().unwrap(), "  one two");
+        let long = (0..20).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        let lines = text(&report(&long, false, false).lines(40, SHOWN));
+        assert_eq!(lines.last().unwrap(), "  \u{2026} 4 more lines");
+        // In compact view a report stays with its head, and a failed one's body too.
+        let compact = Shows { results: false, thinking: false, compact: true };
+        assert_eq!(text(&report("one", false, false).lines(40, compact)), [head, "  with exit code 0."]);
+        assert_eq!(text(&report("one", false, true).lines(40, compact)).last().unwrap(), "  one");
     }
 
     #[test]

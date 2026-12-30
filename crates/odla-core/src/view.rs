@@ -247,6 +247,29 @@ impl View {
         self.all_lines().into_iter().flat_map(|line| &line.0).map(|span| &span.content).filter(|content| !matches!(content, Content::Text(_)))
     }
 
+    /// All of it as plain text, one line after another: what a call is doing, said in the words its user sees it in. A spinner is `◐`, and how long ago something was is left out, as it is only known while it is drawn.
+    pub fn plain(&self) -> String {
+        fn text(line: &Line) -> String {
+            line.0.iter().map(|span| match &span.content {
+                Content::Text(text) => text.clone(),
+                Content::Spinner => "\u{25d0}".to_owned(),
+                Content::Since(_) => String::new(),
+            }).collect()
+        }
+        let mut lines = Vec::new();
+        for block in &self.0 {
+            match block {
+                Block::Lines { lines: in_block, .. } => lines.extend(in_block.iter().map(text)),
+                Block::Code { text, .. } | Block::Markdown(text) => lines.extend(text.lines().map(str::to_owned)),
+                Block::Fields { title, rows, .. } => {
+                    lines.extend(title.iter().map(text));
+                    lines.extend(rows.iter().flat_map(|field| [&field.label, &field.value]).map(text));
+                }
+            }
+        }
+        lines.join("\n")
+    }
+
     /// Every line in order, whatever block it is in.
     fn all_lines(&self) -> Vec<&Line> {
         let mut lines = Vec::new();
@@ -307,6 +330,12 @@ mod tests {
         let cut = View::fields(vec![Field::new("Goal", "rest")]).shortened(6);
         assert_eq!(cut, View::fields(vec![Field::new("Goal", "re")]));
         assert!(cut.size() < View::fields(vec![Field::new("Goal", "rest")]).size());
+    }
+
+    #[test]
+    fn a_view_as_plain_text() {
+        let view = View::from("a\nb").and(View::code("sh", "ls x")).and(View::card(Some("head".into()), Color::Gray, vec![Field::new("Goal", Line(vec![Span::spinner(Style::WARN), " x".into()]))]));
+        assert_eq!(view.plain(), "a\nb\nls x\nhead\nGoal\n\u{25d0} x");
     }
 
     #[test]

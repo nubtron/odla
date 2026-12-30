@@ -306,7 +306,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
         let idle = app.is_free() && app.leaving.is_none();
         app.tip.wait(idle, Instant::now());
         let wait = if dirty { Some(FRAME) } else { app.working.map(|_| SPIN).or_else(|| app.moves()) };
-        let next = wait.map(|wait| drawn + wait).into_iter().chain(app.reflow_at).chain(app.recent_at).chain(app.jobs_at).chain(app.wake_at).min();
+        let next = wait.map(|wait| drawn + wait).into_iter().chain(app.reflow_at).chain(app.recent_at).chain(app.jobs_at).min();
         // All that happens is drawn.
         let sleep = app.setup.sleep_after.filter(|_| !dirty && app.can_sleep()).map(|after| drawn + after);
         tokio::select! {
@@ -428,7 +428,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                         Some(Err(_)) | None => return Ok(()),
                     },
                     // It is drawn above.
-                    () = until(app.reflow_at.into_iter().chain(app.recent_at).chain(app.jobs_at).chain(app.wake_at).min()) => {}
+                    () = until(app.reflow_at.into_iter().chain(app.recent_at).chain(app.jobs_at).min()) => {}
                     _ = &mut signals.hangup => return Ok(()),
                     _ = &mut signals.terminate => return Ok(()),
                 }
@@ -598,7 +598,7 @@ struct App {
     /// The model has begun writing this call, but the tool is not running yet.
     tool_input: Option<String>,
     /// Each with what is shown of it.
-    running: Vec<(ToolCall, View)>,
+    running: Vec<(ToolCall, View, Instant)>,
     /// The last call that finished, with its name and when: shown grey in
     /// compact view while no other call runs, for RECENT.
     recent: Option<(String, View, Instant)>,
@@ -606,13 +606,6 @@ struct App {
     recent_at: Option<Instant>,
     /// When the waiting-for-jobs line is drawn again, to count up.
     jobs_at: Option<Instant>,
-    /// A job that ended and woke the agent, in compact view: shown dim where
-    /// the recent call is, and gone again after RECENT, instead of staying
-    /// in the chat as a note. Other wakes, such as an agent reporting, stay
-    /// notes wherever they were told.
-    wake: Option<(String, Instant)>,
-    /// When the wake as drawn will dim or disappear.
-    wake_at: Option<Instant>,
     /// The command that the user runs, and whether the model is told.
     shell: Option<(String, bool)>,
     /// Prompts sent that the agent has not taken up yet.
@@ -734,8 +727,6 @@ impl App {
             recent: None,
             recent_at: None,
             jobs_at: None,
-            wake: None,
-            wake_at: None,
             shell: None,
             pending: Vec::new(),
             working: None,
@@ -1112,7 +1103,10 @@ impl App {
                             }
                             if let Some(woken) = woken(&text.text) {
                                 if at >= skipped {
-                                    self.note(self.agent.wake_preview(woken), dim());
+                                    match report_of(&text.text) {
+                                        Some(report) => self.add(report),
+                                        None => self.note(self.agent.wake_preview(woken), dim()),
+                                    }
                                 }
                                 continue;
                             }
@@ -1216,8 +1210,13 @@ impl App {
             lines.extend(thought_lines(&self.thought, width));
             lines.push(Line::default());
         }
-        for (call, about) in &self.running {
-            lines.extend(about_lines(odla_core::tools::lua::shown(call.function.name.as_str()), about, width, Style::new().fg(Color::Yellow), self.setup.shared.shows.results));
+        for (call, about, since) in &self.running {
+            let mut call_lines = about_lines(odla_core::tools::lua::shown(call.function.name.as_str()), about, width, Style::new().fg(Color::Yellow), self.setup.shared.shows.results);
+            // How long this call has run, at the end of its line: several at once, as parallel calls and calls in a script are, each get theirs.
+            if let Some(last) = call_lines.last_mut() {
+                last.spans.push(Span::styled(format!(" {}", odla_core::duration::human(since.elapsed())), dim()));
+            }
+            lines.extend(call_lines);
         }
         if let Some((command, tell)) = &self.shell {
             lines.extend(about_lines(mark(*tell), &View::code("sh", command.as_str()).shortened(LINE_CHARS), width, Style::new().fg(Color::Yellow), self.setup.shared.shows.results));
@@ -1231,18 +1230,6 @@ impl App {
             lines.extend(tint(about_lines(name, about, width, dim(), self.setup.shared.shows.results), style));
             // Keep the deadline of what was actually drawn, even if the write runs past it.
             self.recent_at = Some(next);
-        }
-        self.wake_at = None;
-        if compact && !self.asleep && let Some((text, since)) = &self.wake {
-            match recent_frame(*since, Instant::now()) {
-                Some((style, next)) => {
-                    for line in clean(text).lines() {
-                        lines.extend(wrap(&Line::styled(line.to_owned(), style), width, &[]));
-                    }
-                    self.wake_at = Some(next);
-                }
-                None => self.wake = None,
-            }
         }
         for (kind, prompt) in &self.pending {
             let label = match kind {
@@ -1280,7 +1267,7 @@ impl App {
                 return lines;
             }
             let yellow = Style::new().fg(Color::Yellow);
-            let ids: Vec<String> = self.running.iter().map(|(call, _)| call.id.to_string()).collect();
+            let ids: Vec<String> = self.running.iter().map(|(call, _, _)| call.id.to_string()).collect();
             let mut spans = spinners(frame, &ids, &self.setup.shared.host.held_up());
             spans.push(Span::styled(format!(" {}", duration::human(elapsed)), yellow));
             if let Some(name) = &self.tool_input {
@@ -1402,14 +1389,10 @@ impl App {
         match event {
             Event::Prompt { kind: PromptKind::Wake, text } => {
                 self.start_working();
-                // A job ending is a call finishing, not a message to keep:
-                // in compact view it fades like the recent call. Outside it,
-                // and for every other wake, it stays a note in the chat.
-                match woken(&text) {
-                    Some((name, rest)) if name == JOBS && self.setup.shared.shows.compact => {
-                        self.wake = Some((self.agent.wake_preview((name, rest)).to_owned(), Instant::now()));
-                    }
-                    _ => self.note(woken(&text).map_or(text.as_str(), |wake| self.agent.wake_preview(wake)), dim()),
+                // Work that was not a call of this agent coming back is a report, printed as one: an agent or job reporting is a call finishing, not a message in the chat.
+                match report_of(&text) {
+                    Some(report) => self.add(report),
+                    None => self.note(woken(&text).map_or(text.as_str(), |wake| self.agent.wake_preview(wake)), dim()),
                 }
             }
             Event::Prompt { kind, text } => {
@@ -1479,10 +1462,10 @@ impl App {
             Event::Used { .. } => {}
             Event::ToolStart(call) => {
                 let about = self.agent.show(&call).shortened(LINE_CHARS);
-                self.running.push((call, about));
+                self.running.push((call, about, Instant::now()));
             }
             Event::BecameJob { call, output, .. } => {
-                self.running.retain(|(running, _)| running.id != call.id);
+                self.running.retain(|(running, _, _)| running.id != call.id);
                 let error = output.is_error;
                 let color = if error { Color::Red } else { Color::Green };
                 self.add_tool(&call, Style::new().fg(color), shown(output), error);
@@ -1497,7 +1480,7 @@ impl App {
                         Err(error) => self.note(&format!("{error:#}"), Style::new().fg(Color::Red)),
                     }
                 }
-                self.running.retain(|(running, _)| running.id != call.id);
+                self.running.retain(|(running, _, _)| running.id != call.id);
                 self.branch = status::branch(&self.setup.cwd);
                 let error = output.is_error;
                 let color = if error { Color::Red } else { Color::Green };
@@ -2332,6 +2315,40 @@ fn about_lines(name: &str, about: &View, width: usize, dot: Style, results: bool
         }
     }
     lines
+}
+
+/// Work that was not a call of this agent, coming back as a report: an agent or a command in a pane, an agent reporting to the one that started it, or a call of this agent that went on in the background. What it was told with is its head, as one sentence, and what it gave is its body. A wake that is only a note is none of these.
+fn report_of(text: &str) -> Option<Item> {
+    let (from, text) = woken(text)?;
+    let report = |head: &str, body: &str, markdown: bool, error: bool| Item::Report {
+        head: head.trim().to_owned(),
+        dot: Style::new().fg(if error { Color::Red } else { Color::Green }),
+        text: body.trim().to_owned(), markdown, error,
+    };
+    if from == "panes" {
+        let (head, body) = text.split_once("\n\n")?;
+        let kind = head.strip_prefix("The ")?.split_once(" in the pane ")?.0;
+        let head = head.trim_end_matches(" Its output:").trim_end_matches(" It said:");
+        let error = head.ends_with("was quit before it had a reply")
+            || head.split("ended with exit code ").nth(1).is_some_and(|code| code.trim_end_matches('.').parse::<i32>().is_ok_and(|code| code != 0));
+        return Some(report(head, body, kind != "command", error));
+    }
+    if from == "agents" {
+        let (head, body) = match text.split_once("\n\nIts reply so far:\n\n") {
+            Some((head, body)) => (head, body),
+            None => text.split_once("\n\n")?,
+        };
+        let head = head.replace('\n', " ");
+        let error = head.contains(") failed:");
+        let head = head.trim_end_matches(" Its reply:").trim_end_matches(" Its reply so far:");
+        return Some(report(head, body, true, error));
+    }
+    if from == JOBS {
+        let (head, body) = text.split_once("\n\n")?;
+        let error = head.contains(") failed after ");
+        return Some(report(head.trim_end_matches(" Its result:"), body, false, error));
+    }
+    None
 }
 
 /// What to show of a result.

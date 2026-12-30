@@ -127,6 +127,9 @@ pub struct AgentType {
     pub about: Option<String>,
     /// `provider/model` or a role; that of the odla that starts it if not set.
     pub model: Option<String>,
+    /// What `model` resolves to, as `provider/model`, where it can be told here. For showing what a started agent runs on.
+    #[serde(skip)]
+    pub model_name: Option<String>,
     /// What it is told to be, instead of a coding agent.
     pub prompt: Option<String>,
     /// `false`: it is not told of skills.
@@ -430,6 +433,7 @@ impl Config {
                     prompt: over.prompt.or(set.prompt.take()),
                     skills: over.skills.or(set.skills),
                     exclude_tools: over.exclude_tools.or(set.exclude_tools.take()),
+                    model_name: None,
                     by_user: at > 0,
                 };
             }
@@ -446,6 +450,9 @@ impl Config {
             if let Some(model) = set.model.as_ref().filter(|_| set.by_user) {
                 self.model(model).with_context(|| format!("agents.{name}"))?;
             }
+        }
+        for set in types.values_mut() {
+            set.model_name = set.model.as_ref().and_then(|model| self.model(model).ok()).map(|resolved| resolved.name);
         }
         Ok(types)
     }

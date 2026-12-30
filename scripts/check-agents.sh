@@ -53,7 +53,7 @@ until_is 5 ready status %1 > /dev/null; X send-keys -t %1 C-d; ok "it is gone at
 ;;
 waiting)
 # The most recent listing for this pane, not a count of earlier listings in scrollback.
-peer_status(){ X capture-pane -p -J -t %0 -S - | awk -F ' · ' -v pane="$1" '$1 == pane {status = $3} END {print status}'; }
+peer_status(){ X capture-pane -p -J -t %0 -S - | awk -F ' · ' -v pane="$1" '{p=$1; s=$3; sub(/ +$/, "", p); sub(/ +$/, "", s); if (p == pane) status = s} END {print status}'; }
 echo 'Project instructions.' > "$T/two/AGENTS.md"
 X new-window -d -c "$T/two" "$B --hide-compact"
 until_is 5 1 shown %1 'Do you trust' > /dev/null
