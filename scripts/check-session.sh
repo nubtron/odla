@@ -3,8 +3,7 @@
 # Usage: scripts/check-session.sh path/to/odla
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(mktemp -d); mkdir "$T/work"; cd "$T/work" || exit
 python3 -I "$here/mock-server.py" "$T/port" & mock=$!; disown; trap 'kill $mock; rm -rf "$T"' EXIT
-until [ -s "$T/port" ]; do sleep .1; done; url=http://127.0.0.1:$(cat "$T/port")
-ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; fi; }
+. "$here/lib.sh"; wait_file "$T/port"; url=http://127.0.0.1:$(cat "$T/port")
 for home in on apart; do mkdir "$T/$home"; done
 rest="default_model = 'gate/z-ai/glm-5.3-flash' roles.flash = 'gate/odla-ask-test'"
 echo "$rest show_results = true providers.gate = {vendor = 'openrouter', models = {['z-ai/glm-5.3-flash'] = {context_window = 60000}}}" > "$T/on/init.lua"

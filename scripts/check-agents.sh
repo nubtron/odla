@@ -12,15 +12,14 @@ unset TMUX TMUX_PANE ODLA_CHILD
 X(){ tmux -L "odlaagents-$$" -f /dev/null "$@"; }
 python3 -I "$here/mock-server.py" "$T/port" & mock=$!; disown
 trap 'X kill-server 2>/dev/null; kill $mock; rm -rf "$T"' EXIT
-until [ -s "$T/port" ]; do sleep .1; done
+. "$here/lib.sh"
+wait_file "$T/port"
+diag(){ for p in $(X list-panes -a -F '#{pane_id}'); do echo "--- $p"; X capture-pane -p -J -t "$p" -S -; done; }
 # Reloads into the same binary, without building.
 printf '#!/bin/sh\necho "$@" >> "$ODLA_HOME/builds"\necho '"'"'{"reason":"compiler-artifact","target":{"name":"odla"},"executable":"%s"}'"'"'\n' "$B" > "$T/bin/cargo"; chmod +x "$T/bin/cargo"
 export ODLA_HOME=$T/home OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") ODLA_RELOAD_FROM=$T PATH=$T/bin:$PATH
 echo 'default_model = "openrouter/z-ai/glm-5.3-flash" show_results = true' > "$T/home/init.lua"
 [ "$2" != off ] || echo 'extensions.agents = false' >> "$T/home/init.lua"
-ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; for p in $(X list-panes -a -F '#{pane_id}'); do echo "--- $p"; X capture-pane -p -J -t "$p" -S -; done; fi; }
-# until_is <seconds> <want> <command...>: what the command prints, once it is that or time is up.
-until_is(){ local end=$((SECONDS+$1)) want=$2 got; shift 2; while got=$("$@"); [ "$got" != "$want" ] && [ $SECONDS -lt $end ]; do sleep .1; done; echo "$got"; }
 shown(){ X capture-pane -p -J -t "$1" -S - | grep -cF -- "$2"; }
 status(){ X show-options -pqv -t "$1" @pi_agent_status | sed 's/done-unseen/ready/'; }
 say(){ X send-keys -t "$1" -l "$2"; X send-keys -t "$1" Enter; }
