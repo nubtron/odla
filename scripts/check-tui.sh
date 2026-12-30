@@ -90,7 +90,8 @@ basics(){
     ok "the prompt has no rules around it" 'all | grep -cE "^─+$"' 0
     ok "a new session shows the peaks and the name" 'n "╱╲╱╲╱" "╭───╮ ╭───┤"' 1/1
     ok "the wide logo has a sky and the prompt has a hint" 'n "✦" "Ask odla…" "Recent sessions"' 1/1/1
-    keys "hello" Enter; idle 1; keys "usetool" Enter; idle 2
+    keys "hello"; ok "typing keeps the welcome screen" 'n "› hello" "Recent sessions"' 1/1
+    keys Enter; idle 1; keys "usetool" Enter; idle 2
     ok "the timeline replaces the shortcuts" 'n "◆ You" "● Odla" "╰ Plan" "Recent sessions"' 2/2/2/0
     ok "the status has the context and the cost" 'all | grep -cE "^glm-5.3-flash 1M M · .*1% \\\$0.50 *$"' 1
     keys "/stats" Enter; ok "/stats shows the speed, the tokens and the cache" 'n "20.1k tokens" "cache 75%" "tok/s"' 1/1/1

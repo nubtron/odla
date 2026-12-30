@@ -626,7 +626,7 @@ struct App {
     sleepy: Option<bool>,
     asleep: bool,
     editor: Editor,
-    /// A few session titles, dropped at the first key.
+    /// A few session titles, dropped when the first prompt is sent, not while it is typed.
     welcome: Option<OnceLock<Vec<(String, String)>>>,
     /// A prompt put aside while something else is sent first.
     stash: Option<String>,
@@ -1463,7 +1463,7 @@ impl App {
             }
             None => {}
         }
-        if width >= 32 && height >= 23 && self.working.is_none() && self.editor.is_empty() {
+        if width >= 32 && height >= 23 && self.working.is_none() {
             lines.extend(self.welcome(width, height));
         }
         lines.extend(self.panels.lines(Place::Above, width, height));
@@ -1763,9 +1763,6 @@ impl App {
     // What the user does
 
     fn input(&mut self, input: Input) -> anyhow::Result<()> {
-        if matches!(input, Input::Key(_) | Input::Paste(_)) {
-            self.welcome = None;
-        }
         match input {
             Input::Key(key) if key.kind != KeyEventKind::Release => {
                 let previous_escape = self.last_escape.take();
@@ -2087,6 +2084,7 @@ impl App {
     }
 
     fn submit_text(&mut self, kind: PromptKind, text: String) {
+        self.welcome = None;
         if let Some(command) = text.strip_prefix('!') {
             let (command, tell) = command.strip_prefix('!').map_or((command, true), |command| (command, false));
             let command = command.trim().to_owned();

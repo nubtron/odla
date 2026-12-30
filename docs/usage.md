@@ -45,7 +45,7 @@ At the start, after `/new` and after `/trust`, the workspace line shows the
 folder, branch and counts of instruction files, skills and MCP servers in use.
 `/context` lists the files and servers by name. When there is room, a fresh
 prompt also shows shortcuts and up to three recent sessions from this directory
-until you start typing. `/resume` opens the full list.
+until you send your first prompt. `/resume` opens the full list.
 
 On the right of the bottom line are how full the context is, as a short line
 filled to the share used beside the percentage, and what the models
