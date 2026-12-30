@@ -46,8 +46,6 @@ impl App {
         let ghost = reload::ghost(&odla);
         ensure!(ghost.exists(), "{} is not there; /reload installs it", ghost.display());
         let host = self.setup.shared.host.clone();
-        // They start again when they are needed.
-        self.setup.shared.mcp.close().await;
         let leaving = leave(&host).await?;
         // A message may have come just before.
         if let Ok(event) = tokio::time::timeout(LAST, self.agent.next()).await {
@@ -57,6 +55,9 @@ impl App {
         if let Ok(input) = inputs.try_recv() {
             return self.input(input?);
         }
+        // They start again when they are needed. Only now, once leaving has
+        // succeeded: were it to fail, nothing may have been stopped yet.
+        self.setup.shared.mcp.close().await;
         host.close().await;
         self.asleep = true;
         // A width another process stopped at is only in Seen once the text is
