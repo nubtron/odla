@@ -3,6 +3,7 @@
 mod answers;
 pub mod approval;
 mod clipboard;
+mod chart;
 mod code;
 mod dialog;
 mod editor;
@@ -30,8 +31,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, Event as Input, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags, poll, read,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event as Input, KeyCode, KeyEvent,
+    KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags, poll, read,
 };
 use crossterm::{cursor, execute, terminal};
 use ratatui::style::{Color, Modifier, Style};
@@ -42,7 +44,7 @@ use odla_core::mcp::Server;
 use odla_core::model::{Delta, Effort};
 use odla_core::config::{Config, ModelConfig};
 use odla_core::context;
-use odla_core::dialog::{Input as DialogInput, Step, WaitReason};
+use odla_core::dialog::{Input as DialogInput, Shown as DialogShown, Step, WaitReason};
 use odla_core::duration;
 use odla_core::extension::{JOBS, ShownReply, is_child, restart_others, startup_wait, woken};
 use odla_core::session::{InUse, Session, TreeNode, branch_message, branch_summary, is_summary, ran};
@@ -94,14 +96,6 @@ const VIEW_ROWS: usize = 16;
 const REPLAYED: usize = 40;
 /// Characters kept of a line that is shown in a few rows at most.
 const LINE_CHARS: usize = 4096;
-/// This comes after what the [`Keys`] do.
-const HELP: &str = "Esc stops the work.\n\
-!<command> runs a command and shows the model its output; !!<command> does not show it.\n\
-Esc Esc or /tree browses branches when idle; Alt+Enter there also sums up the one you leave.\n\
-/reply answers the last reply part by part, with each part quoted above its answer.\n\
-/new (or /clear)  /resume  /compact  /retry  /reload [all|force]  /reload-quick [all|force]  /model [provider/model or role]  /effort <level>  /unstash  /context  /skills  /mcp  /trust  /stats  /quit\n\
-/sleep takes less memory until the next key or message.\n\
-/<skill> <what to do> uses a skill. Tab completes a name after /.";
 
 const NO_EFFORT: &str = "Odla sends this model no effort.";
 
@@ -152,7 +146,7 @@ impl RawMode {
         } else {
             let _ = execute!(out, PopKeyboardEnhancementFlags);
         }
-        let _ = execute!(out, DisableBracketedPaste, cursor::Show);
+        let _ = execute!(out, DisableBracketedPaste, DisableMouseCapture, cursor::Show);
         drop(out);
         let _ = terminal::disable_raw_mode();
     }
@@ -215,6 +209,12 @@ fn read_inputs() -> Inputs {
 pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: Option<String>, before: Before) -> anyhow::Result<()> {
     let mut raw = RawMode::enter()?;
     let mut screen = Screen::new(stdout());
+    // Before the thread that reads inputs starts: it owns crossterm's reader
+    // after that, and this asks the terminal itself. Where the cursor rests
+    // says where a click in a dialog falls, see `Screen::draw`.
+    if let Ok((_, row)) = cursor::position() {
+        screen.resume_row(usize::from(row));
+    }
     let mut signals = Signals::new()?;
     let asks = setup.unanswered() && !is_child();
     // Keys typed before the question can be seen are no answer to it.
@@ -583,6 +583,12 @@ struct App {
     approval: Option<(Approval, String)>,
     /// The one of an extension.
     dialog: Option<dialog::Open>,
+    /// First row of the dialog as last drawn, and rows of it drawn: where a
+    /// click falls in it, if both are known.
+    dialog_top: Option<usize>,
+    dialog_rows: usize,
+    /// What the dialog was last drawn as, told to whoever holds it.
+    dialog_shown: Option<DialogShown>,
     last_key: Option<Instant>,
     last_escape: Option<Instant>,
     /// There while a command's or skill's name is typed.
@@ -715,6 +721,9 @@ impl App {
             question: None,
             approval: None,
             dialog: None,
+            dialog_top: None,
+            dialog_rows: 0,
+            dialog_shown: None,
             last_key: None,
             last_escape: None,
             menu: None,
@@ -1221,7 +1230,34 @@ impl App {
             }
         }
         screen.title(self.title.as_ref().map(|(_, title)| title.as_str()))?;
-        screen.draw(size, &done, &self.live(size.0.max(1).into(), size.1.into()))?;
+        let live = self.live(size.0.max(1).into(), size.1.into());
+        screen.mouse(self.dialog.is_some())?;
+        screen.draw(size, &done, &live)?;
+        // Where the dialog starts on the terminal, for a click in it: the
+        // cursor rests at the last live row, and the dialog is the last of them
+        // (or the last rows that fit, when what is above it takes the rest).
+        let room = usize::from(size.1).saturating_sub(1).max(1);
+        let drawn = live.len().min(room);
+        self.dialog_top = match (self.dialog.as_ref(), screen.cursor_row()) {
+            (Some(_), Some(last)) if drawn > 0 => {
+                let shown = self.dialog_rows.min(drawn);
+                Some((last + 1).saturating_sub(drawn) + drawn - shown)
+            }
+            _ => None,
+        };
+        self.dialog_rows = if self.dialog.is_some() { self.dialog_rows.min(drawn) } else { 0 };
+        if let Some(open) = &self.dialog
+            && let Some(mut shown) = self.dialog_shown.clone()
+        {
+            // Rows above the dialog that took the rest of the screen are
+            // not drawn either, as with a click in it.
+            let hidden = shown.lines.len() - shown.lines.len().min(drawn);
+            if hidden > 0 {
+                shown.lines.drain(..hidden);
+                shown.clipped_rows += hidden;
+            }
+            self.agent.send(Command::Dialog { id: open.id, input: DialogInput::Shown(shown) });
+        }
         Ok(())
     }
 
@@ -1275,7 +1311,7 @@ impl App {
                 PromptKind::Steering => "⎈",
                 PromptKind::FollowUp | PromptKind::Wake => "⏳",
             };
-            lines.extend(prompt_lines(&format!("{label} {prompt}"), width, dim()));
+            lines.extend(prompt_lines(&format!("{label} {prompt}"), width, dim(), &[Span::raw("  ")]));
         }
         // The turn is over but a job goes on and will wake the agent: say so,
         // where the idle prompt alone would look like nothing is left to come.
@@ -1331,7 +1367,10 @@ impl App {
             return lines;
         }
         if let Some(open) = &self.dialog {
-            lines.extend(open.lines());
+            let shown = open.lines();
+            self.dialog_rows = shown.len();
+            self.dialog_shown = Some(open.snapshot(&shown));
+            lines.extend(shown);
             return lines;
         }
         if let Some(picker) = &self.picker {
@@ -1597,15 +1636,17 @@ impl App {
                 let (width, height) = terminal::size().unwrap_or((80, 24));
                 let area = dialog::area(width, height);
                 self.dialog = Some(dialog::Open::new(id, area));
+                self.dialog_shown = None;
                 self.agent.send(Command::Dialog { id, input: DialogInput::Resize(area) });
             }
             Event::Dialog { id, step } => if let Some(open) = self.dialog.as_mut().filter(|open| open.id == id) {
                 match step {
                     Step::Show(view) => open.view = view,
-                    _ => self.dialog = None,
+                    _ => { self.dialog = None; self.dialog_shown = None; }
                 }
             },
             Event::Panel { extension, key, panel } => self.panels.set(extension, key, panel),
+            Event::Exit => self.quit = true,
             Event::Idle(outcome) => {
                 if self.leaving.take().is_some() {
                     self.unstash();
@@ -1758,9 +1799,29 @@ impl App {
                     self.update_menu();
                 }
             }
+            Input::Mouse(mouse) => {
+                if let Some(click) = self.click(mouse)
+                    && let Some(open) = &self.dialog {
+                    self.agent.send(Command::Dialog { id: open.id, input: click });
+                }
+            }
             _ => {}
         }
         Ok(())
+    }
+
+    /// A left click in the dialog as last drawn, told as a [`DialogInput`] tells it.
+    fn click(&mut self, mouse: MouseEvent) -> Option<DialogInput> {
+        if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            return None;
+        }
+        let (x, y) = dialog::click(mouse.column, mouse.row, self.dialog_top?, self.dialog_rows)?;
+        let last = self.last_key;
+        let Some(open) = &mut self.dialog else { return None };
+        if !open.click(last) {
+            return None;
+        }
+        Some(DialogInput::Click { x, y })
     }
 
     fn act(&mut self, action: Action) {
@@ -2051,8 +2112,42 @@ impl App {
         }
         match name {
             "help" => {
-                let commands: String = self.agent.commands().iter().map(|command| format!("\n/{} {}", command.name, command.about)).collect();
-                self.note(&format!("{}.\n{HELP}{commands}", self.keys.help()), dim());
+                // Headings in cyan, what is named in bold and what it does in the
+                // terminal's own foreground: in one grey the sections and the
+                // keys could not be told from the explanations.
+                let heading = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+                let named = Style::new().add_modifier(Modifier::BOLD);
+                let row = |name: &str, about: &str| {
+                    Line::from(vec![Span::raw("  "), Span::styled(name.to_owned(), named), Span::raw(format!("  {about}"))])
+                };
+                let mut lines = vec![Line::styled("Keys", heading)];
+                lines.extend(self.keys.bindings().iter().map(|(key, about)| row(key, about)));
+                lines.push(row("Esc", "stops the work"));
+                lines.push(row("Esc Esc or /tree", "browses branches when idle; Alt+Enter there also sums up the one you leave"));
+                lines.push(Line::default());
+                lines.push(Line::styled("Typing", heading));
+                lines.push(row("!<command>", "runs a command and shows the model its output; !!<command> does not show it"));
+                lines.push(row("/<skill> <what to do>", "uses a skill"));
+                lines.push(row("Tab", "completes a name after /"));
+                lines.push(Line::default());
+                lines.push(Line::styled("Commands", heading));
+                for (name, about) in menu::COMMANDS {
+                    let about = if *name == "reply" {
+                        "Answer the last reply part by part, with each part quoted above its answer"
+                    } else {
+                        about
+                    };
+                    lines.push(row(&format!("/{name}"), about));
+                }
+                let commands = self.agent.commands();
+                if !commands.is_empty() {
+                    lines.push(Line::default());
+                    lines.push(Line::styled("Commands from extensions", heading));
+                    for command in commands {
+                        lines.push(row(&format!("/{}", command.name), command.about));
+                    }
+                }
+                self.add(Item::List(lines));
             }
             "quit" | "exit" => self.quit = true,
             "new" => {
@@ -2304,13 +2399,12 @@ fn cut(line: Line<'static>, width: usize) -> Line<'static> {
     row
 }
 
-fn prompt_lines(prompt: &str, width: usize, style: Style) -> Vec<Line<'static>> {
-    let hang = [Span::raw("  ")];
+fn prompt_lines(prompt: &str, width: usize, style: Style, hang: &[Span<'static>]) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     for line in clean(prompt).lines() {
         // Quotes, as from /reply, stand back behind what the user says.
         let style = if line.starts_with('>') { dim() } else { style };
-        lines.extend(wrap(&Line::styled(line.to_owned(), style), width, &hang));
+        lines.extend(wrap(&Line::styled(line.to_owned(), style), width, hang));
     }
     lines
 }

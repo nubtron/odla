@@ -9,6 +9,7 @@ mod jobs;
 pub mod lua;
 pub(crate) mod mcp;
 mod session;
+pub(crate) mod ui;
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -32,6 +33,7 @@ pub use mcp::Mcp;
 pub use files::{Edit, Glob, Read, Write};
 pub use jobs::Jobs;
 pub use session::{Compact, History, Status};
+pub use ui::Ui;
 
 /// The most a tool result may hold. Longer output is cut, and the model is
 /// told how to get the rest: a conversation keeps every result in memory.
@@ -242,9 +244,9 @@ pub fn builtin(patient: bool) -> Vec<Arc<dyn Tool>> {
 }
 
 /// Tool names to recognize even when a session does not offer them.
-pub const NAMES: [&str; 22] = [
-    "agent_send", "agents", "ask", "ask_user", "bash", "compact", "create_pull_request", "decide", "edit", "glob", "history", "jobs", "lua", "mcp",
-    "read", "reload", "run_parallel", "status", "trigger", "trigger_delete", "triggers", "write",
+pub const NAMES: [&str; 24] = [
+    "agent_send", "agents", "ask", "ask_user", "bash", "compact", "create_pull_request", "decide", "edit", "exit", "glob", "history", "jobs", "lua", "mcp",
+    "read", "reload", "run_parallel", "status", "trigger", "trigger_delete", "triggers", "ui", "write",
 ];
 
 /// Leave out the `excluded` of the `tools`, and what would do the same: without `bash`,
@@ -259,7 +261,11 @@ pub(crate) fn without(excluded: &[String], tools: &mut Vec<Arc<dyn Tool>>, mode:
             && !(no_commands && !tool.shell_arguments().is_empty())
             && !(name == "trigger" && is_out(mcp::NAME))
     });
-    if no_commands || excluded.iter().any(|name| lua::is_name(name)) { ToolMode::Separate } else { mode }
+    let mode = if no_commands || excluded.iter().any(|name| lua::is_name(name)) { ToolMode::Separate } else { mode };
+    if mode == ToolMode::Separate {
+        tools.retain(|tool| tool.spec().name != ui::NAME);
+    }
+    mode
 }
 
 /// Cut `text` as other output is, unless it is for a script.

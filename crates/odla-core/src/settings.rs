@@ -152,33 +152,34 @@ mod tests {
     #[test]
     fn extensions_are_on_unless_turned_off() {
         for on in ["", "-- nothing yet", "extensions = nil", "extensions.triggers = true", "extensions.triggers = {every = 5}"] {
-            assert_eq!(loaded(on), (vec!["agents", "triggers", "continuations", "loop-guard", "topic", "recap", "provider-colors", "pane-names"], vec![]), "{on}");
+            assert_eq!(loaded(on), (vec!["agents", "triggers", "continuations", "loop-guard", "topic", "recap", "provider-colors", "pane-names", "exit"], vec![]), "{on}");
         }
-        assert_eq!(loaded("extensions.triggers = false"), (vec!["agents", "continuations", "loop-guard", "topic", "recap", "provider-colors", "pane-names"], vec![]));
-        assert_eq!(loaded("extensions.continuations = false"), (vec!["agents", "triggers", "loop-guard", "topic", "recap", "provider-colors", "pane-names"], vec![]));
-        assert_eq!(loaded("extensions['loop-guard'] = false"), (vec!["agents", "triggers", "continuations", "topic", "recap", "provider-colors", "pane-names"], vec![]));
+        assert_eq!(loaded("extensions.triggers = false"), (vec!["agents", "continuations", "loop-guard", "topic", "recap", "provider-colors", "pane-names", "exit"], vec![]));
+        assert_eq!(loaded("extensions.continuations = false"), (vec!["agents", "triggers", "loop-guard", "topic", "recap", "provider-colors", "pane-names", "exit"], vec![]));
+        assert_eq!(loaded("extensions['loop-guard'] = false"), (vec!["agents", "triggers", "continuations", "topic", "recap", "provider-colors", "pane-names", "exit"], vec![]));
+        assert_eq!(loaded("extensions.exit = false"), (vec!["agents", "triggers", "continuations", "loop-guard", "topic", "recap", "provider-colors", "pane-names"], vec![]));
         assert!(extension::load(&Settings::load_from(Path::new("/no/such/file")), true, None, &["main"]).1.is_empty());
     }
 
     #[test]
     fn the_guard_is_on_once_it_is_set_up() {
         for on in ["{allowed = {'a/b'}}", "{allowed = {}}", "{alowed = {'a/b'}}"] {
-            assert_eq!(loaded(&format!("extensions['pr-guard'] = {on}")), (vec!["agents", "triggers", "continuations", "loop-guard", "topic", "recap", "pr-guard", "provider-colors", "pane-names"], vec![]), "{on}");
+            assert_eq!(loaded(&format!("extensions['pr-guard'] = {on}")), (vec!["agents", "triggers", "continuations", "loop-guard", "topic", "recap", "pr-guard", "provider-colors", "pane-names", "exit"], vec![]), "{on}");
         }
     }
 
     #[test]
     fn a_bad_provider_colour_turns_only_it_off() {
-        assert_eq!(loaded("extensions['provider-colors'] = {openrouter = '#a277d6'}"), (vec!["agents", "triggers", "continuations", "loop-guard", "topic", "recap", "provider-colors", "pane-names"], vec![]));
+        assert_eq!(loaded("extensions['provider-colors'] = {openrouter = '#a277d6'}"), (vec!["agents", "triggers", "continuations", "loop-guard", "topic", "recap", "provider-colors", "pane-names", "exit"], vec![]));
         let (found, problems) = loaded("extensions['provider-colors'] = {openrouter = 'red'}");
-        assert_eq!(found, ["agents", "triggers", "continuations", "loop-guard", "topic", "recap", "pane-names"]);
+        assert_eq!(found, ["agents", "triggers", "continuations", "loop-guard", "topic", "recap", "pane-names", "exit"]);
         assert!(problems.len() == 1 && problems[0].contains("provider-colors") && problems[0].contains("openrouter"), "{problems:?}");
     }
 
     #[test]
     fn the_example_is_valid() {
         let [unchanged, used] = init::example();
-        assert_eq!(loaded(&unchanged), (vec!["agents", "triggers", "continuations", "loop-guard", "topic", "recap", "provider-colors", "pane-names"], vec![]));
+        assert_eq!(loaded(&unchanged), (vec!["agents", "triggers", "continuations", "loop-guard", "topic", "recap", "provider-colors", "pane-names", "exit"], vec![]));
         assert_eq!(loaded(&used), (vec!["agents", "triggers", "topic", "recap", "pr-guard", "provider-colors", "redact", "pane-names"], vec![]));
     }
 
@@ -253,16 +254,16 @@ mod tests {
             assert!(reload(text).unwrap_err().contains(said), "{text}");
         }
         // It stops nothing else.
-        assert_eq!(loaded("reload.form = 1"), (vec!["agents", "triggers", "continuations", "loop-guard", "topic", "recap", "provider-colors", "pane-names"], vec![]));
+        assert_eq!(loaded("reload.form = 1"), (vec!["agents", "triggers", "continuations", "loop-guard", "topic", "recap", "provider-colors", "pane-names", "exit"], vec![]));
     }
 
     #[test]
     fn a_mistake_is_named_and_stays_where_it_is() {
         for (text, on, said) in [
-            ("extensions.triggers = {evry = 5}", vec!["agents", "continuations", "loop-guard", "topic", "recap", "provider-colors", "pane-names"], "evry"),
-            ("extensions.triggers = {every = 0}", vec!["agents", "continuations", "loop-guard", "topic", "recap", "provider-colors", "pane-names"], "1 or more"),
-            ("extensions.trigers = {every = 5}", vec!["agents", "triggers", "continuations", "loop-guard", "topic", "recap", "provider-colors", "pane-names"], "no extension trigers"),
-            ("extensions.monitor = {every = 5}", vec!["agents", "triggers", "continuations", "loop-guard", "topic", "recap", "provider-colors", "pane-names"], "now part of triggers"),
+            ("extensions.triggers = {evry = 5}", vec!["agents", "continuations", "loop-guard", "topic", "recap", "provider-colors", "pane-names", "exit"], "evry"),
+            ("extensions.triggers = {every = 0}", vec!["agents", "continuations", "loop-guard", "topic", "recap", "provider-colors", "pane-names", "exit"], "1 or more"),
+            ("extensions.trigers = {every = 5}", vec!["agents", "triggers", "continuations", "loop-guard", "topic", "recap", "provider-colors", "pane-names", "exit"], "no extension trigers"),
+            ("extensions.monitor = {every = 5}", vec!["agents", "triggers", "continuations", "loop-guard", "topic", "recap", "provider-colors", "pane-names", "exit"], "now part of triggers"),
             // It stays on, to refuse all, and says so itself.
             ("secrets = 'none'", vec!["pr-guard"], "Extensions are off"),
             ("extensions = = 1", vec!["pr-guard"], "Extensions are off"),

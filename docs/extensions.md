@@ -150,6 +150,14 @@ with `host.spawn` is not held to this: a panic there ends only that work.
   why. It goes by the text of the scripts, without another model: only those that print or
   return nothing but constants count. `extensions["loop-guard"] = false` turns it off.
 
+- `exit` gives the model an `exit` tool that closes this odla, as `/quit` does, once the calls
+  of that reply have their results and the session has them: the resume command is printed,
+  and no further reply is made. Its description tells the model to use it only when the work
+  is done and it was asked to exit when done, with its final answer in the same reply; prompts
+  queued meanwhile are lost and background jobs end with odla. A scout does not get it, and
+  there is no such tool in `odla "..."` or over ACP, where closing down is the client's to ask
+  for. `extensions.exit = false` turns it off.
+
 - [`tmux`](tmux.md) is the built-in terminal adapter. In a usable tmux pane it
   enables Odla's shared pane jobs, agent launches, popups, and session restoration.
 
@@ -258,7 +266,9 @@ there. A report card is `View::card(title, back, rows)` of `Field::new(label, va
 rows: the interface sets each value beside its label, hanging under its start when
 it wraps, stacks the label above it in a narrow pane, fills `back` to the edge of
 the pane, and cuts whole rows when a panel has no room left, saying how many lines
-went. `host.panel(key, place, view)` keeps one above or below the prompt until
+went. `Chart::new(kind, series)` is a line, scatter, bar or spark chart: the interface
+fits it to the width, and draws one with axes lower where a panel has less room.
+`host.panel(key, place, view)` keeps one above or below the prompt until
 `close_panel(key)`, such as a summary or the state of a monitor. Spinners and the
 time since something started move by themselves.
 `provider_color(provider)` in the trait says the colour a provider's models are shown in, such as in the status bar and `/model`; the first extension to give one wins, and `host.provider_color(provider)` asks them all. `provider-colors` is one such extension, and `host.extension::<ProviderColors>()` gives it to another extension. `pane_name(pane)` in the trait says a human-readable name for a terminal pane, such as `%5`; the first extension to give one wins, and `host.pane_name(pane)` asks them all. The interface shows it beside the id in the agents tree, in what opening a pane shows, and in shown replies, where core puts it after the id, so that no extension has to rewrite a reply to name a pane. Answer from what is gathered in the background, as `pane-names` does from the workspace's panes: the interface asks while it draws, so it must be quick.
@@ -414,7 +424,9 @@ hook, so don't read the session file or make network calls from it.
 
 `host.ask(view, choices)` asks the user for one of some choices. For anything else,
 `host.dialog()` gives an extension the place of the prompt and all keys, until it
-drops it: it shows a `View`, waits for the next input, and shows another. In
+drops it: it shows a `View`, waits for the next input, and shows another. `Input::Click { x, y }` is a left click, 0-based columns and
+rows from the top-left of the dialog as drawn; the mouse is captured while a dialog is open, and a front end
+without one never sends it. `dialog.shown()` is what a front end last drew of it (`lines`, `clipped_rows`, `clipped_cols`), reported as `Input::Shown`, which `next()` never delivers; a front end that never reports one leaves it `None`. In
 `crates/odla-core/src/dialog.rs` are buttons, lists, a text field and a canvas for
 diagrams to use there. Ctrl+C always closes a dialog, and `odla "..."` has nobody to
 ask, so an extension must know what to do without an answer. Use `host.dialog_for(reason)`

@@ -1,10 +1,10 @@
 #!/bin/bash
 # Checks extensions and their settings in the interface, against a mock server.
-# Usage: scripts/check-extensions.sh path/to/odla [section...]   (all: fire keep judge continuations lua settings guard)
+# Usage: scripts/check-extensions.sh path/to/odla [section...]   (all: fire keep judge continuations lua settings guard recap ui leave)
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); shift
 # Each section has a home of its own, as they count what is in the sessions there.
 if [ $# != 1 ]; then
-  out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; sections=${*:-fire keep judge continuations lua settings guard recap}
+  out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; sections=${*:-fire keep judge continuations lua settings guard recap ui leave}
   for section in $sections; do "$here/check-extensions.sh" "$B" "$section" > "$out/$section" 2>&1 & done; wait
   for section in $sections; do cat "$out/$section"; done; exit
 fi
@@ -29,6 +29,32 @@ open(){ X kill-session -t s 2>/dev/null; X new-session -d -s s -x 150 -y 50 "$B"
 
 quick(){ set_up 'extensions.triggers = {every = 1}'; }
 journal(){ cat "$T"/home/sessions/*/*.triggers | grep -c "$1"; }
+
+ui(){
+cat > review.lua <<'LUA'
+local ui, said = dialog("Review findings"), {}
+for i, name in ipairs{"alpha", "beta"} do
+  ui.show{{fields = {{"Finding", name}}, title = "No " .. i}, {chart = "line", height = 8, y = "MB", series = {{"release", {8, 9, 7}}}}, {text = "a accept, q quit", style = "dim"}}
+  said[i] = ui.next()
+end
+said[3] = ui.choose("How sure?", {"low", "high"})
+said[4] = ui.input("Why?", {label = "Because: "})
+ui.close()
+panel("build", {chart = "bar", series = {{"done", 3}, {"left", 1}}})
+bash("until [ -e go ]; do sleep .1; done")
+print("SAID " .. table.concat(said, "-"))
+LUA
+open; key 'lua:dofile("review.lua")' Enter
+ok "a script opens a dialog" "$(until_ 5 "Review findings · from the agent's script")" 1
+ok "with fields" "$(until_ 3 'Finding alpha')" 1; ok "a chart" "$(n '● release  ↑ MB')" 1; ok "and its keys" "$(n 'a accept, q quit')" 1
+sleep .7; key a; ok "a key goes to the script" "$(until_ 3 'Finding beta')" 1
+key s; ok "a list" "$(until_ 3 'How sure?')" 1; key Down Enter
+ok "a text field" "$(until_ 3 'Because:')" 1; key "it is" Enter
+ok "a panel while it works" "$(until_ 5 'done ██')" 1; ok "after the dialog" "$(n 'Because:')" 0
+touch go; ok "the model gets the answers" "$(until_ 5 'SAID a-s-2-it is')" 1; ok "and the panel is gone" "$(gone 3 'done ██')" 0
+sleep .5; key 'lua:dialog("Loop"):next() dialog("Again")' Enter; until_ 5 'Loop · from' > /dev/null; sleep .7; key C-c
+ok "Ctrl+C closes it for good" "$(until_ 5 'already. Close it first\|user closed the dialog' > /dev/null; gone 3 'Loop · from')$(n 'Again · from')" 00
+}
 
 fire(){
 quick; open
@@ -185,6 +211,19 @@ ok "off takes it away" "$(gone 3 'Recap')" 0
 set_up 'extensions.recap = false'; open
 key /recap Enter
 ok "off means no command" "$(until_ 3 'There is no command or skill /recap.')" 1
+}
+
+leave(){
+set_up; open
+key 'lua:print(exit())' Enter
+local end=$((SECONDS+5)); while X has-session -t s 2>/dev/null && [ $SECONDS -lt $end ]; do sleep .1; done
+ok "the exit tool closes odla" "$(X has-session -t s 2>/dev/null && echo yes || echo gone)" gone
+ok "its result is in the session" "$(grep -c 'Odla exits after the calls' "$T"/home/sessions/*/*.jsonl)" 1
+open --session "$(grep -l 'Odla exits after the calls' "$T"/home/sessions/*/*.jsonl)"
+ok "the session opens again, the exit call in it" "$(until_ 5 'print(exit())')/$(n 'ended while')" 2/0
+set_up 'extensions.exit = false'; open
+key 'lua:print("is", exit)' Enter; until_ 5 LAST-LINE > /dev/null
+ok "and turned off has no exit tool" "$(shot | grep -cE 'is +nil')" 1
 }
 
 "$1"

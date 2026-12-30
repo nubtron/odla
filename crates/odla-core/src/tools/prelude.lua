@@ -151,6 +151,45 @@ if name_of[mcp] then
   })
 end
 
+-- dialog(title) and panel(key, view). See ui.md.
+if name_of[ui] then
+  local run = ui
+  ui = nil
+  local function with(fields, options)
+    for key, given in pairs(options or {}) do fields[key] = given end
+    return run(fields)
+  end
+  function panel(key, view, options) with({ step = "panel", key = tostring(key), view = view }, options) end
+  function dialog(title)
+    local self = {}
+    local function step(fields, options)
+      local got = with(fields, options)
+      self.width, self.height = got.width or self.width, got.height or self.height
+      return got
+    end
+    local steps = {
+      show = function(view) step({ step = "show", view = view }) end,
+      next = function(timeout)
+        local got = step({ step = "next", timeout = timeout })
+        return got.key, got.text, got.x, got.y, got.shown
+      end,
+      snapshot = function() return step({ step = "snapshot" }).shown end,
+      choose = function(view, options, more) return step({ step = "choose", view = view, options = options }, more).chosen end,
+      input = function(view, more) return step({ step = "input", view = view }, more).text end,
+      close = function() step({ step = "close" }) end,
+    }
+    -- With a dot or a colon, as one easily takes the other.
+    for name, does in pairs(steps) do
+      self[name] = function(first, ...)
+        if rawequal(first, self) then return does(...) end
+        return does(first, ...)
+      end
+    end
+    step({ step = "open", title = title })
+    return self
+  end
+end
+
 function parallel(...)
   local jobs, options = { ... }, {}
   -- The last can be options, which have no [1], unlike a job.

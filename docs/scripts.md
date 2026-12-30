@@ -99,6 +99,7 @@ local setup = status({about = "setup"}) -- config files, roles, MCP servers' sta
 local notes = ask("List the errors, a line for each.", read("build.log"))
 local each = ask("Sum this up in a line.", {read("a.md"), read("b.md")}, {each = true})
 compact()
+exit()                       -- only when asked to exit when done; see the exit extension (extensions.md)
 ```
 
 - `history` searches what was said and done, also what was [summed up](sessions.md#summing-up), but
@@ -118,7 +119,44 @@ compact()
   best when it is done with a part of the work. It is refused while the conversation is
   too small for that to help: under 60,000 tokens, or a quarter of the limit.
 
+- `exit` closes this odla after the calls of that reply, as `/quit` does, for when the model
+  was asked to exit when done; see the `exit` extension in [extensions](extensions.md).
+  `extensions.exit = false` turns it off.
+
 A [scout](mcp.md#scouts) has only `history`.
+
+## Dialogs, panels and charts
+
+A script can be a small interface. `dialog(title)` takes the place of the prompt and gives
+the script all keys, so the model can build what a task needs: a queue of findings to
+accept or skip, a form, or a picker that shows what each choice looks like. Ask for it
+in plain words: "let me go through these one by one". While a dialog is open it also gets left clicks:
+`ui.next()` then returns `"click"` with the column and row, counted from 1 from the top-left of the dialog
+as drawn, its title line included. That makes buttons drawn as text clickable: hit-test the rectangle that
+was drawn there and show the next view. `ui.choose` and `ui.input` stay answered with keys. `ui.snapshot()` says what the front end last drew — the plain lines, with how many rows and right-edge lines were clipped — so a script can check a view fits and page or shrink it before it asks, and report what was seen.
+
+```lua
+local ui = dialog("Test times")
+ui.show{
+  {chart = "line", series = {{"unit", unit}, {"all", all}}, x = "commit", y = "seconds"},
+  {text = "enter goes on", style = "dim"},
+}
+ui.next()
+local chosen = ui.choose("Which should I look into?", names)
+```
+
+`panel(key, view)` shows something above the prompt while the script runs and you go on typing,
+such as the progress of a long job. Views have styled text, Markdown, code, labelled
+fields, and charts: `line`, `scatter`, `bar` and `spark`. The model reads all about
+them in `odla://ui.md` ([here](../crates/odla-core/src/tools/ui.md)) when it needs that.
+
+The keys you press cost no turns, and the model sees only what the script returns. While a
+dialog is open, the script does not become a [job](usage.md#long-calls). Its first line says that
+it is from the agent's script, unlike the questions of odla itself. Ctrl+C closes it, and that
+script cannot open another. What a script opened goes when it ends or is stopped.
+
+There are none in `odla "..."`, over [ACP](acp.md), for scouts, or with `tools: separate`. To
+have none at all, exclude the tool `ui`.
 
 ## Images
 

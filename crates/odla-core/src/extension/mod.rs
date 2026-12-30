@@ -9,6 +9,7 @@ pub(crate) mod agents;
 #[cfg(debug_assertions)]
 mod answered;
 mod continuations;
+mod exit;
 mod host;
 mod local;
 mod loop_guard;
@@ -38,6 +39,7 @@ pub use agents::{Activity, Agents, Delivery, Peer, forked_from, is_child, parent
 pub(crate) use host::{Held, hold};
 pub use host::{Host, JOBS, ModelCall, RoleModel, RunningCall, State as SessionState, Waiting, woken};
 pub use provider_colors::ProviderColors;
+pub(crate) use provider_colors::hex as parse_color;
 pub use redact::Redact;
 pub(crate) use host::{Call, Running, State, from, go_to_background};
 
@@ -337,6 +339,7 @@ const BUILT_IN: &[(&str, Load)] = &[
     (provider_colors::NAME, provider_colors::load),
     (redact::NAME, redact::load),
     (pane_names::NAME, pane_names::load),
+    (exit::NAME, exit::load),
 ];
 /// A stand-in that answers sign-ins from a socket, for `scripts/check-mcp.sh`.
 #[cfg(debug_assertions)]

@@ -110,6 +110,7 @@ basics(){
     keys Down Enter; ok "an arrow and Enter complete" 'n "› /try-too" Another.' 1/0
     keys C-c; await 'n "› /try"' 0; keys "/try"; await 'n Another.' 1
     keys Escape; ok "Esc closes the menu" 'n "› /try" Another.' 1/0; keys C-c; await 'n "› /try"' 0
+    keys "/he" Tab; ok "/help is offered in the menu" 'n "› /help"' 1; keys C-c; await 'n "› /help"' 0
     keys "/skills" Enter; ok "skills are listed" 'n "/try-me  Tries it."' 1
     keys "/ry-m" Tab "now" Enter; idle 3; ok "a skill is sent as typed" 'n "│  /try-me now" SKILL-BODY' 1/0
     ok "the skill's text is in the session" 'logged SKILL-BODY' 1
@@ -397,7 +398,7 @@ EOF
     keys C-s; keys M-g; ok "and one for the shell" 'n "  from-a-key" "› one" "prompt stashed"' 1/1/0
     keys C-o; ok "another key sends" 'logged "one\\ntwo"' 1; idle 1
     keys M-t; ok "a key uses a skill" 'logged "SKILL-BODY"' 1; idle 2
-    keys "/help" C-o; ok "/help has the keys as they are" 'all | tr -s "\n " " " | grep -cF "Ctrl+O sends or steers; Enter or Shift+Enter or Ctrl+J inserts a newline;"' 1
+    keys "/help" C-o; ok "/help has the keys as they are" 'all | tr -s "\n " " " | grep -cF "Ctrl+O sends or steers"' 1
     keys "/reply" C-o; ok "/reply has them, too" 'n "Ctrl+O sends all"' 1
     keys "an answer" C-o; ok "and sends with them" 'n "  an answer" "sends all"' 1/0; idle 3
     keys C-l; ok "the others stay" 'n "Enter select"' 1
@@ -469,7 +470,7 @@ reload(){
     leave; $X clear-history; start "export ODLA_RELOAD_FROM='$T/work'; " -c
     keys "/reload" Enter; ok "failed reload shows diagnostics" 'n "Cargo install failed"' 1
     ok "failed reload leaves installed Odla unchanged" installed "$was"
-    keys "/help" Enter; ok "failed reload leaves Odla usable" 'n "Enter sends or steers"' 1
+    keys "/help" Enter; ok "failed reload leaves Odla usable" 'n "Enter  sends or steers"' 1
     keys "/compact" Enter
     ok "/compact uses the configured model and sends it the older history" 'logged MOCK-COMPACTION-SUMMARY' 1
     ok "/compact keeps the active model and effort" 'n "glm-5.3-flash 1M H ·"' 1
