@@ -11,7 +11,7 @@ use ratatui::text::{Line, Span};
 
 use super::code::Code;
 use super::text::{clean, wrap};
-use super::{SPIN, SPINNER, cut, dim, markdown, screen};
+use super::{SPIN, SPINNER, chart, cut, dim, markdown, screen};
 
 /// The most rows of one panel.
 const ROWS: usize = 10;
@@ -22,7 +22,7 @@ pub fn lines(view: &View, width: usize) -> Vec<Line<'static>> {
 }
 
 /// [`lines`] in at most `most` rows, where a Fields block cuts its own rows
-/// whole fields at a time instead of leaving the cut to whoever cuts the result.
+/// whole fields at a time, and a chart is drawn lower, instead of leaving the cut to whoever cuts the result.
 pub fn lines_within(view: &View, width: usize, most: usize) -> Vec<Line<'static>> {
     let now = SystemTime::now();
     let mut out = Vec::new();
@@ -30,6 +30,7 @@ pub fn lines_within(view: &View, width: usize, most: usize) -> Vec<Line<'static>
     for block in &view.0 {
         let got = match block {
             Block::Fields { title, back, rows } => fields(title.as_ref(), *back, rows, width, now, room),
+            Block::Chart(chart) => chart::lines(chart, width, room),
             _ => block_parts(block, width, now).into_iter().flat_map(|(line, wraps)| if wraps { wrap(&line, width, &[]) } else { vec![cut(line, width)] }).collect(),
         };
         room = room.saturating_sub(got.len());
@@ -57,6 +58,7 @@ fn block_parts(block: &Block, width: usize, now: SystemTime) -> Vec<(Line<'stati
         Block::Markdown(text) => markdown::render(&clean(text), width).into_iter().map(|line| (line, false)).collect(),
         // Already laid out for this width, so there is nothing left to wrap.
         Block::Fields { title, back, rows } => fields(title.as_ref(), *back, rows, width, now, usize::MAX).into_iter().map(|line| (line, false)).collect(),
+        Block::Chart(chart) => chart::lines(chart, width, usize::MAX).into_iter().map(|line| (line, false)).collect(),
     }
 }
 
@@ -195,10 +197,12 @@ impl Panels {
     /// Those at `place`, in a third of `height` at most: the prompt has to stay in view.
     pub fn lines(&self, place: Place, width: usize, height: usize) -> Vec<Line<'static>> {
         let mut out = Vec::new();
+        let most = (height / 3).max(1);
+        let rows = ROWS.min(most);
         for panel in self.0.values().filter(|panel| panel.place == place) {
-            out.extend(limited(lines_within(&panel.view, width, ROWS), ROWS, width));
+            out.extend(limited(lines_within(&panel.view, width, rows), rows, width));
         }
-        limited(out, (height / 3).max(1), width)
+        limited(out, most, width)
     }
 
     /// How soon they look different without being set again.

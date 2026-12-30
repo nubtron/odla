@@ -27,6 +27,7 @@ use crate::model::{Delta, Effort, ModelClient, ModelError, ReplyTime, Request, T
 use crate::session::{Session, TreeNode, Used, ran_message};
 use crate::skills;
 use crate::view::{Line, Panel, View};
+use crate::tools::ui::{self, Screen};
 use crate::tools::{self, Bash, Tool, ToolCtx, ToolMode, ToolOutput, ToolSpec, lua};
 
 /// How much longer a call gets once something came in. Most end within that, and
@@ -1447,7 +1448,20 @@ impl Caller {
             let (made, ended) = (&AtomicUsize::new(0), &AtomicUsize::new(0));
             let runs = codes.into_iter().zip(1..).map(|(code, number)| async move {
                 let in_turn = &Mutex::new(lua::InTurn::default());
+                // Closes what the script shows once it ends or is stopped.
+                let screen = &tokio::sync::Mutex::new(Screen::new(self.hooks.host.clone()));
                 let mut output = lua::run(json!({"code": code}), &self.tools, &self.cwd, &self.lua, &this.stop, false, move |mut calls| async move {
+                    if calls.iter().any(|call| call.name == ui::NAME) {
+                        let [call] = &mut calls[..] else {
+                            return calls.iter().map(|_| ToolOutput::error("dialogs and panels cannot be used with parallel")).collect();
+                        };
+                        let step = async { screen.lock().await.run(call.arguments.take()).await };
+                        return vec![tokio::select! {
+                            biased;
+                            () = this.stop.cancelled() => ToolOutput::error("[Cancelled]"),
+                            output = step => output,
+                        }];
+                    }
                     let started = Instant::now();
                     let shown: Vec<ToolCall> = calls
                         .iter()

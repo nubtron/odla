@@ -38,6 +38,7 @@ pub use agents::{Activity, Agents, Delivery, Peer, forked_from, is_child, parent
 pub(crate) use host::{Held, hold};
 pub use host::{Host, JOBS, ModelCall, RoleModel, RunningCall, State as SessionState, Waiting, woken};
 pub use provider_colors::ProviderColors;
+pub(crate) use provider_colors::hex as parse_color;
 pub use redact::Redact;
 pub(crate) use host::{Call, Running, State, from, go_to_background};
 

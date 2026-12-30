@@ -86,7 +86,8 @@ fn hash(name: &str) -> usize {
     name.bytes().fold(0usize, |hash, byte| (hash ^ byte as usize).wrapping_mul(0x0100_0193))
 }
 
-fn hex(text: &str) -> Option<Color> {
+/// A colour like `#a277d6`.
+pub(crate) fn hex(text: &str) -> Option<Color> {
     let text = text.strip_prefix('#').unwrap_or(text);
     let part = |at: usize| u8::from_str_radix(text.get(at..at + 2)?, 16).ok();
     if text.len() != 6 {

@@ -237,6 +237,7 @@ fn describe(tool: &ToolSpec) -> String {
              answers for each item: decide(lines, {{auth=\"Is this code about signing in?\"}}, {{each=true}})[1].auth",
             tool.description
         ),
+        super::ui::NAME => tool.description.clone(),
         super::mcp::NAME => format!(
             "- mcp.<server>.<tool>{{name=value, ...}}: call a tool of an MCP server. Returns a table: text has the \
              answer, and data the same as a table if it is JSON. {}\n\

@@ -3,6 +3,8 @@
 
 use std::time::SystemTime;
 
+use serde::Deserialize;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Color {
     /// The terminal's own.
@@ -133,6 +135,111 @@ pub enum Block {
     /// out for the width it has, with a value hanging under its own start, so a
     /// wrapped row stays inside whatever marks the block.
     Fields { title: Option<Line>, back: Color, rows: Vec<Field> },
+    Chart(Chart),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChartKind {
+    Line,
+    Scatter,
+    /// A row for each series, with a bar for its last value.
+    Bar,
+    /// A row for each series, with all its values and the last one as a number.
+    Spark,
+}
+
+/// Values to draw, in whatever way fits the width there is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chart {
+    pub kind: ChartKind,
+    pub series: Vec<Series>,
+    /// What the axes are.
+    pub x: String,
+    pub y: String,
+    /// The rows of a line or scatter chart, with its axes.
+    pub height: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Series {
+    pub name: String,
+    pub points: Vec<(f64, f64)>,
+}
+
+/// [`Series::new`] lets in no value that differs from itself.
+impl Eq for Series {}
+
+impl Series {
+    /// More would not be seen, as a pane rarely has 200 columns, of two dots each.
+    const MAX: usize = 400;
+
+    /// Leaves out what is no number, and of very many points all but the lows and highs.
+    pub fn new(name: impl Into<String>, mut points: Vec<(f64, f64)>) -> Self {
+        points.retain(|(x, y)| x.is_finite() && y.is_finite());
+        if points.len() > Self::MAX {
+            let part = points.len().div_ceil(Self::MAX / 2);
+            points = points.chunks(part).flat_map(|part| {
+                let by = |a: &&(f64, f64), b: &&(f64, f64)| a.1.total_cmp(&b.1);
+                let (low, high) = (part.iter().min_by(by), part.iter().max_by(by));
+                let mut both: Vec<_> = low.into_iter().chain(high).copied().collect();
+                both.sort_by(|a, b| a.0.total_cmp(&b.0));
+                both
+            }).collect();
+        }
+        Self { name: name.into(), points }
+    }
+
+    pub fn last(&self) -> Option<f64> {
+        self.points.last().map(|point| point.1)
+    }
+}
+
+impl Chart {
+    pub fn new(kind: ChartKind, series: Vec<Series>) -> Result<Self, String> {
+        let most = if matches!(kind, ChartKind::Line | ChartKind::Scatter) { 8 } else { 50 };
+        if series.len() > most {
+            return Err(format!("this chart can have {most} series, not {}", series.len()));
+        }
+        if series.iter().all(|series| series.points.is_empty()) {
+            return Err("the chart has no values".into());
+        }
+        Ok(Self { kind, series, x: String::new(), y: String::new(), height: 12 })
+    }
+
+    /// The lowest and highest x, and the same of y.
+    pub fn bounds(&self) -> [(f64, f64); 2] {
+        let all = || self.series.iter().flat_map(|series| &series.points);
+        let of = |values: &mut dyn Iterator<Item = f64>| values.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), value| (low.min(value), high.max(value)));
+        [of(&mut all().map(|point| point.0)), of(&mut all().map(|point| point.1))]
+    }
+
+    /// A line for each series, where nothing can be drawn.
+    fn plain(&self) -> impl Iterator<Item = String> {
+        self.series.iter().map(|series| {
+            let Some(last) = series.last() else { return format!("{}: no values", series.name) };
+            if series.points.len() == 1 {
+                return format!("{}: {}", series.name, number(last, last));
+            }
+            let (low, high) = series.points.iter().fold((last, last), |(low, high), point| (low.min(point.1), high.max(point.1)));
+            let show = |value| number(value, high - low);
+            format!("{}: {} to {}, last {}", series.name, show(low), show(high), show(last))
+        })
+    }
+}
+
+/// `value` with as many decimals as tell values apart that differ by a part of `range`.
+pub fn number(value: f64, range: f64) -> String {
+    let range = range.abs();
+    for (from, size, unit) in [(1e9, 1e9, "G"), (1e6, 1e6, "M"), (1e4, 1e3, "k")] {
+        if range >= from {
+            let text = format!("{:.1}", value / size);
+            return format!("{}{unit}", text.trim_end_matches(".0"));
+        }
+    }
+    let decimals = if range > 0.0 { (2.0 - range.log10().floor()).clamp(0.0, 6.0) as usize } else { 2 };
+    let text = format!("{value:.decimals$}");
+    if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_owned() } else { text }
 }
 
 /// Blocks below each other.
@@ -223,6 +330,7 @@ impl View {
                         }
                     }
                 }
+                Block::Chart(_) => {}
             }
         }
         self
@@ -239,6 +347,7 @@ impl View {
             Block::Code { text, .. } | Block::Markdown(text) => text.len(),
             Block::Lines { lines, .. } => lines.iter().map(line).sum(),
             Block::Fields { title, rows, .. } => title.iter().map(line).sum::<usize>() + rows.iter().map(|field| line(&field.label) + line(&field.value)).sum::<usize>(),
+            Block::Chart(chart) => chart.x.len() + chart.y.len() + chart.series.iter().map(|series| size_of::<Series>() + series.name.len() + size_of_val(&series.points[..])).sum::<usize>(),
         }).sum()
     }
 
@@ -265,6 +374,7 @@ impl View {
                     lines.extend(title.iter().map(text));
                     lines.extend(rows.iter().flat_map(|field| [&field.label, &field.value]).map(text));
                 }
+                Block::Chart(chart) => lines.extend(chart.plain()),
             }
         }
         lines.join("\n")
@@ -284,6 +394,12 @@ impl View {
             }
         }
         lines
+    }
+}
+
+impl From<Chart> for View {
+    fn from(chart: Chart) -> Self {
+        Self(vec![Block::Chart(chart)])
     }
 }
 
@@ -336,6 +452,24 @@ mod tests {
     fn a_view_as_plain_text() {
         let view = View::from("a\nb").and(View::code("sh", "ls x")).and(View::card(Some("head".into()), Color::Gray, vec![Field::new("Goal", Line(vec![Span::spinner(Style::WARN), " x".into()]))]));
         assert_eq!(view.plain(), "a\nb\nls x\nhead\nGoal\n\u{25d0} x");
+    }
+
+    #[test]
+    fn a_long_series_keeps_its_peaks() {
+        let points = (0..10_000).map(|x| (f64::from(x), if x == 5003 { 99.0 } else { f64::from(x % 7) })).chain([(1e5, f64::NAN)]);
+        let series = Series::new("a", points.collect());
+        assert!(series.points.len() <= Series::MAX && series.points.contains(&(5003.0, 99.0)));
+        assert!(series.points.is_sorted_by(|a, b| a.0 <= b.0));
+        let chart = Chart::new(ChartKind::Line, vec![series]).unwrap();
+        assert_eq!(chart.bounds()[1], (0.0, 99.0));
+        assert!(View::from(chart).plain().starts_with("a: 0 to 99, last "));
+        assert!(Chart::new(ChartKind::Line, vec![Series::new("a", vec![(f64::NAN, 1.0)])]).is_err());
+    }
+
+    #[test]
+    fn numbers_are_as_exact_as_their_range() {
+        let shown = [(5.0, 5.0), (0.125, 0.5), (1000.25, 0.5), (2_500_000.0, 5e6), (15_000.0, 2e4), (0.0, 0.0)].map(|(value, range)| number(value, range));
+        assert_eq!(shown, ["5", "0.125", "1000.25", "2.5M", "15k", "0"]);
     }
 
     #[test]

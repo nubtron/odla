@@ -16,7 +16,7 @@
   - `trust`: which projects may bring instructions and skills
   - `images`: those that the model is shown
   - `duration`: how long something took, written as the two largest units
-  - `tools`: read, write, edit, glob, bash, `decide`, `ask`, `mcp`,
+  - `tools`: read, write, edit, glob, bash, `decide`, `ask`, `mcp`, dialogs of scripts (`ui`),
     those about the session, and `run_parallel` to call them from scripts
   - `extension`: compiled-in extensions, shared pane workflows, and the terminal adapter interface
   - `settings`: the rest of `init.lua`
