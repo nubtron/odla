@@ -37,11 +37,12 @@ impl Tool for Ui {
             name: NAME.into(),
             description: format!(
                 "- dialog(title): a full terminal UI that you build, in place of the user's prompt, with keys, lists, text fields and charts. \
-                 Use it when the user asks for one, or has many things to go through or pick from; ask a single question in chat. \
+                 Use it when the user asks for one, has many things to go through or pick from, or wants to see something that moves or \
+                 can be explored; ask a single question and draw a still diagram in chat. \
                  Returns ui with ui.show(view), ui.next() for a key, ui.choose(view, options), ui.input(view) and ui.close().\n\
                  - panel(key, view): show something near the prompt while the script runs, such as progress; without a view, close it.\n  \
                  A view is text, or a list of parts such as {{markdown=}}, {{code=, language=}} or {{chart=\"line\", series=}}. \
-                 Read {GUIDE_PATH} before you first use either."
+                 Read {GUIDE_PATH} before you first use either: it also has how to draw and animate."
             ),
             parameters: json!({"type": "object", "properties": {"step": {"type": "string"}}, "required": ["step"]}),
         }
