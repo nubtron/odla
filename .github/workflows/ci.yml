@@ -54,3 +54,22 @@ jobs:
       # (bash there is Git Bash, signals are job-control signals).
       - name: Check
         run: cargo check --locked --workspace --lib --bins
+  windows-tests:
+    name: Windows tests (informational)
+    # The suite is still Unix-shaped in places; run it on PRs to see the
+    # damage without blocking the check job above.
+    if: github.event_name == 'pull_request'
+    runs-on: windows-2022
+    continue-on-error: true
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install NASM (aws-lc-sys needs it on MSVC)
+        run: choco install nasm --no-progress -y
+      - name: Set up Rust
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Tests
+        run: cargo test --locked --workspace

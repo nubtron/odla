@@ -99,20 +99,24 @@ fn look_up(service: &str) -> anyhow::Result<Option<Key>> {
 }
 
 fn lookup_password(service: &str, account: &str) -> anyhow::Result<Option<Vec<u8>>> {
-    if cfg!(windows) {
-        bail!("the keychain is not available on Windows yet; use `secrets = \"plain\"` and `cache_in_keychain = false`");
+    #[cfg(windows)]
+    {
+        return windows_lookup(service, account);
     }
-    let output = if cfg!(target_os = "macos") {
-        run("security", &["find-generic-password", "-s", service, "-a", account, "-w"], "")?
-    } else {
-        run("secret-tool", &["lookup", "service", service, "account", account], "")?
-    };
-    if output.status.success() {
-        return Ok(Some(output.stdout));
+    #[cfg(not(windows))]
+    {
+        let output = if cfg!(target_os = "macos") {
+            run("security", &["find-generic-password", "-s", service, "-a", account, "-w"], "")?
+        } else {
+            run("secret-tool", &["lookup", "service", service, "account", account], "")?
+        };
+        if output.status.success() {
+            return Ok(Some(output.stdout));
+        }
+        // 44: there is no such entry. `secret-tool` says nothing then.
+        let missing = if cfg!(target_os = "macos") { output.status.code() == Some(44) } else { output.stderr.is_empty() };
+        if missing { Ok(None) } else { Err(refused(&output)) }
     }
-    // 44: there is no such entry. `secret-tool` says nothing then.
-    let missing = if cfg!(target_os = "macos") { output.status.code() == Some(44) } else { output.stderr.is_empty() };
-    if missing { Ok(None) } else { Err(refused(&output)) }
 }
 
 /// The key goes through standard input, as all users can see arguments.
@@ -122,16 +126,21 @@ fn keep(key: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn store_password(service: &str, account: &str, password: &str, replace: bool) -> anyhow::Result<Output> {
-    if cfg!(windows) {
-        bail!("the keychain is not available on Windows yet; use `secrets = \"plain\"` and `cache_in_keychain = false`");
+fn store_password(service: &str, account: &str, password: &str, _replace: bool) -> anyhow::Result<Output> {
+    #[cfg(windows)]
+    {
+        return windows_store(service, account, password);
     }
-    if cfg!(target_os = "macos") {
-        // All three values are constants or base64, so the interactive command needs no quoting.
-        let update = if replace { "-U " } else { "" };
-        run("security", &["-i"], &format!("add-generic-password {update}-s {service} -a {account} -w {password}\n"))
-    } else {
-        run("secret-tool", &["store", &format!("--label={service}"), "service", service, "account", account], password)
+    #[cfg(not(windows))]
+    {
+        let replace = _replace;
+        if cfg!(target_os = "macos") {
+            // All three values are constants or base64, so the interactive command needs no quoting.
+            let update = if replace { "-U " } else { "" };
+            run("security", &["-i"], &format!("add-generic-password {update}-s {service} -a {account} -w {password}\n"))
+        } else {
+            run("secret-tool", &["store", &format!("--label={service}"), "service", service, "account", account], password)
+        }
     }
 }
 
@@ -266,4 +275,62 @@ mod tests {
             assert_eq!(open_with(&key, broken, "here"), None);
         }
     }
+}
+#[cfg(windows)]
+fn windows_target(service: &str, account: &str) -> Vec<u16> {
+    format!("odla/{service}/{account}").encode_utf16().chain([0]).collect()
+}
+
+#[cfg(windows)]
+fn windows_lookup(service: &str, account: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    use windows_sys::Win32::{
+        Foundation::GetLastError,
+        Security::Credentials::{CREDENTIALW, CRED_TYPE_GENERIC, CredFree, CredReadW},
+    };
+    let target = windows_target(service, account);
+    let mut found: *mut CREDENTIALW = std::ptr::null_mut();
+    // SAFETY: `target` outlives the call and `found` is valid for the result.
+    let shown = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut found) };
+    if shown == 0 {
+        // SAFETY: reading the last error needs no arguments.
+        let error = unsafe { GetLastError() };
+        // ERROR_NOT_FOUND: there is no such entry.
+        if error == 1168 {
+            return Ok(None);
+        }
+        bail!("the keychain: CredReadW failed with {error}");
+    }
+    // SAFETY: `found` came from CredReadW, and is freed below.
+    let credential = unsafe { &*found };
+    let blob = unsafe { std::slice::from_raw_parts(credential.CredentialBlob, credential.CredentialBlobSize as usize) }.to_vec();
+    // SAFETY: `found` came from CredReadW and has not been freed.
+    unsafe { CredFree(found) };
+    Ok(Some(blob))
+}
+
+#[cfg(windows)]
+fn windows_store(service: &str, account: &str, password: &str) -> anyhow::Result<Output> {
+    use std::os::windows::process::ExitStatusExt as _;
+    use windows_sys::Win32::{
+        Foundation::GetLastError,
+        Security::Credentials::{CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CredWriteW},
+    };
+    let target = windows_target(service, account);
+    let user: Vec<u16> = account.encode_utf16().chain([0]).collect();
+    let blob = password.as_bytes();
+    let mut credential: CREDENTIALW = unsafe { std::mem::zeroed() };
+    credential.Type = CRED_TYPE_GENERIC;
+    credential.TargetName = target.as_ptr();
+    credential.CredentialBlobSize = blob.len() as u32;
+    credential.CredentialBlob = blob.as_ptr() as *mut u8;
+    credential.Persist = CRED_PERSIST_LOCAL_MACHINE;
+    credential.UserName = user.as_ptr();
+    // SAFETY: the strings and blob outlive the call, and CredWriteW copies them.
+    let shown = unsafe { CredWriteW(&credential, 0) };
+    if shown == 0 {
+        // SAFETY: reading the last error needs no arguments.
+        let error = unsafe { GetLastError() };
+        bail!("the keychain: CredWriteW failed with {error}");
+    }
+    Ok(Output { status: std::process::ExitStatus::from_raw(0), stdout: Vec::new(), stderr: Vec::new() })
 }
