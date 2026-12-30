@@ -64,6 +64,9 @@ process ids of the rest. A program started directly with `&` that resets its sig
 as Node.js does, may not be recognized as a background job. Once a job is recognized,
 its child processes in the same process group go on too. Stopping a call stops everything.
 
+A command has no terminal, so none can take it from odla: `ssh` and `sudo` cannot ask for a
+password, and an interactive shell such as `zsh -ic` runs without job control.
+
 Lua globals, including functions and tables, last between scripts in the live
 session. The next script can use `sources` above, but not the local `repo`.
 Use `local` for temporary data and `sources = nil` to release a saved value.
