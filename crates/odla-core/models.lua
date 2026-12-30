@@ -29,7 +29,7 @@ agents.scout = {
     .. "not diagnoses or recommendations. It changes no files.",
   model = "scout",
   skills = false,
-  exclude_tools = {"write", "edit", "status", "ask", "ask_user", "ui", "compact", "pane_run", "pane_wait"},
+  exclude_tools = {"write", "edit", "status", "ask", "ask_user", "ui", "compact", "exit", "pane_run", "pane_wait"},
   prompt = [[
 You are a scout for odla, a coding agent. Investigate only what you are asked and report it. Your last message is the report. Whoever reads it sees nothing else of your work, so it has to stand on its own.
 - In a codebase, search before reading broadly, and read only the parts that matter. Follow important references, then stop. Use only read-only commands, and cite files with line numbers.

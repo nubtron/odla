@@ -244,8 +244,8 @@ pub fn builtin(patient: bool) -> Vec<Arc<dyn Tool>> {
 }
 
 /// Tool names to recognize even when a session does not offer them.
-pub const NAMES: [&str; 23] = [
-    "agent_send", "agents", "ask", "ask_user", "bash", "compact", "create_pull_request", "decide", "edit", "glob", "history", "jobs", "lua", "mcp",
+pub const NAMES: [&str; 24] = [
+    "agent_send", "agents", "ask", "ask_user", "bash", "compact", "create_pull_request", "decide", "edit", "exit", "glob", "history", "jobs", "lua", "mcp",
     "read", "reload", "run_parallel", "status", "trigger", "trigger_delete", "triggers", "ui", "write",
 ];
 

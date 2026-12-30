@@ -1,10 +1,10 @@
 #!/bin/bash
 # Checks extensions and their settings in the interface, against a mock server.
-# Usage: scripts/check-extensions.sh path/to/odla [section...]   (all: fire keep judge continuations lua settings guard recap ui)
+# Usage: scripts/check-extensions.sh path/to/odla [section...]   (all: fire keep judge continuations lua settings guard recap ui leave)
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); shift
 # Each section has a home of its own, as they count what is in the sessions there.
 if [ $# != 1 ]; then
-  out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; sections=${*:-fire keep judge continuations lua settings guard recap ui}
+  out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; sections=${*:-fire keep judge continuations lua settings guard recap ui leave}
   for section in $sections; do "$here/check-extensions.sh" "$B" "$section" > "$out/$section" 2>&1 & done; wait
   for section in $sections; do cat "$out/$section"; done; exit
 fi
@@ -211,6 +211,19 @@ ok "off takes it away" "$(gone 3 'Recap')" 0
 set_up 'extensions.recap = false'; open
 key /recap Enter
 ok "off means no command" "$(until_ 3 'There is no command or skill /recap.')" 1
+}
+
+leave(){
+set_up; open
+key 'lua:print(exit())' Enter
+local end=$((SECONDS+5)); while X has-session -t s 2>/dev/null && [ $SECONDS -lt $end ]; do sleep .1; done
+ok "the exit tool closes odla" "$(X has-session -t s 2>/dev/null && echo yes || echo gone)" gone
+ok "its result is in the session" "$(grep -c 'Odla exits after the calls' "$T"/home/sessions/*/*.jsonl)" 1
+open --session "$(grep -l 'Odla exits after the calls' "$T"/home/sessions/*/*.jsonl)"
+ok "the session opens again, the exit call in it" "$(until_ 5 'print(exit())')/$(n 'ended while')" 2/0
+set_up 'extensions.exit = false'; open
+key 'lua:print("is", exit)' Enter; until_ 5 LAST-LINE > /dev/null
+ok "and turned off has no exit tool" "$(shot | grep -cE 'is +nil')" 1
 }
 
 "$1"

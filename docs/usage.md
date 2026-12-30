@@ -21,7 +21,7 @@ in `~/.odla/init.lua`. See [What is shown](#what-is-shown).
 - **`/retry`** asks for the reply that failed or was stopped, without adding a message. When none is missing it says so.
 - **`/fork-pane`** goes on in a [copy of the session](sessions.md) in a new pane when a [terminal adapter](extensions.md#terminal-adapters) is active.
 - **`/sleep`** takes less memory until the next key or message; see [Sleeping](#sleeping).
-- **Ctrl+C** twice, **Ctrl+D** in the empty editor or **`/quit`** exits, and prints the command that resumes the session: `odla --session <id>`, for the same directory.
+- **Ctrl+C** twice, **Ctrl+D** in the empty editor or **`/quit`** exits, and prints the command that resumes the session: `odla --session <id>`, for the same directory. The model's `exit` tool does the same, only when asked to (see the `exit` extension).
 - **Esc** stops the work, but not [jobs](#long-calls); `/help` lists the commands.
 - **Esc Esc** with an empty editor or **`/tree`** opens the current session's tree when idle.
 

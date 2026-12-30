@@ -1599,6 +1599,7 @@ impl App {
                 }
             },
             Event::Panel { extension, key, panel } => self.panels.set(extension, key, panel),
+            Event::Exit => self.quit = true,
             Event::Idle(outcome) => {
                 if self.leaving.take().is_some() {
                     self.unstash();
