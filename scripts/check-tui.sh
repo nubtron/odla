@@ -87,6 +87,7 @@ EOF
 
 basics(){
     ok "one status at start" 'n "glm-5.3-flash 1M "' 1
+    ok "the prompt has no rules around it" 'all | grep -cE "^─+$"' 0
     ok "a new session shows the peaks and the name" 'n "╱╲╱╲╱" "╭───╮ ╭───┤"' 1/1
     ok "the wide logo has a sky and the prompt has a hint" 'n "✦" "Ask odla…" "Recent sessions"' 1/1/1
     keys "hello" Enter; idle 1; keys "usetool" Enter; idle 2
@@ -126,6 +127,7 @@ basics(){
     keys Escape; ok "stopped" 'n Stopped.' 1; ok "queued prompt is back in the editor" 'n "› queued next"' 1
     keys C-c; keys "line one" S-Enter "line two" C-j "line three"
     ok "Shift+Enter and Ctrl+J insert newlines" 'n "  line two" "  line three"' 1/1
+    resize 90 8; ok "a short pane sheds the descriptive status" 'all | grep -cE "^glm-5.3-flash L .*% *$"' 1
     resize 90 5; resize 90 30
     ok "one status after a very short pane" 'n "glm-5.3-flash 1M "' 1
     keys C-c; await 'n "  line two"' 0; keys "/resume" Enter; ok picker 'n "now  hello"' 1

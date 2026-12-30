@@ -20,7 +20,6 @@ mod shell;
 mod sleep;
 mod status;
 mod text;
-mod tip;
 mod trust;
 mod view;
 
@@ -68,7 +67,6 @@ pub use sleep::{Woken, take_draft};
 use sleep::Seen;
 use status::Speed;
 use text::{clean, wrap};
-use tip::Tip;
 use approval::Approval;
 use trust::{Answer, Question};
 use view::Panels;
@@ -309,8 +307,6 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     let mut drawn = Instant::now();
     let mut dirty = false;
     while !app.quit {
-        let idle = app.is_free() && app.leaving.is_none();
-        app.tip.wait(idle, Instant::now());
         let wait = if dirty { Some(FRAME) } else { app.working.map(|_| SPIN).or_else(|| app.moves()) };
         let next = wait.map(|wait| drawn + wait).into_iter().chain(app.reflow_at).chain(app.recent_at).chain(app.jobs_at).min();
         // All that happens is drawn.
@@ -329,12 +325,6 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                 app.draw(&mut screen)?;
                 drawn = Instant::now();
                 dirty = false;
-                continue;
-            }
-            () = until(app.tip.at()), if !dirty => {
-                app.tip.show(&app.keys);
-                // Showing a tip is not activity for the sleep timer.
-                app.draw(&mut screen)?;
                 continue;
             }
             () = until(sleep) => app.sleepy = Some(false),
@@ -564,7 +554,6 @@ struct App {
     sleepy: Option<bool>,
     asleep: bool,
     editor: Editor,
-    tip: Tip,
     /// A few session titles, dropped at the first key.
     welcome: Option<OnceLock<Vec<(String, String)>>>,
     /// A prompt put aside while something else is sent first.
@@ -711,7 +700,6 @@ impl App {
             sleepy: None,
             asleep: false,
             editor: Editor::new(),
-            tip: Tip::default(),
             welcome: None,
             stash: None,
             picker: None,
@@ -1395,50 +1383,44 @@ impl App {
         lines.extend(self.panels.lines(Place::Above, width, height));
         let room = width.saturating_sub(2).max(1);
         let editor = self.editor.lines(room as u16);
-        // On very short screens give the editor priority over the rules and panels.
+        // On very short screens give the editor priority over the panels and the fuller status.
         let below = if let Some(menu) = &self.menu {
-            menu.lines(width, height.saturating_sub(editor.len() + 4))
+            menu.lines(width, height.saturating_sub(editor.len() + 2))
         } else {
             self.panels.lines(Place::Below, width, height)
         };
-        let rules = height >= editor.len() + below.len() + 4;
-        let rule = || Line::styled("─".repeat(width), dim());
-        if rules {
-            lines.push(rule());
-        }
+        // Short screens shed the status's descriptive parts (window, place, cost): see status().
+        let short = height < editor.len() + below.len() + 6;
         for (at, line) in editor.into_iter().enumerate() {
             let mut spans = vec![Span::styled(if at == 0 { "› " } else { "  " }, Color::Cyan)];
             spans.extend(line.spans);
             if at == 0 && self.editor.is_empty() {
-                if let Some(tip) = self.tip.span() {
-                    spans.push(tip);
-                } else {
-                    let hint = if self.working.is_some() { "Steer odla…" } else { "Ask odla…" };
-                    spans.push(Span::styled(hint, dim()));
-                    let used: usize = spans.iter().map(Span::width).sum();
-                    if width >= used + 8 {
-                        spans.push(Span::styled(format!("{:>space$}", "/help", space = width - used), dim()));
-                    }
+                let hint = if self.working.is_some() { "Steer odla…" } else { "Ask odla…" };
+                spans.push(Span::styled(hint, dim()));
+                let used: usize = spans.iter().map(Span::width).sum();
+                if width >= used + 8 {
+                    spans.push(Span::styled(format!("{:>space$}", "/help", space = width - used), dim()));
                 }
             }
             lines.push(cut(Line::from(spans), width));
         }
-        if rules {
-            lines.push(rule());
-        }
         lines.extend(below);
-        lines.push(cut(self.status(width), width));
+        lines.push(cut(self.status(width, short), width));
         lines
     }
 
-    fn status(&self, width: usize) -> Line<'static> {
+    // On a short screen (`short`) the descriptive parts — window, place and cost — give way,
+    // keeping the model, effort, context share and anything that needs attention.
+    fn status(&self, width: usize, short: bool) -> Line<'static> {
         if self.quit_asked {
             return Line::styled("Press Ctrl+C again to exit", dim());
         }
         let effort = (!self.setup.efforts.is_empty()).then_some(self.setup.effort);
-        let usage = status::usage(self.context, self.setup.shared.host.state().cost);
+        let cost = self.setup.shared.host.state().cost;
+        let usage = status::usage(self.context, if short { None } else { cost });
         let color = self.setup.shared.host.provider_color(&self.setup.model.provider).and_then(view::color);
-        let mut spans = status::model(self.setup.model.short_name(), self.setup.context_window(), effort, color);
+        let window = if short { None } else { self.setup.context_window() };
+        let mut spans = status::model(self.setup.model.short_name(), window, effort, color);
         let usage_width: usize = usage.iter().map(Span::width).sum();
         let room_for_label = usage_width + 2 < width;
         let width = if room_for_label { width - usage_width - 2 } else { width };
@@ -1463,12 +1445,14 @@ impl App {
         let left: usize = spans.iter().map(Span::width).sum();
         while left + width_of(&parts) + width_of(&mine) > width && parts.pop().is_some() {}
         let taken = left + width_of(&parts) + width_of(&mine);
-        let branch = self.branch.as_deref().map(clean);
-        let room = width.saturating_sub(taken + 3);
-        let place: Vec<Span> = status::place(&clean(&home_relative(&self.setup.cwd)), branch.as_deref(), room);
-        if place.iter().map(Span::width).sum::<usize>() <= room && !place.is_empty() {
-            spans.push(separator());
-            spans.extend(place);
+        if !short {
+            let branch = self.branch.as_deref().map(clean);
+            let room = width.saturating_sub(taken + 3);
+            let place: Vec<Span> = status::place(&clean(&home_relative(&self.setup.cwd)), branch.as_deref(), room);
+            if place.iter().map(Span::width).sum::<usize>() <= room && !place.is_empty() {
+                spans.push(separator());
+                spans.extend(place);
+            }
         }
         spans.extend(joined(&parts));
         spans.extend(joined(&mine));
@@ -1698,7 +1682,6 @@ impl App {
         }
         match input {
             Input::Key(key) if key.kind != KeyEventKind::Release => {
-                self.tip = Tip::default();
                 let previous_escape = self.last_escape.take();
                 let last_key = self.last_key.replace(Instant::now());
                 let control = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -1786,7 +1769,6 @@ impl App {
                 self.update_menu();
             }
             Input::Paste(text) => {
-                self.tip = Tip::default();
                 self.last_escape = None;
                 if let Some(open) = &self.dialog {
                     self.agent.send(Command::Dialog { id: open.id, input: DialogInput::Paste(text) });

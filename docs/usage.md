@@ -25,9 +25,6 @@ in `~/.odla/init.lua`. See [What is shown](#what-is-shown).
 - **Esc** stops the work, but not [jobs](#long-calls); `/help` lists the commands.
 - **Esc Esc** with an empty editor or **`/tree`** opens the current session's tree when idle.
 
-After five minutes idle with an empty prompt, odla shows a random grey 💡 tip in the
-input bar. It disappears when you press a key or paste; shortcut tips use your key bindings.
-
 The agent you are talking to asks in the chat, and goes on when you reply. An agent
 that another one started can instead open an `ask_user` dialog in its own pane:
 nobody may be looking at it, and there its last reply would go only to the agent
@@ -96,7 +93,7 @@ Shift+Enter needs a terminal that reports modified Enter keys. In tmux, use
 
 The conversation uses the terminal's theme. **◆ You** and **● Odla** mark the
 start of a turn, with its local time. `├` marks a tool call, `╰─` the answer.
-The editor sits between two rules when there is room. Code blocks have
+The editor is marked by `›`, with the status line under it; on a short screen that line sheds the window size, directory and cost, keeping the model, effort and context share. Code blocks have
 colors in Lua, shell, Rust, Python, SQL, JSON, YAML, TOML, diffs, and languages like
 JavaScript, Go, C and Java.
 
