@@ -417,7 +417,7 @@ hook, so don't read the session file or make network calls from it.
 `host.dialog()` gives an extension the place of the prompt and all keys, until it
 drops it: it shows a `View`, waits for the next input, and shows another. `Input::Click { x, y }` is a left click, 0-based columns and
 rows from the top-left of the dialog as drawn; the mouse is captured while a dialog is open, and a front end
-without one never sends it. In
+without one never sends it. `dialog.shown()` is what a front end last drew of it (`lines`, `clipped_rows`, `clipped_cols`), reported as `Input::Shown`, which `next()` never delivers; a front end that never reports one leaves it `None`. In
 `crates/odla-core/src/dialog.rs` are buttons, lists, a text field and a canvas for
 diagrams to use there. Ctrl+C always closes a dialog, and `odla "..."` has nobody to
 ask, so an extension must know what to do without an answer. Use `host.dialog_for(reason)`

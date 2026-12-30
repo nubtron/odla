@@ -44,7 +44,7 @@ use odla_core::mcp::Server;
 use odla_core::model::{Delta, Effort};
 use odla_core::config::{Config, ModelConfig};
 use odla_core::context;
-use odla_core::dialog::{Input as DialogInput, Step, WaitReason};
+use odla_core::dialog::{Input as DialogInput, Shown as DialogShown, Step, WaitReason};
 use odla_core::duration;
 use odla_core::extension::{JOBS, ShownReply, is_child, restart_others, startup_wait, woken};
 use odla_core::session::{InUse, Session, TreeNode, branch_message, branch_summary, is_summary, ran};
@@ -595,6 +595,8 @@ struct App {
     /// click falls in it, if both are known.
     dialog_top: Option<usize>,
     dialog_rows: usize,
+    /// What the dialog was last drawn as, told to whoever holds it.
+    dialog_shown: Option<DialogShown>,
     last_key: Option<Instant>,
     last_escape: Option<Instant>,
     /// There while a command's or skill's name is typed.
@@ -729,6 +731,7 @@ impl App {
             dialog: None,
             dialog_top: None,
             dialog_rows: 0,
+            dialog_shown: None,
             last_key: None,
             last_escape: None,
             menu: None,
@@ -1251,6 +1254,18 @@ impl App {
             _ => None,
         };
         self.dialog_rows = if self.dialog.is_some() { self.dialog_rows.min(drawn) } else { 0 };
+        if let Some(open) = &self.dialog
+            && let Some(mut shown) = self.dialog_shown.clone()
+        {
+            // Rows above the dialog that took the rest of the screen are
+            // not drawn either, as with a click in it.
+            let hidden = shown.lines.len() - shown.lines.len().min(drawn);
+            if hidden > 0 {
+                shown.lines.drain(..hidden);
+                shown.clipped_rows += hidden;
+            }
+            self.agent.send(Command::Dialog { id: open.id, input: DialogInput::Shown(shown) });
+        }
         Ok(())
     }
 
@@ -1362,6 +1377,7 @@ impl App {
         if let Some(open) = &self.dialog {
             let shown = open.lines();
             self.dialog_rows = shown.len();
+            self.dialog_shown = Some(open.snapshot(&shown));
             lines.extend(shown);
             return lines;
         }
@@ -1628,12 +1644,13 @@ impl App {
                 let (width, height) = terminal::size().unwrap_or((80, 24));
                 let area = dialog::area(width, height);
                 self.dialog = Some(dialog::Open::new(id, area));
+                self.dialog_shown = None;
                 self.agent.send(Command::Dialog { id, input: DialogInput::Resize(area) });
             }
             Event::Dialog { id, step } => if let Some(open) = self.dialog.as_mut().filter(|open| open.id == id) {
                 match step {
                     Step::Show(view) => open.view = view,
-                    _ => self.dialog = None,
+                    _ => { self.dialog = None; self.dialog_shown = None; }
                 }
             },
             Event::Panel { extension, key, panel } => self.panels.set(extension, key, panel),

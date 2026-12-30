@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use odla_core::dialog::{Area, Key, Press};
+use odla_core::dialog::{Area, Key, Press, Shown};
 use odla_core::view::View;
 use ratatui::text::Line;
 
@@ -57,6 +57,20 @@ impl Open {
             }
         }
         view::limited(view::lines(&self.view, width), height, width)
+    }
+
+    /// What `lines`, as drawn by [`lines`](Open::lines), left out: the plain
+    /// text of those rows, how many rows of the view are not among them, and
+    /// how many lines were cut at the right edge instead of wrapping.
+    pub fn snapshot(&self, lines: &[Line]) -> Shown {
+        let width = self.area.width.max(1);
+        let texts: Vec<String> = lines.iter().map(Line::to_string).collect();
+        // The row that says how many are left out is drawn, but is not one of them.
+        let marker = texts.iter().any(|line| line.starts_with(char::from_u32(0x2026).unwrap()));
+        let total = view::lines(&self.view, width).len();
+        let clipped_cols = view::parts(&self.view, width).into_iter().filter(|(line, wraps)| !wraps && line.width() > width).count();
+        let clipped_rows = total.saturating_sub(texts.len() - usize::from(marker));
+        Shown { lines: texts, clipped_rows, clipped_cols }
     }
 }
 
@@ -138,5 +152,15 @@ mod tests {
         let recent = Instant::now().checked_sub(Duration::from_millis(10));
         assert!(!open.click(recent));
         assert!(open.click(None));
+    }
+
+    #[test]
+    fn a_snapshot_says_what_was_cut() {
+        let view = View::drawing(vec!["0123456789ABCDEF".into(), "x".into(), "y".into(), "z".into(), "w".into(), "v".into()]);
+        let open = Open { view, ..Open::new(1, area(10, 4)) };
+        let shown = open.snapshot(&open.lines());
+        assert_eq!(shown.lines.len(), 3);
+        assert!(shown.lines[0].starts_with("012345678") && shown.lines[1] == "x" && shown.lines[2].contains("4 more"), "{:?}", shown.lines);
+        assert_eq!((shown.clipped_rows, shown.clipped_cols), (4, 1));
     }
 }

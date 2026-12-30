@@ -128,7 +128,7 @@ accept or skip, a form, or a picker that shows what each choice looks like. Ask 
 in plain words: "let me go through these one by one". While a dialog is open it also gets left clicks:
 `ui.next()` then returns `"click"` with the column and row, counted from 1 from the top-left of the dialog
 as drawn, its title line included. That makes buttons drawn as text clickable: hit-test the rectangle that
-was drawn there and show the next view. `ui.choose` and `ui.input` stay answered with keys.
+was drawn there and show the next view. `ui.choose` and `ui.input` stay answered with keys. `ui.snapshot()` says what the front end last drew — the plain lines, with how many rows and right-edge lines were clipped — so a script can check a view fits and page or shrink it before it asks, and report what was seen.
 
 ```lua
 local ui = dialog("Test times")

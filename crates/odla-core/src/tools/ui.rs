@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::time::timeout;
 
 use super::{Tool, ToolCtx, ToolOutput, ToolSpec, parse};
-use crate::dialog::{Choices, Dialog, Input, Key, Press, TextField};
+use crate::dialog::{Choices, Dialog, Input, Key, Press, Shown, TextField};
 use crate::extension::{Host, parse_color};
 use crate::view::{Block, Chart, ChartKind, Color, Field, Line, Place, Series, Span, Style, View};
 
@@ -39,7 +39,7 @@ impl Tool for Ui {
                 "- dialog(title): a full terminal UI that you build, in place of the user's prompt, with keys, lists, text fields and charts. \
                  Use it when the user asks for one, has many things to go through or pick from, or wants to see something that moves or \
                  can be explored; ask a single question and draw a still diagram in chat. \
-                 Returns ui with ui.show(view), ui.next() for a key, ui.choose(view, options), ui.input(view) and ui.close().\n\
+                 Returns ui with ui.show(view), ui.next() for a key, ui.choose(view, options), ui.input(view), ui.snapshot() and ui.close().\n\
                  - panel(key, view): show something near the prompt while the script runs, such as progress; without a view, close it.\n  \
                  A view is text, or a list of parts such as {{markdown=}}, {{code=, language=}} or {{chart=\"line\", series=}}. \
                  Read {GUIDE_PATH} before you first use either: it also has how to draw and animate."
@@ -59,6 +59,7 @@ enum Step {
     Open { title: Option<String> },
     Show { view: Value },
     Next { timeout: Option<f64> },
+    Snapshot,
     Choose {
         view: Option<Value>,
         options: Vec<String>,
@@ -140,23 +141,50 @@ impl Screen {
                         let seconds = Duration::try_from_secs_f64(seconds).map_err(|_| "timeout is not a number of seconds")?;
                         match timeout(seconds, dialog.next()).await {
                             Ok(input) => input,
-                            Err(_) => return self.data(json!({"key": "timeout"})),
+                            Err(_) => {
+                                let mut got = json!({"key": "timeout"});
+                                if let Some(shown) = dialog.shown() { got["shown"] = shown_json(&shown, false); }
+                                return self.data(got);
+                            }
                         }
                     }
                     None => dialog.next().await,
                 };
-                let got = match input {
+                let shown = dialog.shown();
+                let mut got = match input {
                     Input::Key(press) => json!({"key": name(press)}),
                     Input::Paste(text) => json!({"key": "paste", "text": text}),
                     // Lua counts from 1, as `choose` does.
                     Input::Click { x, y } => json!({"key": "click", "x": x + 1, "y": y + 1}),
                     Input::Resize(_) => json!({"key": "resize"}),
+                    // The host keeps these for `shown` and never delivers one;
+                    // this arm is only here so the match is whole.
+                    Input::Shown(_) => json!({}),
                     Input::Closed => {
                         self.refused = true;
                         json!({})
                     }
                 };
+                if let Some(shown) = shown { got["shown"] = shown_json(&shown, false); }
                 self.data(got)
+            }
+            Step::Snapshot => {
+                // The front end draws after `show`, on its own loop: wait
+                // briefly for it to say what it drew, rather than report
+                // the view before it. A front end that draws no dialog
+                // never reports, and the last one (or none) is returned.
+                let before = self.open()?.shown();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+                loop {
+                    let shown = self.open()?.shown();
+                    if let Some(drawn) = &shown && shown != before {
+                        return self.data(json!({"shown": shown_json(drawn, true)}));
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return self.data(json!({"shown": shown_json(&shown.unwrap_or_default(), true)}));
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
             }
             Step::Choose { view, options, at, keys, row } => {
                 if options.is_empty() {
@@ -179,7 +207,7 @@ impl Screen {
                             self.refused = true;
                             return self.data(json!({}));
                         }
-                        Input::Paste(_) | Input::Resize(_) | Input::Click { .. } => {}
+                        Input::Paste(_) | Input::Resize(_) | Input::Click { .. } | Input::Shown(_) => {}
                     }
                 }
             }
@@ -196,7 +224,7 @@ impl Screen {
                         Input::Key(Press { key: Key::Esc, .. }) => return self.data(json!({})),
                         Input::Key(press) => drop(field.key(press)),
                         Input::Paste(text) => field.paste(&text),
-                        Input::Resize(_) | Input::Click { .. } => {}
+                        Input::Resize(_) | Input::Click { .. } | Input::Shown(_) => {}
                         Input::Closed => {
                             self.refused = true;
                             return self.data(json!({}));
@@ -266,6 +294,13 @@ impl Drop for Screen {
             self.host.close_panel(key);
         }
     }
+}
+
+/// What a front end last drew, as counts or with its lines.
+fn shown_json(shown: &Shown, lines: bool) -> Value {
+    let mut got = json!({"rows": shown.lines.len(), "clipped_rows": shown.clipped_rows, "clipped_cols": shown.clipped_cols});
+    if lines { got["lines"] = json!(shown.lines); }
+    got
 }
 
 /// `a`, `A`, `enter`, `ctrl+x`, `shift+tab`.

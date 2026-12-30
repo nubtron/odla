@@ -35,6 +35,7 @@ and return only what you need to know.
   open the mouse is captured for it, so the terminal's own selection and links wait until it closes; a click
   outside what is drawn does not reach it. In `choose` and `input` a click does nothing. `ui.next(0.5)`
   returns `"timeout"` after so many seconds.
+- `ui.snapshot()` waits a moment for the front end to draw what `ui.show` last showed, then returns `{lines, clipped_rows, clipped_cols}`: the plain lines as drawn (a script's title line first), how many rows were left out, and how many lines were cut at the right edge. Check those before asking the user, and page or shrink a view that clips. A front end that draws no dialog never reports one, and the lines are then empty. `ui.next()` also returns those counts, without the lines, as a fifth value.
 - `ui.choose(view, options, {at=, keys=, row=})` has the user pick one of a list of texts, with the arrows
   and Enter. Returns its number, or nil after Esc. `at` is the one selected first, `keys = "yn"`
   gives each a letter, and `row = true` puts them next to each other.
