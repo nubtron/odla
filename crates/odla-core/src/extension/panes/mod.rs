@@ -69,11 +69,13 @@ pub const TOOL_NAMES: &[&str] = &["agent", "pane_run", "pane_wait"];
 
 const FORK_COMMAND: CommandSpec = CommandSpec { name: "fork-pane", about: "Go on in a copy of this session in a new pane." };
 const COMMANDS: &[CommandSpec] = &[
-    FORK_COMMAND,
+    FORK_COMMAND, CLOSE_AGENTS, FOCUS_AGENT,
     CommandSpec { name: "diff", about: "Show the uncommitted changes in a popup." },
     CommandSpec { name: "log", about: "Show the whole session in a popup." },
 ];
-const FORK_ONLY: &[CommandSpec] = &[FORK_COMMAND];
+const CLOSE_AGENTS: CommandSpec = CommandSpec { name: "close-agents", about: "Close this session's agent panes that have reported." };
+const FOCUS_AGENT: CommandSpec = CommandSpec { name: "focus-agent", about: "Focus an agent's pane, by the pane id it returned: /focus-agent %7" };
+const NO_POPUP: &[CommandSpec] = &[FORK_COMMAND, CLOSE_AGENTS, FOCUS_AGENT];
 
 enum Update {
     Session { id: String, file: PathBuf, cwd: PathBuf, start: Option<bool> },
@@ -98,6 +100,8 @@ struct Connection {
     changed: Notify,
     updates: Option<mpsc::UnboundedSender<Update>>,
     initial_work: AtomicBool,
+    /// The prompt to wake with when a pane reports, by pane, from `when_done`.
+    waits: Mutex<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Default)]
@@ -111,7 +115,7 @@ impl Panes {
         let (send, receive) = mpsc::unbounded_channel();
         let connection = Arc::new(Connection {
             workspace, opening: Mutex::new(()), opened: Notify::new(), changed: Notify::new(),
-            updates: interactive.then_some(send), initial_work: initial_work.into(),
+            updates: interactive.then_some(send), initial_work: initial_work.into(), waits: Mutex::new(Default::default()),
         });
         if interactive {
             tokio::spawn(updates(Arc::clone(&connection.workspace), receive));
@@ -180,6 +184,11 @@ impl Panes {
         self.connection.changed.notify_one();
     }
 
+    /// The prompt asked for with when_done for `pane`, taken away so it is used once.
+    pub(super) async fn take_wait(&self, pane: &str) -> Option<String> {
+        self.connection.waits.lock().await.remove(pane)
+    }
+
     pub(super) async fn pending_children(&self) -> bool {
         working_agents(&**self.workspace()).await.is_ok_and(|children| !children.is_empty())
     }
@@ -217,6 +226,10 @@ impl Extension for Panes {
             tools.extend(self.launch.agents.iter().cloned().map(|kind| {
                 Arc::new(Agent { opener: opener.clone(), kind }) as _
             }));
+            tools.push(Arc::new(Stop(opener.clone())));
+        }
+        if interactive && host.extension::<super::Agents>().is_some() {
+            tools.push(Arc::new(WhenDone { connection: Arc::clone(&self.connection), host: host.clone() }));
         }
         tools
     }
@@ -227,11 +240,18 @@ impl Extension for Panes {
         } else if self.workspace().can_show_popup() {
             COMMANDS
         } else {
-            FORK_ONLY
+            NO_POPUP
         }
     }
 
     async fn command(&self, name: &str, arguments: &str, host: &Host) -> anyhow::Result<String> {
+        if name == "focus-agent" {
+            let pane = arguments.trim();
+            ensure!(!pane.is_empty() && !pane.contains(char::is_whitespace), "Use /focus-agent <pane id>.");
+            ensure!(self.workspace().panes().await?.iter().any(|open| open.id == pane), "no pane {pane} here");
+            self.workspace().focus(pane).await?;
+            return Ok(String::new());
+        }
         ensure!(arguments.is_empty(), "Use /{name} without arguments.");
         let cwd = host.cwd().context("There is no working directory.")?;
         match name {
@@ -246,6 +266,7 @@ impl Extension for Panes {
                 command.extend_from_slice(b" | less -R");
                 self.workspace().popup(" Session ", &cwd, &command).await?;
             }
+            "close-agents" => return close_reported(&**self.workspace()).await,
             "fork-pane" => {
                 let (_, file) = host.session().context("There is nothing in this session yet.")?;
                 ensure!(tokio::fs::try_exists(&file).await?, "There is nothing in this session yet.");
@@ -472,6 +493,25 @@ fn unneeded<'a>(panes: &'a [Pane], owner: &str) -> Vec<&'a str> {
         .collect()
 }
 
+/// Close this session's reported agent panes that are not being looked at, for `/close-agents`.
+async fn close_reported(workspace: &dyn TerminalWorkspace) -> anyhow::Result<String> {
+    let current = workspace.current_pane();
+    let mut closed = 0;
+    for pane in workspace.panes().await? {
+        if pane.owner.as_deref() == Some(current) && pane.result.is_some() && pane.status != Status::Working && !pane.visible
+            && workspace.close(&pane.id).await.is_ok() {
+            closed += 1;
+        }
+    }
+    Ok(if closed == 0 {
+        "No reported agent pane to close.".into()
+    } else if closed == 1 {
+        "Closed 1 reported agent pane.".into()
+    } else {
+        format!("Closed {closed} reported agent panes.")
+    })
+}
+
 async fn working_agents(workspace: &dyn TerminalWorkspace) -> anyhow::Result<Vec<AgentPane>> {
     let (agents, working) = tree(&workspace.panes().await?, workspace.current_pane());
     Ok(if working { agents } else { Vec::new() })
@@ -624,7 +664,14 @@ async fn report(host: Host, connection: Arc<Connection>) {
             };
             let output = job.record.output(false).await.unwrap_or_else(|error| format!("[{error:#}]"));
             let output = if output.is_empty() { "[No output]" } else { &output };
-            host.report(&format!("The {kind} in the pane {} ({}) {how}\n\n{output}", job.record.description.pane, cut(task)));
+            let pane = &job.record.description.pane;
+            let message = format!("The {kind} in the pane {pane} ({}) {how}\n\n{output}", cut(task));
+            // A prompt asked for with when_done replaces the usual report text, once.
+            let text = match connection.waits.lock().await.remove(pane) {
+                Some(prompt) => format!("{prompt}\n\n{message}"),
+                None => message,
+            };
+            host.report(&text);
             job.record.remove();
         }
         if jobs.iter().any(|job| job.end == End::Runs) {
@@ -696,6 +743,96 @@ fn started(record: Record, workspace: &dyn TerminalWorkspace, panes: &[Pane]) ->
         None => End::Closed,
     };
     Some(Started { record, end })
+}
+
+struct Stop(Opener);
+
+#[derive(Deserialize)]
+struct StopArgs {
+    pane: String,
+}
+
+#[async_trait]
+impl Tool for Stop {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "agent_stop".into(),
+            description: "Stop an agent this session started, by the pane id its launch returned. Its pane closes \
+                          and it sends no report; its session is kept, so agent_send can ask it more by session id. \
+                          To redirect it instead, use agent_send.".into(),
+            parameters: json!({"type": "object", "properties": {"pane": {"type": "string", "description": "The pane id returned when the agent was started"}}, "required": ["pane"]}),
+        }
+    }
+
+    fn show(&self, arguments: &Map<String, Value>) -> View {
+        argument(arguments, "pane").into()
+    }
+
+    async fn run(&self, arguments: Value, _ctx: &ToolCtx) -> ToolOutput {
+        let args: StopArgs = match parse(arguments) {
+            Ok(args) => args,
+            Err(output) => return output,
+        };
+        let Some((session, _)) = self.0.host.session() else { return ToolOutput::error("There is no session") };
+        let workspace = self.0.connection.workspace.clone();
+        let records = record::all(&session).await.unwrap_or_default();
+        let Some(record) = records.iter().find(|record| record.description.pane == args.pane && record.description.instance == workspace.instance() && record.description.agent) else {
+            return ToolOutput::error(format!("No agent pane {} started by this one", args.pane));
+        };
+        // Taken away first, so its end is not also reported as a quit.
+        record.remove();
+        match workspace.close(&args.pane).await {
+            Ok(()) => {
+                self.0.connection.changed.notify_one();
+                ToolOutput::ok(format!("Stopped the agent in pane {}.", args.pane))
+            }
+            Err(error) => ToolOutput::error(format!("Could not close pane {}: {error:#}", args.pane)),
+        }
+    }
+}
+
+struct WhenDone {
+    connection: Arc<Connection>,
+    host: Host,
+}
+
+#[derive(Deserialize)]
+struct WhenDoneArgs {
+    pane: String,
+    prompt: String,
+}
+
+#[async_trait]
+impl Tool for WhenDone {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "when_done".into(),
+            description: "Wake yourself with `prompt` when the agent in `pane` reports, instead of the usual report \
+                          text: the prompt goes first, then what it was told and its reply. It does not block: you keep \
+                          working meanwhile, and steering, triggers and other reports still reach you. One prompt per \
+                          pane; asking again replaces it.".into(),
+            parameters: json!({"type": "object", "properties": {"pane": {"type": "string", "description": "The pane id returned when the agent was started"}, "prompt": {"type": "string", "description": "What to wake yourself with, such as what to do with its reply"}}, "required": ["pane", "prompt"]}),
+        }
+    }
+
+    fn show(&self, arguments: &Map<String, Value>) -> View {
+        format!("{}: {}", argument(arguments, "pane"), argument(arguments, "prompt")).into()
+    }
+
+    async fn run(&self, arguments: Value, _ctx: &ToolCtx) -> ToolOutput {
+        let args: WhenDoneArgs = match parse(arguments) {
+            Ok(args) => args,
+            Err(output) => return output,
+        };
+        let Some((session, _)) = self.host.session() else { return ToolOutput::error("There is no session") };
+        let workspace = &*self.connection.workspace;
+        let records = record::all(&session).await.unwrap_or_default();
+        if !records.iter().any(|record| record.description.pane == args.pane && record.description.instance == workspace.instance() && record.description.agent) {
+            return ToolOutput::error(format!("No running agent pane {} from this one; it may have reported already", args.pane));
+        }
+        self.connection.waits.lock().await.insert(args.pane, args.prompt.clone());
+        ToolOutput::ok(format!("Will wake with: {}", args.prompt))
+    }
 }
 
 struct Run(Opener);
@@ -1057,7 +1194,7 @@ mod tests {
         let host = Host::new(|_| None);
         assert!(host.terminal_workspace().is_none());
         let hooks = Hooks::new(&[Arc::new(panes.clone())], &host, mpsc::unbounded_channel().0);
-        assert_eq!(hooks.commands(), FORK_ONLY);
+        assert_eq!(hooks.commands(), NO_POPUP);
         assert_eq!(hooks.tools().count(), 0);
         let terminal = host.terminal_workspace().unwrap();
         let opened = terminal.open(OpenPane {

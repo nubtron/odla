@@ -119,6 +119,10 @@ pub trait TerminalWorkspace: Send + Sync {
     /// Panes in creation order, including kept panes where the process ended.
     async fn panes(&self) -> anyhow::Result<Vec<Pane>>;
     async fn close(&self, pane: &str) -> anyhow::Result<()>;
+    /// Make `pane` the active pane, switching to its window where the terminal has them.
+    async fn focus(&self, _pane: &str) -> anyhow::Result<()> {
+        bail!("this terminal cannot focus a pane")
+    }
     /// Record changes so `panes` can see them from other Odla processes. Starting
     /// work clears the last result and acknowledgment. A new result is unseen.
     /// Clearing a pane also takes away its topic.

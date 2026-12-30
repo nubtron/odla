@@ -364,10 +364,16 @@ impl Setup {
             "You are odla, a coding agent working in the user's terminal. Use the tools to inspect and change \
              files and to run commands. Read a file before you edit it. Check your work when you can. Be concise.",
         );
+        let agents = if self.shared.panes.is_some() {
+            "Agents started in panes work while you do, and do not block you: start several at once for independent \
+             questions or side tasks, then do other work. When nothing is left that does not need their replies, end \
+             your turn: each reply wakes you, and steering and triggers still reach you meanwhile. To be woken with \
+             words of your own when one reports, use when_done.\n\n"
+        } else { "" };
         let mut system = format!("{task}\n\nEach round of calls costs time. Before one, think of everything you can already do that does \
              not need another result, such as files to read, searches, commands and checks, and do it all at once. \
              Tool calls of one reply run at the same time, so make one that needs another only once you have its result.\n\n\
-             Working directory: {}", self.cwd.display());
+             {agents}Working directory: {}", self.cwd.display());
         for file in context::load(&self.cwd, self.trusted()) {
             system += &format!("\n\n# Instructions from {}\n\n{}", file.path.display(), file.text.trim());
         }
@@ -474,8 +480,8 @@ impl Setup {
             agents.push(Kind {
                 name: "agent".into(),
                 model: self.model.name.clone(),
-                about: "Give a task to another agent like you. It costs as much as you do: use it when the user asks \
-                        for it, or for separate work that is large."
+                about: "Give a task to another agent like you. Use it for separate work that is large, or to fan \
+                        out independent tasks at once; it costs as much as you do, so the task is worth delegating."
                     .into(),
                 command: command(&["--model", &self.model.name, "--effort", self.effort.name()]),
                 trust: self.trust_argument(),
