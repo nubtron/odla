@@ -164,14 +164,13 @@ own, so another can be added; the journal records decisions; `within` is a predi
 
 1. **Done: `at`, `wait_for` and `watch`, with the journal, `/triggers`, `prompt` and `run`.**
    `extensions.monitor` in `init.lua` gets a message with the new name.
-2. **Done: `only_if`.** The limit of 0.25 was tried with jev-1.16 on 12 comments: 6 real status
-   updates to leave out, and 6 made-up requests, as there were no real ones at hand. "Does this
-   comment ask for a change to the code?" gave 0.03 to 0.12 for the first and 0.47 to 0.99 for
-   the others; lowest were a bug that was only reported or hinted at. With "or report a problem
-   with the code" added, those got 0.85 and more, but 4 of the updates got 0.76 to 0.95, as
-   they told of problems that were fixed, and only 2 were left out. Use real events in the
-   journal to choose a cutoff; it now records the rule used as well as the scores. See
-   [Extensions](extensions.md) for criteria, inline Lua filters, and per-trigger limits.
+2. **Done: `only_if`.** An event is left out only when the decision model is
+   surely no (below `sure_no`, 0.25 by default). Use real events in the
+   journal to choose a cutoff; it records the rule used as well as the scores.
+   The jev-1.16 trial behind the default — 12 comments, and how much the
+   scores moved with the wording of the question — is kept in the odla
+   knowledge base, not here. See [Extensions](extensions.md) for criteria,
+   inline Lua filters, and per-trigger limits.
 3. **`listen`, and missions,** each when there is a use for it.
 
 Checks: `cargo test triggers`, and `scripts/check-extensions.sh` in the interface.
