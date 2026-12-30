@@ -122,13 +122,13 @@ impl Item {
                 // No hanging indent of its own: the rail timeline() puts in front
                 // of every row already aligns the wrapped ones under the first.
                 let body = prompt_lines(text, body_width(width), Style::new().add_modifier(Modifier::BOLD), &[]);
-                lines.extend(timeline(body, width, true));
+                lines.extend(timeline(body, width, true, false));
                 lines.push(heading("● Odla", Color::Cyan, clock.as_deref(), width));
                 lines
             }
             Self::Reply { text, shown, more } => {
                 let body = markdown::render(shown.as_ref().unwrap_or(text), body_width(width));
-                timeline(body, width, *more)
+                timeline(body, width, *more, true)
             }
             Self::Thought(text) => thought_lines(text, width),
             Self::Note(text, style) => {
@@ -335,10 +335,16 @@ pub fn body_width(width: usize) -> usize {
     if width >= 20 { width - 2 } else { width }
 }
 
-pub fn timeline(mut lines: Vec<Line<'static>>, width: usize, more: bool) -> Vec<Line<'static>> {
+/// The rail in front of a block. While `more` follows it, every line
+/// continues the rail; otherwise the first line ends it with `╰`. A block
+/// that `starts` one of the agent's messages begins with a `┤` notch, so
+/// two messages sent one after another are not read as one where what came
+/// between them -- a call -- is hidden.
+pub fn timeline(mut lines: Vec<Line<'static>>, width: usize, more: bool, starts: bool) -> Vec<Line<'static>> {
     if body_width(width) < width {
         for (i, line) in lines.iter_mut().enumerate() {
-            let rail = if more { Span::styled("│ ", dim()) }
+            let rail = if more && starts && i == 0 { Span::styled("┤ ", dim()) }
+                else if more { Span::styled("│ ", dim()) }
                 else if i == 0 { Span::styled("╰ ", Color::Cyan) }
                 else { Span::raw("  ") };
             line.spans.insert(0, rail);
@@ -391,6 +397,20 @@ mod tests {
         let lines = text(&printed.lines(20, HIDDEN));
         assert_eq!(lines, ["◆ You          10:24", "│ hi", "● Odla         10:24", "├ bash  ls", "├ bash  ls", "╰ done"]);
         assert_eq!(text(&printed.lines(9, HIDDEN))[0], "◆ You");
+    }
+
+    #[test]
+    fn an_agent_message_starts_with_a_notch() {
+        // In compact view the call between two messages is hidden, so
+        // without the notch they would read as one message.
+        let compact = Shows { results: false, thinking: false, compact: true };
+        let more = |text: &str| Item::Reply { text: text.into(), shown: None, more: true };
+        let mut printed = Printed::default();
+        printed.add(more("- one\n- still one"), 40, compact);
+        printed.add(tool("x"), 40, compact);
+        printed.add(more("two"), 40, compact);
+        printed.add(reply("done"), 40, compact);
+        assert_eq!(text(&printed.lines(40, compact)), ["┤ • one", "│ • still one", "┤ two", "╰ done"]);
     }
 
     #[test]
@@ -590,7 +610,7 @@ mod tests {
         }
         assert_eq!(printed.last_reply(), ["one", "two"]);
         let lines = text(&printed.lines(40, SHOWN));
-        assert!(lines.contains(&"│ ONE".into()) && !lines.contains(&"one".into()));
+        assert!(lines.contains(&"┤ ONE".into()) && !lines.contains(&"one".into()));
     }
 
     #[test]

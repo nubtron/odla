@@ -92,7 +92,7 @@ Shift+Enter needs a terminal that reports modified Enter keys. In tmux, use
 `set -s extended-keys on` and `set -s extended-keys-format csi-u`.
 
 The conversation uses the terminal's theme. **◆ You** and **● Odla** mark the
-start of a turn, with its local time. `├` marks a tool call, `╰` the answer.
+start of a turn, with its local time. `├` marks a tool call, `╰` the answer, and a `┤` in the rail the start of a message that more follows.
 The editor is marked by `›`, with the status line under it; on a short screen that line sheds the window size, directory and cost, keeping the model, effort and context share. Code blocks have
 colors in Lua, shell, Rust, Python, SQL, JSON, YAML, TOML, diffs, and languages like
 JavaScript, Go, C and Java.
