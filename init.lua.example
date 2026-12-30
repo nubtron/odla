@@ -116,6 +116,8 @@
 -- Off unless set: asks before a pull request to any other repository.
 --extensions["pr-guard"] = {allowed = {"me/my-project"}}
 
+--logo = "small" -- Spines without the sunset; "big" (default) includes it where it fits
+
 -- Keys -----------------------------------------------------------------------------
 
 -- What a key does in the prompt: an action of odla, or a command as you would type it.

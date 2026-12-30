@@ -122,8 +122,12 @@ ok "a sign-in that goes stale" "$(browser stale)" "Signed in."
 sleep 2.1
 ok "a stale sign-in is forgotten when it is used" "$(say 'lua:print(pcall(mcp.stale.search_issues{text = "x"}))' | grep -c 'sign in first')$(test -e "$T/home/mcp-auth/stale.json"; echo $?)" "11"
 
-$X new-session -d -x 200 -y 40 -e ODLA_TEST_SIGN_IN_SOCKET=$T/signin.sock "$B --hide-compact"; sleep 1; shot(){ $X capture-pane -p -S - ; }
-ok "servers at the start" "$(shot | grep -c 'atlassian, broken')" 1
+$X new-session -d -x 200 -y 40 -e ODLA_TEST_SIGN_IN_SOCKET=$T/signin.sock "$B --hide-compact"
+shot(){ $X capture-pane -p -S - ; }
+for i in $(seq 100); do shot | grep -q 'glm-5.3-flash 1M ' && break; sleep .1; done
+ok "server count at the start" "$(shot | grep -c 'MCP: [1-9]')" 1
+$X send-keys /context Enter; sleep .4
+ok "/context names the servers" "$(shot | grep -c 'atlassian, broken')" 1
 $X send-keys "/mcp" Enter; sleep .4; found=$(shot | grep -cE '^(→ |  )(●|○) atlassian .*dcr/mcp · needs sign-in$')
 $X send-keys "slack"; sleep .4; found="$found$(shot | grep -cE '^(→ |  )(●|○) slack .*own/mcp · signed in$')"; ok "/mcp" "$found" 11
 $X send-keys End; sleep .4; for i in $(seq 20); do shot | grep -qE '^(→ |  )(●|○) looker .*stdio · not for main$' && break; $X send-keys End; sleep .2; done; ok "/mcp shows those for other agents" "$(shot | grep -cE '^(→ |  )(●|○) looker .*stdio · not for main$')" 1

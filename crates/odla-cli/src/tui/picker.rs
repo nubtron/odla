@@ -266,8 +266,8 @@ impl Picker {
         };
         let title = match &self.query {
             Some(query) if models => Line::from(vec![
-                Span::styled("Model  › ", bold), Span::raw(clean(query)), Span::styled("▏", accent),
-                Span::styled(if query.is_empty() { "type to search" } else { "" }, dim()),
+                Span::styled("› ", bold), Span::raw(clean(query)), Span::styled("▏", accent),
+                Span::styled(if query.is_empty() { "Filter models…" } else { "" }, dim()),
             ]),
             Some(query) if servers => Line::from(vec![
                 Span::styled("MCP servers  › ", bold), Span::raw(clean(query)), Span::styled("▏", accent),
@@ -290,7 +290,12 @@ impl Picker {
             }
             None => Line::styled("Resume a session (Enter opens, Esc cancels)", dim()),
         };
-        let mut lines = vec![cut(title, width)];
+        let mut lines = Vec::new();
+        if models && height >= 8 {
+            lines.push(Line::styled("─".repeat(width), dim()));
+            lines.push(cut(Line::styled("Choose a model", Modifier::BOLD), width));
+        }
+        lines.push(cut(title, width));
         if tree {
             lines.push(cut(Line::from(vec![
                 Span::styled("Alt+Enter", bold),
@@ -464,7 +469,7 @@ fn fuzzy(name: &str, query: &str) -> Option<usize> {
     Some(score)
 }
 
-fn age(time: SystemTime) -> String {
+pub(super) fn age(time: SystemTime) -> String {
     let minutes = time.elapsed().unwrap_or_default().as_secs() / 60;
     match minutes {
         0 => "now".into(),

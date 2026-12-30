@@ -92,7 +92,14 @@ struct Session {
     running: bool,
     /// What the panel showed, and the transcript it was made from: a timer
     /// that finds the same transcript again makes nothing.
-    shown: Option<(u64, View)>,
+    shown: Option<Summary>,
+}
+
+struct Summary {
+    hash: u64,
+    text: String,
+    at: SystemTime,
+    expanded: bool,
 }
 
 type Sessions = Arc<Mutex<HashMap<String, Session>>>;
@@ -110,11 +117,11 @@ impl Extension for Recap {
     }
 
     fn commands(&self) -> &'static [CommandSpec] {
-        &[CommandSpec { name: NAME, about: "Show a summary of this session below the prompt; off takes it away" }]
+        &[CommandSpec { name: NAME, about: "Summarise this session; toggle folds or expands, full prints it, off hides it" }]
     }
 
     fn keys(&self) -> &'static [(&'static str, &'static str)] {
-        &[("alt+r", "/recap")]
+        &[("alt+r", "/recap"), ("alt+u", "/recap toggle")]
     }
 
     async fn command(&self, _: &str, arguments: &str, host: &Host) -> anyhow::Result<String> {
@@ -125,13 +132,26 @@ impl Extension for Recap {
                 host.spawn(async move { generate(spawned, sessions, id, role, true).await; });
                 Ok(String::new())
             }
+            "toggle" | "full" => {
+                let Some((id, _)) = host.session() else { bail!("There is no session yet.") };
+                let mut sessions = self.sessions.lock().unwrap();
+                let Some(summary) = sessions.get_mut(&id).and_then(|session| session.shown.as_mut()) else {
+                    bail!("No recap yet. Use /recap to make one.");
+                };
+                if arguments.trim() == "full" {
+                    return Ok(summary.text.clone());
+                }
+                summary.expanded = !summary.expanded;
+                host.panel(PANEL, Place::Below, summary.view());
+                Ok(String::new())
+            }
             "off" => {
                 let Some((id, _)) = host.session() else { bail!("There is no session yet.") };
                 take(&self.sessions, &id);
                 host.close_panel(PANEL);
                 Ok(String::new())
             }
-            _ => bail!("Use /recap, or /recap off to take the panel away."),
+            _ => bail!("Use /recap, /recap toggle, /recap full or /recap off."),
         }
     }
 
@@ -239,31 +259,8 @@ fn take(sessions: &Sessions, id: &str) {
     }
 }
 
-/// Claim making a recap for `id`, giving back the panel it replaces. `None`
-/// when one is already being made.
-fn claim(sessions: &Sessions, id: &str) -> Option<Option<View>> {
-    let mut sessions = sessions.lock().unwrap();
-    sessions.retain(|kept, _| kept == id);
-    let session = sessions.entry(id.to_owned()).or_default();
-    if session.running {
-        return None;
-    }
-    session.running = true;
-    Some(session.shown.as_ref().map(|(_, view)| view.clone()))
-}
-
-fn settled(sessions: &Sessions, id: &str, shown: Option<(u64, View)>) {
-    let mut sessions = sessions.lock().unwrap();
-    if let Some(session) = sessions.get_mut(id) {
-        session.running = false;
-        if shown.is_some() {
-            session.shown = shown;
-        }
-    }
-}
-
 enum Outcome {
-    Shown(View, u64),
+    Shown(String, u64),
     Same,
     Empty,
     /// The session this was for is no longer open: say nothing there.
@@ -273,33 +270,40 @@ enum Outcome {
 
 /// Make the panel anew, unless it already says what the session now is.
 async fn generate(host: Host, sessions: Sessions, id: String, role: String, manual: bool) {
-    let Some(previous) = claim(&sessions, &id) else { return };
-    match run(&host, &sessions, &id, &role, manual).await {
-        Outcome::Shown(view, hash) => {
-            host.panel(PANEL, Place::Below, view.clone());
-            settled(&sessions, &id, Some((hash, view)));
+    {
+        let mut sessions = sessions.lock().unwrap();
+        sessions.retain(|kept, _| kept == &id);
+        let session = sessions.entry(id.clone()).or_default();
+        if session.running {
+            return;
         }
-        Outcome::Same | Outcome::Gone => settled(&sessions, &id, None),
+        session.running = true;
+    }
+    let outcome = run(&host, &sessions, &id, &role, manual).await;
+    let mut sessions = sessions.lock().unwrap();
+    let Some(session) = sessions.get_mut(&id) else { return };
+    session.running = false;
+    match outcome {
+        Outcome::Shown(text, hash) => {
+            let expanded = session.shown.as_ref().is_some_and(|summary| summary.expanded);
+            let summary = Summary { hash, text, at: SystemTime::now(), expanded };
+            host.panel(PANEL, Place::Below, summary.view());
+            session.shown = Some(summary);
+        }
+        Outcome::Same | Outcome::Gone => {}
         Outcome::Empty => {
             host.close_panel(PANEL);
-            {
-                let mut sessions = sessions.lock().unwrap();
-                if let Some(session) = sessions.get_mut(&id) {
-                    session.running = false;
-                    session.shown = None;
-                }
-            }
+            session.shown = None;
             if manual {
                 host.note("Nothing to recap yet.");
             }
         }
         Outcome::Failed(why) => {
             // What stood there stands again; only the spinner goes.
-            match &previous {
-                Some(view) => host.panel(PANEL, Place::Below, view.clone()),
+            match &session.shown {
+                Some(summary) => host.panel(PANEL, Place::Below, summary.view()),
                 None => host.close_panel(PANEL),
             }
-            settled(&sessions, &id, None);
             host.note(format!("Recap failed: {why}"));
         }
     }
@@ -320,7 +324,7 @@ async fn run(host: &Host, sessions: &Sessions, id: &str, role: &str, manual: boo
     }
     let hash = fingerprint(&full);
     if !manual {
-        let shown = sessions.lock().unwrap().get(id).and_then(|session| session.shown.as_ref().map(|(hash, _)| *hash));
+        let shown = sessions.lock().unwrap().get(id).and_then(|session| session.shown.as_ref().map(|summary| summary.hash));
         if shown == Some(hash) {
             return Outcome::Same;
         }
@@ -331,8 +335,13 @@ async fn run(host: &Host, sessions: &Sessions, id: &str, role: &str, manual: boo
         Err(error) => return Outcome::Failed(format!("{error:#}")),
     };
     match summarise(&model, &full).await {
-        Ok(text) if !tidied(&text).is_empty() => Outcome::Shown(panel_view(&tidied(&text), SystemTime::now()), hash),
-        Ok(_) => Outcome::Failed("the model wrote nothing".into()),
+        Ok(text) => {
+            let text = tidied(&text);
+            if text.is_empty() {
+                return Outcome::Failed("the model wrote nothing".into());
+            }
+            Outcome::Shown(start(&text, SHOWN).to_owned(), hash)
+        }
         Err(error) => Outcome::Failed(format!("{error:#}")),
     }
 }
@@ -361,11 +370,29 @@ fn loading() -> View {
     View::from(Line(vec![Span::spinner(Style::ACCENT), Span::new(" Recap — summarising this session", Style::DIM)]))
 }
 
-/// The panel: when it was made, which the front end keeps up to date on its
-/// own, and the summary under it.
-fn panel_view(text: &str, at: SystemTime) -> View {
-    let title = Line(vec![Span::new("Recap", Style::STRONG), "  ".into(), Span::since(at, Style::DIM)]);
-    View::from(title).and(View::markdown(text.trim().to_owned())).shortened(SHOWN)
+impl Summary {
+    fn view(&self) -> View {
+        let (arrow, hint) = if self.expanded { ("▾  ", "collapse    /recap full") } else { ("▸  ", "expand") };
+        let title = Line(vec![
+            Span::new(arrow, Style::ACCENT), Span::new("Recap", Style::STRONG), "  ".into(),
+            Span::since(self.at, Style::DIM), Span::new(format!(" ago    Alt+u  {hint}"), Style::DIM),
+        ]);
+        if self.expanded {
+            return View::drawing(vec![title]).and(View::markdown(self.text.clone())).shortened(SHOWN);
+        }
+        // Cut each row at the pane edge; wrapping would push out the prompt.
+        let lines = self.text.lines().map(str::trim).filter(|line| !line.is_empty());
+        let bullets = lines.clone().filter_map(|line| {
+            ["- ", "* ", "+ ", "• "].into_iter().find_map(|prefix| line.strip_prefix(prefix)).map(str::trim_start)
+        });
+        let mut rows = vec![title];
+        let row = |text: &str| Line(vec![Span::new(" · ", Style::DIM), text.into()]);
+        rows.extend(bullets.take(2).map(row));
+        if rows.len() == 1 {
+            rows.extend(lines.take(2).map(row));
+        }
+        View::drawing(rows)
+    }
 }
 
 /// The summary with no heading of its own, as the panel already has one.
@@ -517,8 +544,29 @@ mod tests {
     }
 
     #[test]
+    fn compact_rows_never_wrap_and_expansion_keeps_the_original_summary_and_age() {
+        let text = format!("Intro\n\n- {}\n  continuation\n* second\n- third", "long ".repeat(50));
+        let at = SystemTime::UNIX_EPOCH;
+        let mut summary = Summary { hash: 0, text: text.clone(), at, expanded: false };
+        let compact = summary.view();
+        assert!(matches!(compact.0.as_slice(), [Block::Lines { wraps: false, lines }] if lines.len() == 3));
+        assert!(compact.plain().starts_with("▸  Recap"));
+        assert!(compact.plain().contains("expand\n · long"));
+        assert!(compact.plain().ends_with("\n · second"));
+        summary.expanded = true;
+        let expanded = summary.view();
+        assert!(expanded.plain().starts_with("▾  Recap"));
+        assert!(expanded.plain().contains("/recap full\nIntro"));
+        assert_eq!(expanded.0[1], Block::Markdown(text));
+        assert_eq!(compact.moving().next(), Some(&crate::view::Content::Since(at)));
+        assert_eq!(compact.moving().next(), expanded.moving().next());
+        summary.expanded = false;
+        assert_eq!(summary.view(), compact);
+    }
+
+    #[test]
     fn the_panel_is_cut_down_to_reading_length() {
-        let view = panel_view(&"word ".repeat(2_000), SystemTime::UNIX_EPOCH);
+        let view = Summary { hash: 0, text: "word ".repeat(2_000), at: SystemTime::UNIX_EPOCH, expanded: true }.view();
         let Block::Markdown(text) = &view.0[1] else { panic!("{view:?}") };
         assert!(text.chars().count() < SHOWN, "{}", text.chars().count());
     }

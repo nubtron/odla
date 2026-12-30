@@ -46,6 +46,14 @@ pub(crate) fn minutes(minutes: f64) -> Option<Duration> {
     Duration::try_from_secs_f64(minutes * 60.0).ok().filter(|time| !time.is_zero())
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Logo {
+    #[default]
+    Big,
+    Small,
+}
+
 /// The model, provider and agent settings from one file.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -65,6 +73,7 @@ struct File {
     mcp_idle_after: Option<f64>,
     /// Whether the results of tools are shown at the start, as Ctrl+O toggles.
     show_results: Option<bool>,
+    logo: Option<Logo>,
     /// Models by what they are for. These names go wherever a model is named.
     roles: BTreeMap<String, Role>,
     /// See [`Config::agents`].
@@ -482,6 +491,10 @@ impl Config {
         minutes(self.files.iter().rev().find_map(|file| file.mcp_idle_after).unwrap_or(MCP_IDLE_AFTER))
     }
 
+    pub fn logo(&self) -> Logo {
+        self.files.iter().rev().find_map(|file| file.logo).unwrap_or_default()
+    }
+
     /// Whether the results of tools are shown at the start.
     pub fn show_results(&self) -> bool {
         self.files.iter().rev().find_map(|file| file.show_results).unwrap_or(false)
@@ -670,6 +683,14 @@ mod tests {
         // 0 turns the other timer off, so this one is all there is.
         assert_eq!(after(&format!("{only}providers.codex = {{defaults = {{cache_minutes = 0}}}}"), known), ten);
         assert_eq!(after(&format!("{only}providers.a = {{defaults = {{cache_minutes = 5}}}}"), unknown), None);
+    }
+
+    #[test]
+    fn logo_sizes() {
+        assert_eq!(config("").unwrap().logo(), Logo::Big);
+        assert_eq!(config("logo = 'small'").unwrap().logo(), Logo::Small);
+        assert_eq!(config("logo = 'big'").unwrap().logo(), Logo::Big);
+        assert!(config("logo = 'huge'").is_err());
     }
 
     #[test]
