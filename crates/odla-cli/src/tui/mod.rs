@@ -10,7 +10,6 @@ mod keys;
 mod lua;
 mod markdown;
 mod menu;
-pub(crate) mod pane;
 mod picker;
 mod printed;
 mod reload;
@@ -29,7 +28,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, Event as Input, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags, poll, read,
@@ -41,19 +39,17 @@ use odla_core::agent::{Agent, Command, Event, Outcome, PromptKind, Why};
 use odla_core::message::{AssistantContent, AssistantMessage, Message, ToolCall, UserContent};
 use odla_core::mcp::Server;
 use odla_core::model::{Delta, Effort};
-use odla_core::paths;
 use odla_core::config::{Config, ModelConfig};
 use odla_core::context;
 use odla_core::dialog::{Input as DialogInput, Step, WaitReason};
 use odla_core::duration;
-use odla_core::extension::{JOBS, ShownReply, restart_others, startup_wait, woken};
+use odla_core::extension::{JOBS, ShownReply, is_child, restart_others, startup_wait, woken};
 use odla_core::session::{InUse, Session, TreeNode, branch_message, branch_summary, is_summary, ran};
 use odla_core::settings::Settings;
 use odla_core::skills;
+use odla_core::sys::Signals;
 use odla_core::tools::ToolOutput;
-use odla_core::tools::tmux::{self, quote};
 use odla_core::view::{Place, View};
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
 use crate::{Asked, Setup, context_window, model_infos, not_restored, open_page};
@@ -61,12 +57,11 @@ use answers::Answers;
 use editor::Editor;
 use keys::{Action, Binding, Keys};
 use menu::Menu;
-use pane::Pane;
 use picker::{Choice, Picker, ServerAction, ServerRow};
 use printed::{Item, Output, Printed, Row};
 pub use printed::Shows;
 use screen::Screen;
-pub use sleep::Woken;
+pub use sleep::{Woken, take_draft};
 use sleep::Seen;
 use status::Speed;
 use text::{clean, wrap};
@@ -104,9 +99,7 @@ const HELP: &str = "Esc stops the work.\n\
 Esc Esc or /tree browses branches when idle; Alt+Enter there also sums up the one you leave.\n\
 /reply answers the last reply part by part, with each part quoted above its answer.\n\
 /new (or /clear)  /resume  /compact  /retry  /reload [all|force]  /reload-quick [all|force]  /model [provider/model or role]  /effort <level>  /unstash  /skills  /mcp  /trust  /stats  /quit\n\
-/fork-tmux goes on in a copy of this session too, in a new tmux pane.\n\
 /sleep takes less memory until the next key or message.\n\
-/diff and /log show the uncommitted changes and the whole session, in a tmux popup.\n\
 /<skill> <what to do> uses a skill. Tab completes a name after /.";
 
 const NO_EFFORT: &str = "Odla sends this model no effort.";
@@ -221,9 +214,8 @@ fn read_inputs() -> Inputs {
 pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: Option<String>, before: Before) -> anyhow::Result<()> {
     let mut raw = RawMode::enter()?;
     let mut screen = Screen::new(stdout());
-    let mut hangup = signal(SignalKind::hangup())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    let asks = setup.unanswered() && !tmux::is_child();
+    let mut signals = Signals::new()?;
+    let asks = setup.unanswered() && !is_child();
     // Keys typed before the question can be seen are no answer to it.
     while asks && poll(Duration::ZERO)? {
         read()?;
@@ -233,11 +225,12 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     if asks {
         let cwd = setup.cwd.clone();
         let session = match &start { Start::Open(session, _) => Some(session.id.as_str()), _ => None };
-        let answered = startup_wait(&cwd, session, WaitReason::Trust, async {
+        let pane = setup.shared.panes.as_ref().map(|panes| panes.workspace().current_pane().to_owned());
+        let answered = startup_wait(&cwd, session, pane.as_deref(), WaitReason::Trust, async {
             tokio::select! {
                 answered = ask(&mut setup, &mut screen, &mut inputs) => answered,
-                _ = hangup.recv() => Ok(false),
-                _ = terminate.recv() => Ok(false),
+                _ = &mut signals.hangup => Ok(false),
+                _ = &mut signals.terminate => Ok(false),
             }
         }).await;
         match answered {
@@ -246,7 +239,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
             Err(error) => problem = Some(error),
         }
     }
-    let mut app = App::new(setup, prompt.is_some())?;
+    let mut app = App::new(setup)?;
     if let Some(error) = problem {
         app.note(&format!("{error:#}"), Style::new().fg(Color::Red));
     }
@@ -348,8 +341,8 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                     raw = restart(raw, &mut app, &mut screen, &binary).await?;
                 }
             }
-            _ = hangup.recv() => return Ok(()),
-            _ = terminate.recv() => break,
+            _ = &mut signals.hangup => return Ok(()),
+            _ = &mut signals.terminate => break,
         }
         if let Some(Reload { build, quick, all, force, only_ghost, .. }) = app.build.take() {
             app.building = Some(Instant::now());
@@ -369,8 +362,8 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                     },
                     () = tokio::time::sleep(SPIN) => app.draw(&mut screen)?,
                     () = until(app.reflow_at) => app.draw(&mut screen)?,
-                    _ = hangup.recv() => return Ok(()),
-                    _ = terminate.recv() => return Ok(()),
+                    _ = &mut signals.hangup => return Ok(()),
+                    _ = &mut signals.terminate => return Ok(()),
                 }
             };
             app.building = None;
@@ -433,8 +426,8 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                     },
                     // It is drawn above.
                     () = until(app.reflow_at.into_iter().chain(app.recent_at).chain(app.jobs_at).chain(app.wake_at).min()) => {}
-                    _ = hangup.recv() => return Ok(()),
-                    _ = terminate.recv() => return Ok(()),
+                    _ = &mut signals.hangup => return Ok(()),
+                    _ = &mut signals.terminate => return Ok(()),
                 }
             };
             match result {
@@ -448,15 +441,12 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     let done = app.take_done();
     screen.draw(terminal::size()?, &done, &[])?;
     drop(raw);
-    if let Some(pane) = tmux::pane() {
-        tmux::tidy(&pane, true).await;
-    }
     // A session without a prompt has no file.
     if app.session.exists() {
         let name = Session::name(&app.setup.cwd, &app.session);
         // An id needs no quotes.
         let name = if name == app.session {
-            String::from_utf8_lossy(&quote(name.as_os_str())).into_owned()
+            String::from_utf8_lossy(&odla_core::tools::shell_quote(name.as_os_str())).into_owned()
         } else {
             name.display().to_string()
         };
@@ -473,13 +463,26 @@ async fn restart(raw: RawMode, app: &mut App, screen: &mut Screen<Stdout>, binar
     // Only what is in the editor goes along.
     app.keep_answers();
     app.unstash();
+    // Carried in a file with no name, made before anything is closed, so failing
+    // to carry it leaves this odla running instead of failing at the `exec`.
+    let draft = if app.editor.is_empty() {
+        None
+    } else {
+        match sleep::draft_file(&app.editor.text()) {
+            Ok(file) => Some(file),
+            Err(error) => {
+                app.note(&format!("Could not reload {}: {error}", binary.display()), dim());
+                return Ok(raw);
+            }
+        }
+    };
     screen.draw(terminal::size()?, &app.take_done(), &[])?;
     // The new process would take ours for the one from before.
     screen.title(None)?;
     drop(raw);
     app.setup.shared.host.close().await;
     app.setup.shared.mcp.close().await;
-    let error = reload::exec(binary, &app.setup, &app.session, &app.editor.text());
+    let error = reload::exec(binary, &app.setup, &app.session, draft.as_ref());
     let raw = RawMode::enter()?;
     app.note(&format!("Could not reload {}: {error}", binary.display()), Style::new().fg(Color::Red));
     Ok(raw)
@@ -532,7 +535,6 @@ struct Reload {
 struct App {
     setup: Setup,
     keys: Keys,
-    pane: Pane,
     agent: Agent,
     session: PathBuf,
     /// A reload that waits until this session is free.
@@ -583,6 +585,9 @@ struct App {
     reflow_at: Option<Instant>,
     /// The part of the reply that is not printed yet.
     reply: String,
+    /// `reply` rendered up to its last finished block, kept so that drawing
+    /// it again while it streams does not render the whole of it again.
+    reply_shown: markdown::Growing,
     /// The part of what the model thinks that is not printed yet.
     thought: String,
     /// What else it does, next to the spinner.
@@ -678,20 +683,17 @@ fn width() -> usize {
 }
 
 impl App {
-    fn new(mut setup: Setup, works: bool) -> anyhow::Result<Self> {
+    fn new(mut setup: Setup) -> anyhow::Result<Self> {
         let suggested = setup.shared.extensions.iter().flat_map(|extension| extension.keys()).copied();
         let (keys, problems) = Keys::new(&Settings::load().keys, suggested);
         setup.shared.problems.extend(problems);
         let session = setup.new_session();
         let path = session.path.clone();
-        let pane = Pane::new(works);
-        pane.session(&session);
         let agent = Agent::spawn(Self::agent_config(&setup)?, session, Vec::new());
         let branch = status::branch(&setup.cwd);
         Ok(Self {
             setup,
             keys,
-            pane,
             agent,
             session: path,
             reload: None,
@@ -721,6 +723,7 @@ impl App {
             width: terminal::size()?.0,
             reflow_at: None,
             reply: String::new(),
+            reply_shown: markdown::Growing::default(),
             thought: String::new(),
             doing: None,
             tool_input: None,
@@ -756,12 +759,12 @@ impl App {
         self.model = None;
         self.setup.shared.host.stop();
         self.statuses.clear();
+        self.reply_shown.clear();
         self.title = None;
         self.panels.clear();
         self.dialog = None;
         self.recent = None;
         self.session = session.path.clone();
-        self.pane.session(&session);
         self.agent = Agent::spawn_replaying(config, session, history, |agent, session, history| self.replay(agent, session, history));
         self.context = self.saved_context();
         self.cached = None;
@@ -998,7 +1001,6 @@ impl App {
             (self.setup.new_session(), Vec::new())
         };
         self.session = session.path.clone();
-        self.pane.session(&session);
         self.agent = Agent::spawn(config, session, history);
         if let Some(reason) = self.approval.as_ref().map(|_| WaitReason::Approval).or(self.question.as_ref().map(|_| WaitReason::Trust)) {
             self.agent.send(Command::UserWait(Some(reason)));
@@ -1104,7 +1106,7 @@ impl App {
                             }
                             if let Some(woken) = woken(&text.text) {
                                 if at >= skipped {
-                                    self.note(told(woken), dim());
+                                    self.note(self.agent.wake_preview(woken), dim());
                                 }
                                 continue;
                             }
@@ -1200,7 +1202,7 @@ impl App {
             lines.push(Line::default());
         }
         if !self.reply.is_empty() {
-            lines.extend(markdown::render(&self.reply, width));
+            lines.extend(self.reply_shown.render(&self.reply, width, height));
             lines.push(Line::default());
         }
         let thinks = self.setup.shared.shows.thinking && !compact;
@@ -1399,9 +1401,9 @@ impl App {
                 // and for every other wake, it stays a note in the chat.
                 match woken(&text) {
                     Some((name, rest)) if name == JOBS && self.setup.shared.shows.compact => {
-                        self.wake = Some((told((name, rest)).to_owned(), Instant::now()));
+                        self.wake = Some((self.agent.wake_preview((name, rest)).to_owned(), Instant::now()));
                     }
-                    _ => self.note(woken(&text).map_or(text.as_str(), told), dim()),
+                    _ => self.note(woken(&text).map_or(text.as_str(), |wake| self.agent.wake_preview(wake)), dim()),
                 }
             }
             Event::Prompt { kind, text } => {
@@ -1449,6 +1451,7 @@ impl App {
                 self.speed.reply(&usage, time);
                 self.doing = None;
                 self.reply = String::new();
+                self.reply_shown.clear();
                 self.print_thought(true);
                 if let Message::Assistant(message) = message.as_ref() {
                     let text = reply_markdown(message);
@@ -1506,6 +1509,7 @@ impl App {
                 self.tool_input = None;
                 self.speed.drop_reply();
                 self.reply.clear();
+                self.reply_shown.clear();
                 self.thought.clear();
                 self.doing = None;
                 self.retry(wait, attempt, &error);
@@ -1562,6 +1566,7 @@ impl App {
                 self.speed.drop_reply();
                 self.print_thought(true);
                 let partial = std::mem::take(&mut self.reply);
+                self.reply_shown.clear();
                 self.tool_input = None;
                 self.add_reply(partial, None);
                 self.doing = None;
@@ -1569,31 +1574,19 @@ impl App {
                 if outcome != Outcome::Done && self.reload.take_if(|reload| reload.by_model).is_some() {
                     self.note("Reload request cancelled.", dim());
                 }
-                let result = match outcome {
-                    // With these, there will be another reply.
-                    Outcome::Done if self.setup.shared.host.has_jobs() || self.pane.is_awaited() => None,
-                    Outcome::Done => Some(format!("done {}", self.session.display())),
-                    Outcome::Aborted => {
-                        self.note("Stopped.", Style::new().fg(Color::Yellow));
-                        // The user takes over; there will be a result later.
-                        None
-                    }
-                    Outcome::Failed(error) => {
-                        self.note(&error, Style::new().fg(Color::Red));
-                        Some(format!("failed {error}"))
-                    }
-                };
+                match outcome {
+                    Outcome::Done => {}
+                    Outcome::Aborted => self.note("Stopped.", Style::new().fg(Color::Yellow)),
+                    Outcome::Failed(error) => self.note(&error, Style::new().fg(Color::Red)),
+                }
                 self.working = (!self.pending.is_empty()).then(Instant::now);
                 self.try_model();
                 if self.working.is_none() {
+                    self.setup.shared.host.foreground_idle();
                     // Give unused heap pages back to Linux while we wait for input.
                     #[cfg(all(target_os = "linux", target_env = "gnu"))]
                     // SAFETY: malloc_trim is thread-safe and zero requests no padding.
                     unsafe { libc::malloc_trim(0); }
-                    self.pane.idle(result.as_deref());
-                    if let Some(pane) = tmux::pane() {
-                        tokio::spawn(async move { tmux::tidy(&pane, false).await });
-                    }
                     if (!self.editor.is_empty() || self.stash.is_some()) && self.reload.take_if(|reload| reload.by_model).is_some() {
                         self.note("Reload skipped to keep your draft. Use /reload or /reload-quick when ready.", dim());
                     }
@@ -1731,14 +1724,17 @@ impl App {
             Action::PasteImage => self.paste_image = true,
             Action::ToggleResults => {
                 self.setup.shared.shows.results ^= true;
+                self.setup.sync_fork_arguments();
                 self.reflow_at = Some(Instant::now());
             }
             Action::ToggleThinking => {
                 self.setup.shared.shows.thinking ^= true;
+                self.setup.sync_fork_arguments();
                 self.reflow_at = Some(Instant::now());
             }
             Action::ToggleCompact => {
                 self.setup.shared.shows.compact ^= true;
+                self.setup.sync_fork_arguments();
                 self.setup.shared.host.set_compact_view(self.setup.shared.shows.compact);
                 self.reflow_at = Some(Instant::now());
             }
@@ -1833,6 +1829,7 @@ impl App {
 
     fn set_effort(&mut self, effort: Effort) {
         self.setup.effort = effort;
+        self.setup.sync_fork_arguments();
         self.agent.send(Command::SetEffort(effort));
     }
 
@@ -1922,7 +1919,6 @@ impl App {
         if self.working.is_none() {
             self.working = Some(Instant::now());
             self.branch = status::branch(&self.setup.cwd);
-            self.pane.working();
         }
     }
 
@@ -2003,7 +1999,10 @@ impl App {
             anyhow::bail!("Stop the work first, with Esc.");
         }
         match name {
-            "help" => self.note(&format!("{}.\n{HELP}", self.keys.help()), dim()),
+            "help" => {
+                let commands: String = self.agent.commands().iter().map(|command| format!("\n/{} {}", command.name, command.about)).collect();
+                self.note(&format!("{}.\n{HELP}{commands}", self.keys.help()), dim());
+            }
             "quit" | "exit" => self.quit = true,
             "new" => {
                 self.open(Self::agent_config(&self.setup)?, self.setup.new_session(), Vec::new());
@@ -2056,12 +2055,6 @@ impl App {
                 None if argument.is_empty() => self.note(&self.setup.shared.host.list_jobs(), dim()),
                 _ => anyhow::bail!("Use /jobs or /jobs stop <number>."),
             },
-            "diff" => self.pane.diff(&self.setup.cwd)?,
-            "fork-tmux" => {
-                anyhow::ensure!(argument.is_empty(), "Use /fork-tmux alone, and type in the new pane.");
-                self.fork_tmux()?;
-            }
-            "log" => self.pane.log(&self.setup.cwd, &self.session)?,
             "compact" => {
                 self.agent.send(Command::Compact);
                 self.start_working();
@@ -2106,24 +2099,6 @@ impl App {
             _ => return Ok(false),
         }
         Ok(true)
-    }
-
-    /// Open a copy of this session in a new pane. The work here goes on.
-    fn fork_tmux(&self) -> anyhow::Result<()> {
-        let pane = tmux::pane().context("This opens a tmux pane, and odla is not in tmux.")?;
-        anyhow::ensure!(self.session.exists(), "There is nothing in this session yet.");
-        let program = paths::executable()?;
-        let copy = Session::copy(&self.session, &self.setup.cwd)?;
-        let command = reload::arguments(&self.setup, &copy).iter().fold(quote(program.as_os_str()), |mut command, word| {
-            command.push(b' ');
-            command.extend(quote(word));
-            command
-        });
-        let opened = tmux::split(&pane, &self.setup.cwd, &command);
-        if opened.is_err() {
-            let _ = std::fs::remove_file(&copy);
-        }
-        opened
     }
 
     fn trust_key(&mut self, key: KeyEvent) {
@@ -2247,7 +2222,7 @@ impl App {
         let Some(node) = self.leaving.take() else { return };
         self.working = None;
         self.doing = None;
-        self.pane.idle(Some(&format!("done {}", self.session.display())));
+        self.setup.shared.host.foreground_idle();
         if summary.is_none() {
             self.note("There was nothing to sum up.", dim());
         }
@@ -2264,16 +2239,6 @@ impl App {
         self.unstash();
         self.try_reload(false);
     }
-}
-
-/// What to show of a message that [`woken`] took apart. The result of a job is
-/// shown with its call, and that of a command in its pane.
-fn told<'a>((name, text): (&'a str, &'a str)) -> &'a str {
-    if ![JOBS, tmux::NAME].contains(&name) {
-        return text;
-    }
-    let line = text.lines().next().unwrap_or_default();
-    line.trim_end_matches(" Its result:").trim_end_matches(" Its output:").trim_end_matches(" Its screen:")
 }
 
 /// The first row of `line`, marked when there is more.

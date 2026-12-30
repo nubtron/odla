@@ -4,10 +4,12 @@
 //! once and not for each scout.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use tokio::runtime::Handle;
 
 use crate::extension::agents;
@@ -67,11 +69,65 @@ pub(crate) fn restore(kept: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// How long a command may take to print a key. It may ask the user, as a
+/// password manager does, hence minutes rather than seconds -- but not for
+/// ever: until it ends it holds this command's lock, and everyone waiting
+/// for the same command with it.
+const TIMEOUT: Duration = Duration::from_secs(180);
+
 fn run(command: &str) -> anyhow::Result<String> {
-    let output = Command::new("sh").arg("-c").arg(command).stdin(Stdio::null()).output()?;
+    run_within(command, TIMEOUT)
+}
+
+fn run_within(command: &str, within: Duration) -> anyhow::Result<String> {
+    let mut process = Command::new(crate::sys::sh());
+    process.arg("-c").arg(command).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    crate::sys::process::configure_std(&mut process);
+    let mut child = process.spawn()?;
+    // Read on threads, so a command printing a lot cannot fill a pipe and stop.
+    let stdout = reading(child.stdout.take().expect("piped"));
+    let stderr = reading(child.stderr.take().expect("piped"));
+    let deadline = Instant::now() + within;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            kill(&child);
+            let _ = child.wait();
+            bail!("`{command}` printed nothing within {} s", within.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // What it started may still hold a pipe after the command itself ended.
+    let (Some(stdout), Some(stderr)) = (read(&stdout, deadline), read(&stderr, deadline)) else {
+        kill(&child);
+        let _ = child.wait();
+        bail!("`{command}` printed nothing within {} s", within.as_secs());
+    };
     // What it printed may be a key, so it is not shown.
-    ensure!(output.status.success(), "`{command}` failed: {}", String::from_utf8_lossy(&output.stderr).trim());
-    Ok(String::from_utf8(output.stdout).ok().context("a command printed something other than text")?.trim().to_owned())
+    ensure!(status.success(), "`{command}` failed: {}", String::from_utf8_lossy(&stderr).trim());
+    Ok(String::from_utf8(stdout).ok().context("a command printed something other than text")?.trim().to_owned())
+}
+
+/// What a thread reads from a pipe, by the deadline.
+fn reading(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut printed = Vec::new();
+        let _ = pipe.read_to_end(&mut printed);
+        let _ = tx.send(printed);
+    });
+    rx
+}
+
+fn read(rx: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Option<Vec<u8>> {
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()
+}
+
+fn kill(child: &std::process::Child) {
+    // The command is its own group, so what it started goes with it.
+    crate::sys::process::terminate(child.id());
 }
 
 #[cfg(test)]
@@ -100,6 +156,14 @@ mod tests {
         assert_eq!(get(&command, None).unwrap(), "2");
         assert_eq!(get(&command, Some("1")).unwrap(), "2");
         assert_eq!(get(&command, Some("2")).unwrap(), "3");
+    }
+
+    #[test]
+    fn a_command_that_takes_too_long_is_stopped() {
+        let start = Instant::now();
+        assert!(run_within("sleep 5", Duration::from_millis(100)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(run_within("printf key", Duration::from_secs(5)).unwrap(), "key");
     }
 
     #[test]

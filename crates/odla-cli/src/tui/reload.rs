@@ -1,6 +1,10 @@
 //! Install from a trusted checkout and replace the interactive process.
 
 use std::ffi::OsString;
+use std::fs::File;
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -24,8 +28,7 @@ impl Tool for Reload {
         ToolSpec {
             name: TOOL_NAME.into(),
             description: "Request /reload: rebuild and install Odla from its trusted checkout and resume this \
-                          session once idle. Use only if the user asks to reload Odla, and then at once: \
-                          no tests, linters or other checks first.".into(),
+                          session once idle.".into(),
             parameters: json!({"type": "object", "additionalProperties": false, "properties": {
                 "quick": {"type": "boolean", "description": "/reload-quick instead: a less optimised build, in seconds"},
             }}),
@@ -80,7 +83,14 @@ fn source(cwd: &Path, set: Option<PathBuf>) -> anyhow::Result<PathBuf> {
 
 /// What waits in the place of `odla` when it sleeps.
 pub fn ghost(binary: &Path) -> PathBuf {
-    binary.with_file_name("odla-ghost")
+    #[cfg(windows)]
+    {
+        return binary.with_file_name("odla-ghost.exe");
+    }
+    #[cfg(not(windows))]
+    {
+        binary.with_file_name("odla-ghost")
+    }
 }
 
 /// What to install `odla-ghost` with, and whether with the quick build, if it is
@@ -129,19 +139,13 @@ pub async fn install(build: &Build, quick: bool) -> anyhow::Result<PathBuf> {
 
 /// Get the new odla from a command of the user, which prints its path last.
 async fn run(command: &str, source: &Path, quick: bool) -> anyhow::Result<PathBuf> {
-    let child = tokio::process::Command::new("sh")
-        .args(["-c", command])
-        .current_dir(source)
-        .env("ODLA_RELOAD", if quick { "quick" } else { "release" })
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .with_context(|| format!("running reload.command in {}", source.display()))?;
-    let mut group = Group(child.id());
+    let mut process = tokio::process::Command::new(odla_core::sys::sh());
+    process.args(["-c", command]).current_dir(source).env("ODLA_RELOAD", if quick { "quick" } else { "release" }).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    odla_core::sys::process::configure(&mut process);
+    let child = process.spawn().with_context(|| format!("running reload.command in {}", source.display()))?;
+    let mut group = odla_core::sys::process::Group::new(&child);
     let output = child.wait_with_output().await?;
-    group.0 = None;
+    group.detach();
     let printed = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {
         let errors = String::from_utf8_lossy(&output.stderr);
@@ -154,42 +158,44 @@ async fn run(command: &str, source: &Path, quick: bool) -> anyhow::Result<PathBu
     Ok(binary)
 }
 
-/// Stops all that a command started, unless it ended by itself.
-struct Group(Option<u32>);
-
-impl Drop for Group {
-    fn drop(&mut self) {
-        if let Some(id) = self.0 {
-            // SAFETY: it only sends a signal, to the group that the command leads.
-            unsafe { libc::killpg(id as i32, libc::SIGKILL) };
+impl Setup {
+    /// The options another odla needs to work like this one.
+    pub(crate) fn launch_arguments(&self, session: Option<&Path>) -> Vec<OsString> {
+        let mut arguments: Vec<OsString> = ["--model", &self.model.name, "--effort", self.effort.name()].map(Into::into).into();
+        if let Some(session) = session {
+            arguments.extend(["--session".into(), session.into()]);
         }
+        arguments.extend(self.shared.arguments().map(Into::into));
+        if self.trust.is_some() {
+            arguments.push(self.trust_argument().into());
+        }
+        arguments.push(if self.shared.shows.results { "--show-results" } else { "--hide-results" }.into());
+        if self.shared.shows.thinking {
+            arguments.push("--show-thinking".into());
+        }
+        arguments.push(if self.shared.shows.compact { "--compact" } else { "--hide-compact" }.into());
+        arguments
     }
 }
 
-/// What starts another odla with `session` as it is in this one.
+/// What starts another odla with this session, even when it has no file yet.
 pub fn arguments(setup: &Setup, session: &Path) -> Vec<OsString> {
-    let mut arguments: Vec<OsString> = ["--model", &setup.model.name, "--effort", setup.effort.name()].map(Into::into).into();
-    // Even without a file: the next odla starts the session at this path.
-    arguments.extend(["--session".into(), session.into()]);
-    arguments.extend(setup.shared.arguments().map(Into::into));
-    if setup.trust.is_some() {
-        arguments.push(setup.trust_argument().into());
-    }
-    arguments.push(if setup.shared.shows.results { "--show-results" } else { "--hide-results" }.into());
-    if setup.shared.shows.thinking {
-        arguments.push("--show-thinking".into());
-    }
-    arguments.push(if setup.shared.shows.compact { "--compact" } else { "--hide-compact" }.into());
-    arguments
+    setup.launch_arguments(Some(session))
 }
 
-/// Returns only if replacing the process fails.
-pub fn exec(binary: &Path, setup: &Setup, session: &Path, draft: &str) -> std::io::Error {
+/// Returns only if replacing the process fails. The draft, if any, is in a file
+/// with no name (`sleep::draft_file`), so its text is on no command line.
+#[cfg(not(unix))]
+pub fn exec(_binary: &Path, _setup: &Setup, _session: &Path, _draft: Option<&File>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Unsupported, "replacing the process is not supported on Windows")
+}
+
+#[cfg(unix)]
+pub fn exec(binary: &Path, setup: &Setup, session: &Path, draft: Option<&File>) -> std::io::Error {
     let mut command = std::process::Command::new(binary);
     command.current_dir(&setup.cwd).args(arguments(setup, session));
-    if !draft.is_empty() {
-        // In one argument, as a draft may start with a dash.
-        command.arg(format!("--draft={draft}"));
+    if let Some(draft) = draft {
+        command.arg(format!("--draft-fd={}", draft.as_raw_fd()));
     }
     command.arg("--reloaded");
     command.exec()

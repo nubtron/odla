@@ -43,13 +43,17 @@ kept between tasks, not in the main checkout. It starts with the dependencies bu
 scripts/slot.sh take feat/something   # prints the path of the slot to work in
 scripts/slot.sh free slot-1           # your own, once its branch is in main
 scripts/slot.sh                       # which are taken, and by what
+scripts/slot.sh check                 # exit 0 when a slot can be taken
 ```
 
 Free a slot when you are done: a build takes about 2 GB, and a free slot none.
 To keep the slots on another drive, create a folder there and, before the first `take`,
 run `git config odla.slots <folder>`; it holds for that clone only. So does
 `git config odla.slotCount <number>`, for another number of slots than 5.
-When none is free, say so rather than add a worktree or free someone else's.
+When none is free, say so rather than add a worktree or free someone else's. To
+wait instead, set a trigger with `wait_for` = `scripts/slot.sh check`, `only_if`
+= 'always' and a prompt naming the branch to take; if that take fails because
+another agent was first, set the trigger again.
 `/reload` builds the checkout that the running binary came from, and a slot soon
 has another branch: install only from the main checkout.
 

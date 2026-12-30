@@ -12,8 +12,13 @@ mod continuations;
 mod host;
 mod local;
 mod pane_names;
+pub mod panes;
 mod pr_guard;
 mod provider_colors;
+mod redact;
+pub mod terminal;
+mod tmux;
+mod topic;
 pub mod triggers;
 
 use std::any::Any;
@@ -24,10 +29,11 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-pub use agents::{Activity, Agents, Delivery, Peer, restart_others, startup_wait};
+pub use agents::{Activity, Agents, Delivery, Peer, forked_from, is_child, parent_session, restart_others, started_by_another, startup_wait};
 pub(crate) use host::{Held, hold};
 pub use host::{Host, JOBS, ModelCall, RoleModel, RunningCall, State as SessionState, Waiting, woken};
 pub use provider_colors::ProviderColors;
+pub use redact::Redact;
 pub(crate) use host::{Call, Running, State, from, go_to_background};
 
 use crate::agent::Event;
@@ -147,6 +153,19 @@ pub trait Extension: Any + Send + Sync {
         None
     }
 
+    /// A shorter display of a prompt from this extension. The model sees it in full.
+    fn wake_preview<'a>(&self, text: &'a str) -> &'a str {
+        text
+    }
+
+    /// The front end has finished processing a turn and has no prompts pending.
+    fn foreground_idle(&self, _host: &Host) {}
+
+    /// Why the session must stay awake, if this extension still needs it.
+    async fn before_sleep(&self, _host: &Host) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// The colour `provider` (the part before `/` in a model name) is shown in,
     /// such as in the status bar and the list of models. The first extension to
     /// give one wins; `None` leaves it to the interface.
@@ -154,7 +173,7 @@ pub trait Extension: Any + Send + Sync {
         None
     }
 
-    /// A human-readable name for the tmux pane `pane` (such as `%5`), where a
+    /// A human-readable name for the terminal pane `pane` (such as `%5`), where a
     /// bare id would mean little: its window, what runs there, or the task of
     /// the agent in it. The first extension to give one wins; `None` leaves the
     /// id as it is. The interface asks while it draws, so this must be quick:
@@ -173,11 +192,13 @@ pub trait Extension: Any + Send + Sync {
 
     /// The first extension to block a call wins.
     /// This can ask the user, with [`Host::ask`] or [`Host::dialog`].
-    async fn tool_call(&self, _call: &ToolCall, _host: &Host) -> Decision {
+    /// The tool is the registered implementation, when there is one. Lua itself
+    /// and MCP calls made by extensions have no registered tool here.
+    async fn tool_call(&self, _call: &ToolCall, _tool: Option<&dyn Tool>, _host: &Host) -> Decision {
         Decision::Allow
     }
 
-    async fn tool_result(&self, _call: &ToolCall, _output: &mut ToolOutput) {}
+    async fn tool_result(&self, _call: &ToolCall, _output: &mut ToolOutput, _host: &Host) {}
 
     /// Suggest one more step before going idle. The first suggestion wins. A new
     /// prompt or cancellation cuts this short, and the suggestion is not judged again.
@@ -207,8 +228,10 @@ const BUILT_IN: &[(&str, Load)] = &[
     (agents::NAME, agents::load),
     (triggers::NAME, triggers::load),
     (continuations::NAME, continuations::load),
+    (topic::NAME, topic::load),
     (pr_guard::NAME, pr_guard::load),
     (provider_colors::NAME, provider_colors::load),
+    (redact::NAME, redact::load),
     (pane_names::NAME, pane_names::load),
 ];
 /// A stand-in that answers sign-ins from a socket, for `scripts/check-mcp.sh`.
@@ -240,12 +263,49 @@ impl Loader<'_> {
     pub fn settings<T: serde::de::DeserializeOwned + Default>(&self) -> anyhow::Result<T> {
         self.settings.of(self.name)
     }
+
+    /// Whether this extension is set at all, as opposed to left at its default.
+    pub fn is_set(&self) -> bool {
+        self.settings.extension_set(self.name)
+    }
 }
 
-/// The extensions that are not turned off, and what is wrong with the others.
+const TERMINAL_WORKSPACES: &[(&str, terminal::Detect)] = &[(tmux::NAME, tmux::detect)];
+
+fn terminal_workspaces() -> impl Iterator<Item = (&'static str, terminal::Detect)> {
+    local::TERMINAL_WORKSPACES.iter().chain(TERMINAL_WORKSPACES).copied()
+}
+
+fn process_running(pid: u32) -> bool {
+    crate::sys::is_alive(pid)
+}
+
+/// Use the selected workspace adapter, or detect the first enabled one.
+pub async fn detect_terminal_workspace(settings: &Settings) -> anyhow::Result<Option<Arc<dyn terminal::TerminalWorkspace>>> {
+    let selected = settings.terminal_workspace()?;
+    if selected == "none" {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        selected == "auto" || terminal_workspaces().any(|(name, _)| name == selected),
+        "init.lua: unknown terminal_workspace `{selected}`",
+    );
+    for (name, detect) in terminal_workspaces() {
+        if (selected == "auto" || name == selected)
+            && settings.enabled(name, false)
+            && let Some(workspace) = detect(settings).await
+        {
+            return Ok(Some(workspace));
+        }
+    }
+    Ok(None)
+}
+
+/// Load the extensions shared by all front ends.
 pub fn load(settings: &Settings, interactive: bool, agent: Option<&str>, types: &[&str]) -> (Vec<Arc<dyn Extension>>, Vec<String>) {
     let mut found = Vec::new();
-    let mut problems = settings.problems(BUILT_IN.iter().chain(local::LOCAL).chain(TEST_HOOKS).map(|(name, _)| *name));
+    let names = BUILT_IN.iter().chain(local::LOCAL).chain(TEST_HOOKS).map(|(name, _)| *name);
+    let mut problems = settings.problems(names.chain(terminal_workspaces().map(|(name, _)| name)));
     for (name, load) in BUILT_IN.iter().chain(local::LOCAL).chain(TEST_HOOKS) {
         if !settings.enabled(name, STRICT.contains(name)) {
             continue;
@@ -268,10 +328,10 @@ tokio::task_local! {
 }
 
 /// The call to run, if it is another one, or why it may not run.
-async fn tool_call(all: &Loaded, call: &ToolCall) -> Result<Option<Box<ToolCall>>, String> {
+async fn tool_call(all: &Loaded, call: &ToolCall, tool: Option<&dyn Tool>) -> Result<Option<Box<ToolCall>>, String> {
     let mut changed: Option<Box<ToolCall>> = None;
     for (extension, host) in all {
-        match LOOKING.scope((), extension.tool_call(changed.as_deref().unwrap_or(call), host)).await {
+        match LOOKING.scope((), extension.tool_call(changed.as_deref().unwrap_or(call), tool, host)).await {
             Decision::Allow => {}
             Decision::Block(reason) => return Err(reason),
             Decision::Change(call) => changed = Some(call),
@@ -281,8 +341,8 @@ async fn tool_call(all: &Loaded, call: &ToolCall) -> Result<Option<Box<ToolCall>
 }
 
 async fn tool_result(all: &Loaded, call: &ToolCall, output: &mut ToolOutput) {
-    for (extension, _) in all {
-        LOOKING.scope((), extension.tool_result(call, output)).await;
+    for (extension, host) in all {
+        LOOKING.scope((), extension.tool_result(call, output, host)).await;
     }
 }
 
@@ -421,8 +481,8 @@ impl Hooks {
     }
 
     /// See [`tool_call`].
-    pub async fn tool_call(&self, call: &ToolCall) -> Result<Option<Box<ToolCall>>, String> {
-        tool_call(&self.all, call).await
+    pub async fn tool_call(&self, call: &ToolCall, tool: Option<&dyn Tool>) -> Result<Option<Box<ToolCall>>, String> {
+        tool_call(&self.all, call, tool).await
     }
 
     pub async fn tool_result(&self, call: &ToolCall, output: &mut ToolOutput) {

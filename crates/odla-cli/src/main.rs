@@ -16,7 +16,8 @@ use odla_core::message::{AssistantContent, Message, UserContent};
 use odla_core::config::{self, AgentType, MAIN, ModelConfig};
 use odla_core::context;
 use odla_core::dialog::{Input, Step};
-use odla_core::extension::{self, Extension, Host};
+use odla_core::extension::{self, Extension, Host, forked_from, is_child, parent_session, started_by_another};
+use odla_core::extension::panes::{self, Kind, Panes};
 use odla_core::settings::Settings;
 use odla_core::decision::DecisionModel;
 use odla_core::mcp::{Server, Servers};
@@ -25,7 +26,6 @@ use odla_core::paths;
 use odla_core::provider::{self, ModelInfo, RigClient};
 use odla_core::session::{self, InUse, Session, Starter, Used};
 use odla_core::skills;
-use odla_core::tools::tmux::{Kind, forked_from, is_child, parent_session, started_by_another};
 use odla_core::tools::{self, Tool};
 use odla_core::trust;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -83,6 +83,10 @@ struct Cli {
     /// Start with this in the editor; how /reload keeps a draft
     #[arg(long, hide = true)]
     draft: Option<String>,
+    /// The draft above, in an open file with no name, as a sleeping or reloading
+    /// odla passes it on: its text is in no command line for others to read.
+    #[arg(long, hide = true, conflicts_with = "draft")]
+    draft_fd: Option<i32>,
     /// Say so when it starts; how /reload tells the new Odla it is one
     #[arg(long, hide = true)]
     reloaded: bool,
@@ -173,6 +177,7 @@ struct Shared {
     /// As on the command line, besides those of its type.
     exclude_tools: Vec<String>,
     extensions: Vec<Arc<dyn Extension>>,
+    panes: Option<Panes>,
     host: Host,
     /// What is wrong with the settings of these.
     problems: Vec<String>,
@@ -181,7 +186,7 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(cwd: &Path, interactive: bool, types: BTreeMap<String, AgentType>, mcp_idle_after: Option<Duration>, agent: Option<String>, exclude_tools: Vec<String>) -> anyhow::Result<Self> {
+    fn new(cwd: &Path, interactive: bool, types: BTreeMap<String, AgentType>, mcp_idle_after: Option<Duration>, agent: Option<String>, exclude_tools: Vec<String>, panes: Option<Panes>) -> anyhow::Result<Self> {
         let mut mcp = Servers::load(cwd, mcp_idle_after);
         let names: Vec<&str> = [MAIN].into_iter().chain(types.keys().map(String::as_str)).collect();
         let other_mcp = Arc::new(mcp.split(agent.as_deref().unwrap_or(MAIN), &names));
@@ -189,7 +194,7 @@ impl Shared {
         let problems = mcp.problems.iter().cloned().chain(more).chain(approval::problem()).collect();
         let (mcp, types) = (Arc::new(mcp), Arc::new(types));
         let host = Host::with_mcp(model_info, Arc::clone(&mcp));
-        let shared = Self { mcp, other_mcp, interactive, types, agent, exclude_tools, extensions, host, problems, shows: tui::Shows::default() };
+        let shared = Self { mcp, other_mcp, interactive, types, agent, exclude_tools, extensions, panes, host, problems, shows: tui::Shows::default() };
         shared.check_excluded()?;
         Ok(shared)
     }
@@ -197,7 +202,7 @@ impl Shared {
     /// A misspelled name would leave a tool that should not be there.
     fn check_excluded(&self) -> anyhow::Result<()> {
         let of_extensions = self.extensions.iter().flat_map(|extension| extension.tools(&self.host)).map(|tool| tool.spec().name);
-        let mut known: Vec<String> = tools::NAMES.map(Into::into).into_iter().chain(self.types.keys().cloned()).chain(of_extensions).collect();
+        let mut known: Vec<String> = tools::NAMES.map(Into::into).into_iter().chain(self.types.keys().cloned()).chain(panes::TOOL_NAMES.iter().map(|name| (*name).into())).chain(of_extensions).collect();
         known.sort();
         known.dedup();
         let of_types = self.types.iter().flat_map(|(name, agent)| agent.exclude_tools.iter().flatten().map(move |tool| (format!("agents.{name}"), tool)));
@@ -386,6 +391,10 @@ impl Setup {
     }
 
     fn agent_config(&self) -> anyhow::Result<Config> {
+        let mut extensions = self.shared.extensions.clone();
+        if let Some(panes) = &self.shared.panes {
+            extensions.push(Arc::new(panes.with_launch(self.agents()?, self.launch_arguments(None))));
+        }
         Ok(Config {
             model: Arc::new(RigClient::from_config(&self.model, self.info.clone())?),
             model_name: self.model.name.clone(),
@@ -394,13 +403,13 @@ impl Setup {
             compact_at_checkpoints: self.checkpoints,
             summarize_after: self.summarize_after,
             compaction_log: Some(odla_core::paths::compactions()),
-            tools: self.tools()?,
+            tools: self.tools(),
             tool_mode: self.model.limits.tools.unwrap_or_default(),
             exclude_tools: {
                 let of_type = self.shared.agent_type().and_then(|agent| agent.exclude_tools.as_ref());
                 of_type.into_iter().flatten().chain(&self.shared.exclude_tools).cloned().collect()
             },
-            extensions: self.shared.extensions.clone(),
+            extensions,
             host: self.shared.host.clone(),
             effort: self.effort,
             system: self.system(),
@@ -411,7 +420,13 @@ impl Setup {
         })
     }
 
-    fn tools(&self) -> anyhow::Result<Vec<Arc<dyn Tool>>> {
+    fn sync_fork_arguments(&self) {
+        if let Some(panes) = self.shared.host.extension::<Panes>() {
+            panes.set_fork_arguments(self.launch_arguments(None));
+        }
+    }
+
+    fn tools(&self) -> Vec<Arc<dyn Tool>> {
         let mut tools = tools::builtin(self.shared.interactive);
         let host = || self.shared.host.clone();
         tools.push(Arc::new(tools::History(host())));
@@ -426,14 +441,13 @@ impl Setup {
         tools.push(Arc::new(tools::Status(host())));
         tools.push(Arc::new(tools::Ask(host())));
         tools.push(Arc::new(tools::Compact(host())));
-        tools.extend(tools::tmux::tools(self.agents()?, host(), self.shared.interactive));
         if let Some(model) = &self.decisions {
             tools.push(Arc::new(tools::Decide(Arc::clone(model))));
         }
         if !self.shared.mcp.is_empty() {
             tools.push(Arc::new(tools::Mcp { servers: Arc::clone(&self.shared.mcp), decisions: self.decisions.clone() }));
         }
-        Ok(tools)
+        tools
     }
 
     /// Those that the model can start. An agent started by another starts only those
@@ -519,6 +533,16 @@ async fn odla() -> anyhow::Result<()> {
         None => {}
     }
 
+    // Read before anything else, so no file is left open for what this odla runs,
+    // and no early return leaves it unread: the draft is lost then either way,
+    // but here at least it is known.
+    let draft = match cli.draft_fd {
+        // SAFETY: only a sleeping or reloading odla of ours passes this, with a
+        // file open for this process alone.
+        Some(fd) => Some(unsafe { tui::take_draft(fd) }.context("reading the draft left for this odla")?),
+        None => cli.draft,
+    };
+
     // A woken odla starts in the terminal its sleeping self left (cursor hidden,
     // bracketed paste on); put it back if it ends before the interface starts.
     let mut wake_guard = cli.woken.is_some().then(tui::WakeGuard::new);
@@ -529,14 +553,21 @@ async fn odla() -> anyhow::Result<()> {
     };
     let cwd = std::env::current_dir()?;
     let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    anyhow::ensure!(terminal || !cli.interactive, "--interactive needs a terminal");
+    let interactive = terminal && (cli.prompt.is_none() || cli.interactive);
+    let (panes, workspace_warning) = match extension::detect_terminal_workspace(&Settings::load()).await {
+        Ok(workspace) => (workspace.map(|workspace| Panes::new(workspace, interactive, cli.prompt.is_some())), None),
+        Err(error) => (None, Some(error.to_string())),
+    };
     let path = match cli.session {
         Some(name) => Some(Session::find(&cwd, &name)?),
         None if cli.r#continue => Some(Session::latest(&cwd)?.context("no session to continue in this directory")?),
         // A pane whose odla ended without clearing its marker (it was replaced
-        // by a reload, killed, or tmux is restoring it) goes on in that session.
-        None if !cli.fork && !cli.resume && cli.woken.is_none() && !is_child()
-            && (cli.interactive || (terminal && cli.prompt.is_none())) =>
-            tui::pane::left(&cwd),
+        // by a reload, killed, or the terminal restored it) goes on in that session.
+        None if !cli.fork && !cli.resume && cli.woken.is_none() && !is_child() && interactive => match &panes {
+            Some(panes) => panes.resume(&cwd).await,
+            None => None,
+        },
         None => None,
     };
     let path = match path {
@@ -551,11 +582,9 @@ async fn odla() -> anyhow::Result<()> {
     }).transpose().map_err(|error| {
         if error.is::<InUse>() { anyhow::anyhow!("{error} With --fork, you go on in a copy.") } else { error }
     })?;
-    anyhow::ensure!(terminal || !cli.interactive, "--interactive needs a terminal");
-    let interactive = terminal && (cli.prompt.is_none() || cli.interactive);
     // Nobody may be there when another agent, or a message to one that slept, started it.
     let session = opened.as_ref().map(|(session, _)| session.id.as_str());
-    if interactive && !is_child() && cli.woken.is_none() && !tui::approval::at_start(Some((&cwd, session))).await? {
+    if interactive && !is_child() && cli.woken.is_none() && !tui::approval::at_start(Some((&cwd, session, panes.as_ref().map(|panes| panes.workspace().current_pane())))).await? {
         return Ok(());
     }
     let (config, warnings) = match config::Config::load_with_warnings() {
@@ -585,8 +614,9 @@ async fn odla() -> anyhow::Result<()> {
             None
         }),
     };
-    let mut shared = Shared::new(&cwd, interactive, types, config.mcp_idle_after(), agent, cli.exclude_tools)?;
+    let mut shared = Shared::new(&cwd, interactive, types, config.mcp_idle_after(), agent, cli.exclude_tools, panes.clone())?;
     shared.problems.extend(warnings);
+    shared.problems.extend(workspace_warning);
     shared.shows = tui::Shows { results: cli.show_results || (!cli.hide_results && config.show_results()), thinking: cli.show_thinking, compact: cli.compact || !cli.hide_compact };
     shared.host.set_compact_view(shared.shows.compact);
     let (mcp, host) = (Arc::clone(&shared.mcp), shared.host.clone());
@@ -599,8 +629,11 @@ async fn odla() -> anyhow::Result<()> {
     if interactive && let Some(guard) = &mut wake_guard {
         guard.disarm();
     }
-    let result = start(setup, opened, cli.prompt, cli.draft, before, interactive, cli.resume.then_some(asked)).await;
+    let result = start(setup, opened, cli.prompt, draft, before, interactive, cli.resume.then_some(asked)).await;
     host.close().await;
+    if let Some(panes) = panes {
+        panes.shutdown().await;
+    }
     mcp.close().await;
     result
 }

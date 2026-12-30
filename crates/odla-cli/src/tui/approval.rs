@@ -75,7 +75,7 @@ impl Approval {
 
 /// Ask before the settings are used. `false` is to exit instead. This comes before all
 /// else, so it can wait for keys itself, and a signal just ends odla.
-pub async fn at_start(presence: Option<(&Path, Option<&str>)>) -> anyhow::Result<bool> {
+pub async fn at_start(presence: Option<(&Path, Option<&str>, Option<&str>)>) -> anyhow::Result<bool> {
     let Some(asked) = Approval::new() else {
         // The first time, or something is gone or forbids more.
         if let Err(error) = approval::pending().map_or(Ok(()), |pending| pending.approve()) {
@@ -87,7 +87,7 @@ pub async fn at_start(presence: Option<(&Path, Option<&str>)>) -> anyhow::Result
     // still be able to ask who is there while it waits on the terminal.
     let answer = async { tokio::task::spawn_blocking(move || ask(asked)).await? };
     match presence {
-        Some((cwd, session)) => startup_wait(cwd, session, WaitReason::Approval, answer).await,
+        Some((cwd, session, pane)) => startup_wait(cwd, session, pane, WaitReason::Approval, answer).await,
         None => answer.await,
     }
 }

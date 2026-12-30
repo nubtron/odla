@@ -1,8 +1,9 @@
-//! A human-readable name for each tmux pane, so that an id such as `%113` is
-//! shown as what it is: the window it is in and what runs there, or the kind
-//! and task of the agent in it. The interface asks through
+//! A human-readable name for each terminal pane, so that an id such as `%113`
+//! is shown as what it is: what runs there, the kind and task of the agent in
+//! it, or what its session is about. The interface asks through
 //! [`super::Extension::pane_name`] and [`super::Host::pane_name`]; this
-//! extension only gathers the names, in the background.
+//! extension only gathers the names, in the background, from the panes the
+//! session's terminal workspace lists.
 //!
 //! A name is kept after its pane closes, and those of the panes this session
 //! opened a job in are got back from their job records, so that a reply that
@@ -22,8 +23,9 @@ use anyhow::ensure;
 use serde::Deserialize;
 use tokio::time::sleep;
 
+use super::panes;
+use super::terminal::Pane;
 use super::{Extension, Host, Loader};
-use crate::tools::tmux::{self, PaneInfo};
 
 pub const NAME: &str = "pane-names";
 
@@ -75,40 +77,35 @@ fn named_job(about: &str) -> String {
     short(about.strip_prefix("command ").unwrap_or(about))
 }
 
-/// The name of `pane`: the agent in it, else what this session started in it,
-/// else its window and the directory it is in.
-fn label(pane: &PaneInfo, session: Option<&str>) -> Option<String> {
-    if let Some(agent) = &pane.agent {
+/// The name of `pane`: the agent in it, else what its session is about, else
+/// what this session started in it, as `about` says.
+fn label(pane: &Pane, about: Option<&str>) -> Option<String> {
+    if let Some(agent) = &pane.label {
         return Some(short(agent));
     }
-    if pane.owner && let Some(about) = session.and_then(|session| tmux::job_about(session, &pane.id)) {
-        return Some(named_job(&about));
+    if let Some(topic) = &pane.topic {
+        return Some(short(topic));
     }
-    let mut parts = vec![pane.window.clone()];
-    if let Some(dir) = pane.cwd.file_name().and_then(|dir| dir.to_str()).filter(|dir| !dir.is_empty()) {
-        parts.push(dir.to_owned());
-    }
-    let name = short(&parts.join(" · "));
-    (!name.is_empty()).then_some(name)
+    about.map(named_job)
 }
 
 /// Look at every pane once, and remember each name it gives. Names of panes
 /// that are gone stay, and those of this session's closed job panes are got
 /// back from their records.
 async fn refresh(host: &Host, names: &Mutex<BTreeMap<String, String>>) {
-    let session = host.session().map(|(id, _)| id);
+    let Some(workspace) = host.terminal_workspace() else { return };
+    let abouts: BTreeMap<String, String> = match host.session() {
+        Some((session, _)) => panes::job_abouts(&session, &*workspace).await.into_iter().collect(),
+        None => BTreeMap::new(),
+    };
     let mut found = BTreeMap::new();
-    for pane in tmux::all_panes().await.unwrap_or_default() {
-        if let Some(name) = label(&pane, session.as_deref()) {
+    for pane in workspace.panes().await.unwrap_or_default() {
+        if let Some(name) = label(&pane, abouts.get(&pane.id).map(String::as_str)) {
             found.insert(pane.id, name);
         }
     }
-    if let Some(session) = &session {
-        for pane in tmux::job_panes(session) {
-            if !found.contains_key(&pane) && let Some(about) = tmux::job_about(session, &pane) {
-                found.insert(pane, named_job(&about));
-            }
-        }
+    for (pane, about) in &abouts {
+        found.entry(pane.clone()).or_insert_with(|| named_job(about));
     }
     names.lock().unwrap().extend(found);
 }
@@ -119,8 +116,8 @@ impl Extension for PaneNames {
     }
 
     fn session_start(&self, session_id: &str, _cwd: &Path, host: &Host) {
-        // Outside tmux there are no panes to name.
-        if tmux::pane().is_none() {
+        // Without a terminal workspace there are no panes to name.
+        if host.terminal_workspace().is_none() {
             return;
         }
         let mut started = self.started.lock().unwrap();
@@ -128,6 +125,7 @@ impl Extension for PaneNames {
             return;
         }
         *started = Some(session_id.to_owned());
+        drop(started);
         let (names, every, host) = (Arc::clone(&self.names), self.every, host.clone());
         host.clone().spawn_idle(async move {
             loop {
@@ -145,35 +143,27 @@ impl Extension for PaneNames {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use tokio::sync::mpsc as tokio_mpsc;
 
-    fn pane(agent: Option<&str>, owner: bool) -> PaneInfo {
-        PaneInfo {
-            id: "%113".into(),
-            window: "5:chezmoi/jobs".into(),
-            title: String::new(),
-            cwd: PathBuf::from("/Users/me/repos/workstation-config"),
-            command: "bash".into(),
-            agent: agent.map(str::to_owned),
-            owner,
-        }
+    fn pane(label: Option<&str>, topic: Option<&str>) -> Pane {
+        Pane { id: "%113".into(), label: label.map(str::to_owned), topic: topic.map(str::to_owned), ..Pane::default() }
     }
 
     #[test]
     fn an_agent_pane_is_named_by_its_task() {
-        assert_eq!(label(&pane(Some("scout look  up\nthe pane"), false), None).as_deref(), Some("scout look up the pane"));
+        assert_eq!(label(&pane(Some("scout look  up\nthe pane"), None), None).as_deref(), Some("scout look up the pane"));
     }
 
     #[test]
-    fn another_pane_is_named_by_its_window_and_directory() {
-        assert_eq!(label(&pane(None, false), None).as_deref(), Some("5:chezmoi/jobs · workstation-config"));
+    fn a_session_pane_is_named_by_what_it_is_about() {
+        assert_eq!(label(&pane(None, Some("fix the pane names")), None).as_deref(), Some("fix the pane names"));
     }
 
     #[test]
-    fn a_job_is_named_by_what_was_started_in_it() {
-        assert_eq!(named_job("command ansible-playbook  site.yml"), "ansible-playbook site.yml");
+    fn a_job_pane_is_named_by_what_was_started_in_it() {
+        assert_eq!(label(&pane(None, None), Some("command ansible-playbook site.yml")).as_deref(), Some("ansible-playbook site.yml"));
         assert_eq!(named_job("scout look"), "scout look");
+        assert_eq!(label(&pane(None, None), None), None);
     }
 
     #[test]

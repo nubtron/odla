@@ -512,8 +512,7 @@ impl Saved {
     }
 
     fn write(&self, path: &Path) -> anyhow::Result<()> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+        let mut file = crate::sys::private(std::fs::OpenOptions::new().write(true).create(true).truncate(true)).open(path)?;
         Ok(file.write_all(&serde_json::to_vec(self)?)?)
     }
 
@@ -537,7 +536,6 @@ pub(crate) struct Log {
 
 impl Log {
     pub fn write(&self, event: &str, more: Value) {
-        use std::os::unix::fs::OpenOptionsExt;
         let Some(path) = &self.path else { return };
         let at = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
         let mut entry = json!({"at": at, "event": event, "session": self.session});
@@ -546,7 +544,7 @@ impl Log {
         }
         // All odlas write to it, so each line goes in one piece. The work does not
         // depend on it.
-        let _ = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(path)
+        let _ = crate::sys::private(std::fs::OpenOptions::new().append(true).create(true)).open(path)
             .and_then(|mut file| file.write_all(format!("{entry}\n").as_bytes()));
     }
 }

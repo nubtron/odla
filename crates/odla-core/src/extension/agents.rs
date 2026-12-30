@@ -1,13 +1,14 @@
 //! Messages between the odlas that are open. Each listens on a socket named
 //! after its process, so who can be connected to is there, and an answer means
-//! that the message arrived. Nothing is kept in files. tmux is not needed,
+//! that the message arrived. Nothing is kept in files. A terminal adapter is optional,
 //! but the id of a pane is an address.
 
 use std::collections::BTreeMap;
-use std::fs::{self, DirBuilder};
+use std::fs;
 use std::io::{self, ErrorKind};
+#[cfg(unix)]
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::DirBuilderExt;
+#[cfg(unix)]
 use std::os::unix::net;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -16,27 +17,48 @@ use std::time::Duration;
 use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
 use futures::future::join_all;
-use rustix::process::{Pid, test_kill_process};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 
-use super::{CommandSpec, Extension, Host, Loader};
+use super::panes::{self, Panes};
+use super::{CommandSpec, Extension, Host, Loader, process_running};
 use crate::agent::{Event, Outcome, PromptKind};
 use crate::config::MAIN;
 use crate::dialog::WaitReason;
 use crate::mcp::{key_allowed_at, keys};
 use crate::model::Delta;
-use crate::tools::{MAX_BYTES, Tool, ToolCtx, ToolOutput, ToolSpec, fit, parse, tmux, argument};
+use crate::tools::{MAX_BYTES, Tool, ToolCtx, ToolOutput, ToolSpec, fit, parse, argument};
 use crate::session::{self, Session};
 use crate::paths;
 use crate::view::View;
 
 pub const NAME: &str = "agents";
+
+/// The session that started this process, and the source for a copied conversation.
+pub(super) const CHILD: &str = "ODLA_CHILD";
+pub(super) const FORK: &str = "ODLA_FORK";
+
+pub fn parent_session() -> Option<String> {
+    std::env::var(CHILD).ok()
+}
+
+pub fn forked_from() -> Option<String> {
+    std::env::var(FORK).ok()
+}
+/// Whether another agent started this process.
+pub fn is_child() -> bool {
+    parent_session().is_some()
+}
+
+/// Whether another agent started this one with a fresh conversation.
+pub fn started_by_another() -> bool {
+    is_child() && forked_from().is_none()
+}
+
 /// The most a message may hold. A report can be a little longer than
 /// [`MAX_BYTES`], and JSON escapes make it longer still.
 const MAX_TEXT: usize = 32 * 1024;
@@ -117,8 +139,10 @@ impl Activity {
 #[serde(default)]
 pub struct Peer {
     pub session: String,
-    /// Of tmux.
     pub pane: Option<String>,
+    /// Identifies the adapter instance in which the pane ID is valid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane_instance: Option<String>,
     pub cwd: PathBuf,
     pub working: bool,
     /// Last activity of this turn, if the peer supplies it. No tool arguments or text.
@@ -267,13 +291,11 @@ impl Agents {
     }
 
     /// Send `text` to the agent at `to`: its pane, its session, or `parent`. One that
-    /// this session started and that was closed is opened again by its session, in tmux.
+    /// this session started and that was closed is opened again by its session, through the terminal adapter.
     /// `host` is that of the extension that sends this, which the other is told. Gives
     /// what the other was doing when looked up, just before sending.
     pub async fn send(&self, host: &Host, to: &str, text: &str, delivery: Delivery) -> anyhow::Result<Peer> {
-        let peer = self.0.message(Some(host.name()), host, to, text, delivery).await?;
-        host.look_for_agents();
-        Ok(peer)
+        self.0.message(Some(host.name()), host, to, text, delivery).await
     }
 
     /// Let those that connect wait, for as long as the result is there.
@@ -287,7 +309,10 @@ impl Agents {
 
 /// The socket while nobody answers there.
 pub(crate) struct Held {
+    #[cfg(unix)]
     pub socket: OwnedFd,
+    #[cfg(not(unix))]
+    pub socket: (),
     /// Lines: what others ask to know who is there, and the answer.
     pub question: String,
     pub answer: String,
@@ -296,8 +321,10 @@ pub(crate) struct Held {
 
 /// What an odla that slept has for the first to listen: its socket, and who is
 /// connected already.
+#[cfg(unix)]
 static BACK: Mutex<Option<(net::UnixListener, Option<net::UnixStream>)>> = Mutex::new(None);
 
+#[cfg(unix)]
 pub(crate) fn take_back(socket: OwnedFd, caller: Option<OwnedFd>) {
     *BACK.lock().unwrap() = Some((socket.into(), caller.map(Into::into)));
 }
@@ -306,17 +333,16 @@ pub fn load(loader: &Loader) -> anyhow::Result<Option<Arc<dyn Extension>>> {
     let settings: Settings = loader.settings()?;
     // Without a session that goes on, there is nobody to get a message.
     Ok(loader.interactive.then(|| {
-        let me = Peer { pane: tmux::pane(), ..Peer::default() };
         Arc::new(Agents(Arc::new(State {
             settings,
             dir: paths::run(),
             pid: std::process::id(),
-            parent: tmux::parent_session(),
+            parent: parent_session(),
             agent: loader.agent.map(str::to_owned),
             types: loader.types.iter().map(|name| name.to_string()).collect(),
             sessions: paths::sessions(),
             mcp: paths::mcp(),
-            now: Mutex::new(Now { me, ..Now::default() }),
+            now: Mutex::default(),
             opening: Default::default(),
         }))) as _
     }))
@@ -344,7 +370,14 @@ impl Extension for Agents {
     fn session_start(&self, session_id: &str, cwd: &Path, host: &Host) {
         let mut now = self.0.now.lock().unwrap();
         if now.me.session != session_id {
-            let me = Peer { session: session_id.into(), cwd: cwd.into(), pane: now.me.pane.take(), ..Peer::default() };
+            let workspace = host.terminal_workspace();
+            let me = Peer {
+                session: session_id.into(),
+                cwd: cwd.into(),
+                pane: workspace.as_ref().map(|workspace| workspace.current_pane().into()),
+                pane_instance: workspace.as_ref().map(|workspace| workspace.instance().into()),
+                ..Peer::default()
+            };
             *now = Now { me, listening: now.listening.take(), started: now.started, ..Now::default() };
         }
         // Such as after `/reload`.
@@ -391,7 +424,6 @@ impl Extension for Agents {
             }
             Event::Delta(Delta::Reasoning(_)) if now.me.working => now.me.activity = Some(Activity::Thinking),
             Event::Delta(Delta::Text(_)) if now.me.working => now.me.activity = Some(Activity::Writing),
-            Event::ToolEnd { call, .. } if call.function.name.as_str() == SEND => host.look_for_agents(),
             Event::Idle(outcome) => {
                 now.me.working = false;
                 now.me.activity = None;
@@ -401,7 +433,7 @@ impl Extension for Agents {
                     let state = Arc::clone(&self.0);
                     let jobs = host.has_jobs().then(|| host.list_jobs());
                     let session = host.session();
-                    host.spawn(tell_parent(state, parent.clone(), outcome.clone(), session, keep, jobs));
+                    host.spawn(tell_parent(state, parent.clone(), outcome.clone(), session, keep, jobs, host.extension::<Panes>()));
                 }
             }
             _ => {}
@@ -414,10 +446,10 @@ fn socket(dir: &Path, pid: u32) -> PathBuf {
 }
 
 struct Listening {
-    socket: UnixListener,
+    socket: crate::sys::ipc::Listener,
     path: Option<PathBuf>,
     /// Who was connected before.
-    caller: Option<UnixStream>,
+    caller: Option<crate::sys::ipc::Stream>,
 }
 
 impl Drop for Listening {
@@ -430,31 +462,32 @@ impl Drop for Listening {
 
 fn listen(dir: &Path, pid: u32) -> anyhow::Result<Listening> {
     // Whoever can connect can tell the model what to do.
-    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    crate::sys::private_dir(dir)?;
     let path = socket(dir, pid);
+    #[cfg(unix)]
     if let Some((socket, caller)) = BACK.lock().unwrap().take() {
         socket.set_nonblocking(true)?;
-        let caller = caller.map(|caller| caller.set_nonblocking(true).and_then(|()| UnixStream::from_std(caller))).transpose()?;
-        return Ok(Listening { socket: UnixListener::from_std(socket)?, path: Some(path), caller });
+        let caller = caller.map(|caller| caller.set_nonblocking(true).and_then(|()| crate::sys::ipc::Stream::from_std(caller))).transpose()?;
+        return Ok(Listening { socket: crate::sys::ipc::Listener::from_std(socket)?, path: Some(path), caller });
     }
     // Left by this process before `/reload`, or by an earlier one.
     match fs::remove_file(&path) {
         Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
         _ => {}
     }
-    let socket = UnixListener::bind(&path).with_context(|| format!("listening on {}", path.display()))?;
+    let socket = crate::sys::ipc::Listener::bind(&path).with_context(|| format!("listening on {}", path.display()))?;
     Ok(Listening { socket, path: Some(path), caller: None })
 }
 
 /// Let peers see an interactive startup prompt before the session can take messages.
 /// Do not start extensions or use settings that are still awaiting approval.
-pub async fn startup_wait<T>(cwd: &Path, session: Option<&str>, reason: WaitReason, answer: impl Future<Output = T>) -> T {
+pub async fn startup_wait<T>(cwd: &Path, session: Option<&str>, pane: Option<&str>, reason: WaitReason, answer: impl Future<Output = T>) -> T {
     let settings = crate::settings::Settings::load();
     if !settings.enabled(NAME, false) || settings.of::<Settings>(NAME).is_err() {
         return answer.await;
     }
     let Ok(listening) = listen_startup() else { return answer.await };
-    let peer = Peer { session: session.unwrap_or_default().into(), pane: tmux::pane(), cwd: cwd.into(), waiting: Some(reason), ..Peer::default() };
+    let peer = Peer { session: session.unwrap_or_default().into(), pane: pane.map(str::to_owned), cwd: cwd.into(), waiting: Some(reason), ..Peer::default() };
     let (_, holds) = mpsc::channel(1);
     tokio::select! {
         biased;
@@ -465,10 +498,13 @@ pub async fn startup_wait<T>(cwd: &Path, session: Option<&str>, reason: WaitReas
 
 fn listen_startup() -> anyhow::Result<Listening> {
     // If woken, leave the original socket and caller for the session to take back.
-    let back = BACK.lock().unwrap().as_ref().map(|(socket, _)| socket.try_clone()).transpose()?;
-    if let Some(socket) = back {
-        socket.set_nonblocking(true)?;
-        return Ok(Listening { socket: UnixListener::from_std(socket)?, path: None, caller: None });
+    #[cfg(unix)]
+    {
+        let back = BACK.lock().unwrap().as_ref().map(|(socket, _)| socket.try_clone()).transpose()?;
+        if let Some(socket) = back {
+            socket.set_nonblocking(true)?;
+            return Ok(Listening { socket: crate::sys::ipc::Listener::from_std(socket)?, path: None, caller: None });
+        }
     }
     listen(&paths::run(), std::process::id())
 }
@@ -527,7 +563,7 @@ async fn serve(mut listening: Listening, mut holds: mpsc::Receiver<oneshot::Send
     }
 }
 
-async fn write_line(stream: &mut UnixStream, value: &impl Serialize) -> io::Result<()> {
+async fn write_line(stream: &mut crate::sys::ipc::Stream, value: &impl Serialize) -> io::Result<()> {
     let mut line = serde_json::to_vec(value)?;
     line.push(b'\n');
     stream.write_all(&line).await
@@ -539,7 +575,7 @@ async fn ask(path: &Path, request: &Request) -> io::Result<Reply> {
 
 async fn ask_within(patience: Duration, path: &Path, request: &Request) -> io::Result<Reply> {
     timeout(patience, async {
-        let mut stream = UnixStream::connect(path).await?;
+        let mut stream = crate::sys::ipc::Stream::connect(path).await?;
         write_line(&mut stream, request).await?;
         let mut line = String::new();
         BufReader::new(stream).take(MAX_LINE).read_line(&mut line).await?;
@@ -548,17 +584,20 @@ async fn ask_within(patience: Duration, path: &Path, request: &Request) -> io::R
     .await?
 }
 
-/// The agent opened by tmux execs odla in the pane's process. Ask only that
-/// socket, not every odla, and fall back to the pane's status if it cannot tell.
-pub(crate) async fn activity(dir: &Path, pid: u32, pane: &str) -> Option<Activity> {
+/// When the adapter knows the process ID, ask that agent for its activity.
+pub(crate) async fn activity(dir: &Path, pid: u32, instance: &str, pane: &str) -> Option<Activity> {
     let Reply::Peer(peer) = ask_within(ACTIVITY_WAIT, &socket(dir, pid), &Request::Who).await.ok()? else { return None };
-    if peer.working && peer.pane.as_deref() == Some(pane) { peer.activity } else { None }
+    if peer.working && peer.pane.as_deref() == Some(pane) && peer.pane_instance.as_deref() == Some(instance) {
+        peer.activity
+    } else {
+        None
+    }
 }
 
 /// What `command` prints, from the agent that started this one. `None` if there
 /// is none, or if it cannot tell: it may have ended, or be of an older version.
 pub(crate) async fn ask_parent(command: &str, wrong: Option<&str>) -> Option<anyhow::Result<String>> {
-    let parent = tmux::parent_session()?;
+    let parent = parent_session()?;
     key_from(&paths::run(), std::process::id(), &parent, command, wrong).await
 }
 
@@ -581,22 +620,29 @@ async fn key_from(dir: &Path, own: u32, session: &str, command: &str, wrong: Opt
 /// Give the model what the agent `from` came to.
 async fn pass_on(report: Report, host: Host) {
     let Report { from, text, keep, .. } = report;
-    if let Some(pane) = from.pane.as_ref().filter(|_| !keep) {
-        tmux::set_seen(pane).await;
+    if !keep
+        && let Some(workspace) = host.terminal_workspace()
+        && from.pane_instance.as_deref() == Some(workspace.instance())
+        && let Some(pane) = &from.pane
+    {
+        panes::set_seen(&*workspace, pane).await;
     }
     host.report(&format!("The agent you started ({}) {text}", from.describe()));
 }
 
 /// `jobs` is what still runs in the background, and starts another turn later.
-async fn tell_parent(state: Arc<State>, parent: String, outcome: Outcome, session: Option<(String, PathBuf)>, keep: bool, jobs: Option<String>) {
+async fn tell_parent(state: Arc<State>, parent: String, outcome: Outcome, session: Option<(String, PathBuf)>, keep: bool, jobs: Option<String>, panes: Option<Arc<Panes>>) {
     let mut jobs: Vec<String> = jobs.into_iter().collect();
-    if let Some(pane) = state.me().pane && outcome == Outcome::Done {
-        // It goes on with their reports, and then there is more to tell.
-        if tmux::working_agents(&pane).await.is_ok_and(|agents| !agents.is_empty()) {
-            return;
-        }
-        if let Some((id, _)) = &session {
-            jobs.extend(tmux::running(id).await);
+    if let Some(panes) = panes {
+        panes.flush().await;
+        if outcome == Outcome::Done {
+            // It goes on with their reports, and then there is more to tell.
+            if panes.pending_children().await {
+                return;
+            }
+            if let Some((id, _)) = &session {
+                jobs.extend(panes.running(id).await);
+            }
         }
     }
     let text = match outcome {
@@ -622,11 +668,12 @@ async fn tell_parent(state: Arc<State>, parent: String, outcome: Outcome, sessio
 
 impl State {
     /// Give `socket` away through `hold`, and wait until that is over.
-    async fn held(&self, socket: &UnixListener, hold: oneshot::Sender<Held>, host: &Host) {
+    async fn held(&self, socket: &crate::sys::ipc::Listener, hold: oneshot::Sender<Held>, host: &Host) {
         let line = |value: serde_json::Result<String>| Some(value.ok()? + "\n");
         let question = line(serde_json::to_string(&Request::Who));
         let answer = line(serde_json::to_string(&self.peer(host)));
-        let (end, ended) = oneshot::channel();
+        let (end, ended) = oneshot::channel::<()>();
+        #[cfg(unix)]
         if let (Ok(socket), Some(question), Some(answer)) = (socket.as_fd().try_clone_to_owned(), question, answer) {
             let _ = hold.send(Held { socket, question, answer, _end: end });
             let _ = ended.await;
@@ -723,7 +770,7 @@ impl State {
 
     async fn find(&self, address: &str) -> anyhow::Result<(PathBuf, Peer)> {
         self.look(address).await?.with_context(|| {
-            format!("no open agent has the address `{address}`; agents lists them. One that you started and that was closed is opened again by its session")
+            format!("no open agent has the address `{address}`; agents lists them. Use the session ID to reach one that was opened in a different pane")
         })
     }
 
@@ -738,9 +785,7 @@ impl State {
                 1 => return Ok(found.pop()),
                 0 if silent > 0 && Instant::now() < end => sleep(Duration::from_millis(100)).await,
                 0 => return Ok(None),
-                // Panes of two tmux servers, or a session that is open twice.
-                _ => bail!("{} agents have the address `{address}`; use the {}", found.len(),
-                    if address.starts_with('%') { "session" } else { "pane" }),
+                _ => bail!("{} agents have the address `{address}`; use a distinct session or pane ID", found.len()),
             }
         }
     }
@@ -748,6 +793,7 @@ impl State {
     /// If `address` is the session of an agent that this one started and that was
     /// closed, open it again. `message` is what it will get.
     async fn ensure_open(&self, address: &str, message: &str, host: &Host) -> anyhow::Result<()> {
+        let Some(panes) = host.extension::<Panes>() else { return Ok(()) };
         let _one = self.opening.lock().await;
         if self.look(address).await?.is_some() {
             return Ok(());
@@ -755,11 +801,11 @@ impl State {
         let (me, id) = (self.me(), address.to_owned());
         let found = tokio::task::spawn_blocking(move || Session::started_by(&me.session, &id)).await??;
         let Some(agent) = found else { return Ok(()) };
-        let pane = tmux::reopen(host, &agent, &me.cwd, message).await.context("could not open it again")?;
+        let pane = panes::reopen(&panes, host, &agent, &me.cwd, message).await.context("could not open it again")?;
         let end = Instant::now() + START;
         while self.look(address).await?.is_none() {
             // Then it said why, which the model gets by itself.
-            ensure!(tmux::runs(&pane).await, "it was opened again in the pane {pane}, but ended at once");
+            ensure!(panes.runs(&pane).await, "it was opened again in the pane {pane}, but ended at once");
             ensure!(Instant::now() < end, "it was opened again in the pane {pane}, but does not answer");
             sleep(Duration::from_millis(100)).await;
         }
@@ -789,7 +835,11 @@ impl State {
         self.now.lock().unwrap().count(by, self.settings.limit)?;
         self.ensure_open(to, text, host).await?;
         let by = by.map(str::to_owned);
-        self.send(to, |to, from| Request::Send { to, from, text: text.into(), delivery, by: by.clone() }).await
+        let peer = self.send(to, |to, from| Request::Send { to, from, text: text.into(), delivery, by: by.clone() }).await?;
+        if let Some(panes) = host.extension::<Panes>() {
+            panes.changed();
+        }
+        Ok(peer)
     }
 
     async fn peers(&self) -> Vec<Peer> {
@@ -828,7 +878,7 @@ async fn others(dir: &Path, own: u32) -> (Vec<(PathBuf, Peer)>, usize) {
         match ask(&path, &Request::Who).await {
             Ok(Reply::Peer(peer)) => Ok(Some((path, peer))),
             Ok(_) => Ok(None),
-            Err(_) if is_alive(pid) => Err(()),
+            Err(_) if process_running(pid) => Err(()),
             Err(_) => {
                 // It was killed.
                 let _ = fs::remove_file(&path);
@@ -857,11 +907,6 @@ async fn restart_in(dir: &Path, own: u32, binary: &Path) -> (usize, usize) {
     (told, silent + answers.len() - told)
 }
 
-pub(crate) fn is_alive(pid: u32) -> bool {
-    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else { return false };
-    !matches!(test_kill_process(pid), Err(rustix::io::Errno::SRCH))
-}
-
 struct List(Arc<State>);
 
 #[async_trait]
@@ -869,7 +914,7 @@ impl Tool for List {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: NAME.into(),
-            description: "List the other agents like you that are open on this computer, a line for each: tmux pane, \
+            description: "List the other agents like you that are open on this computer, a line for each: pane, \
                           session, whether it is working, idle or waiting for the user, directory, and what its user last asked."
                 .into(),
             parameters: json!({"type": "object", "properties": {}}),
@@ -903,9 +948,14 @@ struct Args {
 #[async_trait]
 impl Tool for Send {
     fn spec(&self) -> ToolSpec {
-        // A fork is told so in its conversation; see `tmux::FORK`.
-        let parent = if tmux::started_by_another() {
+        let parent = if started_by_another() {
             " Your last reply goes to your parent by itself: write to it only with a question, or what cannot wait."
+        } else {
+            ""
+        };
+        let reopen = if self.1.extension::<Panes>().is_some() {
+            " An agent you started reports by itself when done. Ask it about its work by session ID, and if it was closed \
+             it is opened again in a new pane."
         } else {
             ""
         };
@@ -913,17 +963,14 @@ impl Tool for Send {
             name: SEND.into(),
             description: format!(
                 "Send a message to another agent that is open. It gets it with its next step, or as a new turn, and an \
-                 answer reaches you the same way: do other work or end your turn rather than wait for it. An agent \
-                 you started reports to you by itself when it is done. It still knows its work then: ask it more this \
-                 way, and get the answer like the first. If it was closed since, it is opened again in a new pane, with \
-                 all it knew.{parent}"
+                 answer reaches you the same way: do other work or end your turn rather than wait for it.{reopen}{parent}"
             ),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "to": {
                         "type": "string",
-                        "description": "Its tmux pane, such as %5, its session, or `parent` for the agent that started you. One that was closed only has its session"
+                        "description": "Its session ID, its pane if available, or `parent` for the agent that started you."
                     },
                     "message": {"type": "string", "description": "It knows nothing of your conversation"},
                     "delivery": {
@@ -1050,13 +1097,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut parent = one(dir.path(), pids().0, "a", None);
         let child = one(dir.path(), pids().1, "b", Some("a"));
-        child.agents.0.now.lock().unwrap().me.pane = Some("%42".into());
+        {
+            let mut now = child.agents.0.now.lock().unwrap();
+            now.me.pane = Some("tab-42".into());
+            now.me.pane_instance = Some("test:one".into());
+        }
         let run = dir.path().join("run");
-        let current = || activity(&run, pids().1, "%42");
+        let current = || activity(&run, pids().1, "test:one", "tab-42");
         assert_eq!(current().await, None);
         child.event(prompt(PromptKind::Steering));
         assert_eq!(current().await, Some(Activity::Thinking));
-        assert_eq!(activity(&run, pids().1, "%43").await, None);
+        assert_eq!(activity(&run, pids().1, "test:one", "tab-43").await, None);
+        assert_eq!(activity(&run, pids().1, "test:two", "tab-42").await, None);
         child.event(Event::Delta(Delta::Text("not yet a report".into())));
         assert_eq!(current().await, Some(Activity::Writing));
         assert!(parent.commands.try_recv().is_err());
@@ -1269,6 +1321,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn the_socket_of_a_process_that_is_gone_is_removed() {
         let dir = tempfile::tempdir().unwrap();
         let a = one(dir.path(), pids().0, "a", None);
