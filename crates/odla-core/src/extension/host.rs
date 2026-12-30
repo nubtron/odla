@@ -106,6 +106,8 @@ struct Link {
     compact: bool,
     /// Why the turn is to end; see [`Host::end_turn`].
     end: Option<String>,
+    /// The model asked to exit with the `exit` tool; see [`Host::exit`].
+    exit: bool,
     /// Whether the front end shows compact view, for the panes it starts.
     compact_view: bool,
     /// How many replies it asked other models for since the user's last prompt.
@@ -232,7 +234,7 @@ impl Host {
         link.unsaved_name.take_if(|_| !same);
         link.session = Some((session_id.into(), file.into()));
         link.cwd = Some(cwd.into());
-        (link.state, link.compact, link.end) = (State { cost, ..State::default() }, false, None);
+        (link.state, link.compact, link.end, link.exit) = (State { cost, ..State::default() }, false, None, false);
         link.front_end_wait = None;
     }
 
@@ -356,6 +358,18 @@ impl Host {
 
     pub(crate) fn take_end(&self) -> Option<String> {
         self.shared.link.lock().unwrap().end.take()
+    }
+
+    /// Exit odla once the calls that run now have their results, as the model
+    /// asked with the `exit` tool. For a tool: at other times there may be no
+    /// turn, and the next one with calls would exit.
+    pub fn exit(&self) {
+        self.shared.link.lock().unwrap().exit = true;
+    }
+
+    /// Whether the model asked for that since the last time.
+    pub(crate) fn take_exit(&self) -> bool {
+        std::mem::take(&mut self.shared.link.lock().unwrap().exit)
     }
 
     /// The user said something.

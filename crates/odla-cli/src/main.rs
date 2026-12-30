@@ -830,7 +830,7 @@ async fn run(agent: &mut Agent, prompt: String) -> anyhow::Result<Outcome> {
                 write!(stdout, "{text}")?;
                 stdout.flush()?;
             }
-            Event::Prompt { .. } | Event::PromptsCancelled(_) | Event::ShellEnd { .. } | Event::Status { .. } | Event::Title { .. } | Event::Panel { .. } | Event::Restart(_) | Event::Delta(_) | Event::Used { .. } => {}
+            Event::Prompt { .. } | Event::PromptsCancelled(_) | Event::ShellEnd { .. } | Event::Status { .. } | Event::Title { .. } | Event::Panel { .. } | Event::Restart(_) | Event::Delta(_) | Event::Used { .. } | Event::Exit => {}
             // Dropping it tells the extension that this cannot be done.
             Event::SetModel { .. } => {}
             // Nobody is there to ask.

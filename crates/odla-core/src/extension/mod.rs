@@ -9,6 +9,7 @@ pub(crate) mod agents;
 #[cfg(debug_assertions)]
 mod answered;
 mod continuations;
+mod exit;
 mod host;
 mod local;
 mod loop_guard;
@@ -338,6 +339,7 @@ const BUILT_IN: &[(&str, Load)] = &[
     (provider_colors::NAME, provider_colors::load),
     (redact::NAME, redact::load),
     (pane_names::NAME, pane_names::load),
+    (exit::NAME, exit::load),
 ];
 /// A stand-in that answers sign-ins from a socket, for `scripts/check-mcp.sh`.
 #[cfg(debug_assertions)]
