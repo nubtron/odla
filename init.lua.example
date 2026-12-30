@@ -109,6 +109,7 @@
 --terminal_workspace = os.getenv("ODLA_TERMINAL_WORKSPACE") or "auto" -- auto, none, or an adapter name
 --extensions.tmux = false        -- turn off the tmux terminal adapter
 --extensions.continuations = false -- leave out to suggest triggers when a decision model is set
+--extensions["loop-guard"] = false -- leave out to stop a model that keeps running scripts that do nothing
 --extensions.topic = {role = "flash"} -- reword each session's pane topic with a model; its name or first prompt by default
 --extensions["provider-colors"] = {openrouter = "#a277d6"} -- colour of a provider's models, like "#rrggbb"; un-named ones get one from a palette by name
 --extensions.redact = true -- hide secrets in tool results, before the model and the session see them; {values = {"..."}} also hides those literals

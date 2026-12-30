@@ -130,7 +130,8 @@ A failure that keeps coming back is shown once — `↻ Trying again in 2 s (1):
 
 A model that makes the same call again and again is told so from the third on, and
 the 20th ends the turn. Calls that take ten seconds or more do not count, as they
-probably wait for something.
+probably wait for something. Scripts that only print fixed text do nothing, whatever they
+print: the extension [`loop-guard`](extensions.md) ends the turn at the fifth reply with these.
 
 If odla is killed or crashes during a call, opening the session says so, and the
 model is told that the call may have done its work or not, and to check first.
