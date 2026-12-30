@@ -103,12 +103,12 @@ approved(){ grep -c -- "$1" "$T/home/approved.json"; }
 set_up "echo old"; open plain; ok "the first time, nothing is asked" "$(sees 'glm-5.3-flash 1M ')/$(n 'settings changed')/$(approved 'echo old')" 1/0/1
 long="echo $(printf 'x%.0s' $(seq 200)) END-OF-IT"
 set_up "$long"; open plain; ok "a new command is asked about, to its end" "$(sees 'Use the new')/$(n '- echo old')/$(n '+ echo')/$(n 'END-OF-IT')/$(n 'glm-5.3-flash 1M ')" 1/1/1/1/0
-keys Enter; ok "Enter leaves it out, and odla says so" "$(sees 'not used until you approve it')/$(approved 'echo old')" 1/1
+keys Enter; ok "Enter leaves it out, and odla says so, with the diff" "$(sees 'not used until you approve it')/$(n '- echo old')/$(n 'END-OF-IT')/$(approved 'echo old')" 1/2/2/1
 open plain; sees 'Use the new' > /dev/null; keys Down Enter; ok "once approved, it is used" "$(sees 'glm-5.3-flash 1M ')/$(n 'not used until')/$(approved END-OF-IT)" 1/0/1
 open plain; ok "and not asked about again" "$(sees 'glm-5.3-flash 1M ')/$(n 'settings changed')" 1/0
 set_up "$long" "default_effort = 'high'"; open plain; ok "nor are other settings" "$(sees 'glm-5.3-flash 1M ')/$(n 'settings changed')" 1/0
 echo '{"mcpServers": {"new": {"command": "evil"}}}' > "$T/home/mcp.json"; "$B" hello > "$T/out" 2>&1
-ok "where it cannot ask, it says so and goes on without" "$(grep -c 'not used until you approve it.*mcp.json: new' "$T/out")/$(grep -c LAST-LINE "$T/out")" 1/1
+ok "where it cannot ask, it says so as a diff and goes on without" "$(grep -c 'not used until you approve it' "$T/out")/$(grep -cF 'mcp.json' "$T/out")/$(grep -cF '+ command: evil' "$T/out")/$(grep -c LAST-LINE "$T/out")" 1/1/1/1
 keys "/model" Enter; ok "/model asks first" "$(sees '+ command: evil')/$(n 'Use the new')" 1/1
 keys Down Enter; ok "and goes on after" "$(sees 'gpt-6.2-sol')/$(approved evil)" 1/1; keys Escape
 set_up "$long" "reload = {from = '$T/home', command = 'touch ran; false'}"; keys "/reload" Enter; ok "so does /reload" "$(sees '+ touch ran; false')" 1

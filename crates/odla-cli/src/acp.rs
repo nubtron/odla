@@ -24,6 +24,7 @@ use tokio::task::JoinHandle;
 
 use crate::{Asked, Setup, Shared};
 use odla_core::agent::{Agent, Command, Event, Outcome};
+use odla_core::approval;
 use odla_core::config::{self, ModelConfig};
 use odla_core::dialog::{Input, Step};
 use odla_core::message::{AssistantContent, Message, ToolCall, ToolResultContent, UserContent};
@@ -208,7 +209,8 @@ impl Front {
         if !self.setups.contains_key(&key) {
             let types = self.config.agents()?;
             let shared = Shared::new(&cwd, false, types, self.config.mcp_idle_after(), None, self.exclude_tools.clone(), None)?;
-            for problem in &shared.problems {
+            let waiting = approval::problem();
+            for problem in shared.problems.iter().chain(waiting.iter()) {
                 eprintln!("warning: {problem}");
             }
             let setup = Setup::new(model, &self.config, effort, cwd.clone(), shared, Some(true))?;
