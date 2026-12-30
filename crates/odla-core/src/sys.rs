@@ -30,7 +30,7 @@ pub(crate) fn undeleted(path: PathBuf) -> PathBuf {
 }
 
 #[cfg(not(unix))]
-fn undeleted(path: PathBuf) -> PathBuf {
+pub(crate) fn undeleted(path: PathBuf) -> PathBuf {
     path
 }
 
@@ -153,6 +153,68 @@ pub fn others_can_write(data: &Metadata) -> bool {
         let _ = data;
         false
     }
+}
+
+/// The parent of the process with this pid, where the OS says.
+pub fn parent_pid(pid: u32) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        return parent_pid_unix(pid);
+    }
+    #[cfg(windows)]
+    {
+        return parent_pid_windows(pid);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        return None;
+    }
+}
+
+#[cfg(unix)]
+fn parent_pid_unix(pid: u32) -> Option<u32> {
+    if pid == std::process::id() {
+        return Some(std::os::unix::process::parent_id());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+#[cfg(windows)]
+fn parent_pid_windows(pid: u32) -> Option<u32> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
+    };
+    // SAFETY: asking for a process snapshot, closed below.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    // SAFETY: `entry` is valid and sized for the call, and `snapshot` is closed below.
+    let mut shown = unsafe { Process32FirstW(snapshot, &mut entry) };
+    let mut found = None;
+    while shown != 0 && found.is_none() {
+        if entry.th32ProcessID == pid {
+            found = Some(entry.th32ParentProcessID);
+        }
+        // SAFETY: `entry` is valid and sized for the call.
+        shown = unsafe { Process32NextW(snapshot, &mut entry) };
+    }
+    // SAFETY: `snapshot` came from CreateToolhelp32Snapshot just above.
+    unsafe { CloseHandle(snapshot) };
+    found
 }
 
 /// Whether a process with this pid is there. On Windows this still says no;

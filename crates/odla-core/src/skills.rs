@@ -249,6 +249,7 @@ mod tests {
         assert_eq!(describe(&[]), "");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_prompt_brings_its_skill_and_can_be_shown_without_it() {
         let temp = tempfile::tempdir().unwrap();

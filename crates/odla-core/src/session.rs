@@ -1295,6 +1295,7 @@ mod tests {
         assert!(session.path.with_extension("title").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_file_that_cannot_be_read_does_not_break_the_list() {
         let root = tempfile::tempdir().unwrap();
@@ -1777,6 +1778,7 @@ mod tests {
         assert_eq!(Session::find_in(root.path(), elsewhere, &path).unwrap(), session.path);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_header_that_will_not_write_leaves_no_file_behind() {
         // A cwd that is not UTF-8 cannot be written into the header.

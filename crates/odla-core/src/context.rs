@@ -126,6 +126,7 @@ mod tests {
         assert_eq!(untrusted.iter().map(|file| file.text.as_str()).collect::<Vec<_>>(), ["user/AGENTS.md"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn keeps_extra_instructions_but_not_imports_links_or_copies() {
         let temp = tempfile::tempdir().unwrap();
@@ -145,6 +146,7 @@ mod tests {
         assert!(load_from(&[], root, false).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn reads_only_the_start_of_a_file_and_no_devices() {
         let temp = tempfile::tempdir().unwrap();

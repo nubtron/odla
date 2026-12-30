@@ -152,7 +152,7 @@ pub unsafe fn wake(left: &Left, caller: Option<RawFd>) -> anyhow::Result<Option<
     left.lock.map(|lock| Ok(session::take_back(take(lock)?))).transpose()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

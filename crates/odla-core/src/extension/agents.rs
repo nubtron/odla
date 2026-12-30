@@ -1077,7 +1077,7 @@ mod tests {
     }
 
     fn pids() -> (u32, u32) {
-        (std::process::id(), std::os::unix::process::parent_id())
+        (std::process::id(), crate::sys::parent_pid(std::process::id()).unwrap_or(0))
     }
 
     fn prompt(kind: PromptKind) -> Event {

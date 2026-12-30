@@ -82,6 +82,7 @@ fn read(file: &Path) -> anyhow::Result<BTreeMap<PathBuf, bool>> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn the_closest_answer_counts() {
         let temp = tempfile::tempdir().unwrap();
