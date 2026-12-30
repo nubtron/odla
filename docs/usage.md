@@ -38,6 +38,11 @@ odla is waiting for an answer, an approval or a trust decision, even during star
 It does not show what the dialog says. Ordinary questions in the chat do not change
 this status.
 
+A new session starts with the odla logo. The first one on a machine, and the first after
+odla was installed again, as by `/reload`, has the big one, with the mountains. Sessions
+that are resumed or that another agent started have none, and a pane that is too narrow
+gets a smaller one.
+
 At the start, after `/new` and after `/trust`, odla lists under bold headings the
 instruction files it uses (one indented line for each), how many skills it found, and
 its MCP servers.

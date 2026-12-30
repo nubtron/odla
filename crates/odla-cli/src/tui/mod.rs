@@ -7,6 +7,7 @@ mod code;
 mod dialog;
 mod editor;
 mod keys;
+mod logo;
 mod lua;
 mod markdown;
 mod menu;
@@ -242,6 +243,11 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     let mut app = App::new(setup)?;
     if let Some(error) = problem {
         app.note(&format!("{error:#}"), Style::new().fg(Color::Red));
+    }
+    // After a reload the terminal still has it, and an agent that another one started
+    // has nobody to greet.
+    if matches!((&start, &before), (Start::New, Before::Nothing)) && !is_child() {
+        app.add(Item::Logo { big: logo::is_new() });
     }
     app.show_context(!matches!(before, Before::Asleep(..)));
     // What is noted above is not the replay's. A process that replaces this one
@@ -2013,6 +2019,7 @@ impl App {
             "new" => {
                 self.open(Self::agent_config(&self.setup)?, self.setup.new_session(), Vec::new());
                 self.separator("New session.");
+                self.add(Item::Logo { big: logo::is_new() });
                 self.show_context(true);
             }
             "skills" => self.list_skills(),

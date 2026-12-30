@@ -8,7 +8,7 @@ use odla_core::view::View;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::{VIEW_ROWS, BAND, about_lines, approval, cut, dim, markdown, prompt_lines, thought_lines, text::{clean, wrap}, view};
+use super::{VIEW_ROWS, BAND, about_lines, approval, cut, dim, logo, markdown, prompt_lines, thought_lines, text::{clean, wrap}, view};
 
 /// Bytes to keep, as many sessions are open at once.
 const KEPT: usize = 256 * 1024;
@@ -49,6 +49,8 @@ impl Default for Shows {
 
 
 pub enum Item {
+    /// Drawn again each time, as it takes no room that way.
+    Logo { big: bool },
     Prompt(String),
     /// Markdown, and what an extension shows instead.
     Reply { text: String, shown: Option<String> },
@@ -94,6 +96,7 @@ impl Item {
 
     fn lines(&self, width: usize, shows: Shows) -> Vec<Line<'static>> {
         match self {
+            Self::Logo { big } => logo::lines(*big, width),
             // As it was in the editor, so that it is easy to find when scrolling back.
             Self::Prompt(text) => {
                 let lines = prompt_lines(text, width, Style::new().add_modifier(Modifier::BOLD));
@@ -167,6 +170,7 @@ impl Item {
         let line = |line: &Line| size_of::<Row>() + line.spans.iter().map(|span| size_of::<Span>() + span.content.len()).sum::<usize>();
         size_of::<Self>()
             + match self {
+                Self::Logo { .. } => 0,
                 Self::Prompt(text) | Self::Thought(text) | Self::Note(text, ..) | Self::Separator(text) => text.len(),
                 Self::Retry { text, error, .. } => text.len() + error.len(),
                 Self::Reply { text, shown } => text.len() + shown.as_ref().map_or(0, String::len),

@@ -30,6 +30,7 @@
   - `memory`: on macOS, map large buffers directly so freeing them returns the
     pages to the system between turns, and start odla again at once with
     `MallocSpaceEfficient` set, which does the same for small ones
+  - `tui/logo`: the logo of a new session, and whether this odla is new here
   - `acp`: the Agent Client Protocol front end (`odla acp`), for clients such as Zed and bb
   - `bin/odla-ghost`: a program of its own that waits in the place of an idle odla, and
     becomes odla again. It uses only the standard library and libc, to stay at 1 MB
