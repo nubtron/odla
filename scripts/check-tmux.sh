@@ -5,7 +5,7 @@
 # Its parts do not depend on each other, so they run at the same time.
 if [ $# = 1 ]; then
     out=$(mktemp -d)
-    for part in status jobs agent fork fork-pane scout progress types popups separate resurrect disabled no-workspace policy fork-cancel; do "$0" "$1" $part > "$out/$part" 2>&1 & done
+    for part in status jobs agent fork fork-pane scout progress types popups separate resurrect disabled no-workspace policy fork-cancel manage; do "$0" "$1" $part > "$out/$part" 2>&1 & done
     wait; cat "$out"/*; rm -r "$out"; exit
 fi
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir -p "$T/work" "$T/home"
@@ -56,6 +56,9 @@ if [ "$2" = scout ]; then
     # Notes what each pane says of itself, in order.
     mkdir "$T/bin"; printf '#!/bin/sh\necho "$TMUX_PANE $*" >> %s\nexec %s "$@"\n' "$T/calls" "$(command -v tmux)" > "$T/bin/tmux"; chmod +x "$T/bin/tmux"
     run="PATH=$T/bin:\$PATH $run"
+fi
+if [ "$2" = manage ]; then
+    echo 'roles.scout = "openrouter/z-ai/small"' >> "$T/home/init.lua"
 fi
 if [ "$2" = disabled ] || [ "$2" = no-workspace ]; then
     if [ "$2" = no-workspace ]; then
@@ -288,6 +291,21 @@ until_is 5 ready status >/dev/null
 say 'lua:agent([==[lua:scout("slow one")]==])'
 ok "who works is shown below who started it" "$(until_is 10 1 lines '^└─ agent %[0-9]+ [a-z]+( for [0-9]+[a-z]+( [0-9]+[a-z]+)?)?( \([^)]+\))? · lua:scout')/$(until_is 10 1 lines '^   └─ scout %[0-9]+ working( for [0-9]+[a-z]+( [0-9]+[a-z]+)?)?( \([^)]+\))? · slow one$')" 1/1
 ok "until the work is done" "$(until_is 25 0 lines '^ *└─ ')" 0
+;;
+manage)
+owned(){ X list-panes -a -f '#{==:#{@odla_owner},%0}' -F '#{pane_id}' | grep -c .; }
+say 'lua:local id = scout([[lua:bash("sleep 30")]]) print("started", id) print(agent_stop(id))'
+ok "an agent can be stopped" "$(until_is 20 2 shown 'Stopped the agent in pane')/$(until_is 5 0 owned)" 2/0
+wakes(){ X capture-pane -p -J -t %0 -S - | grep -cE '^● WAKE ME NOW$'; }
+say 'lua:local id = scout([[lua:print("later")]]) print(when_done(id, "WAKE ME NOW"))'
+ok "when_done wakes with its prompt" "$(until_is 25 1 wakes)" 1; until_is 5 ready status >/dev/null
+before=$(shown 'The agent you started'); say 'lua:scout([[lua:print("bye")]])'; until_is 20 $((before + 1)) shown 'The agent you started' >/dev/null
+say '/close-agents'; ok "close-agents closes reported panes" "$(until_is 10 0 owned)/$(until_is 5 1 shown 'Closed ')" 0/1
+say 'lua:local id = scout([[lua:bash("sleep 30")]]) print("focused", id)'
+fid=''; for _ in $(seq 150); do fid=$(X capture-pane -p -J -t %0 -S - | grep -oE 'focused +%[0-9]+' | tail -1 | grep -oE '%[0-9]+$'); [ -n "$fid" ] && break; sleep .1; done
+say "/focus-agent $fid"; active(){ X list-panes -a -F '#{pane_active} #{pane_id}' | grep -c "^1 $fid$"; }
+ok "focus-agent focuses the pane" "$(until_is 10 1 active)" 1
+say "lua:print(agent_stop('$fid'))"; until_is 10 0 active >/dev/null
 ;;
 progress)
 say 'lua:scout([[lua:bash("tmux wait-for first")]]) scout([[lua:bash("tmux wait-for second")]])'

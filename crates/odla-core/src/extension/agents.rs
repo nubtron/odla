@@ -12,7 +12,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
@@ -145,6 +145,9 @@ pub struct Peer {
     pub pane_instance: Option<String>,
     pub cwd: PathBuf,
     pub working: bool,
+    /// When the turn it works on started, for whoever reads its state here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_since: Option<SystemTime>,
     /// Last activity of this turn, if the peer supplies it. No tool arguments or text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity: Option<Activity>,
@@ -410,6 +413,7 @@ impl Extension for Agents {
                 now.turn.get_or_insert(by_user);
                 now.started = true;
                 now.me.working = true;
+                now.me.working_since.get_or_insert_with(SystemTime::now);
                 now.me.doing = None;
                 now.me.activity = Some(Activity::Thinking);
                 if *kind != PromptKind::Wake {
@@ -419,6 +423,7 @@ impl Extension for Agents {
             }
             Event::Compacting => {
                 now.me.working = true;
+                now.me.working_since.get_or_insert_with(SystemTime::now);
                 now.me.doing = None;
                 now.me.activity = Some(Activity::Summarizing);
             }
@@ -443,6 +448,7 @@ impl Extension for Agents {
             }
             Event::Idle(outcome) => {
                 now.me.working = false;
+                now.me.working_since = None;
                 now.me.doing = None;
                 now.me.activity = None;
                 if let (Some(parent), Some(by_user)) = (&self.0.parent, now.turn.take()) {
@@ -647,7 +653,16 @@ async fn pass_on(report: Report, host: Host) {
         panes::set_seen(&*workspace, pane).await;
     }
     let model = if from.model.is_empty() { String::new() } else { format!(", model={}", from.model) };
-    host.report(&format!("The agent you started ({}{model}) {text}", from.describe()));
+    let message = format!("The agent you started ({}{model}) {text}", from.describe());
+    // A prompt asked for with when_done goes first, once, instead of only the report.
+    let waited = match (&from.pane, host.extension::<Panes>()) {
+        (Some(pane), Some(panes)) => panes.take_wait(pane).await,
+        _ => None,
+    };
+    host.report(&match waited {
+        Some(prompt) => format!("{prompt}\n\n{message}"),
+        None => message,
+    });
 }
 
 /// `jobs` is what still runs in the background, and starts another turn later.
@@ -881,19 +896,38 @@ fn listed(peers: &[Peer]) -> String {
     let session: fn(&Peer) -> &str = |peer| if peer.session.is_empty() { "starting" } else { &peer.session };
     let panes = peers.iter().map(|peer| pane(peer).chars().count()).max().unwrap_or_default();
     let sessions = peers.iter().map(|peer| session(peer).chars().count()).max().unwrap_or_default();
-    let states = peers.iter().map(|peer| peer.status().chars().count()).max().unwrap_or_default();
-    peers.iter().map(|peer| {
+    let states: Vec<String> = peers.iter().map(|peer| {
+        let state = peer.status();
+        match peer.working_since {
+            Some(since) if state == "working" => format!("{state} for {}", for_how_long(since)),
+            _ => state.to_owned(),
+        }
+    }).collect();
+    let state_width = states.iter().map(|state| state.chars().count()).max().unwrap_or_default();
+    peers.iter().zip(&states).map(|(peer, state)| {
         let parent = if peer.parent { " · your parent" } else { "" };
         let about = if peer.about.is_empty() { String::new() } else { format!(" · last asked: {}", peer.about) };
         let doing = peer.doing.as_deref().filter(|doing| !doing.is_empty()).map_or_else(String::new, |doing| format!(" · {doing}"));
         format!(
-            "{:<panes$} · {:<sessions$} · {:<states$} · {}{parent}{about}{doing}",
+            "{:<panes$} · {:<sessions$} · {:<state_width$} · {}{parent}{about}{doing}",
             pane(peer),
             session(peer),
-            peer.status(),
+            state,
             peer.cwd.display()
         )
     }).collect::<Vec<_>>().join("\n")
+}
+
+/// How long a working peer has been at it, as the tree above a prompt shows it.
+fn for_how_long(since: SystemTime) -> String {
+    let secs = SystemTime::now().duration_since(since).map_or(0, |for_how_long| for_how_long.as_secs());
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, secs % 3600 / 60)
+    }
 }
 
 /// The odlas but for `own`, with their sockets, and how many did not answer.
@@ -944,7 +978,8 @@ impl Tool for List {
         ToolSpec {
             name: NAME.into(),
             description: "List the other agents like you that are open on this computer, a line for each: pane, \
-                          session, whether it is working, idle or waiting for the user, directory, and what its user last asked."
+                          session, whether it is working (and for how long, and the call it runs), idle or waiting \
+                          for the user, directory, and what its user last asked."
                 .into(),
             parameters: json!({"type": "object", "properties": {}}),
         }
@@ -1193,7 +1228,7 @@ mod tests {
 
         b.event(prompt(PromptKind::Steering));
         let list = a.agents.0.list().await;
-        assert!(list.starts_with("no pane · b · working · ") && list.ends_with(" · last asked: do it"), "{list}");
+        assert!(list.starts_with("no pane · b · working for ") && list.ends_with(" · last asked: do it"), "{list}");
 
         b.agents.session_start("c", dir.path(), &b.host);
         assert!(a.send("b", "hello").await.text.contains("no open agent has the address `b`"));
