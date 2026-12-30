@@ -141,13 +141,27 @@ fn banner(mood: Mood, title: &str, text: &str, width: usize, most: usize) -> Vec
         Mood::Accent => (LETTER_I, "i", Color::Rgb(25, 90, 160), Color::White),
     };
     let style = Style::new().fg(front).bg(back);
-    let big = most >= sign.len() && width >= 30;
-    let gutter = if big { 11 } else { 1 };
-    let title = if big { clean(title) } else { format!("{small} {}", clean(title)) };
-    let title = title.lines().map(|line| Line::styled(line.to_owned(), Modifier::BOLD)).collect::<Vec<_>>();
+    let mut title = clean(title).lines().map(|line| Line::styled(line.to_owned(), Modifier::BOLD)).collect::<Vec<_>>();
     let text = clean(text).lines().map(|line| Line::from(line.to_owned())).collect::<Vec<_>>();
-    let rows: Vec<_> = title.iter().chain(&text).flat_map(|line| wrap(line, width.saturating_sub(gutter + 1).max(1), &[])).collect();
-    let rows = limited(rows, most, width.saturating_sub(gutter));
+    let wrapped = |gutter: usize, title: &[Line<'static>]| {
+        title.iter().chain(&text).flat_map(|line| wrap(line, width.saturating_sub(gutter + 1).max(1), &[])).collect::<Vec<_>>()
+    };
+    // The big sign takes 11 columns and 5 rows. It earns them only in a pane wide
+    // enough that the text beside it still reads in whole lines, and short enough
+    // to sit within the sign. Otherwise the text wraps again and again beside a
+    // sign it has outgrown, splitting long words such as paths, and the small
+    // sign gives the words the whole width instead.
+    let big = most >= sign.len() && width >= 60 && wrapped(11, &title).len() <= sign.len();
+    let gutter = if big { 11 } else { 1 };
+    if !big {
+        let small = Span::styled(format!("{small} "), Modifier::BOLD);
+        if title.is_empty() {
+            title.push(Line::from(small));
+        } else {
+            title[0].spans.insert(0, small);
+        }
+    }
+    let rows = limited(wrapped(gutter, &title), most, width.saturating_sub(gutter));
     let sign: &[&str] = if big { &sign } else { &[] };
     // A few lines are in the middle of the sign.
     let above = sign.len().saturating_sub(rows.len()) / 2;
@@ -342,9 +356,9 @@ mod tests {
     #[test]
     fn a_banner_fills_the_width_and_keeps_its_title() {
         let view = View(vec![Block::Banner { mood: Mood::Bad, title: "CI failed".into(), text: "lint\ntest".into() }]);
-        let shown = lines_within(&view, 40, 10);
+        let shown = lines_within(&view, 80, 10);
         assert_eq!(shown.len(), 5);
-        assert!(shown.iter().all(|line| line.width() == 40 && line.spans.iter().all(|span| span.style.bg.is_some())));
+        assert!(shown.iter().all(|line| line.width() == 80 && line.spans.iter().all(|span| span.style.bg.is_some())));
         let shown = text(&shown);
         assert_eq!([shown[0].trim(), shown[1].trim(), shown[4].trim()], ["██", "██     CI failed", "██"]);
         // Without room for the sign.
@@ -352,6 +366,15 @@ mod tests {
             let shown = text(&lines_within(&view, width, most));
             assert_eq!((shown.len(), shown[0].trim()), (3, "! CI failed"));
         }
+    }
+
+    #[test]
+    fn a_banner_in_a_narrow_pane_keeps_its_words_whole() {
+        let view = View(vec![Block::Banner { mood: Mood::Accent, title: "Install finished".into(), text: "installed /Users/enricodonnici/.cargo/bin/odla mtime 1798670703 marker 1798670580".into() }]);
+        let shown = text(&lines_within(&view, 46, 10));
+        assert_eq!(shown[0].trim(), "i Install finished");
+        assert!(shown.iter().any(|line| line.contains("/Users/enricodonnici/.cargo/bin/odla")));
+        assert!(shown.iter().all(|line| !line.contains("██")));
     }
 
     #[test]
