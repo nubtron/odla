@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -333,12 +333,18 @@ pub fn beside(session: &Path) -> PathBuf {
 
 /// The lines that can be read, and how many there are. A last one may be cut short.
 pub fn read(path: &Path, last: usize) -> anyhow::Result<(Vec<Record>, All)> {
-    let (mut all, mut records) = (All::new(), std::collections::VecDeque::new());
+    let all = All::new();
     let file = match File::open(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok((Vec::new(), all)),
         file => file.with_context(|| format!("opening {}", path.display()))?,
     };
-    for line in BufReader::new(file).split(b'\n') {
+    parse(BufReader::new(file), last, all)
+}
+
+/// The records in what was read, keeping the last `last` of them.
+fn parse(reader: impl Read, last: usize, mut all: All) -> anyhow::Result<(Vec<Record>, All)> {
+    let mut records = std::collections::VecDeque::new();
+    for line in BufReader::new(reader).split(b'\n') {
         let Ok(record) = serde_json::from_slice::<Record>(&line?) else { continue };
         apply(&mut all, &record);
         records.push_back(record);
@@ -396,7 +402,12 @@ impl Journal {
     }
 
     fn open_locked(path: &Path, mut file: File) -> anyhow::Result<Opened> {
-        let (records, all) = read(path, LONG + 1)?;
+        // Read through the locked handle: on Windows the lock is mandatory,
+        // so opening the path again here would be refused as locked.
+        let mut bytes = Vec::new();
+        file.seek(SeekFrom::Start(0))?;
+        file.read_to_end(&mut bytes)?;
+        let (records, all) = parse(bytes.as_slice(), LONG + 1, All::new())?;
         if records.len() > LONG {
             // The lock is on the file, so the new one needs its own before it is there.
             let new = path.with_extension("triggers-new");
@@ -411,11 +422,13 @@ impl Journal {
             for (name, state) in &all {
                 journal.write(&Record { at: Timestamp::now(), name: name.clone(), what: What::Kept { state: Box::new(state.clone()) } })?;
             }
+            // The file being replaced must not be open on Windows.
+            drop(file);
             fs::rename(&new, path)?;
             return Ok(Opened::Here(journal, all));
         }
         // Do not go on in a line that was cut short.
-        if fs::read(path)?.last().is_some_and(|byte| *byte != b'\n') {
+        if bytes.last().is_some_and(|byte| *byte != b'\n') {
             file.write_all(b"\n")?;
         }
         Ok(Opened::Here(Self(file), all))
