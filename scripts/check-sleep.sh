@@ -122,9 +122,10 @@ ok "until it ends" "$(until_is 5 1 shown %1 'glm-5.3-flash 1M')" 1
 timer)
 sleep 3; ok "an empty session stays" "$(runs %0)" odla
 hello %0; ok "it sleeps by itself" "$(until_is 6 odla-ghost runs %0)" odla-ghost
-X send-keys -t %0 x; until_is 5 1 shown %0 '› x' > /dev/null
+X send-keys -t %0 draft-marker-xyz; until_is 5 1 shown %0 '› draft-marker-xyz' > /dev/null
 ok "also with a draft" "$(until_is 6 odla-ghost runs %0)" odla-ghost
-X send-keys -t %0 y; ok "and the draft is still there" "$(until_is 5 1 shown %0 '› xy')" 1
+ok "but not in the ghost's command line" "$(ps -o args= -p "$(pid %0)" | grep -c 'draft-marker-xyz')" 0
+X send-keys -t %0 y; ok "and the draft is still there" "$(until_is 5 1 shown %0 '› draft-marker-xyzy')" 1
 ;;
 busy)
 hello %0; say %0 'lua:trigger("later", {at = "+1h", run = "true"})'; until_is 5 2 shown %0 LAST-LINE > /dev/null; until_is 5 ready status %0 > /dev/null
