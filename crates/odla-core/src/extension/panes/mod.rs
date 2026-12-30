@@ -41,9 +41,6 @@ const COMMAND: &str = "command";
 const TOLD: &str = " You get its exit code and output by themselves when it ends, however long that takes: do not wait, \
                     sleep or look for that, but do other work or end your turn.";
 
-/// How many agents stay open after their reply was collected, for the user to look
-/// at. The others can be opened again; see [`reopen`].
-const KEEP: usize = 3;
 const FIRST_LOOK: Duration = Duration::from_millis(50);
 const LAST_LOOK: Duration = Duration::from_secs(1);
 /// Between two looks at what runs for long.
@@ -375,11 +372,10 @@ async fn updates(workspace: Arc<dyn TerminalWorkspace>, mut queue: mpsc::Unbound
             }
             Update::Idle => {
                 let _ = workspace.update(pane, PaneChange::Idle).await;
-                tidy(workspace, KEEP).await;
+                tidy(workspace).await;
             }
             Update::Flush(done) => { let _ = done.send(()); }
             Update::Exit(done) => {
-                tidy(workspace, 0).await;
                 let _ = workspace.update(pane, PaneChange::Clear { clear_result: !child }).await;
                 let _ = workspace.remember_session(None).await;
                 let _ = done.send(());
@@ -446,16 +442,17 @@ async fn open(
         connection.changed.notify_one();
         tokio::task::spawn_blocking(move || record::publish(dir, &description)).await??;
         connection.opened.notify_one();
-        tidy(workspace, KEEP).await;
+        tidy(workspace).await;
     }
     Ok(pane)
 }
 
-/// Keep the newest collected results and leave visible panes alone.
-async fn tidy(workspace: &dyn TerminalWorkspace, keep: usize) {
+/// Close panes whose result was collected and whose owner pane is gone. A
+/// finished agent's own pane is left for the user to close.
+async fn tidy(workspace: &dyn TerminalWorkspace) {
     while let Ok(panes) = workspace.panes().await {
         let mut closed = false;
-        for pane in unneeded(&panes, workspace.current_pane(), keep) {
+        for pane in unneeded(&panes, workspace.current_pane()) {
             closed |= workspace.close(pane).await.is_ok();
         }
         if !closed {
@@ -464,21 +461,13 @@ async fn tidy(workspace: &dyn TerminalWorkspace, keep: usize) {
     }
 }
 
-fn unneeded<'a>(panes: &'a [Pane], owner: &str, keep: usize) -> Vec<&'a str> {
+fn unneeded<'a>(panes: &'a [Pane], owner: &str) -> Vec<&'a str> {
     let Some(current) = panes.iter().find(|pane| pane.id == owner) else { return Vec::new() };
-    let mut close = Vec::new();
-    let mut agents = Vec::new();
-    for pane in panes.iter().filter(|pane| pane.group == current.group && pane.result.is_some() && pane.status != Status::Working) {
-        let (Some(parent), Some(seen)) = (pane.owner.as_deref(), pane.seen) else { continue };
-        if parent == owner {
-            agents.push((seen, pane));
-        } else if !panes.iter().any(|other| other.id == parent) {
-            close.push(pane);
-        }
-    }
-    agents.sort_by_key(|(seen, _)| std::cmp::Reverse(*seen));
-    close.extend(agents.into_iter().skip(keep).map(|(_, pane)| pane));
-    close.into_iter().filter(|pane| !pane.visible).map(|pane| pane.id.as_str()).collect()
+    panes.iter()
+        .filter(|pane| pane.group == current.group && pane.result.is_some() && pane.status != Status::Working && !pane.visible)
+        .filter(|pane| pane.owner.as_deref().is_some_and(|parent| parent != owner && !panes.iter().any(|other| other.id == parent)))
+        .map(|pane| pane.id.as_str())
+        .collect()
 }
 
 async fn working_agents(workspace: &dyn TerminalWorkspace) -> anyhow::Result<Vec<AgentPane>> {
@@ -1068,10 +1057,9 @@ mod tests {
         assert_eq!(opened, "other-tab");
         terminal.update(&opened, PaneChange::Result(&PaneResult::Done("session.jsonl".into()))).await.unwrap();
         assert!(!panes.pending_children().await);
-        tidy(&*terminal, 0).await;
+        // A reported agent's pane is left open for the user to close.
         assert!(panes.runs(&opened).await);
-        set_seen(&*terminal, &opened).await;
         panes.shutdown().await;
-        assert!(!panes.runs(&opened).await);
+        assert!(panes.runs(&opened).await);
     }
 }

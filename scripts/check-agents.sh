@@ -154,13 +154,13 @@ until_is 5 ready status %2 > /dev/null; until_is 5 ready status %0 > /dev/null
 say %0 "lua:print(pcall(agent_send, \"%1\", \"x\"))"; ok "its old pane is no address" "$(until_is 5 2 shown %0 'Use the session ID')" 2
 until_is 5 ready status %0 > /dev/null; before=$(shown %0 'The agent you started')
 say %0 'lua:for i = 1, 5 do agent("say hello") end'; ok "several report" "$(until_is 25 $((before + 5)) shown %0 'The agent you started')" $((before + 5))
-ok "the last ones stay open" "$(until_is 5 3 count)" 3; until_is 5 ready status %0 > /dev/null
+ok "they all stay open" "$(until_is 5 6 count)" 6; until_is 5 ready status %0 > /dev/null
 mine=$(panes | cut -d' ' -f3); say "$mine" "hello from the user"; until_is 5 1 shown %0 "pane $mine" > /dev/null; sleep 1
 until_is 8 ready status "$mine" > /dev/null; until_is 8 ready status %0 > /dev/null
 say %0 "lua:agent_send(\"$mine\", \"one more\")"; until_is 5 1 shown "$mine" "one more" > /dev/null; sleep 1
 until_is 8 ready status "$mine" > /dev/null; until_is 8 ready status %0 > /dev/null
-X send-keys -t %0 C-c; X send-keys -t %0 C-c
-ok "and when odla quits, only the one that the user wrote to" "$(until_is 5 "$mine " panes)" "$mine "
+all=$(panes); X send-keys -t %0 C-c; X send-keys -t %0 C-c
+ok "and when odla quits, they stay open" "$(until_is 5 "$all" panes)" "$all"
 ;;
 off)
 say %0 'lua:print("is", agents, agent_send)'; until_is 5 1 shown %0 LAST-LINE > /dev/null

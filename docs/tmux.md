@@ -23,10 +23,9 @@ and your own [types of agents](agents.md).
   code, until the model is told. If the session is never opened again, that is removed
   after 30 days, once that tmux is gone. A program that draws on the whole screen
   leaves little of use there.
-- Agents that reported are closed at the end of the turn, but for the last 3, and those as
-  well when you quit odla. One is opened again when the model [asks it more](extensions.md).
-  Nothing is closed that you are looking at, nor an agent that you wrote to yourself or
-  that still runs something.
+- Agents that reported stay in their panes until you close them, unless the
+  odla that started them is gone. If you close one, it is opened again when
+  the model [asks it more](extensions.md).
 - `agent` gives a task to another odla in a pane, where you can follow and steer it. Its
   last reply reaches its parent [by itself](extensions.md), once the agents that it started are done.
   If something else that it started still runs, the reply says so, and another follows.
