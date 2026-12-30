@@ -17,6 +17,12 @@ The model then has `reviewer(task)`. Like `agent`, it opens a pane that you can 
 and the last reply comes by itself. `odla --agent reviewer "..."` does the same from a
 shell. An agent that has a type starts no others.
 
+In the chat it was started from, its call shows the task and the model it runs on, and
+what it opened when results are shown. When it reports, that comes back in the same
+chat as a report: the sentence it was told with, and its reply under it when results are
+shown, or always when it failed. While it works it is in the tree above the prompt
+(see [tmux](tmux.md)).
+
 With `cwd`, it works in another directory, such as a worktree, with the instructions and
 skills from there if you [trust](sessions.md#trusting-a-project) that project. Unlike
 `agent`, it cannot start with a copy of the conversation (`fork`): with another prompt or

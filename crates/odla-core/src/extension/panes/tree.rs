@@ -1,8 +1,8 @@
 //! The agents that work for this one, as a tree above the prompt.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use futures::future::join_all;
 use tokio::time::sleep;
@@ -17,6 +17,8 @@ const EVERY: Duration = Duration::from_secs(1);
 /// agent that just got a message does not work yet.
 const LOOKS: usize = 3;
 const PANEL: &str = "agents";
+/// How long a finished agent stays in the panel after its reply was collected, so its end is still there to see where the work was watched. It is hidden, not gone: it can still be asked.
+const RETAIN: Duration = Duration::from_secs(30);
 
 /// Poll while any child works, and start again when a pane may have new work.
 pub(super) async fn show(host: Host, connection: Arc<Connection>) {
@@ -24,10 +26,16 @@ pub(super) async fn show(host: Host, connection: Arc<Connection>) {
     // What the agent before this one showed may no longer be so: the first
     // look below replaces or closes it.
     let mut last: Option<View> = None;
+    // When each pane was first seen working, and when each was first seen finished: the panel shows the one and lets go of the other after `RETAIN`. Both are looked up here, while the tree is at hand; what moves in the panel is drawn by the front end.
+    let mut starts: BTreeMap<String, SystemTime> = BTreeMap::new();
+    let mut finished: BTreeMap<String, Instant> = BTreeMap::new();
     loop {
         let mut looks = 0;
         while looks < LOOKS {
             let tree = working_agents(&*connection.workspace).await.unwrap_or_default();
+            let present = register(&tree, &mut starts, &mut finished);
+            starts.retain(|pane, _| present.contains(pane));
+            let tree = retained(tree, &finished, Instant::now());
             looks = if tree.is_empty() { looks + 1 } else { 0 };
             let mut working = Vec::new();
             with_sockets(&tree, &mut working);
@@ -36,7 +44,9 @@ pub(super) async fn show(host: Host, connection: Arc<Connection>) {
                 let instance = connection.workspace.instance();
                 async move { agents::activity(dir, pid, instance, pane).await.map(|activity| (pane, activity)) }
             })).await.into_iter().flatten().collect();
-            let view = view(&tree, &activities);
+            let mut names = BTreeMap::new();
+            named(&tree, &host, &mut names);
+            let view = view(&tree, &activities, &names, &starts);
             if last.as_ref() != Some(&view) {
                 if tree.is_empty() {
                     host.close_panel(PANEL);
@@ -60,13 +70,57 @@ fn with_sockets<'a>(tree: &'a [AgentPane], working: &mut Vec<(&'a str, u32)>) {
     }
 }
 
-fn view(tree: &[AgentPane], activities: &BTreeMap<&str, Activity>) -> View {
+/// Note when each pane was first seen, and when it was first seen finished. A pane that works again is not finished any more, so its end is forgotten.
+fn register(tree: &[AgentPane], starts: &mut BTreeMap<String, SystemTime>, finished: &mut BTreeMap<String, Instant>) -> BTreeSet<String> {
+    let mut present = BTreeSet::new();
+    fn walk(tree: &[AgentPane], starts: &mut BTreeMap<String, SystemTime>, finished: &mut BTreeMap<String, Instant>, present: &mut BTreeSet<String>) {
+        for agent in tree {
+            present.insert(agent.pane.clone());
+            starts.entry(agent.pane.clone()).or_insert_with(SystemTime::now);
+            if matches!(agent.state, AgentState::Done | AgentState::Failed) {
+                finished.entry(agent.pane.clone()).or_insert_with(Instant::now);
+            } else {
+                finished.remove(&agent.pane);
+            }
+            walk(&agent.agents, starts, finished, present);
+        }
+    }
+    walk(tree, starts, finished, &mut present);
+    present
+}
+
+/// The panes to show now: finished ones go after `RETAIN`, unless an agent that works for them is still shown.
+fn retained(agents: Vec<AgentPane>, finished: &BTreeMap<String, Instant>, now: Instant) -> Vec<AgentPane> {
+    agents.into_iter().filter_map(|mut agent| {
+        agent.agents = retained(agent.agents, finished, now);
+        let old = matches!(agent.state, AgentState::Done | AgentState::Failed)
+            && finished.get(&agent.pane).is_some_and(|at| now.duration_since(*at) > RETAIN);
+        (!old || !agent.agents.is_empty()).then_some(agent)
+    }).collect()
+}
+
+fn view(tree: &[AgentPane], activities: &BTreeMap<&str, (Activity, Option<String>)>, names: &BTreeMap<String, String>, starts: &BTreeMap<String, SystemTime>) -> View {
     let mut lines = Vec::new();
-    add(&mut lines, tree, activities, "");
+    add(&mut lines, tree, activities, names, starts, "");
     if lines.is_empty() { View::default() } else { View::drawing(lines) }
 }
 
-fn add(lines: &mut Vec<Line>, agents: &[AgentPane], activities: &BTreeMap<&str, Activity>, before: &str) {
+/// The names the extensions give the panes in `tree`, by pane id.
+fn named(tree: &[AgentPane], host: &Host, names: &mut BTreeMap<String, String>) {
+    for agent in tree {
+        if let Some(name) = host.pane_name(&agent.pane) {
+            names.insert(agent.pane.clone(), name);
+        }
+        named(&agent.agents, host, names);
+    }
+}
+
+/// The name a pane was given, after its identity, unless it is only the kind and task the line already shows.
+fn pane_named<'a>(agent: &AgentPane, names: &'a BTreeMap<String, String>) -> Option<&'a String> {
+    names.get(&agent.pane).filter(|name| !name.starts_with(&format!("{} ", agent.kind)))
+}
+
+fn add(lines: &mut Vec<Line>, agents: &[AgentPane], activities: &BTreeMap<&str, (Activity, Option<String>)>, names: &BTreeMap<String, String>, starts: &BTreeMap<String, SystemTime>, before: &str) {
     for (at, agent) in agents.iter().enumerate() {
         let (branch, below) = if at + 1 == agents.len() { ("└─ ", "   ") } else { ("├─ ", "│  ") };
         let (state, style) = match agent.state {
@@ -81,16 +135,26 @@ fn add(lines: &mut Vec<Line>, agents: &[AgentPane], activities: &BTreeMap<&str, 
             // The lines below an agent dim, the arm that holds it in the accent.
             Span::new(before.to_owned(), Style::DIM),
             Span::new(branch.to_owned(), Style::ACCENT),
-            Span::new(agent.kind.clone(), strong(Style::ACCENT)),
-            Span::new(format!(" {} ", agent.pane), Style::DIM),
-            Span::new(state, strong(style)),
+            // Who it is: its kind and its pane, which stay its name in every session. What it was asked for comes last, plain.
+            Span::new(format!("{} {}", agent.kind, agent.pane), strong(Style::ACCENT)),
         ];
-        if let Some(activity) = activities.get(agent.pane.as_str()) {
-            spans.push(Span::new(format!(" ({})", activity.label()), Style::DIM));
+        if let Some(name) = pane_named(agent, names) {
+            spans.push(Span::new(format!(" · {name}"), Style::DIM));
+        }
+        spans.push(Span::new(format!(" {state}"), strong(style)));
+        if matches!(agent.state, AgentState::Starting | AgentState::Working)
+            && let Some(start) = starts.get(&agent.pane) {
+            spans.push(Span::new(" for ", Style::DIM));
+            spans.push(Span::since(*start, Style::DIM));
+        }
+        if let Some((activity, doing)) = activities.get(agent.pane.as_str()) {
+            let doing = doing.as_deref().filter(|doing| !doing.is_empty()).map_or_else(String::new, |doing| format!(" · {doing}"));
+            let label = activity.label();
+            spans.push(Span::new(format!(" ({label}{doing})"), Style::DIM));
         }
         spans.push(Span::new(format!(" · {}", agent.task), Style::PLAIN));
         lines.push(Line(spans));
-        add(lines, &agent.agents, activities, &format!("{before}{below}"));
+        add(lines, &agent.agents, activities, names, starts, &format!("{before}{below}"));
     }
 }
 
@@ -103,11 +167,20 @@ mod tests {
         AgentPane { pane: pane.into(), pid: Some(123), kind: "scout".into(), task: "look".into(), state, agents }
     }
 
-    fn shown(tree: &[AgentPane], activities: &BTreeMap<&str, Activity>) -> Vec<String> {
-        let [Block::Lines { lines, wraps: false }] = &view(tree, activities).0[..] else { panic!("not a drawing") };
+    fn shown(tree: &[AgentPane], activities: &BTreeMap<&str, (Activity, Option<String>)>) -> Vec<String> {
+        shown_named(tree, activities, &BTreeMap::new())
+    }
+
+    fn shown_named(tree: &[AgentPane], activities: &BTreeMap<&str, (Activity, Option<String>)>, names: &BTreeMap<String, String>) -> Vec<String> {
+        shown_started(tree, activities, names, &BTreeMap::from([("%1".to_owned(), SystemTime::now())]))
+    }
+
+    fn shown_started(tree: &[AgentPane], activities: &BTreeMap<&str, (Activity, Option<String>)>, names: &BTreeMap<String, String>, starts: &BTreeMap<String, SystemTime>) -> Vec<String> {
+        let [Block::Lines { lines, wraps: false }] = &view(tree, activities, names, starts).0[..] else { panic!("not a drawing") };
         let text = |span: &Span| match &span.content {
             Content::Text(text) => text.clone(),
-            other => panic!("{other:?}"),
+            Content::Since(_) => "0s".to_owned(),
+            Content::Spinner => "\u{25d0}".to_owned(),
         };
         lines.iter().map(|line| line.0.iter().map(text).collect()).collect()
     }
@@ -121,11 +194,27 @@ mod tests {
         let mut working = Vec::new();
         with_sockets(&tree, &mut working);
         assert_eq!(working, [("%1", 123)]);
-        assert_eq!(shown(&tree, &BTreeMap::from([("%1", Activity::Reading)])), [
-            "├─ scout %1 working (reading files) · look",
+        assert_eq!(shown(&tree, &BTreeMap::from([("%1", (Activity::Reading, Some("read src/x.rs".into())))])) , [
+            "├─ scout %1 working for 0s (reading files · read src/x.rs) · look",
             "│  └─ scout %3 done · look",
             "└─ scout %2 starting · look",
             "   └─ scout %4 failed · look",
         ]);
+        // A name that is the kind and task is already on the line; a window is not.
+        let names = BTreeMap::from([("%1".to_owned(), "4:chezmoi".to_owned()), ("%3".to_owned(), "scout look".to_owned())]);
+        assert_eq!(shown_named(&tree, &BTreeMap::new(), &names)[0], "├─ scout %1 · 4:chezmoi working for 0s · look");
+        assert_eq!(shown_named(&tree, &BTreeMap::new(), &names)[1], "│  └─ scout %3 done · look");
+    }
+
+    #[test]
+    fn a_finished_agent_stays_a_while_then_goes() {
+        let now = Instant::now();
+        let old = now.checked_sub(RETAIN + Duration::from_secs(1)).unwrap();
+        let done = |agents: Vec<AgentPane>| retained(agents, &BTreeMap::from([("%1".to_owned(), old), ("%2".to_owned(), now)]), now);
+        // Its end is old: it goes, unless one that works for it is still there.
+        assert!(done(vec![agent("%1", AgentState::Done, vec![])]).is_empty());
+        assert_eq!(done(vec![agent("%1", AgentState::Done, vec![agent("%2", AgentState::Working, vec![])] )]).len(), 1);
+        // Just finished: it stays.
+        assert_eq!(done(vec![agent("%2", AgentState::Done, vec![])]).len(), 1);
     }
 }

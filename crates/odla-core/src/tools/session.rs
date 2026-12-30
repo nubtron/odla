@@ -1,6 +1,7 @@
 //! Tools about the session itself: what was said, how full it is, and making room.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -10,7 +11,10 @@ use serde_json::{Map, Value, json};
 
 use super::{Tool, ToolCtx, ToolOutput, ToolSpec, fit, lua, parse};
 use crate::view::View;
-use crate::extension::{Host, woken};
+use crate::config::Config;
+use crate::extension::{Host, SessionState, woken};
+use crate::mcp::Servers;
+use crate::paths;
 use crate::message::{AssistantContent, Message, UserContent};
 use crate::session::{self, is_summary};
 use crate::skills;
@@ -28,7 +32,12 @@ const WIDTH: usize = 300;
 
 /// Searches the session's file, which has also what was summed up.
 pub struct History(pub Host);
-pub struct Status(pub Host);
+pub struct Status {
+    pub host: Host,
+    /// The session's MCP servers, whose state `setup` reports. `None` where
+    /// there are none to ask.
+    pub mcp: Option<Arc<Servers>>,
+}
 /// Asks the agent to sum up the conversation after the calls of this reply.
 pub struct Compact(pub Host);
 
@@ -210,17 +219,33 @@ fn text(message: &Message, calls: &[String]) -> (&'static str, String) {
     (who, parts.join("\n"))
 }
 
+#[derive(Deserialize)]
+struct StatusArgs {
+    about: Option<String>,
+}
+
 #[async_trait]
 impl Tool for Status {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: STATUS.into(),
-            description: "The state of this session: {model, effort, context, limit, cost, session}. context is about how \
-                          many tokens the conversation has, and beyond limit older messages are summed up by themselves, \
-                          so never hurry or stop early because of it. cost is that of the whole session in dollars, \
-                          and session is its file."
+            description: "The state of this session: {model, effort, trusted, cwd, context, limit, cost, session}. trusted says \
+                          whether this project's instructions and skills are used; when it is false they are not, and \
+                          `/trust` is the user's to run. context is about how many tokens the conversation has, and \
+                          beyond limit older messages are summed up by themselves, so never hurry or stop early because \
+                          of it. cost is that of the whole session in dollars, and session is its file. With \
+                          {about = \"setup\"} it also reports odla's own setup: config_files (where the settings live and \
+                          whether they exist), roles (the provider/model and effort of main, worker, flash and scout, \
+                          and of decision and compact when set), mcp (each server's state in this session), and \
+                          skill_problems when a skill file cannot be used. For configuring odla itself, follow the \
+                          `odla-config` skill. Nothing secret is in it: no keys or header values."
                 .into(),
-            parameters: json!({"type": "object", "properties": {}}),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "about": {"type": "string", "enum": ["setup"], "description": "\"setup\" for odla's own setup: config files, roles and MCP servers"}
+                }
+            }),
         }
     }
 
@@ -232,13 +257,118 @@ impl Tool for Status {
         View::default()
     }
 
-    async fn run(&self, _: Value, ctx: &ToolCtx) -> ToolOutput {
-        let state = self.0.state();
-        let file = self.0.session().map(|(_, path)| path);
-        let status = json!({"model": state.model, "effort": state.effort, "context": state.context, "limit": state.limit,
-            "cost": state.cost, "session": file});
+    async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput {
+        let args: StatusArgs = match parse(arguments) {
+            Ok(args) => args,
+            Err(output) => return output,
+        };
+        let about = args.about.as_deref().unwrap_or_default();
+        if !about.is_empty() && about != "setup" {
+            return ToolOutput::error(format!("status knows no `{about}`. Use status({{about = \"setup\"}}) for odla's own setup, or status()"));
+        }
+        let state = self.host.state();
+        let cwd = self.host.cwd();
+        let mut status = session_status(&state, self.host.session().map(|(_, path)| path), cwd.clone());
+        if about == "setup" {
+            let trusted = state.trusted;
+            let work = tokio::task::spawn_blocking(move || setup_work(cwd, trusted)).await;
+            let (roles, problems) = match work {
+                Ok(work) => work,
+                Err(error) => return ToolOutput::error(error.to_string()),
+            };
+            status["roles"] = roles;
+            status["config_files"] = config_files();
+            if !problems.is_empty() {
+                status["skill_problems"] = json!(problems);
+            }
+            if let Some(servers) = &self.mcp {
+                status["mcp"] = mcp_servers(servers);
+            }
+        }
         ToolOutput::json(&status, ctx.whole).unwrap_or_else(|error| ToolOutput::error(error.to_string()))
     }
+}
+
+/// The session's own state, without odla's setup.
+fn session_status(state: &SessionState, file: Option<PathBuf>, cwd: Option<PathBuf>) -> Value {
+    json!({"model": state.model, "effort": state.effort, "trusted": state.trusted, "cwd": cwd,
+        "context": state.context, "limit": state.limit, "cost": state.cost, "session": file})
+}
+
+/// The roles' models and efforts, as the settings resolve them now, and what is
+/// wrong with skill files that cannot be used. Reading the settings runs the
+/// user's `init.lua`, so this is done where it cannot block.
+fn setup_work(cwd: Option<PathBuf>, trusted: bool) -> (Value, Vec<String>) {
+    let problems = cwd.as_deref().map(|cwd| skills::load(cwd, trusted).problems).unwrap_or_default();
+    let roles = match Config::load() {
+        Err(error) => json!({"error": format!("{error:#}")}),
+        Ok(config) => {
+            let mut roles = Map::new();
+            // Resolving a name constructs no client, so no key is asked for.
+            for role in ["main", "worker", "flash", "scout"] {
+                let resolved = match config.model(role) {
+                    Ok(model) => json!({"model": model.name, "effort": config.default_effort(&model).name()}),
+                    Err(error) => json!({"error": format!("{error:#}")}),
+                };
+                roles.insert(role.into(), resolved);
+            }
+            match config.decision_model() {
+                Ok(Some(model)) => {
+                    roles.insert("decision".into(), json!({"model": model.name}));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    roles.insert("decision".into(), json!({"error": format!("{error:#}")}));
+                }
+            }
+            if let Ok(main) = config.model("main") {
+                match config.compaction_model(&main) {
+                    Ok(Some(model)) => {
+                        roles.insert("compact".into(), json!({"model": model.name}));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        roles.insert("compact".into(), json!({"error": format!("{error:#}")}));
+                    }
+                }
+            }
+            Value::Object(roles)
+        }
+    };
+    (roles, problems)
+}
+
+/// Where odla's settings are, and whether each is there. Their contents are
+/// the user's to read, not this tool's to report.
+fn config_files() -> Value {
+    let home = paths::home();
+    let files = [("init.lua", home.join("init.lua")), ("mcp.json", paths::mcp()), ("trust.json", paths::trust()), ("sessions", paths::sessions())];
+    let mut out = Map::new();
+    for (name, path) in files {
+        out.insert(name.into(), json!({"path": path, "exists": path.exists()}));
+    }
+    Value::Object(out)
+}
+
+/// Each MCP server's state in this session. Asking holds no server and starts
+/// none: `not_started` is one that has not been used yet.
+fn mcp_servers(servers: &Servers) -> Value {
+    let list: Vec<Value> = servers.iter().map(|server| {
+        let mut out = json!({"name": server.name});
+        if let Some(tools) = server.running() {
+            out["state"] = json!("running");
+            out["tools"] = json!(tools);
+        } else if let Some(error) = server.last_error() {
+            out["state"] = json!("failed");
+            out["error"] = json!(error);
+        } else if server.needs_sign_in() {
+            out["state"] = json!("needs_sign_in");
+        } else {
+            out["state"] = json!("not_started");
+        }
+        out
+    }).collect();
+    json!({"problems": servers.problems, "servers": list})
 }
 
 #[async_trait]
@@ -320,6 +450,22 @@ mod tests {
         assert!(get(json!(4)).unwrap().ends_with("end\n[Calls in scripts]\nread src/hay.rs\nbash make [exit code 2]"));
         assert_eq!(get(json!(7)).unwrap_err(), "there is no entry 7 in this conversation");
         assert!(get(json!(true)).is_err());
+    }
+
+    #[test]
+    fn the_session_status_says_whether_the_project_is_trusted() {
+        let state = SessionState { model: "a/b".into(), trusted: true, ..Default::default() };
+        let status = session_status(&state, Some(PathBuf::from("/s")), Some(PathBuf::from("/p")));
+        assert_eq!(status["model"], json!("a/b"));
+        assert_eq!(status["trusted"], json!(true));
+        assert_eq!(status["cwd"], json!("/p"));
+        assert_eq!(status["session"], json!("/s"));
+        let files = config_files();
+        for name in ["init.lua", "mcp.json", "trust.json", "sessions"] {
+            assert!(files[name]["path"].as_str().is_some_and(|path| path.ends_with(name)), "{files}");
+            assert!(files[name]["exists"].is_boolean());
+        }
+        assert_eq!(mcp_servers(&Servers::default()), json!({"problems": [], "servers": []}));
     }
 
     #[test]

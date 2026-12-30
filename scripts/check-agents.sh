@@ -53,7 +53,7 @@ until_is 5 ready status %1 > /dev/null; X send-keys -t %1 C-d; ok "it is gone at
 ;;
 waiting)
 # The most recent listing for this pane, not a count of earlier listings in scrollback.
-peer_status(){ X capture-pane -p -J -t %0 -S - | awk -F ' · ' -v pane="$1" '$1 == pane {status = $3} END {print status}'; }
+peer_status(){ X capture-pane -p -J -t %0 -S - | awk -F ' · ' -v pane="$1" '{p=$1; s=$3; sub(/ +$/, "", p); sub(/ +$/, "", s); if (p == pane) status = s} END {print status}'; }
 echo 'Project instructions.' > "$T/two/AGENTS.md"
 X new-window -d -c "$T/two" "$B --hide-compact"
 until_is 5 1 shown %1 'Do you trust' > /dev/null
@@ -110,7 +110,7 @@ for p in 1 2 3 4 5; do until_is 5 ready status %$p > /dev/null; done
 # Only a reload passes the model as an argument.
 again(){ for p in 0 1 2 3 4 5; do ps -o args= -p "$(X display -p -t %$p '#{pane_pid}')" | grep -c -- --effort; done | tr -d '\n'; }
 say %1 hello; until_is 5 1 shown %1 LAST-LINE > /dev/null
-say %3 'lua:trigger("go", {wait_for = "test -e go || exit 1", every = 1})'; until_is 5 1 shown %3 LAST-LINE > /dev/null; until_is 5 ready status %3 > /dev/null
+say %3 'lua:trigger("go", {wait_for = "test -e go || exit 1", fail_for = "never: a peer creates the file", every = 1})'; until_is 5 1 shown %3 LAST-LINE > /dev/null; until_is 5 ready status %3 > /dev/null
 X send-keys -t %2 -l "a draft"; say %4 "slow one"; until_is 5 working status %4 > /dev/null
 X send-keys -t %5 -l "stashed one"; X send-keys -t %5 C-s; until_is 5 1 shown %5 "prompt stashed" > /dev/null
 say %0 "/reload-quick all"; ok "the free ones reload at once" "$(until_is 8 110101 again)" 110101
@@ -154,13 +154,13 @@ until_is 5 ready status %2 > /dev/null; until_is 5 ready status %0 > /dev/null
 say %0 "lua:print(pcall(agent_send, \"%1\", \"x\"))"; ok "its old pane is no address" "$(until_is 5 2 shown %0 'Use the session ID')" 2
 until_is 5 ready status %0 > /dev/null; before=$(shown %0 'The agent you started')
 say %0 'lua:for i = 1, 5 do agent("say hello") end'; ok "several report" "$(until_is 25 $((before + 5)) shown %0 'The agent you started')" $((before + 5))
-ok "the last ones stay open" "$(until_is 5 3 count)" 3; until_is 5 ready status %0 > /dev/null
+ok "they all stay open" "$(until_is 5 6 count)" 6; until_is 5 ready status %0 > /dev/null
 mine=$(panes | cut -d' ' -f3); say "$mine" "hello from the user"; until_is 5 1 shown %0 "pane $mine" > /dev/null; sleep 1
 until_is 8 ready status "$mine" > /dev/null; until_is 8 ready status %0 > /dev/null
 say %0 "lua:agent_send(\"$mine\", \"one more\")"; until_is 5 1 shown "$mine" "one more" > /dev/null; sleep 1
 until_is 8 ready status "$mine" > /dev/null; until_is 8 ready status %0 > /dev/null
-X send-keys -t %0 C-c; X send-keys -t %0 C-c
-ok "and when odla quits, only the one that the user wrote to" "$(until_is 5 "$mine " panes)" "$mine "
+all=$(panes); X send-keys -t %0 C-c; X send-keys -t %0 C-c
+ok "and when odla quits, they stay open" "$(until_is 5 "$all" panes)" "$all"
 ;;
 off)
 say %0 'lua:print("is", agents, agent_send)'; until_is 5 1 shown %0 LAST-LINE > /dev/null

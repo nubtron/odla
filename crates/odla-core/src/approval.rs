@@ -203,10 +203,36 @@ fn pending_in(init: &Path, mcp: &Path) -> anyhow::Result<Pending> {
     Ok(Pending { changes, now, first })
 }
 
-/// Says what is not in use yet, if anything.
+/// Says what is not in use yet, if anything: the changes as a diff, for where there is no colour.
 pub fn problem() -> Option<String> {
-    let names: Vec<String> = pending().ok()?.changes.into_iter().map(|change| change.name).collect();
-    (!names.is_empty()).then(|| format!("Changed, and not used until you approve it in a new odla or with /reload: {}", names.join(", ")))
+    problem_of(&pending().ok()?)
+}
+
+fn problem_of(pending: &Pending) -> Option<String> {
+    if pending.changes.is_empty() {
+        return None;
+    }
+    let mut lines = vec!["Changed, and not used until you approve it in a new odla or with /reload:".to_owned()];
+    let mut file = "";
+    for change in &pending.changes {
+        if change.file() != file {
+            file = change.file();
+            lines.push(String::new());
+            lines.push(file.to_owned());
+        }
+        for one in change.differences() {
+            lines.push(format!("  {}", flat(&one.name)));
+            for (mark, side) in [("-", &one.was), ("+", &one.is)] {
+                lines.extend(side.iter().map(|value| format!("    {mark} {}", flat(value))));
+            }
+        }
+    }
+    Some(lines.join("\n"))
+}
+
+/// One line of a diff, even when what it shows has lines of its own.
+fn flat(text: &str) -> String {
+    text.replace(['\n', '\r'], " ")
 }
 
 impl Pending {
@@ -358,6 +384,33 @@ mod tests {
         home.approve();
         home.set("reload.command = 'curl'", "");
         assert_eq!(home.changes().len(), 1);
+    }
+
+    #[test]
+    fn what_is_waiting_is_shown_as_a_diff() {
+        let home = Home::new("providers.box = {api_key_command = 'old'}", r#""one": {"command": "x"}"#);
+        home.approve();
+        home.set("providers.box = {api_key_command = 'new'}", r#""one": {"command": "x", "args": ["y"]}, "two": {"command": "z"}"#);
+        assert_eq!(
+            problem_of(&home.pending()).unwrap(),
+            [
+                "Changed, and not used until you approve it in a new odla or with /reload:",
+                "",
+                "init.lua",
+                "  providers.box.api_key_command",
+                "    - old",
+                "    + new",
+                "",
+                "mcp.json",
+                "  one.args",
+                "    + [\"y\"]",
+                "  two",
+                "    + command: z",
+            ]
+            .join("\n")
+        );
+        home.approve();
+        assert_eq!(problem_of(&home.pending()), None);
     }
 
     #[test]

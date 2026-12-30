@@ -46,6 +46,11 @@ prompt: "Address the new comments"
   must not make every old comment look new afterwards.
 - `within` is a prediction, in seconds. When a `wait_for` has not fired by then, it ends
   and the agent is told.
+- `fail_for` (with `wait_for`) is required at creation, or an explicit `never: <why it cannot fail>`:
+  a second script looked at only while the first exits 1; exiting 0 ends the wait as a failure,
+  with its output, through the same path as a script that fails. Without it, a failure that exits 1
+  is indistinguishable from still waiting until `within`. The reason for `never` is stored and
+  shown with the trigger, so leaving it out is a visible claim, not a silent default.
 - The names are not `until`, `in` and `repeat`, as those are words of Lua.
 - Times are compared with the wall clock, as a sleeping Mac stops the other one. What was
   missed while asleep or closed runs once, however often it was missed.
@@ -164,14 +169,13 @@ own, so another can be added; the journal records decisions; `within` is a predi
 
 1. **Done: `at`, `wait_for` and `watch`, with the journal, `/triggers`, `prompt` and `run`.**
    `extensions.monitor` in `init.lua` gets a message with the new name.
-2. **Done: `only_if`.** The limit of 0.25 was tried with jev-1.16 on 12 comments: 6 real status
-   updates to leave out, and 6 made-up requests, as there were no real ones at hand. "Does this
-   comment ask for a change to the code?" gave 0.03 to 0.12 for the first and 0.47 to 0.99 for
-   the others; lowest were a bug that was only reported or hinted at. With "or report a problem
-   with the code" added, those got 0.85 and more, but 4 of the updates got 0.76 to 0.95, as
-   they told of problems that were fixed, and only 2 were left out. Use real events in the
-   journal to choose a cutoff; it now records the rule used as well as the scores. See
-   [Extensions](extensions.md) for criteria, inline Lua filters, and per-trigger limits.
+2. **Done: `only_if`.** An event is left out only when the decision model is
+   surely no (below `sure_no`, 0.25 by default). Use real events in the
+   journal to choose a cutoff; it records the rule used as well as the scores.
+   The jev-1.16 trial behind the default — 12 comments, and how much the
+   scores moved with the wording of the question — is kept in the odla
+   knowledge base, not here. See [Extensions](extensions.md) for criteria,
+   inline Lua filters, and per-trigger limits.
 3. **`listen`, and missions,** each when there is a use for it.
 
 Checks: `cargo test triggers`, and `scripts/check-extensions.sh` in the interface.

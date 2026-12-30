@@ -37,21 +37,7 @@ impl Approval {
     pub fn changes(&self) -> Vec<Line<'static>> {
         let bold = Style::new().add_modifier(Modifier::BOLD);
         let mut lines = vec![Line::styled(TITLE, bold.fg(Color::Yellow)), Line::styled(ABOUT, dim())];
-        // A break in a name would look like a line of its own.
-        let clean = |text: &str| text::clean(text).replace('\n', " ");
-        let mut file = "";
-        for change in &self.pending.changes {
-            if change.file() != file {
-                file = change.file();
-                lines.extend([Line::default(), Line::styled(home_relative(&paths::home().join(file)), bold)]);
-            }
-            for one in change.differences() {
-                lines.push(Line::raw(format!("  {}", clean(&one.name))));
-                for (mark, color, side) in [("-", Color::Red, one.was), ("+", Color::Green, one.is)] {
-                    lines.extend(side.iter().map(|value| Line::styled(format!("    {mark} {}", clean(value)), Style::new().fg(color))));
-                }
-            }
-        }
+        lines.extend(diff(&self.pending));
         lines
     }
 
@@ -71,6 +57,37 @@ impl Approval {
         let at = self.labels.key(dialog::press(key)?)?;
         Some(if at == 1 { self.pending.approve() } else { Ok(()) })
     }
+}
+
+/// What is still waiting to be approved, as a diff to keep, or `None` when there is nothing.
+pub fn waiting() -> Option<Vec<Line<'static>>> {
+    let asked = Approval::new()?;
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let mut lines = vec![Line::styled("Changed, and not used until you approve it in a new odla or with /reload:", bold.fg(Color::Yellow))];
+    lines.extend(diff(&asked.pending));
+    Some(lines)
+}
+
+/// The changes in `pending`, under the file each is in.
+fn diff(pending: &Pending) -> Vec<Line<'static>> {
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    // A break in a name would look like a line of its own.
+    let clean = |text: &str| text::clean(text).replace('\n', " ");
+    let mut lines = Vec::new();
+    let mut file = "";
+    for change in &pending.changes {
+        if change.file() != file {
+            file = change.file();
+            lines.extend([Line::default(), Line::styled(home_relative(&paths::home().join(file)), bold)]);
+        }
+        for one in change.differences() {
+            lines.push(Line::raw(format!("  {}", clean(&one.name))));
+            for (mark, color, side) in [("-", Color::Red, one.was), ("+", Color::Green, one.is)] {
+                lines.extend(side.iter().map(|value| Line::styled(format!("    {mark} {}", clean(value)), Style::new().fg(color))));
+            }
+        }
+    }
+    lines
 }
 
 /// Ask before the settings are used. `false` is to exit instead. This comes before all

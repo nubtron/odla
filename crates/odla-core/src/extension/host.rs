@@ -1,7 +1,7 @@
 mod calls;
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,7 +25,7 @@ use crate::agent::{CallKind, Command, Event};
 use crate::config::{Config, ModelConfig};
 use crate::decision::DecisionModel;
 use crate::dialog::{Choices, Dialog, Input, Step, WaitReason};
-use crate::extension::{Extension, LOOKING, Loaded, terminal::TerminalWorkspace, panes::Panes};
+use crate::extension::{Extension, LOOKING, Loaded, ensure_panic_hook, guard, guard_async, panes::Panes, terminal::TerminalWorkspace};
 use crate::mcp::Servers;
 use crate::mcp::auth::McpSignIn;
 use crate::message::{ToolCall, ToolFunction};
@@ -63,6 +63,8 @@ struct Shared {
     dialog_turn: Arc<tokio::sync::Mutex<()>>,
     /// How many are open or wait for that.
     asking: watch::Sender<usize>,
+    /// Extensions whose crash the user has been told of, once each.
+    crashed: Mutex<HashSet<&'static str>>,
 }
 
 #[derive(Default)]
@@ -203,7 +205,8 @@ impl Host {
     /// `mcp`: the servers of the session, which extensions then share with the model.
     pub fn with_mcp(info: InfoSource, mcp: Arc<Servers>) -> Self {
         let servers = Arc::clone(&mcp);
-        let host = Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), info, mcp, calls: Mutex::default(), observers: TaskTracker::new(), dialogs: Mutex::default(), dialog_turn: Arc::default(), asking: watch::Sender::new(0) }) };
+        ensure_panic_hook();
+        let host = Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), info, mcp, calls: Mutex::default(), observers: TaskTracker::new(), dialogs: Mutex::default(), dialog_turn: Arc::default(), asking: watch::Sender::new(0), crashed: Mutex::default() }) };
         let offered = host.clone();
         servers.set_sign_in_hook(Arc::new(move |sign_in| offered.mcp_sign_in(sign_in)));
         host
@@ -289,7 +292,7 @@ impl Host {
     pub(crate) fn mcp_sign_in(&self, sign_in: &mut McpSignIn) {
         let Some(all) = self.shared.link.lock().unwrap().extensions.as_ref().and_then(Weak::upgrade) else { return };
         for (extension, host) in all.iter() {
-            extension.mcp_sign_in(sign_in, host);
+            let _ = guard(host, &**extension, "mcp_sign_in", || extension.mcp_sign_in(sign_in, host));
             if sign_in.claimed() {
                 break;
             }
@@ -319,17 +322,17 @@ impl Host {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let call = ModelCall { id, kind, model: name.into(), price: client.price(), context_window: client.context_window() };
-        self.each_extension(|extension, host| extension.model_called(&call, &request, host));
+        self.each_extension("model_called", |extension, host| extension.model_called(&call, &request, host));
         let result = client.stream(request, on_delta).await;
-        self.each_extension(|extension, host| extension.model_replied(&call, &result, host));
+        self.each_extension("model_replied", |extension, host| extension.model_replied(&call, &result, host));
         result
     }
 
-    fn each_extension(&self, one: impl Fn(&dyn Extension, &Host)) {
+    fn each_extension(&self, hook: &str, one: impl Fn(&dyn Extension, &Host)) {
         // They may use the host, so this must not be locked meanwhile.
         let all = self.shared.link.lock().unwrap().extensions.as_ref().and_then(Weak::upgrade);
         for (extension, host) in all.iter().flat_map(|all| all.iter()) {
-            one(&**extension, host);
+            let _ = guard(host, &**extension, hook, || one(&**extension, host));
         }
     }
 
@@ -446,7 +449,7 @@ impl Host {
     pub fn foreground_idle(&self) {
         if let Some(extensions) = self.extensions() {
             for (extension, host) in &*extensions {
-                extension.foreground_idle(host);
+                let _ = guard(host, &**extension, "foreground_idle", || extension.foreground_idle(host));
             }
         }
     }
@@ -459,7 +462,11 @@ impl Host {
         ensure!(self.shared.idle.is_empty(), "an extension waits for something, such as a trigger");
         if let Some(extensions) = self.extensions() {
             for (extension, host) in &*extensions {
-                extension.before_sleep(host).await?;
+                match guard_async(host, &**extension, "before_sleep", extension.before_sleep(host)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => return Err(error),
+                    Err(what) => anyhow::bail!("The extension {} crashed in before_sleep: {what}", extension.name()),
+                }
             }
         }
         Ok(())
@@ -511,7 +518,26 @@ impl Host {
     /// status bar. The first to give one wins; `None` when none does.
     pub fn provider_color(&self, provider: &str) -> Option<Color> {
         let all = self.extensions()?;
-        all.iter().find_map(|(extension, _)| extension.provider_color(provider))
+        for (extension, host) in &*all {
+            if let Ok(Some(color)) = guard(host, &**extension, "provider_color", || extension.provider_color(provider)) {
+                return Some(color);
+            }
+        }
+        None
+    }
+
+    /// The human-readable name the extensions give the tmux pane `pane`, such
+    /// as `%5`. The first to give one wins; `None` when none does, as outside
+    /// tmux. It only looks up what an extension has gathered, so it is safe to
+    /// ask while drawing.
+    pub fn pane_name(&self, pane: &str) -> Option<String> {
+        let all = self.shared.link.lock().unwrap().extensions.as_ref().and_then(Weak::upgrade)?;
+        for (extension, host) in &*all {
+            if let Ok(Some(name)) = guard(host, &**extension, "pane_name", || extension.pane_name(pane, self)) {
+                return Some(name);
+            }
+        }
+        None
     }
 
     /// Show a few words in the status bar for as long as they hold. Each extension has
@@ -678,9 +704,20 @@ impl Host {
         self.emit(Event::Note(text.into()));
     }
 
+    /// Tell the user an extension crashed, once per extension for this
+    /// process: a hook that crashes on every event would otherwise say so
+    /// on every event. Through [`Self::note`], so reporting a crash in
+    /// `on_event` does not call `on_event` again.
+    pub(crate) fn note_crash(&self, extension: &'static str, hook: &str, what: &str) {
+        let first = self.shared.crashed.lock().unwrap().insert(extension);
+        if first {
+            self.note(format!("The extension {extension} crashed in {hook}: {what}."));
+        }
+    }
+
     /// The extensions, and the front end.
     pub(super) fn tell(&self, event: Event) {
-        self.each_extension(|extension, host| extension.on_event(&event, host));
+        self.each_extension("on_event", |extension, host| extension.on_event(&event, host));
         self.emit(event);
     }
 
@@ -1019,7 +1056,7 @@ mod tests {
             }
         }
 
-        async fn tool_result(&self, _: &ToolCall, output: &mut ToolOutput) {
+        async fn tool_result(&self, _: &ToolCall, output: &mut ToolOutput, _: &Host) {
             output.text += "!";
         }
     }
@@ -1040,6 +1077,111 @@ mod tests {
         assert!(host.stop_mcp("any").await.is_err());
     }
 
+    /// Says in what it was asked, then crashes there.
+    struct Boom(Arc<Mutex<Vec<&'static str>>>);
+
+    impl Boom {
+        fn asked(&self, hook: &'static str) {
+            self.0.lock().unwrap().push(hook);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Extension for Boom {
+        fn name(&self) -> &'static str {
+            "boom"
+        }
+
+        fn on_event(&self, _: &Event, _: &Host) {
+            self.asked("on_event");
+            panic!("boom in on_event");
+        }
+
+        async fn tool_call(&self, _: &ToolCall, _: Option<&dyn Tool>, _: &Host) -> Decision {
+            self.asked("tool_call");
+            panic!("boom in tool_call");
+        }
+
+        async fn tool_result(&self, _: &ToolCall, _: &mut ToolOutput, _: &Host) {
+            self.asked("tool_result");
+            panic!("boom in tool_result");
+        }
+    }
+
+    /// Says in what it was asked, and marks a result.
+    struct After(Arc<Mutex<Vec<&'static str>>>);
+
+    #[async_trait::async_trait]
+    impl Extension for After {
+        fn name(&self) -> &'static str {
+            "after"
+        }
+
+        fn on_event(&self, _: &Event, _: &Host) {
+            self.0.lock().unwrap().push("on_event");
+        }
+
+        async fn tool_result(&self, _: &ToolCall, output: &mut ToolOutput, _: &Host) {
+            self.0.lock().unwrap().push("tool_result");
+            output.text += "!";
+        }
+    }
+
+    fn a_call() -> ToolCall {
+        ToolCall::from_wire("1", ToolFunction::new("bash".try_into().unwrap(), json!({})))
+    }
+
+    #[test]
+    fn a_crash_says_what_and_where() {
+        ensure_panic_hook();
+        let payload = std::panic::catch_unwind(|| panic!("boom in a place")).unwrap_err();
+        let text = crate::extension::describe_crash(&*payload);
+        assert!(text.starts_with("boom in a place ("), "{text}");
+        assert!(text.contains(".rs:"), "{text}");
+    }
+
+    #[test]
+    fn a_panic_in_on_event_spares_the_others_and_the_event() {
+        let host = Host::new(|_| None);
+        let (commands, mut notes) = (unbounded_channel().0, unbounded_channel());
+        host.attach(&commands, &notes.0, "s", Path::new("s.jsonl"), Path::new("/"));
+        let (boom, after) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let (front, mut shown) = unbounded_channel();
+        let hooks = Hooks::new(&[Arc::new(Boom(boom.clone())), Arc::new(After(after.clone()))], &host, front);
+        hooks.emit(Event::Note("hi".into()));
+        hooks.emit(Event::Note("again".into()));
+        // The other extension saw both, and the front end got both events.
+        assert_eq!(after.lock().unwrap().as_slice(), ["on_event", "on_event"]);
+        assert!(matches!(shown.try_recv(), Ok(Event::Note(text)) if text == "hi"));
+        assert!(matches!(shown.try_recv(), Ok(Event::Note(text)) if text == "again"));
+        // The crashed hook is asked again, in case the crash was in its input
+        // rather than in it, but the user is told once.
+        assert_eq!(boom.lock().unwrap().as_slice(), ["on_event", "on_event"]);
+        assert!(matches!(notes.1.try_recv(), Ok(Event::Note(text)) if text.contains("boom") && text.contains("boom in on_event") && text.contains(".rs:")));
+        assert!(notes.1.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_tool_call_blocks_the_call() {
+        let host = Host::new(|_| None);
+        let boom = Arc::new(Mutex::new(Vec::new()));
+        let hooks = Hooks::new(&[Arc::new(Boom(boom.clone()))], &host, unbounded_channel().0);
+        for _ in 0..2 {
+            let refused = hooks.tool_call(&a_call(), None).await.unwrap_err();
+            assert!(refused.contains("boom") && refused.contains("boom in tool_call"), "{refused}");
+        }
+        assert_eq!(boom.lock().unwrap().as_slice(), ["tool_call", "tool_call"]);
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_tool_result_keeps_the_result_and_the_rest() {
+        let host = Host::new(|_| None);
+        let boom = Arc::new(Mutex::new(Vec::new()));
+        let hooks = Hooks::new(&[Arc::new(Boom(boom)), Arc::new(After(Arc::new(Mutex::new(Vec::new()))))], &host, unbounded_channel().0);
+        let mut output = ToolOutput::ok("done");
+        hooks.tool_result(&a_call(), &mut output).await;
+        assert_eq!(output.text, "done!");
+    }
     #[tokio::test]
     async fn what_is_left_to_do_is_done_when_the_session_is_left() {
         let host = Host::new(|_| None);

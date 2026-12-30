@@ -286,7 +286,46 @@ local shot = read("screenshot.png").image
 local r = decide({screenshot = "odla:" .. shot}, {blank = "Is the page blank?"})
 ```
 
-A question is a text, for yes or no, or `{ask=, options=}` or `{ask=, levels=}`. It
+A question is a text, for yes or no, or `{ask=, options=}` or `{ask=, levels=}`.
+Ask about the fact, not what the text mentions or says (`Is this broken?`, not
+`Does it mention breaking?`): presence questions fail on negation, and `does it
+say` questions suppress the inference you wanted. Point at a named field with a
+backticked path such as `` `ticket.message` ``, and put the records a question
+compares against in `state` under names, not spliced into the question. Ask
+every independent question in one request -- they run in parallel -- and combine
+their answers in code with thresholds or sums, rather than asking for the final
+action as one choice whose criteria grow a rule per edge case. A `choice` gets a
+`none` option when nothing may fit.
+
+`ask=`, `yes=`, `no=`, a meaning and a level may each be text or a table. For
+instructions, named parts such as `{question=, focus=, inspect=}` or
+`{question=, compare=}` separate the question from the guidance around it, and
+for criteria, `{what=, not_for=, examples=}` with the same field names for every
+option lets similar options be told apart by what each one excludes:
+
+```lua
+local r = decide({ticket = {message = msg}}, {
+  topic = {ask = {question = "Which team should handle `ticket.message`?",
+                  focus = "The customer's primary request"},
+           options = {billing = {what = "Charges, invoices or refunds",
+                                 not_for = "Order tracking or account access",
+                                 examples = {"I was charged twice"}},
+                      none = "Nothing here fits"}},
+})
+```
+
+An answer is a probability for yes/no; `{choice=, probabilities=}` for a choice;
+and `{score=, probabilities=, confidence=}` for levels, where `probabilities`
+has one entry per level in order and `confidence` says how spread the answer
+is. A choice answer carries `confidence` too. `confidence` and a score's
+`probabilities` are there only where the provider returns them. A low confidence
+is a split answer -- between distant levels, `score` alone cannot show it -- so
+route it to a check yourself or to the main model instead of acting on the
+place. For yes/no, a probability near 0.5 already says unsure. Combining
+answers, and screening with more questions than the path taken needs, is the
+model's job in Lua, as in the first example above.
+
+A question
 is the same for every model, so another one takes only another name, such as
 `openrouter/openai/gpt-6-luna-decisions`, or `openai/gpt-6-luna` with an OpenAI key.
 A provider that is not built in needs its endpoint, in one of two formats:
@@ -302,3 +341,16 @@ asks it where to [sum up](sessions.md#summing-up) the conversation, and what a
 [trigger](extensions.md) with `only_if` should leave out. The
 [continuations extension](extensions.md) also uses it to suggest triggers for
 pending work, unless turned off.
+
+Probabilities belong to the build that produced them: a threshold probed on
+one decision model or build does not carry to another. Odla's own cutoffs
+(for where to sum up, and the continuations nudge) were probed on the builds
+named beside them in the code, and each judgment is logged in
+`~/.odla/compactions.jsonl` with the configured model and the build it
+reported (`built`) beside the answers. Pin a versioned model name rather
+than an alias, which can move, and when you change the decision model,
+re-probe it on representative cases -- clear, ambiguous, no-match and
+adversarial -- before trusting those cutoffs on it. `scripts/decide-log.py`
+summarises the log by model, build and question, which is the view to
+recalibrate from: if the new build's answers pile up across a cutoff where
+the old one's did not, the cutoff, not the build, is what to revisit.

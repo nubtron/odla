@@ -10,10 +10,21 @@ extensions.agents = {limit = 50}   -- messages; see below
 -- extensions.tmux = false       -- turn off the tmux integration
 extensions["pr-guard"] = {allowed = {"me/my-project"}} -- off unless set; see below
 extensions["provider-colors"] = {openrouter = "#a277d6"} -- colour of a provider's models; see below
+extensions["pane-names"] = {every = 5}   -- seconds between looks at the terminal panes; see below
+extensions.recap = {after = 300, role = "flash"} -- seconds until a summary below the prompt; see below
 ```
 
 A mistake in one of these turns off only the extension it is about, and is shown at the start
 (`pr-guard` stays on, and refuses all).
+
+A panic in an extension's hook is caught, so it cannot take down the turn or the calls
+that follow it. The user is told once per extension what crashed and where, and that
+hook is skipped for the rest of that call, while the other extensions are still asked.
+A crash while looking at a call (`tool_call`, and `user_command` for `!`) refuses the
+call instead, so a crashed guard cannot let through what it was to refuse; the model is
+told what crashed. A tool that crashes for its own reasons says so the same way, in
+`[The call crashed: …]`, with the panic's message and place. Work an extension starts
+with `host.spawn` is not held to this: a panic there ends only that work.
 
 - `triggers` tell the model at a time or when something happens outside, without spending
   turns on looking. Ask for them in plain words: "every weekday at 9, sum up my open
@@ -24,6 +35,9 @@ A mistake in one of these turns off only the extension it is about, and is shown
   - `wait_for`: when a script exits with 0. 1 is "not yet", and other codes a failure.
     `within` gives up after that many seconds without it, and `again` goes on after it fired.
     The model sees what the first look printed, as many commands exit with 1 on errors too.
+    A failure that only exits 1 would look like still waiting, so `fail_for` is required with it:
+    a second script, looked at only while the first is not there, whose exit 0 ends the wait as a
+    failure with what it printed — or `never: <why it cannot fail>`, which is shown with the trigger.
   - `watch`: when a script prints lines that it did not print before. `within` gives up
     after that many seconds without a new line.
 
@@ -72,7 +86,9 @@ A mistake in one of these turns off only the extension it is about, and is shown
   }
   ```
 
-  Questions are asked together for each event. `keep` returns `true` to keep it or `false`
+  Questions are asked together for each event, one judgment each; an `ask`, `yes` or
+  `no` may also be a table of named parts, as in [decision models](models.md#a-decision-model).
+  `keep` returns `true` to keep it or `false`
   to drop it. It sees `event` (the text), `there_for` (elapsed seconds for `wait_for`, otherwise
   `nil`), and `scores` (probability of yes by question name). It has a fresh, bounded Lua VM
   with basic functions and `math`, `table`, and `utf8`, but no tools, file access or network.
@@ -85,7 +101,8 @@ A mistake in one of these turns off only the extension it is about, and is shown
   for `wait_for` output previously rejected, it takes three looks without a result. A Lua
   filter with an unjudged event reports it instead of running the trigger's command.
   `/triggers` shows the effective limits, and `/triggers log` explains rejections. The
-  journal keeps the questions, scores and rule used. Events sent to a decision model go to
+  journal keeps the questions, scores, rule and the build that judged them, where the
+  provider reported one -- a cutoff is only as portable as the build it was chosen on. Events sent to a decision model go to
   its provider; a filter is not protection against misleading text.
 
   Instead of a turn, one can `run` a command; the model is told if it fails.
@@ -139,6 +156,8 @@ A mistake in one of these turns off only the extension it is about, and is shown
   sent to that model. Turning it off may leave a stale label until the session
   is left. Set `extensions.topic = false` in `init.lua` to turn it off.
 
+- `recap` shows a summary of this session below the prompt: what was asked for, what is done or in progress, and what is left. It is made by the `flash` role's model (set `role` to another) when its timer runs out — five minutes (`after`, in seconds) after the session opens or a prompt is typed, and again after a later prompt once that timer has fired — or at once with `/recap`, for which `alt+r` is suggested as a key. The cost is the session's. The timer stops when the session sleeps and starts again when it wakes. `/recap off` takes the panel away, and a timer that finds the session unchanged since the panel was made makes nothing. The summary is made from the conversation on its current branch, with tool results cut down. `after = 0` means only `/recap` makes one, and `extensions.recap = false` turns the extension off.
+
 - `agents` lets open odlas send each other messages in any terminal. `agents` and
   `/agents` list them, and `agent_send` writes to one by its session ID, its pane if available, or
   as `parent`. With a [terminal adapter](#terminal-adapters), a message to a closed
@@ -169,6 +188,33 @@ A mistake in one of these turns off only the extension it is about, and is shown
   hand with a colour like `"#a277d6"`, as above, or turn it off with
   `extensions["provider-colors"] = false` for the plain blue every model had.
   A colour that is not like that turns only this extension off.
+
+- `pane-names` gives each terminal pane a human-readable name, such as what
+  runs there, the kind and task of the agent in it, or what its session is
+  about, where a bare id such as `%113` would mean little. It looks at the
+  panes every few seconds (`every`, as above), keeps a name after its pane
+  closes, and gets those of this session's closed job panes back from their
+  records, so that an old reply still says which pane it meant. The id stays
+  beside the name, and is what commands keep using. Without a terminal
+  workspace there are no panes to name.
+
+- `redact` hides secrets in tool results before the model sees them, so they
+  reach neither the provider nor the session file. It is off unless set:
+  `extensions.redact = true`, or a table with `values`, literal strings that
+  are never shown. The values of secret-looking environment variables the
+  session started with are hidden too, as are known token shapes (such as
+  `sk-...` and `ghp_...`), the value of a keyword assignment such as
+  `api_key = ...`, a `Bearer` token, a password in a URL, and a private key
+  block. What a Lua script gets from its own calls is not changed, so a
+  script can use a secret without printing it. It is not a sandbox: a
+  script can encode a secret to get it past the scan. `extensions.redact = false`
+  turns it off. Another extension can add patterns of its own at
+  `session_start`, through `host.extension::<Redact>()` (see
+  `crates/odla-core/src/extension/redact.rs`): `add_literals` for strings that
+  are never shown and `add_prefixes` for token prefixes with a shortest
+  length. The patterns then apply process-wide, and are a no-op while
+  `redact` itself is not set. An extension that builds a result of its own
+  can run the same hiding over it with `redact.scrub(output, host)`.
 
 To add one, implement `Extension` in a module of `crates/odla-core/src/extension`
 and add it to the list there. In a fork, use the directory `local` there, which odla
@@ -208,7 +254,7 @@ the pane, and cuts whole rows when a panel has no room left, saying how many lin
 went. `host.panel(key, place, view)` keeps one above or below the prompt until
 `close_panel(key)`, such as a summary or the state of a monitor. Spinners and the
 time since something started move by themselves.
-`provider_color(provider)` in the trait says the colour a provider's models are shown in, such as in the status bar and `/model`; the first extension to give one wins, and `host.provider_color(provider)` asks them all. `provider-colors` is one such extension, and `host.extension::<ProviderColors>()` gives it to another extension.
+`provider_color(provider)` in the trait says the colour a provider's models are shown in, such as in the status bar and `/model`; the first extension to give one wins, and `host.provider_color(provider)` asks them all. `provider-colors` is one such extension, and `host.extension::<ProviderColors>()` gives it to another extension. `pane_name(pane)` in the trait says a human-readable name for a terminal pane, such as `%5`; the first extension to give one wins, and `host.pane_name(pane)` asks them all. The interface shows it beside the id in the agents tree, in what opening a pane shows, and in shown replies, where core puts it after the id, so that no extension has to rewrite a reply to name a pane. Answer from what is gathered in the background, as `pane-names` does from the workspace's panes: the interface asks while it draws, so it must be quick.
 `host.status(line)` puts a few words in the status bar, and `host.title(title)` names the
 terminal's window or tab. `host.name_session(name)` names the session in `/resume`, for good
 or until it is changed; `None` goes back to the first prompt. A `Span` can be a `link` to a web page, in terminals that

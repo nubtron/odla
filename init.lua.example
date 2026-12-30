@@ -111,6 +111,7 @@
 --extensions.continuations = false -- leave out to suggest triggers when a decision model is set
 --extensions.topic = {role = "flash"} -- reword each session's pane topic with a model; its name or first prompt by default
 --extensions["provider-colors"] = {openrouter = "#a277d6"} -- colour of a provider's models, like "#rrggbb"; un-named ones get one from a palette by name
+--extensions.redact = true -- hide secrets in tool results, before the model and the session see them; {values = {"..."}} also hides those literals
 
 -- Off unless set: asks before a pull request to any other repository.
 --extensions["pr-guard"] = {allowed = {"me/my-project"}}

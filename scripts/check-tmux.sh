@@ -151,7 +151,7 @@ windows(){ X list-windows -F '#{window_name}' | tr '\n' ' '; }
 ok "it is in a window of its own" "$(until_is 8 "main main/jobs other " windows)" "main main/jobs other "
 told='ended with exit code 3. Its output:\n\n'"it's here\n$T/work"
 ok "a command's end, output, environment and directory are told" "$(until_is 8 1 logged "$told")" 1
-ok "in one line for the user" "$(until_is 5 1 shown ') ended with exit code 3.')/$(shown "  $T/work")" 1/0
+ok "in one line for the user, with its output under it" "$(until_is 5 1 shown ') ended with exit code 3.')/$(shown "  $T/work")" 1/1
 ok "there is nothing to wait with" "$(logged 'opened %')/$(logged '\tnil')" 1/1
 until_is 5 ready status >/dev/null; sleep 1; ok "and it is told once" "$(logged "$told")" 1
 ok "its pane closed, with the window" "$(until_is 5 "main other " windows)" "main other "
@@ -286,12 +286,12 @@ say "lua:bash('tmux kill-pane -t $worker') pane_run('sleep 20')"; until_is 5 wor
 ok "its scouts are closed with it" "$(until_is 5 0 its)/$(X list-panes -a -F '#{pane_id}' | grep -cx "$worker")" 0/0
 until_is 5 ready status >/dev/null
 say 'lua:agent([==[lua:scout("slow one")]==])'
-ok "who works is shown below who started it" "$(until_is 10 1 lines '^└─ agent %[0-9]+ [a-z]+( \([^)]+\))? · lua:scout')/$(until_is 10 1 lines '^   └─ scout %[0-9]+ working( \([^)]+\))? · slow one$')" 1/1
+ok "who works is shown below who started it" "$(until_is 10 1 lines '^└─ agent %[0-9]+ [a-z]+( for [0-9]+[a-z]+( [0-9]+[a-z]+)?)?( \([^)]+\))? · lua:scout')/$(until_is 10 1 lines '^   └─ scout %[0-9]+ working( for [0-9]+[a-z]+( [0-9]+[a-z]+)?)?( \([^)]+\))? · slow one$')" 1/1
 ok "until the work is done" "$(until_is 25 0 lines '^ *└─ ')" 0
 ;;
 progress)
 say 'lua:scout([[lua:bash("tmux wait-for first")]]) scout([[lua:bash("tmux wait-for second")]])'
-phase(){ X capture-pane -p -J -t %0 | grep -cE '^.─ scout %[0-9]+ working \(running a command\)'; }
+phase(){ X capture-pane -p -J -t %0 | grep -cE '^.─ scout %[0-9]+ working( for [0-9]+[a-z]+( [0-9]+[a-z]+)?)? \(running a command'; }
 report(){ shown 'The agent you started'; }
 ok "both scouts show activity in the parent" "$(until_is 10 2 phase)" 2
 ok "activity does not wake the parent" "$(report)/$(status)" 0/ready

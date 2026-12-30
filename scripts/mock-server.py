@@ -111,10 +111,11 @@ class H(http.server.BaseHTTPRequestHandler):
             if key in ('pending','watchable') and isinstance(state,dict) and 'proposed_reply' in state:
                 return {"type":"noul","noul":.9 if state['proposed_reply']=='The first CI run is still in progress.' else .1}
             if x['type']=='noul': return {"type":"noul","noul":.9 if 'slow' in json.dumps(q['state']) and 'start_trace' in json.dumps(x) or 'yes' in json.dumps(q['state']) and 'exact details' not in json.dumps(x) else .1}
-            if x['type']=='choice': return {"type":"choice","choice":sorted(c)[0],"probabilities":{k:1/len(c) for k in c}}
-            return {"type":"score","score":(len(c)-1)/2}
+            if x['type']=='choice': return {"type":"choice","choice":sorted(c)[0],"probabilities":{k:1/len(c) for k in c},"confidence":0}
+            mid=round((len(c)-1)/2)
+            return {"type":"score","score":(len(c)-1)/2,"probabilities":{str(i):1 if i==mid else 0 for i in range(len(c))},"confidence":1}
         busy='busy' in json.dumps(q['state']) and not s.seen.get('busy'); s.seen['busy']=s.seen.get('busy') or busy
-        body=json.dumps({"answers":{k:one(k,x) for k,x in q['questions'].items()},"usage":{"input_tokens":10,"output_tokens":1,"cost":.25}} if ok and not busy else {"error":{"message":"slow down" if ok else "wrong key"}}).encode()
+        body=json.dumps({"model":"jev-1.16.0","answers":{k:one(k,x) for k,x in q['questions'].items()},"usage":{"input_tokens":10,"output_tokens":1,"cost":.25}} if ok and not busy else {"error":{"message":"slow down" if ok else "wrong key"}}).encode()
         s.send_response(429 if busy else 200 if ok else 401); s.send_header('content-type','application/json')
         if busy: s.send_header('retry-after','1')
         s.end_headers(); s.wfile.write(body)

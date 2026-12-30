@@ -27,7 +27,7 @@ use crate::message::Message;
 use crate::session::{AgentSession, Session};
 use crate::tools::bash::Output;
 use crate::tools::{Env, MAX_PRINTED, Tool, ToolCtx, ToolOutput, ToolSpec, argument, in_cwd, parse, shell_quote as quote};
-use crate::view::View;
+use crate::view::{Line, Span, Style, View};
 use crate::{paths, session, trust};
 
 /// What such an agent is told between that conversation and its task.
@@ -41,9 +41,6 @@ const COMMAND: &str = "command";
 const TOLD: &str = " You get its exit code and output by themselves when it ends, however long that takes: do not wait, \
                     sleep or look for that, but do other work or end your turn.";
 
-/// How many agents stay open after their reply was collected, for the user to look
-/// at. The others can be opened again; see [`reopen`].
-const KEEP: usize = 3;
 const FIRST_LOOK: Duration = Duration::from_millis(50);
 const LAST_LOOK: Duration = Duration::from_secs(1);
 /// Between two looks at what runs for long.
@@ -55,6 +52,8 @@ pub struct Kind {
     pub name: String,
     /// What to use it for. How to is added.
     pub about: String,
+    /// The model it runs on, resolved where kinds are made: shown with its task, as that is part of what was asked for.
+    pub model: String,
     /// The command that starts it, to which the task is added.
     pub command: Vec<String>,
     /// The argument for the project this one is in, with the answer about
@@ -375,11 +374,10 @@ async fn updates(workspace: Arc<dyn TerminalWorkspace>, mut queue: mpsc::Unbound
             }
             Update::Idle => {
                 let _ = workspace.update(pane, PaneChange::Idle).await;
-                tidy(workspace, KEEP).await;
+                tidy(workspace).await;
             }
             Update::Flush(done) => { let _ = done.send(()); }
             Update::Exit(done) => {
-                tidy(workspace, 0).await;
                 let _ = workspace.update(pane, PaneChange::Clear { clear_result: !child }).await;
                 let _ = workspace.remember_session(None).await;
                 let _ = done.send(());
@@ -446,16 +444,17 @@ async fn open(
         connection.changed.notify_one();
         tokio::task::spawn_blocking(move || record::publish(dir, &description)).await??;
         connection.opened.notify_one();
-        tidy(workspace, KEEP).await;
+        tidy(workspace).await;
     }
     Ok(pane)
 }
 
-/// Keep the newest collected results and leave visible panes alone.
-async fn tidy(workspace: &dyn TerminalWorkspace, keep: usize) {
+/// Close panes whose result was collected and whose owner pane is gone. A
+/// finished agent's own pane is left for the user to close.
+async fn tidy(workspace: &dyn TerminalWorkspace) {
     while let Ok(panes) = workspace.panes().await {
         let mut closed = false;
-        for pane in unneeded(&panes, workspace.current_pane(), keep) {
+        for pane in unneeded(&panes, workspace.current_pane()) {
             closed |= workspace.close(pane).await.is_ok();
         }
         if !closed {
@@ -464,21 +463,13 @@ async fn tidy(workspace: &dyn TerminalWorkspace, keep: usize) {
     }
 }
 
-fn unneeded<'a>(panes: &'a [Pane], owner: &str, keep: usize) -> Vec<&'a str> {
+fn unneeded<'a>(panes: &'a [Pane], owner: &str) -> Vec<&'a str> {
     let Some(current) = panes.iter().find(|pane| pane.id == owner) else { return Vec::new() };
-    let mut close = Vec::new();
-    let mut agents = Vec::new();
-    for pane in panes.iter().filter(|pane| pane.group == current.group && pane.result.is_some() && pane.status != Status::Working) {
-        let (Some(parent), Some(seen)) = (pane.owner.as_deref(), pane.seen) else { continue };
-        if parent == owner {
-            agents.push((seen, pane));
-        } else if !panes.iter().any(|other| other.id == parent) {
-            close.push(pane);
-        }
-    }
-    agents.sort_by_key(|(seen, _)| std::cmp::Reverse(*seen));
-    close.extend(agents.into_iter().skip(keep).map(|(_, pane)| pane));
-    close.into_iter().filter(|pane| !pane.visible).map(|pane| pane.id.as_str()).collect()
+    panes.iter()
+        .filter(|pane| pane.group == current.group && pane.result.is_some() && pane.status != Status::Working && !pane.visible)
+        .filter(|pane| pane.owner.as_deref().is_some_and(|parent| parent != owner && !panes.iter().any(|other| other.id == parent)))
+        .map(|pane| pane.id.as_str())
+        .collect()
 }
 
 async fn working_agents(workspace: &dyn TerminalWorkspace) -> anyhow::Result<Vec<AgentPane>> {
@@ -499,8 +490,9 @@ fn tree(panes: &[Pane], owner: &str) -> (Vec<AgentPane>, bool) {
         let Some(about) = &pane.label else { continue };
         let state = match (&pane.result, pane.status, pane.seen) {
             (_, Status::Working, _) => AgentState::Working,
-            (Some(PaneResult::Done(_)), _, None) => AgentState::Done,
-            (Some(PaneResult::Failed(_)), _, None) => AgentState::Failed,
+            // A finished agent stays in the tree for a while after its reply was collected, so its end can be seen where it worked; how long is the panel's business (see `tree::show`).
+            (Some(PaneResult::Done(_)), _, _) => AgentState::Done,
+            (Some(PaneResult::Failed(_)), _, _) => AgentState::Failed,
             (None, Status::Starting, _) if pane.running => AgentState::Starting,
             _ => AgentState::Idle,
         };
@@ -565,7 +557,15 @@ impl Opener {
             }?;
             opened.context("launch was cancelled")
         }).await.map_err(anyhow::Error::from).and_then(|result| result)
-            .map_or_else(|error| ToolOutput::error(format!("Could not open a pane: {error:#}")), ToolOutput::ok)
+            .map_or_else(
+                |error| ToolOutput::error(format!("Could not open a pane: {error:#}")),
+                // The text stays the id, for whoever is told to use it in a pane;
+                // what is shown gains the name an extension gives it, when it has one already.
+                |pane| match self.host.pane_name(&pane) {
+                    Some(label) => ToolOutput::ok(pane.clone()).shown(format!("{pane} · {label}").into()),
+                    None => ToolOutput::ok(pane),
+                },
+            )
     }
 }
 
@@ -655,6 +655,19 @@ enum End {
 struct Started {
     record: Record,
     end: End,
+}
+
+/// What `session` started in each pane of `workspace`, by pane id, also after
+/// the pane closed: `command ...` for a command, the kind and task for an agent.
+/// For another extension that names panes.
+pub(super) async fn job_abouts(session: &str, workspace: &dyn TerminalWorkspace) -> Vec<(String, String)> {
+    record::all(session)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|record| record.description.instance == workspace.instance())
+        .map(|record| (record.description.pane, record.description.about))
+        .collect()
 }
 
 async fn jobs(session: &str, workspace: &dyn TerminalWorkspace) -> anyhow::Result<Vec<Started>> {
@@ -777,7 +790,8 @@ impl Tool for Agent {
     }
 
     fn show(&self, arguments: &Map<String, Value>) -> View {
-        in_cwd(arguments, argument(arguments, "task")).into()
+        let model = if self.kind.model.is_empty() { String::new() } else { format!(" (model={})", self.kind.model) };
+        in_cwd(arguments, &format!("\u{2192} {}{model}", argument(arguments, "task"))).into()
     }
 
     async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -820,7 +834,20 @@ impl Tool for Agent {
             command.extend(quote(word));
         }
         let job = Job { about: about(&self.kind.name, &args.task), is_agent: true, is_fork: fork, env: Env::new(), copy };
-        self.opener.open(cwd, command, job, ctx.cancel.clone()).await
+        let mut output = self.opener.open(cwd, command, job, ctx.cancel.clone()).await;
+        if !output.is_error {
+            // Who it is, then what it was asked: the kind and pane are its identity in every session, the task only what it was told. A name the pane already has, beyond the kind, stands in for the task.
+            let pane = output.text.clone();
+            let named = self.opener.host.pane_name(&pane);
+            let prefix = format!("{} ", self.kind.name);
+            let asked = named.as_deref().and_then(|name| name.strip_prefix(&prefix)).unwrap_or(&args.task);
+            output = output.shown(View::from(Line(vec![
+                Span::new(format!("{} {pane}", self.kind.name), Style { bold: true, ..Style::ACCENT }),
+                Span::new(" · ", Style::DIM),
+                Span::new(cut(asked), Style::PLAIN),
+            ])));
+        }
+        output
     }
 }
 
@@ -1047,10 +1074,9 @@ mod tests {
         assert_eq!(opened, "other-tab");
         terminal.update(&opened, PaneChange::Result(&PaneResult::Done("session.jsonl".into()))).await.unwrap();
         assert!(!panes.pending_children().await);
-        tidy(&*terminal, 0).await;
+        // A reported agent's pane is left open for the user to close.
         assert!(panes.runs(&opened).await);
-        set_seen(&*terminal, &opened).await;
         panes.shutdown().await;
-        assert!(!panes.runs(&opened).await);
+        assert!(panes.runs(&opened).await);
     }
 }

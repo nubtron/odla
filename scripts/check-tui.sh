@@ -142,8 +142,8 @@ jobs(){
     ok "and the wait is shown while it goes on" 'n "Waiting for job 1 ·"' 1
     keys "/jobs" Enter; ok "jobs are listed" 'n "Job 1 ("' 1; ok "with what they printed" 'n "  printed nothing so far"' 1
     touch $T/work/go; idle 2; ok "its result starts a turn" 'logged "Job 1 ("' 1
-    # In Lua, once for the command and once for the script.
-    ok "and is shown" 'all | grep -c "^  job-is-over *$"' $([ -n "$mode" ] && echo 1 || echo 2); ok "and the status has no job" 'n " · 1 job"' 0
+    # Once in the report that wakes it, and in Lua once more for the script that made the call.
+    ok "and is shown" 'all | grep -c "^  job-is-over *$"' $([ -n "$mode" ] && echo 2 || echo 3); ok "and the status has no job" 'n " · 1 job"' 0
     rm $T/work/go; call "until [ -e go ]; do sleep .1; done"; await spin 1; keys "and this" Enter; idle 3
     keys "/reload" Enter; ok "a reload waits for jobs" 'n "Reloads when this session is free"' 1; keys Escape; await 'n "Reloads when"' 0
     keys "/jobs" Space; ok "a space after /jobs offers stop" 'n "/jobs stop" "Stop a background job"' 1/1

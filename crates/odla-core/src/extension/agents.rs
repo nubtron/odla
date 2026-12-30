@@ -148,6 +148,12 @@ pub struct Peer {
     /// Last activity of this turn, if the peer supplies it. No tool arguments or text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity: Option<Activity>,
+    /// The call it runs now, as shown to its user: its name and what that shows of it, in a few words. Nothing it is writing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doing: Option<String>,
+    /// The model it runs on, for whoever started it to show when it reports.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
     /// A human needs to answer, whether or not a turn is active.
     pub waiting: Option<WaitReason>,
     /// The start of the last prompt.
@@ -404,6 +410,7 @@ impl Extension for Agents {
                 now.turn.get_or_insert(by_user);
                 now.started = true;
                 now.me.working = true;
+                now.me.doing = None;
                 now.me.activity = Some(Activity::Thinking);
                 if *kind != PromptKind::Wake {
                     now.sent = 0;
@@ -412,6 +419,7 @@ impl Extension for Agents {
             }
             Event::Compacting => {
                 now.me.working = true;
+                now.me.doing = None;
                 now.me.activity = Some(Activity::Summarizing);
             }
             Event::ToolStart(call) if now.me.working => {
@@ -421,11 +429,21 @@ impl Extension for Agents {
                     "bash" => Activity::RunningCommand,
                     _ => Activity::UsingTool,
                 });
+                // What the call is, as it is named everywhere else: its tool and its first argument. Whoever started this one can follow the work then, and not only its kind.
+                let about = crate::tools::lua::label(call.function.name.as_str(), &call.function.arguments_value());
+                now.me.doing = Some(about.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(ABOUT).collect());
             }
-            Event::Delta(Delta::Reasoning(_)) if now.me.working => now.me.activity = Some(Activity::Thinking),
-            Event::Delta(Delta::Text(_)) if now.me.working => now.me.activity = Some(Activity::Writing),
+            Event::Delta(Delta::Reasoning(_)) if now.me.working => {
+                now.me.doing = None;
+                now.me.activity = Some(Activity::Thinking);
+            }
+            Event::Delta(Delta::Text(_)) if now.me.working => {
+                now.me.doing = None;
+                now.me.activity = Some(Activity::Writing);
+            }
             Event::Idle(outcome) => {
                 now.me.working = false;
+                now.me.doing = None;
                 now.me.activity = None;
                 if let (Some(parent), Some(by_user)) = (&self.0.parent, now.turn.take()) {
                     now.by_user |= by_user;
@@ -585,10 +603,11 @@ async fn ask_within(patience: Duration, path: &Path, request: &Request) -> io::R
 }
 
 /// When the adapter knows the process ID, ask that agent for its activity.
-pub(crate) async fn activity(dir: &Path, pid: u32, instance: &str, pane: &str) -> Option<Activity> {
+/// What an agent in `pane` does now: its activity, and the call it runs, as shown to its user.
+pub(crate) async fn activity(dir: &Path, pid: u32, instance: &str, pane: &str) -> Option<(Activity, Option<String>)> {
     let Reply::Peer(peer) = ask_within(ACTIVITY_WAIT, &socket(dir, pid), &Request::Who).await.ok()? else { return None };
     if peer.working && peer.pane.as_deref() == Some(pane) && peer.pane_instance.as_deref() == Some(instance) {
-        peer.activity
+        peer.activity.map(|activity| (activity, peer.doing))
     } else {
         None
     }
@@ -627,7 +646,8 @@ async fn pass_on(report: Report, host: Host) {
     {
         panes::set_seen(&*workspace, pane).await;
     }
-    host.report(&format!("The agent you started ({}) {text}", from.describe()));
+    let model = if from.model.is_empty() { String::new() } else { format!(", model={}", from.model) };
+    host.report(&format!("The agent you started ({}{model}) {text}", from.describe()));
 }
 
 /// `jobs` is what still runs in the background, and starts another turn later.
@@ -685,7 +705,7 @@ impl State {
     }
 
     fn peer(&self, host: &Host) -> Reply {
-        Reply::Peer(Peer { waiting: host.user_wait(), ..self.me() })
+        Reply::Peer(Peer { waiting: host.user_wait(), model: host.state().model, ..self.me() })
     }
 
     fn is_parent(&self, peer: &Peer) -> bool {
@@ -848,23 +868,32 @@ impl State {
     }
 
     async fn list(&self) -> String {
-        let peers = self.peers().await;
-        if peers.is_empty() {
-            return "No other agent is open.".into();
-        }
-        let line = |peer: &Peer| {
-            let parent = if peer.parent { " · your parent" } else { "" };
-            let about = if peer.about.is_empty() { String::new() } else { format!(" · last asked: {}", peer.about) };
-            format!(
-                "{} · {} · {} · {}{parent}{about}",
-                peer.pane.as_deref().unwrap_or("no pane"),
-                if peer.session.is_empty() { "starting" } else { &peer.session },
-                peer.status(),
-                peer.cwd.display()
-            )
-        };
-        peers.iter().map(line).collect::<Vec<_>>().join("\n")
+        listed(&self.peers().await)
     }
+}
+
+/// The open odlas, one line each, with their panes, sessions and states under each other so they can be read down a column.
+fn listed(peers: &[Peer]) -> String {
+    if peers.is_empty() {
+        return "No other agent is open.".into();
+    }
+    let pane: fn(&Peer) -> &str = |peer| peer.pane.as_deref().unwrap_or("no pane");
+    let session: fn(&Peer) -> &str = |peer| if peer.session.is_empty() { "starting" } else { &peer.session };
+    let panes = peers.iter().map(|peer| pane(peer).chars().count()).max().unwrap_or_default();
+    let sessions = peers.iter().map(|peer| session(peer).chars().count()).max().unwrap_or_default();
+    let states = peers.iter().map(|peer| peer.status().chars().count()).max().unwrap_or_default();
+    peers.iter().map(|peer| {
+        let parent = if peer.parent { " · your parent" } else { "" };
+        let about = if peer.about.is_empty() { String::new() } else { format!(" · last asked: {}", peer.about) };
+        let doing = peer.doing.as_deref().filter(|doing| !doing.is_empty()).map_or_else(String::new, |doing| format!(" · {doing}"));
+        format!(
+            "{:<panes$} · {:<sessions$} · {:<states$} · {}{parent}{about}{doing}",
+            pane(peer),
+            session(peer),
+            peer.status(),
+            peer.cwd.display()
+        )
+    }).collect::<Vec<_>>().join("\n")
 }
 
 /// The odlas but for `own`, with their sockets, and how many did not answer.
@@ -1085,6 +1114,16 @@ mod tests {
     }
 
     #[test]
+    fn listed_agents_line_up_in_columns() {
+        let peer = |pane: &str, session: &str, working: bool, cwd: &str, about: &str| Peer {
+            pane: Some(pane.into()), session: session.into(), working, cwd: cwd.into(), about: about.into(), ..Default::default()
+        };
+        let peers = vec![peer("%1", "aa", true, "/one", "hi"), peer("%22", "b", false, "/two", "")];
+        assert_eq!(listed(&peers), "%1  · aa · working · /one · last asked: hi\n%22 · b  · idle    · /two");
+        assert_eq!(listed(&[]), "No other agent is open.");
+    }
+
+    #[test]
     fn peer_wait_reasons_are_compatible() {
         let old: Peer = serde_json::from_value(json!({"working": true})).unwrap();
         assert_eq!((old.waiting, old.activity), (None, None));
@@ -1106,17 +1145,17 @@ mod tests {
         let current = || activity(&run, pids().1, "test:one", "tab-42");
         assert_eq!(current().await, None);
         child.event(prompt(PromptKind::Steering));
-        assert_eq!(current().await, Some(Activity::Thinking));
+        assert_eq!(current().await, Some((Activity::Thinking, None)));
         assert_eq!(activity(&run, pids().1, "test:one", "tab-43").await, None);
         assert_eq!(activity(&run, pids().1, "test:two", "tab-42").await, None);
         child.event(Event::Delta(Delta::Text("not yet a report".into())));
-        assert_eq!(current().await, Some(Activity::Writing));
+        assert_eq!(current().await, Some((Activity::Writing, None)));
         assert!(parent.commands.try_recv().is_err());
         child.event(Event::Idle(Outcome::Failed("no quota".into())));
         assert!(parent.woken().await.ends_with("failed: no quota"));
         assert_eq!(current().await, None);
         child.event(prompt(PromptKind::Steering));
-        assert_eq!(current().await, Some(Activity::Thinking));
+        assert_eq!(current().await, Some((Activity::Thinking, None)));
         child.event(Event::Idle(Outcome::Aborted));
         assert_eq!(current().await, None);
         assert!(parent.commands.try_recv().is_err());

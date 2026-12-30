@@ -1,3 +1,5 @@
+mod acp;
+
 #[cfg(target_os = "macos")]
 mod memory;
 mod tui;
@@ -132,6 +134,8 @@ enum Action {
     /// Print the conversation in a session's file.
     #[command(name = "__log", hide = true)]
     Log { session: PathBuf },
+    /// Serve sessions over the Agent Client Protocol on stdio, for clients such as Zed and bb
+    Acp,
     /// Serve the local MCP servers for the odlas of this build that ask.
     #[command(name = "__mcp-broker", hide = true)]
     McpBroker {
@@ -191,7 +195,8 @@ impl Shared {
         let names: Vec<&str> = [MAIN].into_iter().chain(types.keys().map(String::as_str)).collect();
         let other_mcp = Arc::new(mcp.split(agent.as_deref().unwrap_or(MAIN), &names));
         let (extensions, more) = extension::load(&Settings::load(), interactive, agent.as_deref(), &names);
-        let problems = mcp.problems.iter().cloned().chain(more).chain(approval::problem()).collect();
+        // What is waiting for approval is shown as a diff by each front end, not here.
+        let problems = mcp.problems.iter().cloned().chain(more).collect();
         let (mcp, types) = (Arc::new(mcp), Arc::new(types));
         let host = Host::with_mcp(model_info, Arc::clone(&mcp));
         let shared = Self { mcp, other_mcp, interactive, types, agent, exclude_tools, extensions, panes, host, problems, shows: tui::Shows::default() };
@@ -438,7 +443,7 @@ impl Setup {
         if self.shared.interactive && started_by_another() {
             tools.push(Arc::new(tools::AskUser(host())));
         }
-        tools.push(Arc::new(tools::Status(host())));
+        tools.push(Arc::new(tools::Status { host: host(), mcp: Some(Arc::clone(&self.shared.mcp)) }));
         tools.push(Arc::new(tools::Ask(host())));
         tools.push(Arc::new(tools::Compact(host())));
         if let Some(model) = &self.decisions {
@@ -464,6 +469,7 @@ impl Setup {
         if !child {
             agents.push(Kind {
                 name: "agent".into(),
+                model: self.model.name.clone(),
                 about: "Give a task to another agent like you. It costs as much as you do: use it when the user asks \
                         for it, or for separate work that is large."
                     .into(),
@@ -487,9 +493,11 @@ impl Setup {
                 Some(model) => vec!["--model", model],
                 None => vec!["--model", &self.model.name, "--effort", self.effort.name()],
             };
+            let shown = agent.model_name.clone().or_else(|| agent.model.clone()).unwrap_or_else(|| self.model.name.clone());
             agents.push(Kind {
                 name: name.clone(),
                 about,
+                model: shown,
                 command: command(&[&["--agent", name], &model[..]].concat()),
                 trust: self.trust_argument(),
                 peer: false,
@@ -526,6 +534,7 @@ async fn odla() -> anyhow::Result<()> {
             return Ok(());
         }
         Some(Action::Mcp { action }) => return mcp(action).await,
+        Some(Action::Acp) => return acp::run(Asked { model: cli.model, effort: cli.effort, type_model: None }, cli.exclude_tools).await,
         Some(Action::Log { session }) => return log(&session),
         Some(Action::McpBroker { socket, exe, config, cwd, idle_secs }) => {
             return odla_core::mcp::broker::run(odla_core::mcp::broker::Args { socket, exe, config, cwd, idle_secs }).await;
@@ -657,7 +666,8 @@ async fn start(
     }
     anyhow::ensure!(resume.is_none(), "--resume needs a terminal; use --continue or --session");
     let (session, history) = opened.unwrap_or_else(|| (setup.new_session(), Vec::new()));
-    for problem in &setup.shared.problems {
+    let waiting = approval::problem();
+    for problem in setup.shared.problems.iter().chain(waiting.iter()) {
         eprintln!("warning: {problem}");
     }
     if setup.unanswered() {

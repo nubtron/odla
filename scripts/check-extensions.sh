@@ -4,7 +4,7 @@
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); shift
 # Each section has a home of its own, as they count what is in the sessions there.
 if [ $# != 1 ]; then
-  out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; sections=${*:-fire keep judge continuations lua settings guard}
+  out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; sections=${*:-fire keep judge continuations lua settings guard recap}
   for section in $sections; do "$here/check-extensions.sh" "$B" "$section" > "$out/$section" 2>&1 & done; wait
   for section in $sections; do cat "$out/$section"; done; exit
 fi
@@ -32,7 +32,7 @@ journal(){ cat "$T"/home/sessions/*/*.triggers | grep -c "$1"; }
 
 fire(){
 quick; open
-key 'lua:print(trigger("ci", {wait_for = "echo look >> looks; test -e there && echo it is green || exit 1", prompt = "Merge it"}))' Enter
+key 'lua:print(trigger("ci", {wait_for = "echo look >> looks; test -e there && echo it is green || exit 1", fail_for = "never: a file appears or not", prompt = "Merge it"}))' Enter
 ok "it returns at once" "$(until_ 5 'The trigger `ci` is set.' > /dev/null; sleep .1; n 'The trigger `ci` is set.')" 2
 ok "a panel shows it" "$(until_ 3 '• ci  waiting')" 1
 until_ 3 LAST-LINE > /dev/null; key /triggers Enter; ok "/triggers lists it" "$(until_ 3 'ci · waits for `echo look')" 1
@@ -44,10 +44,12 @@ ok "with what to do and what was printed" "$(shot | grep -c '^Merge it')$(shot |
 ok "and the panel is gone" "$(gone 3 '• ci  waiting')" 0
 sleep .5; ok "the model answers" "$(n LAST-LINE)" 2
 ok "the session says who spoke" "$(cat "$T"/home/sessions/*/*.jsonl | grep -c '<from extension=')" 1
-key 'lua:print(trigger("bad", {wait_for = "echo oops; exit 3"}))' Enter; ok "a script that fails is refused" "$(until_ 5 'the script failed (exit code 3): oops' > /dev/null; sleep .3; n 'the script failed (exit code 3): oops')/$(n 'The trigger `bad`')" 2/0
+key 'lua:print(trigger("broken", {wait_for = "test -e green2 && echo green || exit 1", fail_for = "test -e failed && echo it has failed || exit 1", prompt = "Look into it"}))' Enter; ok "a wait can have a failure check" "$(until_ 5 'The trigger `broken` is set.' > /dev/null; sleep .1; n 'The trigger `broken` is set.')" 2
+touch failed; ok "its failure wakes the agent" "$(until_ 5 'its failure check succeeded' > /dev/null; shot | grep -c '^it has failed')" 1; ok "and ends the wait" "$(gone 3 '• broken  waiting')" 0
+key 'lua:print(trigger("bad", {wait_for = "echo oops; exit 3", fail_for = "never: the check itself fails loudly"}))' Enter; ok "a script that fails is refused" "$(until_ 5 'the script failed (exit code 3): oops' > /dev/null; sleep .3; n 'the script failed (exit code 3): oops')/$(n 'The trigger `bad`')" 2/0
 sleep .5; key 'lua:trigger("soon", {at = "+1s", prompt = "Stretch"})' Enter; ok "a time" "$(until_ 6 '^Stretch' > /dev/null; until_ 6 'The trigger `soon` fired: it is ')" 1
 sleep .5; key 'lua:trigger("copy", {at = "+1s", run = "touch ran"})' Enter; for _ in $(seq 50); do [ -e ran ] && break; sleep .1; done; ok "a command" "$(ls ran)/$(n 'he trigger `copy` fired')" ran/0
-sleep .5; key 'lua:trigger("long", {wait_for = "sleep 77.1'$$'; exit 1"})' Enter; until_ 9 '• long  waiting' > /dev/null; sleep .5
+sleep .5; key 'lua:trigger("long", {wait_for = "sleep 77.1'$$'; exit 1", fail_for = "never: it is only a sleep"})' Enter; until_ 9 '• long  waiting' > /dev/null; sleep .5
 key "/triggers delete lng" Enter; ok "a wrong name" "$(until_ 3 'There is no trigger `lng`; there is long')" 1
 key "/triggers delete long" Enter; ok "one can be deleted" "$(gone 3 '• long  waiting')" 0
 ok "with its script" "$(left 77.1$$)" 0; ok "and the model is left alone" "$(n 'he trigger `long` fired')" 0
@@ -57,7 +59,7 @@ key "/triggers log" Enter; ok "the log" "$(until_ 3 ' long ended')" 1
 keep(){
 quick; echo a > list; open
 key 'lua:print(trigger("list", {watch = "cat list"}))' Enter; ok "what is there is known" "$(until_ 5 'It prints 1 line now' > /dev/null; sleep .1; n 'It prints 1 line now')" 2; until_ 5 LAST-LINE > /dev/null; sleep .3
-key 'lua:trigger("old", {wait_for = "sleep 77.2'$$'; exit 1"})' Enter; until_ 9 '• old  waiting' > /dev/null
+key 'lua:trigger("old", {wait_for = "sleep 77.2'$$'; exit 1", fail_for = "never: it is only a sleep"})' Enter; until_ 9 '• old  waiting' > /dev/null
 for _ in $(seq 100); do [ "$(n LAST-LINE)" = 2 ] && break; sleep .1; done; sleep .5; key /new Enter  # not while it still answers
 ok "a new session leaves them" "$(gone 3 '• list  watching')$(n '• old  waiting')" 00; ok "and stops the scripts" "$(left 77.2$$)" 0
 echo b >> list; sleep 1.5; ok "nothing fires there" "$(journal '"event":"due"')" 0
@@ -151,18 +153,33 @@ settings(){
 quick; open; key 'lua:trigger("x", {at = "+0s", prompt = "Say it"})' Enter; until_ 5 'Say it' > /dev/null; until_ 5 'fired: it is' > /dev/null; sleep .5; key C-d; sleep .5
 open --session "$(grep -l "fired: it is" "$T"/home/sessions/*/*.jsonl)"; ok "an old session shows who spoke" "$(until_ 3 'fired: it is')/$(n '<from')" 1/0
 echo 'waiting for checks' > status
-key 'lua:print(trigger("ci", {wait_for = "cat status; exit 1"}))' Enter
+key 'lua:print(trigger("ci", {wait_for = "cat status; exit 1", fail_for = "never: a status file cannot fail"}))' Enter
 ok "the first look reports what the script printed" "$(until_ 5 'If this shows a mistake, set it again' > /dev/null; shot | grep -Eq '^ *waiting for checks *$' && echo yes)" yes
 echo 'waiting for review' > status
 ok "the last look updates on its own" "$(until_ 5 '• ci  waiting · waiting for review')" 1
 key /triggers Enter
-ok "the list shows when it last looked and what it found" "$(until_ 3 'ci · waits for `cat status; exit 1` every 1 s · looked' > /dev/null; shot | grep -c 'looked .*: waiting for review')" 1
+ok "the list shows when it last looked and what it found" "$(until_ 3 'ci · waits for `cat status; exit 1` every 1 s · cannot fail: a status file cannot fail · looked' > /dev/null; shot | grep -c 'looked .*: waiting for review')" 1
 set_up 'extensions.triggers = {evry = 1}'; open
 ok "a mistake is shown" "$(until_ 3 'The extension triggers is off')" 1; key 'lua:print("is", trigger)' Enter; until_ 5 LAST-LINE > /dev/null; ok "and turns it off" "$(shot | grep -cE '^  is +nil')" 1
 key "/trig"; sleep .3; ok "with its command" "$(n 'List the triggers')" 0
 set_up 'extensions.monitor = false'; open; ok "the old name says the new one" "$(until_ 3 'monitor is now part of triggers')" 1
 set_up 'extensions.triggers = false'; open; ok "off without a word" "$(n 'extension')" 0
 set_up; "$B" 'lua:print("is", trigger)' > "$T/out" 2>&1; ok "not where nobody can be woken" "$(cat "$(ls -t "$T"/home/sessions/*/*.jsonl | head -1)" | grep -c 'is\\tnil')" 1
+}
+
+recap(){
+set_up 'extensions.recap = {after = 2}'; open
+key 'lua:print("hello recap")' Enter; until_ 5 LAST-LINE > /dev/null
+ok "a recap appears below the prompt by itself" "$(until_ 8 'Recap')" 1
+for _ in $(seq 50); do [ "$(n 'first item that is also long')" = 2 ] && break; sleep .1; done
+ok "with a summary in it" "$(n 'first item that is also long')" 2
+key /recap Enter; sleep 1
+ok "typed again it stays one panel" "$(n 'Recap')" 1
+key '/recap off' Enter
+ok "off takes it away" "$(gone 3 'Recap')" 0
+set_up 'extensions.recap = false'; open
+key /recap Enter
+ok "off means no command" "$(until_ 3 'There is no command or skill /recap.')" 1
 }
 
 "$1"

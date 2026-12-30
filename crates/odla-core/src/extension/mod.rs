@@ -11,17 +11,23 @@ mod answered;
 mod continuations;
 mod host;
 mod local;
+mod pane_names;
 pub mod panes;
 mod pr_guard;
 mod provider_colors;
+mod recap;
+mod redact;
 pub mod terminal;
 mod tmux;
 mod topic;
 pub mod triggers;
 
 use std::any::Any;
+use std::cell::RefCell;
+use std::future::Future;
+use std::panic::{AssertUnwindSafe, PanicHookInfo};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Once, OnceLock};
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
@@ -31,6 +37,7 @@ pub use agents::{Activity, Agents, Delivery, Peer, forked_from, is_child, parent
 pub(crate) use host::{Held, hold};
 pub use host::{Host, JOBS, ModelCall, RoleModel, RunningCall, State as SessionState, Waiting, woken};
 pub use provider_colors::ProviderColors;
+pub use redact::Redact;
 pub(crate) use host::{Call, Running, State, from, go_to_background};
 
 use crate::agent::Event;
@@ -42,6 +49,97 @@ use crate::model::{Effort, ModelError, Request, Turn};
 use crate::settings::Settings;
 use crate::tools::{Tool, ToolOutput};
 use crate::view::Color;
+
+// Where the panic on this thread happened, as the hook saw it: the payload of a
+// panic alone does not say it. Set by the hook, taken by whoever catches it.
+thread_local! {
+    static PANICKED_AT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The hook that was there before [`ensure_panic_hook`], still called.
+type Hook = Box<dyn Fn(&PanicHookInfo<'_>) + Send + Sync + 'static>;
+static REPLACED_HOOK: OnceLock<Hook> = OnceLock::new();
+
+/// Note where a panic happens, once for the process, so a caught one can be
+/// reported with its file and line. The old hook still runs: a panic nobody
+/// catches looks as it did.
+pub(crate) fn ensure_panic_hook() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let _ = REPLACED_HOOK.set(std::panic::take_hook());
+        std::panic::set_hook(Box::new(|info| {
+            if let Some(at) = info.location() {
+                let at = format!("{}:{}", at.file(), at.line());
+                let _ = PANICKED_AT.try_with(|cell| *cell.borrow_mut() = Some(at));
+            }
+            if let Some(hook) = REPLACED_HOOK.get() {
+                hook(info);
+            }
+        }));
+    });
+}
+
+fn clear_panic() {
+    let _ = PANICKED_AT.try_with(|cell| *cell.borrow_mut() = None);
+}
+
+/// What a panic payload says, with where it happened, bounded: it goes to the
+/// model or the user, and a panic can carry a long text.
+pub(crate) fn describe_crash(payload: &(dyn Any + Send)) -> String {
+    let mut text = if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_owned()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        String::from("an unknown panic")
+    };
+    if text.is_empty() {
+        text = String::from("an unknown panic");
+    }
+    const MAX: usize = 240;
+    if text.chars().count() > MAX {
+        text = format!("{}…", text.chars().take(MAX).collect::<String>());
+    }
+    let at = PANICKED_AT.try_with(|cell| cell.borrow_mut().take()).ok().flatten();
+    match at {
+        Some(at) => format!("{text} ({at})"),
+        None => text,
+    }
+}
+
+/// A hook that crashed: tell the user once per extension, and say what happened
+/// to the caller, who gives it the load the hook's answer would have carried.
+fn crashed(host: &Host, extension: &dyn Extension, hook: &str, payload: Box<dyn Any + Send>) -> String {
+    let what = describe_crash(&*payload);
+    host.note_crash(extension.name(), hook, &what);
+    what
+}
+
+/// Run a hook with a net under it. `Err` is what the panic said.
+pub(crate) fn guard<R>(host: &Host, extension: &dyn Extension, hook: &str, run: impl FnOnce() -> R) -> Result<R, String> {
+    ensure_panic_hook();
+    clear_panic();
+    match std::panic::catch_unwind(AssertUnwindSafe(run)) {
+        Ok(done) => Ok(done),
+        Err(payload) => Err(crashed(host, extension, hook, payload)),
+    }
+}
+
+/// [`guard`] for a hook that is awaited, which is how the agent looks at calls.
+/// Polling it by hand, rather than `catch_unwind` on the future: a hook's
+/// future is a boxed trait object, which is not `UnwindSafe`, but polling
+/// it is only a closure, which [`AssertUnwindSafe`] covers.
+pub(crate) async fn guard_async<R>(host: &Host, extension: &dyn Extension, hook: &str, future: impl Future<Output = R>) -> Result<R, String> {
+    ensure_panic_hook();
+    clear_panic();
+    let mut future = Box::pin(future);
+    futures::future::poll_fn(|cx| match std::panic::catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+        Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+        Ok(std::task::Poll::Ready(done)) => std::task::Poll::Ready(Ok(done)),
+        Err(payload) => std::task::Poll::Ready(Err(crashed(host, extension, hook, payload))),
+    })
+    .await
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Decision {
@@ -87,6 +185,12 @@ pub struct Settling<'a> {
 }
 
 /// All methods do nothing unless implemented.
+///
+/// While a session runs, Odla calls these hooks under a guard: a panic in one is caught, told
+/// to the user once per extension, and that hook is skipped for this call.
+/// In [`Self::tool_call`] and [`Self::user_command`] the call is refused
+/// instead, so a crashed guard cannot let through what it was to refuse.
+/// Work an extension spawns with [`Host::spawn`] is not guarded that way.
 ///
 /// The agent runs on one thread, along with the interface. So work that takes
 /// long goes to [`Host::spawn`], and what blocks to `tokio::task::spawn_blocking`.
@@ -170,6 +274,17 @@ pub trait Extension: Any + Send + Sync {
         None
     }
 
+    /// A human-readable name for the terminal pane `pane` (such as `%5`), where a
+    /// bare id would mean little: its window, what runs there, or the task of
+    /// the agent in it. The first extension to give one wins; `None` leaves the
+    /// id as it is. The interface asks while it draws, so this must be quick:
+    /// answer from what the extension has gathered in the background, such as
+    /// in `session_start`, not by asking tmux here. The session and the model
+    /// keep the id; only the showing gains the name.
+    fn pane_name(&self, _pane: &str, _host: &Host) -> Option<String> {
+        None
+    }
+
     // The agent waits for these, one extension after another, until the user
     // stops the work.
 
@@ -184,7 +299,7 @@ pub trait Extension: Any + Send + Sync {
         Decision::Allow
     }
 
-    async fn tool_result(&self, _call: &ToolCall, _output: &mut ToolOutput) {}
+    async fn tool_result(&self, _call: &ToolCall, _output: &mut ToolOutput, _host: &Host) {}
 
     /// Suggest one more step before going idle. The first suggestion wins. A new
     /// prompt or cancellation cuts this short, and the suggestion is not judged again.
@@ -215,8 +330,11 @@ const BUILT_IN: &[(&str, Load)] = &[
     (triggers::NAME, triggers::load),
     (continuations::NAME, continuations::load),
     (topic::NAME, topic::load),
+    (recap::NAME, recap::load),
     (pr_guard::NAME, pr_guard::load),
     (provider_colors::NAME, provider_colors::load),
+    (redact::NAME, redact::load),
+    (pane_names::NAME, pane_names::load),
 ];
 /// A stand-in that answers sign-ins from a socket, for `scripts/check-mcp.sh`.
 #[cfg(debug_assertions)]
@@ -246,6 +364,11 @@ impl Loader<'_> {
     /// The extension's own settings. Those not in the file have their defaults.
     pub fn settings<T: serde::de::DeserializeOwned + Default>(&self) -> anyhow::Result<T> {
         self.settings.of(self.name)
+    }
+
+    /// Whether this extension is set at all, as opposed to left at its default.
+    pub fn is_set(&self) -> bool {
+        self.settings.extension_set(self.name)
     }
 }
 
@@ -310,7 +433,13 @@ tokio::task_local! {
 async fn tool_call(all: &Loaded, call: &ToolCall, tool: Option<&dyn Tool>) -> Result<Option<Box<ToolCall>>, String> {
     let mut changed: Option<Box<ToolCall>> = None;
     for (extension, host) in all {
-        match LOOKING.scope((), extension.tool_call(changed.as_deref().unwrap_or(call), tool, host)).await {
+        // A crash here blocks the call: letting it through could be the one
+        // call a guarding extension exists to refuse.
+        let decision = match guard_async(host, &**extension, "tool_call", LOOKING.scope((), extension.tool_call(changed.as_deref().unwrap_or(call), tool, host))).await {
+            Ok(decision) => decision,
+            Err(what) => return Err(format!("The extension {} crashed while looking at this call: {what}", extension.name())),
+        };
+        match decision {
             Decision::Allow => {}
             Decision::Block(reason) => return Err(reason),
             Decision::Change(call) => changed = Some(call),
@@ -320,23 +449,62 @@ async fn tool_call(all: &Loaded, call: &ToolCall, tool: Option<&dyn Tool>) -> Re
 }
 
 async fn tool_result(all: &Loaded, call: &ToolCall, output: &mut ToolOutput) {
-    for (extension, _) in all {
-        LOOKING.scope((), extension.tool_result(call, output)).await;
+    for (extension, host) in all {
+        // What the hook changed before it crashed stays changed; the result
+        // itself is the tool's, and goes on to the next extension.
+        let _ = guard_async(host, &**extension, "tool_result", LOOKING.scope((), extension.tool_result(call, output, host))).await;
     }
 }
 
-/// See [`Extension::show_reply`]. `None` when no extension changes it.
+/// See [`Extension::show_reply`]. `None` when no extension changes it. A pane
+/// id that an extension names with [`Extension::pane_name`] is shown with its
+/// name, after the extensions have had their say, so that no extension has to
+/// rewrite a reply to do it.
 pub(crate) fn show_reply(all: &Loaded, reply: ShownReply<'_>) -> Option<String> {
     if reply.markdown.trim().is_empty() {
         return None;
     }
     let mut shown: Option<String> = None;
     for (extension, host) in all {
-        if let Some(changed) = extension.show_reply(ShownReply { markdown: shown.as_deref().unwrap_or(reply.markdown), ..reply }, host) {
+        let changed = guard(host, &**extension, "show_reply", || extension.show_reply(ShownReply { markdown: shown.as_deref().unwrap_or(reply.markdown), ..reply }, host));
+        if let Ok(Some(changed)) = changed {
             shown = Some(changed);
         }
     }
-    shown
+    let Some((_, host)) = all.first() else { return shown };
+    let base = shown.as_deref().unwrap_or(reply.markdown);
+    let named = expand_pane_names(base, |pane| host.pane_name(pane));
+    if named != base { Some(named) } else { shown }
+}
+
+/// `markdown` with each pane id that `name` names shown as `name (%id)`: the id
+/// stays, so that it can still be copied into a command. A `%` that is part of
+/// a word or of a number, as in `100%`, is not an id.
+pub(crate) fn expand_pane_names(markdown: &str, name: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(markdown.len());
+    let mut prev: Option<char> = None;
+    let mut rest = markdown;
+    while let Some(c) = rest.chars().next() {
+        if c == '%' && prev.is_none_or(|p| !(p.is_alphanumeric() || p == '%' || p == '_')) {
+            let digits = rest[1..].bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 0 {
+                let pane = &rest[..digits + 1];
+                if let Some(label) = name(pane).filter(|label| !label.is_empty() && label != pane) {
+                    out.push_str(&label);
+                    out.push_str(" (");
+                    out.push_str(pane);
+                    out.push(')');
+                    prev = Some(')');
+                    rest = &rest[digits + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+        prev = Some(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
 }
 
 /// The extensions of one agent, and the way for its events to the front end.
@@ -356,7 +524,7 @@ impl Hooks {
 
     pub fn emit(&self, event: Event) {
         for (extension, host) in &*self.all {
-            extension.on_event(&event, host);
+            let _ = guard(host, &**extension, "on_event", || extension.on_event(&event, host));
         }
         let _ = self.events.send(event);
     }
@@ -375,48 +543,49 @@ impl Hooks {
     }
 
     pub fn tools(&self) -> impl Iterator<Item = Arc<dyn Tool>> {
-        self.all.iter().flat_map(|(extension, host)| extension.tools(host))
+        self.all.iter().flat_map(|(extension, host)| guard(host, &**extension, "tools", || extension.tools(host)).unwrap_or_default().into_iter()).collect::<Vec<_>>().into_iter()
     }
 
     pub fn commands(&self) -> Vec<CommandSpec> {
-        self.all.iter().flat_map(|(extension, _)| extension.commands()).copied().collect()
+        self.all.iter().flat_map(|(extension, host)| guard(host, &**extension, "commands", || extension.commands()).unwrap_or_default().iter().copied()).collect()
     }
 
     pub fn session_start(&self, session_id: &str, cwd: &Path) {
         let Some(is_new) = self.host.starts(&self.events, session_id) else { return };
         for (extension, host) in &*self.all {
             if is_new {
-                extension.session_start(session_id, cwd, host);
+                let _ = guard(host, &**extension, "session_start", || extension.session_start(session_id, cwd, host));
             } else {
-                extension.agent_replaced(host);
+                let _ = guard(host, &**extension, "agent_replaced", || extension.agent_replaced(host));
             }
         }
     }
 
     pub fn command(&self, name: String, arguments: String) {
-        let found = self.all.iter().find(|(extension, _)| extension.commands().iter().any(|spec| spec.name == name));
+        let found = self.all.iter().find(|(extension, host)| guard(host, &**extension, "commands", || extension.commands()).is_ok_and(|specs| specs.iter().any(|spec| spec.name == name)));
         let Some((extension, host)) = found.cloned() else {
             return self.emit(Event::Warning(format!("There is no command /{name}.")));
         };
         host.clone().spawn(async move {
             // Through the host, as the command may have changed the model, and so the agent.
-            match extension.command(&name, &arguments, &host).await {
-                Ok(text) if text.is_empty() => {}
-                Ok(text) => host.tell(Event::Note(text)),
-                Err(error) => host.tell(Event::Warning(format!("{error:#}"))),
+            match guard_async(&host, &*extension, "command", extension.command(&name, &arguments, &host)).await {
+                Ok(Ok(text)) if text.is_empty() => {}
+                Ok(Ok(text)) => host.tell(Event::Note(text)),
+                Ok(Err(error)) => host.tell(Event::Warning(format!("{error:#}"))),
+                Err(what) => host.tell(Event::Warning(format!("The extension {} crashed in /{name}: {what}", extension.name()))),
             }
         });
     }
 
     pub async fn before_request(&self, request: &mut Request) {
-        for (extension, _) in &*self.all {
-            extension.before_request(request).await;
+        for (extension, host) in &*self.all {
+            let _ = guard_async(host, &**extension, "before_request", extension.before_request(request)).await;
         }
     }
 
     pub async fn before_settle(&self, turn: Settling<'_>) -> Option<String> {
         for (extension, host) in &*self.all {
-            if let Some(text) = extension.before_settle(turn, host).await {
+            if let Ok(Some(text)) = guard_async(host, &**extension, "before_settle", extension.before_settle(turn, host)).await {
                 return Some(from(extension.name(), &text));
             }
         }
@@ -434,8 +603,28 @@ impl Hooks {
 
     pub async fn user_command(&self, command: &str) -> Result<(), String> {
         for (extension, host) in &*self.all {
-            extension.user_command(command, host).await?;
+            // A crash refuses the command, as a hook that meant to refuse it would.
+            match guard_async(host, &**extension, "user_command", extension.user_command(command, host)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(reason)) => return Err(reason),
+                Err(what) => return Err(format!("The extension {} crashed while looking at this command: {what}", extension.name())),
+            }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand_pane_names;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn a_named_pane_is_shown_with_its_name_and_its_id() {
+        let names = BTreeMap::from([("%113".to_owned(), "intel-quota".to_owned())]);
+        let name = |pane: &str| names.get(pane).cloned();
+        assert_eq!(expand_pane_names("in %113, not %9", name), "in intel-quota (%113), not %9");
+        // A `%` that is part of a number or a word is not an id.
+        assert_eq!(expand_pane_names("100% and a%113 and %%113 and (%113)", name), "100% and a%113 and %%113 and (intel-quota (%113))");
     }
 }
