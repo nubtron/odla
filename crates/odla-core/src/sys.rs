@@ -73,17 +73,44 @@ pub fn private(options: &mut OpenOptions) -> &mut OpenOptions {
 }
 
 /// Which file this is, so two names for it compare equal. Device and inode
-/// on Unix. On Windows, for now, creation time and length (a copy can share
-/// both); the file index from the handle replaces it.
+/// on Unix; volume serial and file index from the handle on Windows.
 pub fn identity_of(file: &File) -> Option<u128> {
-    identity(file.metadata().ok()?)
+    #[cfg(windows)]
+    {
+        return by_handle(file);
+    }
+    #[cfg(not(windows))]
+    {
+        identity(file.metadata().ok()?)
+    }
 }
 
 /// [`identity_of`] for a path.
 pub fn identity_at(path: &Path) -> Option<u128> {
-    identity(path.metadata().ok()?)
+    #[cfg(windows)]
+    {
+        return File::open(path).ok().and_then(|file| by_handle(&file));
+    }
+    #[cfg(not(windows))]
+    {
+        identity(path.metadata().ok()?)
+    }
 }
 
+#[cfg(windows)]
+fn by_handle(file: &File) -> Option<u128> {
+    use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is open, and `information` is valid for the call.
+    let shown = unsafe { GetFileInformationByHandle(file.as_handle().as_raw_handle(), &mut information) };
+    if shown == 0 {
+        return None;
+    }
+    Some(((information.dwVolumeSerialNumber as u128) << 64) | ((information.nFileIndexHigh as u128) << 32) | information.nFileIndexLow as u128)
+}
+
+#[cfg(not(windows))]
 fn identity(data: Metadata) -> Option<u128> {
     #[cfg(unix)]
     {
@@ -139,7 +166,22 @@ pub fn is_alive(pid: u32) -> bool {
         };
         !matches!(test_kill_process(pid), Err(rustix::io::Errno::SRCH))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION}};
+        // SAFETY: a pid and read-only access; the handle is closed below.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        // SAFETY: `handle` came from `OpenProcess` just above and `code` is valid.
+        let shown = unsafe { GetExitCodeProcess(handle, &mut code) };
+        // SAFETY: `handle` came from `OpenProcess` just above.
+        unsafe { CloseHandle(handle) };
+        shown != 0 && code == 259 // STILL_ACTIVE
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         false
@@ -215,61 +257,226 @@ impl Signals {
         })
     }
 }
+
 /// A local socket, as the agents and the MCP broker talk over: a Unix
-/// socket where there are such, and (for now) nothing on Windows, where
-/// both already fall back to working without one being there. Named pipes
-/// (`interprocess`) replace the Windows stub.
+/// socket where there are such, a named pipe on Windows. The pipe name
+/// is a hash of the path the Unix socket would have had, so both ends
+/// of a conversation agree on it from the path alone.
 pub mod ipc {
-    #[cfg(not(unix))]
+    use std::fmt;
     use std::io;
-    #[cfg(not(unix))]
     use std::path::Path;
-    #[cfg(not(unix))]
     use std::pin::Pin;
-    #[cfg(not(unix))]
-    use std::task::Poll;
-    #[cfg(not(unix))]
+    use std::task::{Context, Poll};
+
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-    #[cfg(unix)]
-    pub type Listener = tokio::net::UnixListener;
-    #[cfg(unix)]
-    pub type Stream = tokio::net::UnixStream;
-    #[cfg(not(unix))]
-    pub struct Listener;
-    #[cfg(not(unix))]
-    pub struct Stream;
-    #[cfg(not(unix))]
+
+    pub struct Listener {
+        kind: ListenerKind,
+        #[cfg(windows)]
+        name: String,
+    }
+
+    enum ListenerKind {
+        #[cfg(unix)]
+        Unix(tokio::net::UnixListener),
+        #[cfg(windows)]
+        Pipe(tokio::sync::Mutex<tokio::net::windows::named_pipe::NamedPipeServer>),
+        #[cfg(not(any(unix, windows)))]
+        None,
+    }
+
+    pub struct Stream {
+        kind: StreamKind,
+    }
+
+    enum StreamKind {
+        #[cfg(unix)]
+        Unix(tokio::net::UnixStream),
+        #[cfg(windows)]
+        Server(tokio::net::windows::named_pipe::NamedPipeServer),
+        #[cfg(windows)]
+        Client(tokio::net::windows::named_pipe::NamedPipeClient),
+        #[cfg(not(any(unix, windows)))]
+        None,
+    }
+
     fn unsupported<T>() -> io::Result<T> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "local sockets are not available on Windows yet"))
+        Err(io::Error::new(io::ErrorKind::Unsupported, "local sockets are not available on this platform"))
     }
-    #[cfg(not(unix))]
+
+    #[cfg(windows)]
+    fn pipe_name(path: &Path) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(path.to_string_lossy().as_bytes());
+        let hex: String = digest[..16].iter().map(|byte| format!("{byte:02x}")).collect();
+        format!(r"\\.\pipe\odla-{hex}")
+    }
+
     impl Listener {
-        pub fn bind(_path: &Path) -> io::Result<Self> { unsupported() }
-        pub async fn accept(&self) -> io::Result<(Stream, ())> { unsupported() }
-    }
-    #[cfg(not(unix))]
-    impl Stream {
-        pub async fn connect(_path: impl AsRef<Path>) -> io::Result<Self> { unsupported() }
-    }
-    #[cfg(not(unix))]
-    impl std::fmt::Debug for Stream {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("Stream(unsupported on Windows)")
+        pub fn bind(path: &Path) -> io::Result<Self> {
+            #[cfg(unix)]
+            {
+                Ok(Self { kind: ListenerKind::Unix(tokio::net::UnixListener::bind(path)?) })
+            }
+            #[cfg(windows)]
+            {
+                use tokio::net::windows::named_pipe::ServerOptions;
+                let name = pipe_name(path);
+                let server = ServerOptions::new().create(&name)?;
+                Ok(Self { kind: ListenerKind::Pipe(tokio::sync::Mutex::new(server)), name })
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                let _ = path;
+                unsupported()
+            }
+        }
+
+        pub async fn accept(&self) -> io::Result<(Stream, ())> {
+            #[cfg(unix)]
+            {
+                match &self.kind {
+                    ListenerKind::Unix(listener) => Ok((Stream { kind: StreamKind::Unix(listener.accept().await?.0) }, ())),
+                    #[allow(unreachable_patterns)]
+                    _ => unsupported(),
+                }
+            }
+            #[cfg(windows)]
+            {
+                use tokio::net::windows::named_pipe::ServerOptions;
+                let ListenerKind::Pipe(pending) = &self.kind else { return unsupported() };
+                // The next instance is created before this one connects, so
+                // a client arriving meanwhile finds a pipe waiting.
+                let mut server = std::mem::replace(&mut *pending.lock().await, ServerOptions::new().create(&self.name)?);
+                server.connect().await?;
+                Ok((Stream { kind: StreamKind::Server(server) }, ()))
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                let _ = self.kind;
+                unsupported()
+            }
+        }
+
+        #[cfg(unix)]
+        pub fn from_std(socket: std::os::unix::net::UnixListener) -> io::Result<Self> {
+            Ok(Self { kind: ListenerKind::Unix(tokio::net::UnixListener::from_std(socket)?) })
         }
     }
 
-    #[cfg(not(unix))]
-    impl AsyncRead for Stream {
-        fn poll_read(self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>, _buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Err(io::ErrorKind::Unsupported.into()))
+    #[cfg(unix)]
+    impl std::os::fd::AsFd for Listener {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            match &self.kind {
+                ListenerKind::Unix(listener) => listener.as_fd(),
+                #[allow(unreachable_patterns)]
+                _ => panic!("a Listener from nowhere"),
+            }
         }
     }
-    #[cfg(not(unix))]
-    impl AsyncWrite for Stream {
-        fn poll_write(self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>, _buf: &[u8]) -> Poll<io::Result<usize>> {
-            Poll::Ready(Err(io::ErrorKind::Unsupported.into()))
+
+    impl Stream {
+        pub async fn connect(path: impl AsRef<Path>) -> io::Result<Self> {
+            #[cfg(unix)]
+            {
+                Ok(Self { kind: StreamKind::Unix(tokio::net::UnixStream::connect(path).await?) })
+            }
+            #[cfg(windows)]
+            {
+                use tokio::net::windows::named_pipe::ClientOptions;
+                Ok(Self { kind: StreamKind::Client(ClientOptions::new().open(&pipe_name(path.as_ref()))?) })
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                let _ = path;
+                unsupported()
+            }
         }
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
+
+        pub fn pair() -> io::Result<(Self, Self)> {
+            #[cfg(unix)]
+            {
+                let (client, server) = tokio::net::UnixStream::pair()?;
+                Ok((Self { kind: StreamKind::Unix(client) }, Self { kind: StreamKind::Unix(server) }))
+            }
+            #[cfg(not(unix))]
+            {
+                unsupported()
+            }
+        }
+
+        #[cfg(unix)]
+        pub fn from_std(socket: std::os::unix::net::UnixStream) -> io::Result<Self> {
+            Ok(Self { kind: StreamKind::Unix(tokio::net::UnixStream::from_std(socket)?) })
+        }
+    }
+
+    impl fmt::Debug for Listener {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("Listener")
+        }
+    }
+
+    impl fmt::Debug for Stream {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("Stream")
+        }
+    }
+
+    impl AsyncRead for Stream {
+        fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            match &mut self.get_mut().kind {
+                #[cfg(unix)]
+                StreamKind::Unix(stream) => Pin::new(stream).poll_read(cx, buf),
+                #[cfg(windows)]
+                StreamKind::Server(server) => Pin::new(server).poll_read(cx, buf),
+                #[cfg(windows)]
+                StreamKind::Client(client) => Pin::new(client).poll_read(cx, buf),
+                #[cfg(not(any(unix, windows)))]
+                StreamKind::None => Poll::Ready(Err(io::ErrorKind::Unsupported.into())),
+            }
+        }
+    }
+
+    impl AsyncWrite for Stream {
+        fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            match &mut self.get_mut().kind {
+                #[cfg(unix)]
+                StreamKind::Unix(stream) => Pin::new(stream).poll_write(cx, buf),
+                #[cfg(windows)]
+                StreamKind::Server(server) => Pin::new(server).poll_write(cx, buf),
+                #[cfg(windows)]
+                StreamKind::Client(client) => Pin::new(client).poll_write(cx, buf),
+                #[cfg(not(any(unix, windows)))]
+                StreamKind::None => Poll::Ready(Err(io::ErrorKind::Unsupported.into())),
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            match &mut self.get_mut().kind {
+                #[cfg(unix)]
+                StreamKind::Unix(stream) => Pin::new(stream).poll_flush(cx),
+                #[cfg(windows)]
+                StreamKind::Server(server) => Pin::new(server).poll_flush(cx),
+                #[cfg(windows)]
+                StreamKind::Client(client) => Pin::new(client).poll_flush(cx),
+                #[cfg(not(any(unix, windows)))]
+                StreamKind::None => Poll::Ready(Ok(())),
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            match &mut self.get_mut().kind {
+                #[cfg(unix)]
+                StreamKind::Unix(stream) => Pin::new(stream).poll_shutdown(cx),
+                #[cfg(windows)]
+                StreamKind::Server(server) => Pin::new(server).poll_shutdown(cx),
+                #[cfg(windows)]
+                StreamKind::Client(client) => Pin::new(client).poll_shutdown(cx),
+                #[cfg(not(any(unix, windows)))]
+                StreamKind::None => Poll::Ready(Ok(())),
+            }
+        }
     }
 }
