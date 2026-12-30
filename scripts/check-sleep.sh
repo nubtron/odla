@@ -37,16 +37,21 @@ open %0
 
 case $2 in
 key)
+command_files(){
+    say %0 '!!echo files-$(ls /dev/fd | wc -l | tr -d " ") sparing-$(env | grep -c MallocSpace)'
+    until_is 5 "$1" shown %0 '  files-' >/dev/null
+    X capture-pane -p -J -t %0 -S - | grep -o '^  files-.*' | tail -1
+}
 say %0 /sleep; ok "not without a session" "$(until_is 5 1 shown %0 'Not now: ')/$(runs %0)" 1/odla
-hello %0; before=$(pid %0); asleep %0
+hello %0; before=$(pid %0); original=$(command_files 1); asleep %0
 ok "in the same process" "$(pid %0)" "$before"
 X send-keys -t %0 x; ok "a key wakes it" "$(until_is 5 odla runs %0)" odla
 ok "and is not lost" "$(until_is 5 1 shown %0 '› x')" 1
 ok "in the same process again" "$(pid %0)" "$before"
 ok "nothing is shown twice" "$(shown %0 '› hello')/$(shown %0 LAST-LINE)/$(shown %0 asleep)/$(shown %0 'glm-5.3-flash 1M')" 1/1/0/1
 X send-keys -t %0 BSpace; say %0 again; ok "it goes on" "$(until_is 5 2 shown %0 LAST-LINE)" 2; until_is 5 ready status %0 > /dev/null
-say %0 '!!echo files-$(ls /dev/fd | wc -l | tr -d " ") sparing-$(env | grep -c MallocSpace)'; new=$(until_is 5 1 shown %0 '  files-' > /dev/null; X capture-pane -p -t %0 | grep -o '^  files-.*')
-ok "commands get nothing of it" "$new" "  files-5 sparing-0"
+new=$(command_files 2)
+ok "commands get nothing of it" "$([[ "$new" == "$original" && "$new" == *' sparing-0' ]] && echo yes)" yes
 X send-keys -t %0 C-o; asleep %0; X send-keys -t %0 x; until_is 5 1 shown %0 '› x' > /dev/null
 X send-keys -t %0 BSpace; before=$(shown %0 LAST-LINE); say %0 usetool; until_is 5 $((before + 1)) shown %0 LAST-LINE > /dev/null; until_is 5 ready status %0 > /dev/null
 ok "results stay hidden" "$(X capture-pane -p -J -t %0 -S - | grep -cE '^  [89] *$')" 0

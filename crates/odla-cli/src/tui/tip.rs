@@ -54,7 +54,6 @@ fn choices(keys: &Keys) -> Vec<String> {
     let commands = [
         "/reply answers the last reply part by part.",
         "Esc twice opens the session tree.",
-        "/fork-tmux continues a copy in another tmux pane.",
         "!! runs a shell command without showing it to the model.",
     ];
     let shortcuts = [

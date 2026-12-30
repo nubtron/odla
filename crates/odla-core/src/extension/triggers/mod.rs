@@ -1351,6 +1351,10 @@ impl Tool for Create {
         spec
     }
 
+    fn shell_arguments(&self) -> &'static [&'static str] {
+        &["run", "wait_for", "watch"]
+    }
+
     fn show(&self, arguments: &Map<String, Value>) -> View {
         let when = ["at", "wait_for", "watch"].map(|key| argument(arguments, key)).concat();
         let tz = argument(arguments, "tz");

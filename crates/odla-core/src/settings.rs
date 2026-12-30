@@ -23,6 +23,7 @@ struct File {
     secrets: Secrets,
     /// Read only for a reload, so that a mistake in it stops nothing else.
     reload: Value,
+    terminal_workspace: Value,
 }
 
 /// How sign-ins are kept.
@@ -53,6 +54,7 @@ pub struct Settings {
     pub keys: BTreeMap<String, Value>,
     pub secrets: Secrets,
     reload: Value,
+    terminal_workspace: Value,
     /// Why the file could not be used.
     broken: Option<String>,
 }
@@ -65,7 +67,10 @@ impl Settings {
 
     fn load_from(path: &Path) -> Self {
         match init::load::<File>(path) {
-            Ok(file) => Self { extensions: file.extensions, keys: file.keys, secrets: file.secrets, reload: file.reload, broken: None },
+            Ok(file) => Self {
+                extensions: file.extensions, keys: file.keys, secrets: file.secrets, reload: file.reload,
+                terminal_workspace: file.terminal_workspace, broken: None,
+            },
             Err(error) => Self {
                 broken: Some(format!("Extensions are off, because of a mistake: {error:#}")),
                 ..Self::default()
@@ -83,6 +88,14 @@ impl Settings {
         match self.extensions.get(extension) {
             None | Some(Value::Null | Value::Bool(true)) => Ok(T::default()),
             Some(value) => Ok(T::deserialize(value)?),
+        }
+    }
+
+    pub(crate) fn terminal_workspace(&self) -> anyhow::Result<&str> {
+        match &self.terminal_workspace {
+            Value::Null => Ok("auto"),
+            Value::String(name) => Ok(name),
+            _ => anyhow::bail!("init.lua: terminal_workspace must be a string"),
         }
     }
 
@@ -160,6 +173,35 @@ mod tests {
         let [unchanged, used] = init::example();
         assert_eq!(loaded(&unchanged), (vec!["agents", "triggers", "continuations", "provider-colors"], vec![]));
         assert_eq!(loaded(&used), (vec!["agents", "triggers", "pr-guard", "provider-colors"], vec![]));
+    }
+
+    #[tokio::test]
+    async fn terminal_workspace_selection_can_turn_off_detection() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for (text, wanted) in [
+            ("", "auto"),
+            ("terminal_workspace = 'tmux'", "tmux"),
+            ("terminal_workspace = os.getenv('ODLA_TEST_UNSET') or 'none'", "none"),
+        ] {
+            std::fs::write(file.path(), text).unwrap();
+            let settings = Settings::load_from(file.path());
+            assert_eq!(settings.terminal_workspace().unwrap(), wanted);
+            if wanted == "none" {
+                assert!(extension::detect_terminal_workspace(&settings).await.unwrap().is_none());
+            }
+        }
+        for (text, wanted) in [
+            ("terminal_workspace = 'tmx'", "tmx"),
+            ("terminal_workspace = true", "must be a string"),
+        ] {
+            std::fs::write(file.path(), text).unwrap();
+            let settings = Settings::load_from(file.path());
+            let Err(error) = extension::detect_terminal_workspace(&settings).await else {
+                panic!("invalid terminal_workspace was accepted");
+            };
+            assert!(error.to_string().contains(wanted), "{error}");
+            assert!(settings.enabled("agents", false));
+        }
     }
 
     #[test]

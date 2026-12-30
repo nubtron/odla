@@ -1,12 +1,13 @@
 //! The agents that work for this one, as a tree above the prompt.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::join_all;
 use tokio::time::sleep;
 
-use super::tmux::{self, AgentPane, AgentState};
+use super::{Connection, AgentPane, AgentState, working_agents};
 use crate::extension::{Host, agents::{self, Activity}};
 use crate::paths;
 use crate::view::{Line, Place, Span, Style, View};
@@ -17,11 +18,8 @@ const EVERY: Duration = Duration::from_secs(1);
 const LOOKS: usize = 3;
 const PANEL: &str = "agents";
 
-/// Keep the tree up to date. tmux knows the agents, also after a reload, and is
-/// only asked while some work, from each [`Host::look_for_agents`] on.
-pub(crate) async fn show(host: Host) {
-    let Some(pane) = tmux::pane() else { return };
-    let host = host.named(tmux::NAME);
+/// Poll while any child works, and start again when a pane may have new work.
+pub(super) async fn show(host: Host, connection: Arc<Connection>) {
     let dir = paths::run();
     // What the agent before this one showed may no longer be so: the first
     // look below replaces or closes it.
@@ -29,13 +27,14 @@ pub(crate) async fn show(host: Host) {
     loop {
         let mut looks = 0;
         while looks < LOOKS {
-            let tree = tmux::working_agents(&pane).await.unwrap_or_default();
+            let tree = working_agents(&*connection.workspace).await.unwrap_or_default();
             looks = if tree.is_empty() { looks + 1 } else { 0 };
             let mut working = Vec::new();
             with_sockets(&tree, &mut working);
             let activities = join_all(working.into_iter().map(|(pane, pid)| {
                 let dir = &dir;
-                async move { agents::activity(dir, pid, pane).await.map(|activity| (pane, activity)) }
+                let instance = connection.workspace.instance();
+                async move { agents::activity(dir, pid, instance, pane).await.map(|activity| (pane, activity)) }
             })).await.into_iter().flatten().collect();
             let view = view(&tree, &activities);
             if last.as_ref() != Some(&view) {
@@ -48,7 +47,7 @@ pub(crate) async fn show(host: Host) {
             }
             sleep(EVERY).await;
         }
-        host.agents_may_work().notified().await;
+        connection.changed.notified().await;
     }
 }
 

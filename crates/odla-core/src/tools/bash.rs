@@ -66,6 +66,10 @@ struct BashArgs {
 
 #[async_trait]
 impl Tool for Bash {
+    fn shell_arguments(&self) -> &'static [&'static str] {
+        &["command"]
+    }
+
     fn spec(&self) -> ToolSpec {
         let mut spec = ToolSpec {
             name: "bash".into(),
@@ -262,7 +266,7 @@ fn still_running(background: &[Pid]) -> String {
 }
 
 /// The start and the end of the output, with everything in a file once it is too long.
-pub(super) struct Output {
+pub(crate) struct Output {
     max: usize,
     /// All of it, or once that is too much, at least what [`ends`] says from each end.
     kept: Vec<u8>,
@@ -332,11 +336,11 @@ fn prune(dir: &Path, older: SystemTime, recent: SystemTime, max_total: u64) {
 impl Output {
     /// Keeps `max` bytes, and unless `max` is for a script, [`MAX_LINES`] lines:
     /// see [`ends`].
-    pub(super) fn new(max: usize) -> Self {
+    pub(crate) fn new(max: usize) -> Self {
         Self { max, kept: Vec::new(), gap: None, bytes: 0, spill: None, spilled: 0, spill_max: SPILL_MAX }
     }
 
-    pub(super) fn push(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         self.bytes += bytes.len();
         self.kept.extend_from_slice(bytes);
         if let Some(file) = &mut self.spill {
@@ -377,7 +381,7 @@ impl Output {
         Ok(())
     }
 
-    pub(super) fn finish(self) -> std::io::Result<String> {
+    pub(crate) fn finish(self) -> std::io::Result<String> {
         Ok(self.finish_with_path()?.0)
     }
 
