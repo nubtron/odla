@@ -118,6 +118,17 @@ impl Tool for Bash {
     }
 }
 
+/// Whether `file` can be read within `millis`, so the reader thread notices
+/// its receiver going away even when nothing is arriving.
+#[cfg(unix)]
+fn readable(file: &std::io::PipeReader, millis: i32) -> bool {
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+    let mut wanted = libc::pollfd { fd: file.as_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: `wanted` is one valid pollfd for `file`, which outlives the call.
+    let ready = unsafe { libc::poll(&mut wanted, 1, millis) };
+    ready > 0
+}
+
 enum End {
     Exited(std::process::ExitStatus),
     TimedOut,
@@ -154,18 +165,26 @@ async fn run(args: &BashArgs, ctx: &ToolCtx) -> std::io::Result<ToolOutput> {
     drop(command);
     let mut group = Group::new(&child);
     // A thread reads the pipe, as a process in the background may hold it
-    // open past the command, and what it forwards is read here. When this
-    // side goes away it reads on discarding, until `keep_reading` below.
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    // open past the command, and what it forwards is read here. The channel
+    // is bounded, so a command printing faster than it is written out waits
+    // on the thread instead of filling memory. When this side goes away
+    // the thread ends, leaving the pipe to `keep_reading` below.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     let mut thread_reader = reader.try_clone()?;
     std::thread::spawn(move || {
         let mut buffer = vec![0; 16 * 1024];
         loop {
+            if tx.is_closed() {
+                break;
+            }
+            #[cfg(unix)]
+            if !readable(&thread_reader, 100) {
+                continue;
+            }
             match thread_reader.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
                 Ok(read) => {
-                    if tx.send(buffer[..read].to_vec()).is_err() {
-                        while matches!(thread_reader.read(&mut buffer), Ok(read) if read > 0) {}
+                    if tx.blocking_send(buffer[..read].to_vec()).is_err() {
                         break;
                     }
                 }
