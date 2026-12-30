@@ -2182,7 +2182,7 @@ async fn a_script_can_be_an_interface() {
 /// What the guide says to copy has to work.
 #[tokio::test]
 async fn the_drawing_in_the_guide_lines_up() {
-    let mut t = with_ui("ui = dialog() assert(load(read('odla://ui.md'):match('```lua\\n(local function canvas.-)```')))()");
+    let mut t = with_ui("ui = dialog() assert(load(read('odla://ui.md'):match('```lua\\r?\\n(local function canvas.-)```')))()");
     t.agent.send(Command::Prompt("go".into()));
     let id = t.dialog().await;
     let mut frames = Vec::new();
