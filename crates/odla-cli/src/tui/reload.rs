@@ -200,3 +200,118 @@ pub fn exec(binary: &Path, setup: &Setup, session: &Path, draft: Option<&File>) 
     command.arg("--reloaded");
     command.exec()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use clap::Parser;
+    use odla_core::config::{Config, Logo};
+    use odla_core::extension::Host;
+    use odla_core::mcp::Servers;
+    use odla_core::model::Effort;
+
+    use crate::{Cli, Shared};
+
+    /// A `Setup` with only what `launch_arguments` reads varied, and nothing
+    /// loaded from the user's own settings or MCP servers being started.
+    fn setup(shows: crate::tui::Shows, trust: Option<bool>, agent: Option<String>, exclude_tools: Vec<String>) -> Setup {
+        let cwd = std::env::temp_dir();
+        let mcp = Arc::new(Servers::load(&cwd, None));
+        let host = Host::with_mcp(crate::model_info, Arc::clone(&mcp));
+        let config = Config::built_in();
+        let model = config.model(config.default_model()).unwrap();
+        Setup {
+            model,
+            compaction_model: None,
+            decisions: None,
+            checkpoints: false,
+            summarize_after: None,
+            sleep_after: None,
+            logo: Logo::default(),
+            shared: Shared {
+                mcp: Arc::clone(&mcp),
+                other_mcp: mcp,
+                interactive: false,
+                types: Arc::new(BTreeMap::new()),
+                agent,
+                exclude_tools,
+                extensions: Vec::new(),
+                panes: None,
+                host,
+                problems: Vec::new(),
+                shows,
+            },
+            info: None,
+            effort: Effort::High,
+            efforts: Effort::ALL.to_vec(),
+            cwd,
+            trust,
+        }
+    }
+
+    fn parse(args: &[OsString]) -> Cli {
+        let all: Vec<OsString> = std::iter::once(OsString::from("odla")).chain(args.iter().cloned()).collect();
+        Cli::try_parse_from(all).unwrap_or_else(|error| panic!("arguments {args:?} did not parse: {error}"))
+    }
+
+    /// What `exec` hands the next odla must still be command line it accepts,
+    /// in every combination of shows, trust, agent and excluded tools: a
+    /// renamed flag, or a new conflict in `Cli`, would otherwise only show
+    /// when a reload finds nothing it can start.
+    #[test]
+    fn arguments_still_parse_as_the_command_line() {
+        let session = Path::new("/some/home/sessions/project/abc.jsonl");
+        for bits in 0..8 {
+            let shows = crate::tui::Shows { results: bits & 1 != 0, thinking: bits & 2 != 0, compact: bits & 4 != 0 };
+            for trust in [None, Some(true), Some(false)] {
+                for (agent, exclude) in [(None, Vec::new()), (Some("scout".to_string()), vec!["bash".to_string(), "read".to_string()])] {
+                    let setup = setup(shows, trust, agent.clone(), exclude.clone());
+                    let mut args = arguments(&setup, session);
+                    args.push("--draft-fd=7".into());
+                    args.push("--reloaded".into());
+                    let cli = parse(&args);
+                    assert_eq!(cli.model.as_deref(), Some(setup.model.name.as_str()), "{args:?}");
+                    assert_eq!(cli.effort, Some(Effort::High), "{args:?}");
+                    assert_eq!(cli.session.as_deref(), Some(session), "{args:?}");
+                    assert_eq!(cli.agent.as_deref(), agent.as_deref(), "{args:?}");
+                    assert_eq!(cli.exclude_tools, exclude, "{args:?}");
+                    assert_eq!((cli.approve, cli.no_approve), match trust {
+                        Some(true) => (true, false),
+                        Some(false) => (false, true),
+                        None => (false, false),
+                    }, "{args:?}");
+                    assert_eq!((cli.show_results, cli.hide_results), (shows.results, !shows.results), "{args:?}");
+                    assert_eq!(cli.show_thinking, shows.thinking, "{args:?}");
+                    assert_eq!((cli.compact, cli.hide_compact), (shows.compact, !shows.compact), "{args:?}");
+                    assert_eq!(cli.draft_fd, Some(7), "{args:?}");
+                    assert!(cli.reloaded, "{args:?}");
+                    assert!(cli.action.is_none() && cli.prompt.is_none(), "{args:?}");
+                }
+            }
+        }
+    }
+
+    /// The other launch: a pane started from this session's options, with no
+    /// session, and a woken sleeper, whose arguments `sleep` and the ghost add.
+    #[test]
+    fn launch_arguments_without_a_session_and_woken_still_parse() {
+        let setup = setup(crate::tui::Shows::default(), Some(true), Some("scout".into()), Vec::new());
+        let cli = parse(&setup.launch_arguments(None));
+        assert_eq!(cli.session, None);
+        assert_eq!(cli.agent.as_deref(), Some("scout"));
+
+        let session = Path::new("/some/home/sessions/project/abc.jsonl");
+        let mut args = arguments(&setup, session);
+        args.push("--woken={\"left\":{\"lock\":35,\"socket\":32,\"keys\":36},\"seen\":{\"width\":46,\"live\":[34,40]}}".into());
+        args.push("--draft-fd=7".into());
+        args.push("--caller=3".into());
+        args.push("--resized".into());
+        let cli = parse(&args);
+        assert!(cli.woken.is_some(), "{args:?}");
+        assert_eq!(cli.caller, Some(3), "{args:?}");
+        assert!(cli.resized, "{args:?}");
+    }
+}
