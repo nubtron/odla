@@ -285,9 +285,12 @@ images(){
     look 'Screenshot at 1.02.03 PM.png'; idle 3; ok "a screenshot is found by its plain name" 'n "SAW 40x40"' 1
     if command -v sips magick convert > /dev/null; then look large.png; idle 4; ok "a large one is made smaller" 'n "SAW 2000x1000"' 1; else look small.png; idle 4; fi
     if [ -z "$mode" ]; then
-        keys -l 'lua:local all = parallel({read, "large.png"}, {read, "small.png"}, {read, "Screenshot at 1.02.03 PM.png"}) inspect("two", {all[2], all[3]})'; keys Enter; idle 5
+        # Without sips or ImageMagick, reading the large image fails before inspect runs.
+        script='local all = parallel({read, "small.png"}, {read, "Screenshot at 1.02.03 PM.png"}) inspect("two", {all[1], all[2]})'; saw=5
+        if command -v sips magick convert > /dev/null; then script='local all = parallel({read, "large.png"}, {read, "small.png"}, {read, "Screenshot at 1.02.03 PM.png"}) inspect("two", {all[2], all[3]})'; saw=4; fi
+        keys -l "lua:$script"; keys Enter; idle 5
         ok "a script chooses which to show" 'n "SAW 30x20 40x40"' 1
-        keys -l 'lua:inspect(read("small.png")) error("oh no")'; keys Enter; idle 6; ok "also when it fails" 'n "oh no]" "SAW 30x20"' 1/4
+        keys -l 'lua:inspect(read("small.png")) error("oh no")'; keys Enter; idle 6; ok "also when it fails" 'n "oh no]" "SAW 30x20"' "1/$saw"
     fi
     printf '#!/bin/sh\n[ ! -e "%s/work/copied" ] || cp "%s/work/small.png" "$2"\n' "$T" "$T" > $T/bin/osascript; chmod +x $T/bin/osascript
     keys C-v; ok "there may be none to paste" 'n "There is no image in the clipboard"' 1
