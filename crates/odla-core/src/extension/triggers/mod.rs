@@ -789,13 +789,19 @@ fn describe(spec: &Spec, cutoff: Option<f64>) -> String {
         When::At(Schedule::Once(_)) => "once".into(),
         When::At(Schedule::Cron(cron)) => format!("at {cron}"),
         When::At(Schedule::Zoned { cron, tz }) => format!("at {cron} {tz}"),
-        When::WaitFor { script, every, within, timeout, .. } => {
+        When::WaitFor { script, every, within, timeout, fail_for, cant_fail, .. } => {
             let mut text = format!("waits for `{script}` every {every} s");
             if let Some(within) = within {
                 text += &format!(" · gives up after {within} s without it");
             }
             if let Some(timeout) = timeout {
                 text += &format!(" · looks up to {timeout} s");
+            }
+            if let Some(fail_for) = fail_for {
+                text += &format!(" · fails when `{fail_for}`");
+            }
+            if let Some(cant_fail) = cant_fail {
+                text += &format!(" · cannot fail: {cant_fail}");
             }
             text
         }
@@ -896,7 +902,7 @@ async fn look(when: &When, known: Option<&[u64]>, cwd: &Path, host: &Host, secon
     let output = if matches!(when, When::Watch { lua: true, .. }) {
         in_lua(script, &ctx, host, seconds).await
     } else {
-        Bash::default().run(json!({"command": script, "timeout": seconds}), &ctx).await
+        run_bash(script, &ctx, seconds).await
     };
     let text = tail(&output.text).to_owned();
     match (when, output.exit_code) {
@@ -904,7 +910,19 @@ async fn look(when: &When, known: Option<&[u64]>, cwd: &Path, host: &Host, secon
             let due = Due { text: text.clone(), ..Due::new(Kind::Look, "it is there (exit code 0)") };
             Look::Yes(due, vec![text])
         }
-        (When::WaitFor { .. }, Some(1)) => Look::No(text),
+        (When::WaitFor { fail_for, .. }, Some(1)) => match fail_for {
+            Some(fail_for) => {
+                let failed = run_bash(fail_for, &ctx, seconds).await;
+                let fail_text = tail(&failed.text).to_owned();
+                match failed.exit_code {
+                    Some(0) => Look::Failed { why: "its failure check succeeded".into(), text: fail_text },
+                    Some(1) => Look::No(text),
+                    Some(code) => Look::Failed { why: format!("its failure check failed (exit code {code})"), text: fail_text },
+                    None => Look::Failed { why: "its failure check did not finish".into(), text: fail_text },
+                }
+            }
+            None => Look::No(text),
+        },
         (When::Watch { .. }, Some(0)) => {
             let lines = output.text.lines().map(str::trim_end).filter(|line| !line.is_empty());
             let Some(known) = known else { return Look::First(lines.map(hash).collect()) };
@@ -918,6 +936,11 @@ async fn look(when: &When, known: Option<&[u64]>, cwd: &Path, host: &Host, secon
         (_, Some(code)) => Look::Failed { why: format!("the script failed (exit code {code})"), text },
         (_, None) => Look::Failed { why: "the script did not finish".into(), text },
     }
+}
+
+/// Run a bash look: the waiting script, or its failure check.
+async fn run_bash(script: &str, ctx: &ToolCtx, seconds: u64) -> ToolOutput {
+    Bash::default().run(json!({"command": script, "timeout": seconds}), ctx).await
 }
 
 /// Run `script` in a Lua of its own, which is gone after it: a trigger should hold
@@ -1271,6 +1294,7 @@ struct Args {
     at: Option<String>,
     tz: Option<String>,
     wait_for: Option<String>,
+    fail_for: Option<String>,
     watch: Option<String>,
     #[serde(default)]
     lua: bool,
@@ -1296,13 +1320,27 @@ impl Args {
                     None => Schedule::parse(at, Timestamp::now(), &TimeZone::system())?,
                 })
             }
-            (None, Some(script), None) => When::WaitFor {
-                script: script.clone(),
-                every,
-                within: self.within.map(|within| within.clamp(1, YEAR)),
-                again: self.again.unwrap_or_default(),
-                timeout: self.timeout.map(|timeout| timeout.clamp(1, LOOK_MAX)),
-            },
+            (None, Some(script), None) => {
+                let (fail_for, cant_fail) = match self.fail_for.as_deref() {
+                    Some(text) => match text.strip_prefix("never:") {
+                        Some(why) => {
+                            ensure!(!why.trim().is_empty(), "`never:` in `fail_for` has to say why it cannot fail");
+                            (None, Some(why.trim().to_owned()))
+                        }
+                        None => (Some(text.to_owned()), None),
+                    },
+                    None => (None, None),
+                };
+                When::WaitFor {
+                    script: script.clone(),
+                    every,
+                    within: self.within.map(|within| within.clamp(1, YEAR)),
+                    again: self.again.unwrap_or_default(),
+                    timeout: self.timeout.map(|timeout| timeout.clamp(1, LOOK_MAX)),
+                    fail_for,
+                    cant_fail,
+                }
+            }
             (None, None, Some(script)) => When::Watch {
                 script: script.clone(),
                 every,
@@ -1313,6 +1351,7 @@ impl Args {
             _ => bail!("give one of `at`, `wait_for` and `watch`"),
         };
         ensure!(self.again.is_none() || self.wait_for.is_some(), "`again` is for `wait_for`");
+        ensure!(self.fail_for.is_none() || self.wait_for.is_some(), "`fail_for` is for `wait_for`");
         ensure!(self.at.is_none() || (self.within.is_none() && self.timeout.is_none()), "`within` and `timeout` are for `wait_for` or `watch`");
         ensure!(self.at.is_some() || self.tz.is_none(), "`tz` is for `at`");
         ensure!(self.watch.is_some() || !self.lua, "`lua` is for `watch`");
@@ -1331,6 +1370,11 @@ impl Create {
         if args.only_if.is_none() && !matches!(spec.when, When::At(_)) && state.can_judge(host).await {
             bail!("add `only_if`, a question that tells what is worth a turn from what is not, as a script also fires for \
                    what you did not foresee. Or give `{ALWAYS}`, if each time is worth one whatever it printed");
+        }
+        if matches!(spec.when, When::WaitFor { fail_for: None, cant_fail: None, .. }) {
+            bail!("add `fail_for`, a script that exits with 0 when what is waited for has failed, checked only while \
+                   `wait_for` is not there — or `never: <why it cannot fail>` if it cannot fail. Without one a failure \
+                   looks exactly like still waiting, until `within` gives up");
         }
         let Outset { replaced, known, found, next } = tokio::select! {
             set = state.set(&name, &spec, &ctx.cwd, host) => set?,
@@ -1418,6 +1462,12 @@ impl Tool for Create {
                                         at the first failed check. It should only look, not change anything. Print what shows \
                                         how things are, such as the last lines of the log, not only that it happened: \
                                         `only_if` and you go by that"
+                    },
+                    "fail_for": {
+                        "type": "string",
+                        "description": "With `wait_for`, required unless it cannot fail: a bash script looked at only while `wait_for` is not there. \
+                                        When it exits with 0 the trigger ends and tells you it failed, with what it printed; 1 means not failed, and another \
+                                        code means the check itself is broken. Or give `never: <why it cannot fail>`, which is shown with the trigger"
                     },
                     "watch": {
                         "type": "string",

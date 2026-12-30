@@ -120,7 +120,7 @@ fn user_prompt() -> Event {
 async fn it_waits_for_something_and_ends() {
     let dir = tempfile::tempdir().unwrap();
     let mut one = one(dir.path());
-    let set = one.set(json!({"name": "ci", "wait_for": "test -e there && echo green || exit 1", "prompt": "Merge it"})).await;
+    let set = one.set(json!({"name": "ci", "wait_for": "test -e there && echo green || exit 1", "fail_for": "never: a test", "prompt": "Merge it"})).await;
     assert!(!set.is_error, "{}", set.text);
     assert!(one.command("").await.starts_with("ci · waits for"));
     fs::write(dir.path().join("there"), "").unwrap();
@@ -136,12 +136,12 @@ async fn it_waits_for_something_and_ends() {
 async fn it_says_when_nothing_came_or_the_script_is_broken() {
     let dir = tempfile::tempdir().unwrap();
     let mut one = one(dir.path());
-    one.set(json!({"name": "never", "wait_for": "exit 1", "within": 1})).await;
+    one.set(json!({"name": "never", "wait_for": "exit 1", "fail_for": "never: a test", "within": 1})).await;
     assert!(one.turn().await.contains("gave up, as nothing came within 1 s"));
-    let bad = one.set(json!({"name": "bad", "wait_for": "echo oops; exit 3"})).await;
+    let bad = one.set(json!({"name": "bad", "wait_for": "echo oops; exit 3", "fail_for": "never: a test"})).await;
     assert!(bad.is_error && bad.text.contains("(exit code 3): oops"), "{}", bad.text);
     fs::write(dir.path().join("fine"), "").unwrap();
-    one.set(json!({"name": "bad", "wait_for": "test -e fine && exit 1; echo oops; exit 3"})).await;
+    one.set(json!({"name": "bad", "wait_for": "test -e fine && exit 1; echo oops; exit 3", "fail_for": "never: a test"})).await;
     fs::remove_file(dir.path().join("fine")).unwrap();
     let text = one.turn().await;
     assert!(text.contains("the script failed (exit code 3)") && text.contains("oops"), "{text}");
@@ -179,12 +179,12 @@ async fn a_watch_look_that_takes_too_long_fails_and_goes_on() {
 async fn the_first_look_shows_what_was_printed() {
     let dir = tempfile::tempdir().unwrap();
     let mut one = one(dir.path());
-    let set = one.set(json!({"name": "ci", "wait_for": "echo not logged in >&2; exit 1"})).await;
+    let set = one.set(json!({"name": "ci", "wait_for": "echo not logged in >&2; exit 1", "fail_for": "never: a test"})).await;
     assert!(!set.is_error && set.text.contains("not there yet") && set.text.contains("\nnot logged in\n"), "{}", set.text);
     one.looks("ci").await;
     let list = one.command("").await;
     assert!(list.contains(" · looked ") && list.ends_with(": not logged in"), "{list}");
-    let set = one.set(json!({"name": "slow", "wait_for": "sleep 30; exit 1"})).await;
+    let set = one.set(json!({"name": "slow", "wait_for": "sleep 30; exit 1", "fail_for": "never: a test"})).await;
     assert!(!set.is_error && set.text.contains("takes longer than 5 s"), "{}", set.text);
 }
 
@@ -233,7 +233,7 @@ async fn it_fires_again_only_once_it_was_gone() {
     let mut one = one(dir.path());
     let there = dir.path().join("there");
     fs::write(&there, "").unwrap();
-    one.set(json!({"name": "full", "wait_for": "test -e there", "again": true})).await;
+    one.set(json!({"name": "full", "wait_for": "test -e there", "fail_for": "never: a test", "again": true})).await;
     one.turn().await;
     one.looks("full").await;
     fs::remove_file(&there).unwrap();
@@ -445,6 +445,8 @@ fn mistakes_in_the_arguments_are_named() {
         (json!({"name": "a", "at": "+1m"}), "say what to do"),
         (json!({"name": "a", "at": "+1m", "prompt": "x", "every": 5}), "cron"),
         (json!({"name": "a", "watch": "ls", "again": true}), "is for `wait_for`"),
+        (json!({"name": "a", "watch": "ls", "fail_for": "exit 0"}), "`fail_for` is for `wait_for`"),
+        (json!({"name": "a", "wait_for": "ls", "fail_for": "never:"}), "has to say why"),
         (json!({"name": "a", "at": "+1m", "prompt": "x", "within": 5}), "are for `wait_for` or `watch`"),
         (json!({"name": "a", "at": "+1m", "prompt": "x", "timeout": 5}), "are for `wait_for` or `watch`"),
         (json!({"name": "a", "watch": "ls", "tz": "Europe/Rome"}), "`tz` is for `at`"),
@@ -483,7 +485,7 @@ async fn a_panel_shows_them_while_there_are_any() {
     let dir = tempfile::tempdir().unwrap();
     let mut one = one(dir.path());
     assert_eq!(panel(&mut one), None);
-    one.set(json!({"name": "ci", "wait_for": "cat state; test -e there", "prompt": "Merge\n  it"})).await;
+    one.set(json!({"name": "ci", "wait_for": "cat state; test -e there", "fail_for": "never: a test", "prompt": "Merge\n  it"})).await;
     one.set(json!({"name": "new", "watch": "cat list || true"})).await;
     fs::write(dir.path().join("state"), "2 of 5").unwrap();
     let shown = ["• ci  waiting · 2 of 5 · Merge it", "• new  watching · cat list || true"];
@@ -664,9 +666,9 @@ async fn a_lua_filter_without_questions_does_not_need_a_decision_model() {
     let text = one.turn().await;
     assert!(text.contains("instructions:\nkeep\n\n[1 event"), "{text}");
 
-    let bad = one.set(json!({"name": "bad", "wait_for": "echo yes", "only_if": {"keep": "return )"}})).await;
+    let bad = one.set(json!({"name": "bad", "wait_for": "echo yes", "fail_for": "never: a test", "only_if": {"keep": "return )"}})).await;
     assert!(bad.is_error && bad.text.contains("`only_if.keep`"), "{}", bad.text);
-    let set = one.set(json!({"name": "bad", "wait_for": "echo yes", "run": "touch ran", "only_if": {"keep": "return 1"}})).await;
+    let set = one.set(json!({"name": "bad", "wait_for": "echo yes", "fail_for": "never: a test", "run": "touch ran", "only_if": {"keep": "return 1"}})).await;
     assert!(!set.is_error, "{}", set.text);
     let text = one.turn().await;
     assert!(text.contains("About the trigger `bad`") && text.contains("must return true or false"), "{text}");
@@ -704,7 +706,7 @@ async fn an_output_is_judged_on_each_look() {
     fs::write(&state, "no\n").unwrap();
     let mut one = one(dir.path());
     let asked = judged_by_a_mock(&one).await;
-    one.set(json!({"name": "ci", "wait_for": "cat state 2>/dev/null || exit 1", "only_if": "Is it?"})).await;
+    one.set(json!({"name": "ci", "wait_for": "cat state 2>/dev/null || exit 1", "fail_for": "never: a test", "only_if": "Is it?"})).await;
     one.looks("ci").await;
     // Asked on each look, but written down and counted once.
     assert!(asked.load(Ordering::SeqCst) >= 2);
@@ -725,7 +727,7 @@ async fn what_lasts_is_told_though_the_output_stays_the_same() {
     let dir = tempfile::tempdir().unwrap();
     let mut one = one(dir.path());
     judged_by_a_mock(&one).await;
-    one.set(json!({"name": "api", "wait_for": "echo lasting", "only_if": "Is it down?"})).await;
+    one.set(json!({"name": "api", "wait_for": "echo lasting", "fail_for": "never: a test", "only_if": "Is it down?"})).await;
     let text = one.turn().await;
     assert!(text.contains("instructions:\nlasting\n\n[1 event was left out"), "{text}");
 }
@@ -737,7 +739,7 @@ async fn one_missing_answer_does_not_tell_what_was_a_no() {
     fs::write(&state, "no\n").unwrap();
     let mut one = one(dir.path());
     judged_by_a_mock(&one).await;
-    one.set(json!({"name": "api", "wait_for": "cat state", "only_if": "Is it down?"})).await;
+    one.set(json!({"name": "api", "wait_for": "cat state", "fail_for": "never: a test", "only_if": "Is it down?"})).await;
     one.looks("api").await;
     let began = Instant::now();
     fs::write(&state, "broken\n").unwrap();
@@ -763,13 +765,49 @@ async fn with_a_decision_model_it_asks_for_a_question() {
 }
 
 #[tokio::test]
+async fn a_wait_for_needs_a_way_to_fail() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = one(dir.path());
+    let set = one.set(json!({"name": "ci", "wait_for": "exit 1"})).await;
+    assert!(set.is_error && set.text.contains("add `fail_for`"), "{}", set.text);
+    // `always` settles what success means, not whether failure is watched for.
+    let set = one.set(json!({"name": "ci", "wait_for": "exit 1", "only_if": "always"})).await;
+    assert!(set.is_error && set.text.contains("add `fail_for`"), "{}", set.text);
+    let set = one.set(json!({"name": "ci", "wait_for": "exit 1", "fail_for": "never: it is only a test"})).await;
+    assert!(!set.is_error, "{}", set.text);
+    assert!(one.command("").await.contains("cannot fail: it is only a test"), "{}", one.command("").await);
+}
+
+#[tokio::test]
+async fn a_failure_check_ends_a_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut one = one(dir.path());
+    let set = one.set(json!({"name": "ci", "wait_for": "test -e green && echo green || exit 1", "fail_for": "test -e broken && echo broken-marker || exit 1", "prompt": "Merge it"})).await;
+    assert!(!set.is_error, "{}", set.text);
+    assert!(one.command("").await.contains("fails when `test -e broken && echo broken-marker || exit 1`"), "{}", one.command("").await);
+    one.looks("ci").await;
+    fs::write(dir.path().join("broken"), "").unwrap();
+    let text = one.turn().await;
+    assert!(text.contains("its failure check succeeded") && text.contains("broken-marker"), "{text}");
+    assert_eq!(one.command("").await, "There are no triggers in this session.");
+}
+
+#[tokio::test]
+async fn a_broken_failure_check_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = one(dir.path());
+    let set = one.set(json!({"name": "ci", "wait_for": "exit 1", "fail_for": "echo oops; exit 3"})).await;
+    assert!(set.is_error && set.text.contains("its failure check failed (exit code 3): oops"), "{}", set.text);
+}
+
+#[tokio::test]
 async fn what_is_due_is_not_lost_by_a_pause() {
     let dir = tempfile::tempdir().unwrap();
     let list = dir.path().join("list");
     fs::write(&list, "a\n").unwrap();
     let mut first = one(dir.path());
     first.set(json!({"name": "list", "watch": "cat list", "prompt": "Read it"})).await;
-    first.set(json!({"name": "ci", "wait_for": "test -e there", "prompt": "Merge it"})).await;
+    first.set(json!({"name": "ci", "wait_for": "test -e there", "fail_for": "never: a test", "prompt": "Merge it"})).await;
     fs::write(&list, "a\nb\n").unwrap();
     let new = first.told().await;
     fs::write(dir.path().join("there"), "").unwrap();
@@ -817,7 +855,7 @@ async fn the_limit_leaves_alone_what_is_worked_on() {
 async fn a_watch_can_be_in_lua() {
     let dir = tempfile::tempdir().unwrap();
     let mut one = one(dir.path());
-    let refused = one.set(json!({"name": "x", "wait_for": "print(1)", "lua": true})).await;
+    let refused = one.set(json!({"name": "x", "wait_for": "print(1)", "fail_for": "never: a test", "lua": true})).await;
     assert_eq!(refused.text, "`lua` is for `watch`");
     let broken = one.set(json!({"name": "x", "watch": "print('before') error('oops')", "lua": true})).await;
     assert!(broken.text.contains("the script failed (exit code 1): before\n") && broken.text.contains("oops"), "{}", broken.text);
@@ -905,7 +943,7 @@ async fn an_extension_can_see_what_a_trigger_found() {
     let other = one.host.named("other");
     let status = dir.path().join("status");
     fs::write(&status, "initial check\n").unwrap();
-    let wait = script(When::WaitFor { script: "cat status; exit 1".into(), every: 1, within: None, again: false, timeout: None }, "Review");
+    let wait = script(When::WaitFor { script: "cat status; exit 1".into(), every: 1, within: None, again: false, timeout: None, fail_for: None, cant_fail: None }, "Review");
     let outset = one.triggers.set(&other, "review", wait).await.unwrap().unwrap();
     assert!(!outset.replaced && outset.known.is_none() && outset.next.is_none());
     assert!(outset.found.contains("\ninitial check\n"), "{}", outset.found);
@@ -929,7 +967,7 @@ async fn another_extension_is_told_what_is_wrong() {
     let one = one(dir.path());
     let other = one.host.named("other");
     let at = |schedule| When::At(schedule);
-    let wait = |script: &str, every, within| When::WaitFor { script: script.into(), every, within, again: false, timeout: None };
+    let wait = |script: &str, every, within| When::WaitFor { script: script.into(), every, within, again: false, timeout: None, fail_for: None, cant_fail: None };
     let cron = || at(Schedule::Cron("0 9 * * *".into()));
     for (spec, why) in [
         (script(at(Schedule::Cron("often".into())), "x"), "never comes"),
@@ -941,7 +979,7 @@ async fn another_extension_is_told_what_is_wrong() {
         (script(wait("exit 1", 0, None), "x"), "`every` has to be"),
         (script(wait("exit 1", 1, Some(u64::MAX)), "x"), "`within` has to be"),
         (script(When::Watch { script: "ls".into(), every: 1, lua: false, timeout: Some(0), within: None }, "x"), "`timeout` has to be"),
-        (script(When::WaitFor { script: "ls".into(), every: 1, within: None, again: false, timeout: Some(LOOK_MAX + 1) }, "x"), "`timeout` has to be"),
+        (script(When::WaitFor { script: "ls".into(), every: 1, within: None, again: false, timeout: Some(LOOK_MAX + 1), fail_for: None, cant_fail: None }, "x"), "`timeout` has to be"),
         (script(wait("echo oops; exit 3", 1, None), "x"), "(exit code 3): oops"),
     ] {
         let error = one.triggers.set(&other, "it", spec).await.unwrap_err().to_string();

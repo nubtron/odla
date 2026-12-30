@@ -44,6 +44,12 @@ pub enum When {
         /// Seconds one look may take; the session's `check_timeout` if absent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout: Option<u64>,
+        /// Exits with 0 when what is waited for has failed. Checked only while `script` has not succeeded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fail_for: Option<String>,
+        /// Why there is no `fail_for`: it cannot fail, only arrive or not.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cant_fail: Option<String>,
     },
     /// Until `script` prints a line that it did not print before. It is for bash, or Lua.
     /// With `within`, it ends after that many seconds without a new line.
@@ -94,7 +100,13 @@ impl Spec {
                 ensure!(self.only_if.is_none(), "`only_if` is about what a script printed, and `at` has none");
                 ensure!(schedule.next(Timestamp::now(), &TimeZone::system()).is_some(), "this schedule never comes: {schedule:?}");
             }
-            When::WaitFor { every, .. } | When::Watch { every, .. } => ensure!(*every > 0, "`every` has to be 1 or more"),
+            When::WaitFor { every, fail_for, cant_fail, .. } => {
+                ensure!(*every > 0, "`every` has to be 1 or more");
+                ensure!(fail_for.is_none() || cant_fail.is_none(), "give `fail_for` or why it cannot fail, not both");
+                ensure!(fail_for.as_deref().is_none_or(|script| !script.trim().is_empty()), "the `fail_for` script is empty");
+                ensure!(cant_fail.as_deref().is_none_or(|why| !why.trim().is_empty()), "say why `fail_for` cannot be given");
+            }
+            When::Watch { every, .. } => ensure!(*every > 0, "`every` has to be 1 or more"),
         }
         check_budget(self.judging, self.judged)?;
         if let Some(filter) = &self.only_if {
@@ -456,7 +468,7 @@ mod tests {
             ),
             (
                 r#"{"at":"2026-01-01T00:00:00Z","name":"w","event":"created","spec":{"when":{"wait_for":{"script":"ls","every":5,"within":null,"again":false}},"prompt":"x"}}"#,
-                When::WaitFor { script: "ls".into(), every: 5, within: None, again: false, timeout: None },
+                When::WaitFor { script: "ls".into(), every: 5, within: None, again: false, timeout: None, fail_for: None, cant_fail: None },
             ),
         ] {
             let record: Record = serde_json::from_str(line).unwrap();

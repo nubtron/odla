@@ -34,6 +34,9 @@ with `host.spawn` is not held to this: a panic there ends only that work.
   - `wait_for`: when a script exits with 0. 1 is "not yet", and other codes a failure.
     `within` gives up after that many seconds without it, and `again` goes on after it fired.
     The model sees what the first look printed, as many commands exit with 1 on errors too.
+    A failure that only exits 1 would look like still waiting, so `fail_for` is required with it:
+    a second script, looked at only while the first is not there, whose exit 0 ends the wait as a
+    failure with what it printed — or `never: <why it cannot fail>`, which is shown with the trigger.
   - `watch`: when a script prints lines that it did not print before. `within` gives up
     after that many seconds without a new line.
 
