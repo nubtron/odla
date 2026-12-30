@@ -917,11 +917,82 @@ async fn a_lua_script_that_takes_too_long_is_stopped() {
     let host = Host::new(|_| None);
     for script in ["while true do end", "bash('sleep .3; touch late')"] {
         let when = When::Watch { script: script.into(), every: 1, lua: true, timeout: None, within: None };
-        let Look::Failed { why, .. } = look(&when, None, dir.path(), &host, 0).await else { panic!("{script}") };
+        let bash: Arc<dyn Tool> = Arc::new(Bash::default());
+        let Look::Failed { why, .. } = look(&when, None, dir.path(), &host, 0, &bash).await else { panic!("{script}") };
         assert_eq!(why, "the script did not finish");
     }
     sleep(Duration::from_millis(800)).await;
     assert!(!dir.path().join("late").exists());
+}
+
+/// A `bash` that answers what it is given, in order, without a shell: what a look makes of
+/// an answer can be checked without waiting for a script to run or time to pass.
+struct FakeTool {
+    answers: Mutex<VecDeque<ToolOutput>>,
+    asked: Mutex<Vec<String>>,
+}
+
+fn answered(text: &str, code: i32) -> ToolOutput {
+    ToolOutput { text: text.to_owned(), exit_code: Some(code), ..ToolOutput::ok("") }
+}
+
+#[async_trait]
+impl Tool for FakeTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec { name: "bash".into(), description: String::new(), parameters: json!({}) }
+    }
+
+    async fn run(&self, arguments: Value, _ctx: &ToolCtx) -> ToolOutput {
+        let command = argument(arguments.as_object().expect("arguments"), "command").to_owned();
+        self.asked.lock().unwrap().push(command);
+        self.answers.lock().unwrap().pop_front().expect("an answer for every look")
+    }
+}
+
+#[tokio::test]
+async fn a_look_reads_answers_without_a_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new(|_| None);
+    let fake = Arc::new(FakeTool {
+        answers: Mutex::new([
+            answered("not yet", 1), answered("no", 1),
+            answered("bad news", 1), answered("it failed", 0),
+            answered("green", 0),
+            answered("a\nb\n", 0),
+            answered("a\nb\nc\n", 0),
+            answered("a\nb\nc\n", 0),
+            answered("done", 2),
+            answered("oops", 3),
+            answered("broken", 3),
+            ToolOutput::error("slow"),
+        ].into()),
+        asked: Mutex::new(Vec::new()),
+    });
+    let tool: Arc<dyn Tool> = fake.clone();
+    let waiting = When::WaitFor { script: "check".into(), every: 1, within: None, again: false, timeout: None, fail_for: Some("failed?".into()), cant_fail: None };
+    assert!(matches!(look(&waiting, None, dir.path(), &host, 30, &tool).await, Look::No(text) if text == "not yet"));
+    let Look::Failed { why, text } = look(&waiting, None, dir.path(), &host, 30, &tool).await else { panic!("a failure check that succeeds") };
+    assert_eq!((why.as_str(), text.as_str()), ("its failure check succeeded", "it failed"));
+    let Look::Yes(due, _) = look(&waiting, None, dir.path(), &host, 30, &tool).await else { panic!("what was waited for") };
+    assert_eq!((due.why.as_str(), due.text.as_str()), ("it is there (exit code 0)", "green"));
+
+    let watching = When::Watch { script: "list".into(), every: 1, lua: false, timeout: None, within: None };
+    let Look::First(first) = look(&watching, None, dir.path(), &host, 30, &tool).await else { panic!("the first look") };
+    assert_eq!(first.len(), 2);
+    let Look::Yes(due, new) = look(&watching, Some(&first), dir.path(), &host, 30, &tool).await else { panic!("a new line") };
+    assert_eq!(new, ["c"]);
+    let mut known = first.clone();
+    known.extend(due.seen.iter().copied());
+    assert!(matches!(look(&watching, Some(&known), dir.path(), &host, 30, &tool).await, Look::No(text) if text.is_empty()));
+    let Look::Over { why, .. } = look(&watching, Some(&known), dir.path(), &host, 30, &tool).await else { panic!("exit code 2") };
+    assert!(why.contains("exit code 2"), "{why}");
+    let Look::Over { why, .. } = look(&watching, Some(&known), dir.path(), &host, 30, &tool).await else { panic!("exit code 3") };
+    assert!(why.contains("exit code 3"), "{why}");
+    let Look::Failed { why, .. } = look(&waiting, None, dir.path(), &host, 30, &tool).await else { panic!("waiting, exit code 3") };
+    assert!(why.contains("exit code 3"), "{why}");
+    let Look::Failed { why, .. } = look(&watching, Some(&known), dir.path(), &host, 30, &tool).await else { panic!("no answer") };
+    assert_eq!(why, "the script did not finish");
+    assert_eq!(*fake.asked.lock().unwrap(), ["check", "failed?", "check", "failed?", "check", "list", "list", "list", "list", "list", "check", "list"]);
 }
 
 fn script(when: When, prompt: &str) -> Spec {

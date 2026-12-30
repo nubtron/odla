@@ -508,7 +508,8 @@ impl State {
         let (mut seen, mut found) = (None, String::new());
         // A mistake in the script shows at once, and what is there now is known.
         if !matches!(spec.when, When::At(_)) {
-            let first = look(&spec.when, None, cwd, host, spec.look_timeout(self.settings.check_timeout));
+            let bash: Arc<dyn Tool> = Arc::new(Bash::default());
+            let first = look(&spec.when, None, cwd, host, spec.look_timeout(self.settings.check_timeout), &bash);
             // A `WaitFor` can do without, and its script may itself wait.
             let limit = if matches!(spec.when, When::WaitFor { .. }) { FIRST } else { Duration::MAX };
             match timeout(limit, first).await {
@@ -898,14 +899,15 @@ fn new_lines(new: &[String]) -> Due {
     Due { text: tail(&new.join("\n")).into(), seen: new.iter().map(|line| hash(line)).collect(), ..Due::new(Kind::Look, why) }
 }
 
-/// Run the script of `when` once. `known` are the lines seen so far.
-async fn look(when: &When, known: Option<&[u64]>, cwd: &Path, host: &Host, seconds: u64) -> Look {
+/// Run the script of `when` once. `known` are the lines seen so far. The tool that runs
+/// a bash script is given, so a test can look without a shell; production passes `Bash`.
+async fn look(when: &When, known: Option<&[u64]>, cwd: &Path, host: &Host, seconds: u64, tool: &Arc<dyn Tool>) -> Look {
     let (When::WaitFor { script, .. } | When::Watch { script, .. }) = when else { return Look::No(String::new()) };
     let ctx = ToolCtx { cwd: cwd.into(), env: host.env(), cancel: CancellationToken::new(), whole: true, printed: Default::default() };
     let output = if matches!(when, When::Watch { lua: true, .. }) {
-        in_lua(script, &ctx, host, seconds).await
+        in_lua(script, &ctx, host, seconds, Arc::clone(tool)).await
     } else {
-        run_bash(script, &ctx, seconds).await
+        run_bash(script, &ctx, seconds, &**tool).await
     };
     let text = tail(&output.text).to_owned();
     match (when, output.exit_code) {
@@ -915,7 +917,7 @@ async fn look(when: &When, known: Option<&[u64]>, cwd: &Path, host: &Host, secon
         }
         (When::WaitFor { fail_for, .. }, Some(1)) => match fail_for {
             Some(fail_for) => {
-                let failed = run_bash(fail_for, &ctx, seconds).await;
+                let failed = run_bash(fail_for, &ctx, seconds, &**tool).await;
                 let fail_text = tail(&failed.text).to_owned();
                 match failed.exit_code {
                     Some(0) => Look::Failed { why: "its failure check succeeded".into(), text: fail_text },
@@ -943,20 +945,25 @@ async fn look(when: &When, known: Option<&[u64]>, cwd: &Path, host: &Host, secon
 }
 
 /// Run a bash look: the waiting script, or its failure check.
-async fn run_bash(script: &str, ctx: &ToolCtx, seconds: u64) -> ToolOutput {
-    Bash::default().run(json!({"command": script, "timeout": seconds}), ctx).await
+async fn run_bash(script: &str, ctx: &ToolCtx, seconds: u64, tool: &dyn Tool) -> ToolOutput {
+    tool.run(json!({"command": script, "timeout": seconds}), ctx).await
 }
 
 /// Run `script` in a Lua of its own, which is gone after it: a trigger should hold
 /// nothing between two looks.
-async fn in_lua(script: &str, ctx: &ToolCtx, host: &Host, seconds: u64) -> ToolOutput {
-    let bash = Bash::default();
-    let tools: [Arc<dyn Tool>; 2] = [Arc::new(Bash::default()), Arc::new(host.mcp())];
+async fn in_lua(script: &str, ctx: &ToolCtx, host: &Host, seconds: u64, tool: Arc<dyn Tool>) -> ToolOutput {
+    let tools: [Arc<dyn Tool>; 2] = [Arc::clone(&tool), Arc::new(host.mcp())];
     let runtime = lua::Runtime::default();
-    let run = lua::run(json!({"code": script}), &tools, &ctx.cwd, &runtime, &ctx.cancel, true, |calls| {
-        join_all(calls.into_iter().map(|call| match call.name.as_str() {
-            mcp::NAME => host.run_mcp(call.arguments),
-            _ => bash.run(call.arguments, ctx),
+    let run = lua::run(json!({"code": script}), &tools, &ctx.cwd, &runtime, &ctx.cancel, true, move |calls| {
+        let tool = Arc::clone(&tool);
+        join_all(calls.into_iter().map(move |call| {
+            let tool = Arc::clone(&tool);
+            async move {
+                match call.name.as_str() {
+                    mcp::NAME => host.run_mcp(call.arguments).await,
+                    _ => tool.run(call.arguments, ctx).await,
+                }
+            }
         }))
     });
     // What it does ends when it is dropped.
@@ -1050,7 +1057,8 @@ impl Tend {
     async fn look(&self, trigger: &Trigger) -> Look {
         let cwd = self.state.now.lock().unwrap().cwd.clone();
         let known = self.trigger().and_then(|trigger| trigger.known);
-        let look = look(&trigger.spec.when, known.as_deref(), &cwd, &self.host, trigger.spec.look_timeout(self.state.settings.check_timeout)).await;
+        let bash: Arc<dyn Tool> = Arc::new(Bash::default());
+        let look = look(&trigger.spec.when, known.as_deref(), &cwd, &self.host, trigger.spec.look_timeout(self.state.settings.check_timeout), &bash).await;
         let mut now = self.state.now.lock().unwrap();
         if self.state.is(&now, &self.name, self.id) {
             let got = look.got();
