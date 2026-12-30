@@ -17,7 +17,7 @@ use tokio::time::timeout;
 use super::{Tool, ToolCtx, ToolOutput, ToolSpec, parse};
 use crate::dialog::{Choices, Dialog, Input, Key, Press, Shown, TextField};
 use crate::extension::{Host, parse_color};
-use crate::view::{Block, Chart, ChartKind, Color, Field, Line, Place, Series, Span, Style, View};
+use crate::view::{Mood, Block, Chart, ChartKind, Color, Field, Line, Place, Series, Span, Style, View};
 
 pub const NAME: &str = "ui";
 /// How to use it in full, for `read`: most sessions never need that.
@@ -318,7 +318,7 @@ fn name(press: Press) -> String {
 }
 
 /// A view as scripts write it: a part or a list of parts, each a text or a table.
-fn read(value: &Value) -> Result<View, String> {
+pub(crate) fn read(value: &Value) -> Result<View, String> {
     let view = match value {
         Value::Array(parts) => View(parts.iter().map(part).collect::<Result<_, _>>()?),
         // An empty table.
@@ -387,6 +387,15 @@ struct Plot {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Notice {
+    banner: Mood,
+    title: String,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum Values {
     One(f64),
@@ -396,6 +405,11 @@ enum Values {
 
 fn part(value: &Value) -> Result<Block, String> {
     let has = |key| value.get(key).is_some();
+    // Before a text, as it has one, too.
+    if has("banner") {
+        let Notice { banner: mood, title, text } = take("banner", value)?;
+        return Ok(Block::Banner { mood, title, text });
+    }
     if value.is_string() || value.is_number() || has("text") {
         let text = text(value)?;
         let style = style(&text)?;
@@ -432,7 +446,7 @@ fn part(value: &Value) -> Result<Block, String> {
         let chart = Chart::new(chart, series.collect())?;
         return Ok(Block::Chart(Chart { x: x.unwrap_or_default(), y: y.unwrap_or_default(), height: height.unwrap_or(chart.height).clamp(4, 60), ..chart }));
     }
-    Err(format!("a part of a view is a text, or a table with text, line, markdown, code, fields or chart, not {value}. See {GUIDE_PATH}"))
+    Err(format!("a part of a view is a text, or a table with text, line, markdown, code, fields, chart or banner, not {value}. See {GUIDE_PATH}"))
 }
 
 fn take<T: DeserializeOwned>(what: &str, value: &Value) -> Result<T, String> {
@@ -522,9 +536,10 @@ mod tests {
     #[test]
     fn mistakes_say_what_is_wrong() {
         let error = |value| read(&value).unwrap_err();
-        assert!(error(json!({"txet": "a"})).contains("markdown, code, fields or chart"));
+        assert!(error(json!({"txet": "a"})).contains("markdown, code, fields, chart or banner"));
         assert!(error(json!({"code": "a", "lang": "sh"})).contains("lang"));
         assert!(error(json!({"text": "a", "style": "pink"})).contains("`pink`"));
+        assert!(error(json!({"banner": "great", "title": "x"})).contains("great"));
         assert!(error(json!({"chart": "pie", "series": []})).contains("pie"));
         assert!(error(json!({"chart": "line", "series": []})).contains("no values"));
         assert!(error(json!("x".repeat(MAX_VIEW))).contains("256 KB"));
