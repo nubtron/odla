@@ -2,18 +2,16 @@
 
 mod ask;
 mod ask_user;
-mod bash;
+pub(crate) mod bash;
 mod decide;
 mod files;
 mod jobs;
 pub mod lua;
 pub(crate) mod mcp;
 mod session;
-mod record;
-pub mod tmux;
-pub(crate) mod tree;
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -166,7 +164,7 @@ impl Live {
 }
 
 /// The most a script gets from one call.
-const MAX_WHOLE: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_WHOLE: usize = 16 * 1024 * 1024;
 
 impl ToolCtx {
     /// `path` against the working directory, with a leading `~/` expanded.
@@ -182,6 +180,11 @@ impl ToolCtx {
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
 
+    /// Arguments a tool passes to a shell, for command policies and tool exclusions.
+    fn shell_arguments(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// A script that fails does not list calls that only read among what it did.
     fn read_only(&self) -> bool {
         false
@@ -193,6 +196,19 @@ pub trait Tool: Send + Sync {
     }
 
     async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput;
+}
+
+/// `text` as one word of a shell command.
+pub fn shell_quote(text: &OsStr) -> Vec<u8> {
+    let mut out = vec![b'\''];
+    for byte in text.as_encoded_bytes().iter() {
+        match byte {
+            b'\'' => out.extend_from_slice(b"'\\''"),
+            _ => out.push(*byte),
+        }
+    }
+    out.push(b'\'');
+    out
 }
 
 pub(crate) fn show_arguments(arguments: &Map<String, Value>) -> View {
@@ -225,12 +241,10 @@ pub fn builtin(patient: bool) -> Vec<Arc<dyn Tool>> {
     vec![Arc::new(Read), Arc::new(Write), Arc::new(Edit), Arc::new(Glob), Arc::new(Bash { patient })]
 }
 
-/// All that odla can have, also those that only some have: outside tmux, say, there
-/// is no `tmux_run`. Types of agents are tools as well, and extensions of the user's own
-/// can have more.
-pub const NAMES: [&str; 25] = [
-    "agent", "agent_send", "agents", "ask", "ask_user", "bash", "compact", "create_pull_request", "decide", "edit", "glob", "history", "jobs", "lua", "mcp",
-    "read", "reload", "run_parallel", "status", "tmux_run", "tmux_wait", "trigger", "trigger_delete", "triggers", "write",
+/// Tool names to recognize even when a session does not offer them.
+pub const NAMES: [&str; 22] = [
+    "agent_send", "agents", "ask", "ask_user", "bash", "compact", "create_pull_request", "decide", "edit", "glob", "history", "jobs", "lua", "mcp",
+    "read", "reload", "run_parallel", "status", "trigger", "trigger_delete", "triggers", "write",
 ];
 
 /// Leave out the `excluded` of the `tools`, and what would do the same: without `bash`,
@@ -241,12 +255,9 @@ pub(crate) fn without(excluded: &[String], tools: &mut Vec<Arc<dyn Tool>>, mode:
     let no_commands = is_out("bash");
     tools.retain(|tool| {
         let name = tool.spec().name;
-        let is_same = match name.as_str() {
-            "tmux_run" => no_commands,
-            "trigger" => no_commands || is_out(mcp::NAME),
-            _ => false,
-        };
-        !is_out(&name) && !is_same
+        !is_out(&name)
+            && !(no_commands && !tool.shell_arguments().is_empty())
+            && !(name == "trigger" && is_out(mcp::NAME))
     });
     if no_commands || excluded.iter().any(|name| lua::is_name(name)) { ToolMode::Separate } else { mode }
 }

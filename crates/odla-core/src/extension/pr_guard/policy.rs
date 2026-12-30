@@ -16,12 +16,13 @@ pub enum Attempt {
     Tool(Option<String>),
 }
 
-pub fn attempt(call: &ToolCall) -> Option<Attempt> {
+pub fn attempt(call: &ToolCall, shell_arguments: &[&str]) -> Option<Attempt> {
     let arguments = &call.function.arguments;
     let text = |key: &str| arguments.get(key).and_then(Value::as_str).unwrap_or_default();
+    if let Some(attempt) = shell_arguments.iter().find_map(|key| command(text(key))) {
+        return Some(attempt);
+    }
     match call.function.name.as_str() {
-        "bash" | "tmux_run" => command(text("command")),
-        "trigger" => ["run", "wait_for", "watch"].into_iter().find_map(|key| command(text(key))),
         // The tools that a script calls come here themselves. These do not.
         name if lua::is_name(name) => lua::scripts(arguments)?
             .into_iter()
@@ -123,7 +124,12 @@ mod tests {
     use crate::message::ToolFunction;
 
     fn of(name: &str, arguments: Value) -> Option<Attempt> {
-        attempt(&ToolCall::from_wire("1", ToolFunction::new(name.try_into().unwrap(), arguments)))
+        let shell_arguments: &[&str] = match name {
+            "bash" => &["command"],
+            "trigger" => &["run", "wait_for", "watch"],
+            _ => &[],
+        };
+        attempt(&ToolCall::from_wire("1", ToolFunction::new(name.try_into().unwrap(), arguments)), shell_arguments)
     }
 
     #[test]
@@ -178,7 +184,6 @@ mod tests {
         let text = "gh pr create";
         for (name, arguments) in [
             ("bash", json!({"command": text})),
-            ("tmux_run", json!({"command": text})),
             ("trigger", json!({"name": "x", "at": "+1s", "run": text})),
             ("trigger", json!({"name": "x", "wait_for": text})),
             ("lua", json!({"code": "os.execute('gh pr create')"})),

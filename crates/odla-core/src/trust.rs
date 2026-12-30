@@ -37,7 +37,8 @@ fn files_from(user: &[PathBuf], cwd: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// The answer for the closest directory that has one, if any.
+/// The answer for the closest directory that has one, if any. It goes for
+/// everything under that directory, even a repository nested inside a trusted one.
 pub fn saved(cwd: &Path) -> anyhow::Result<Option<bool>> {
     saved_in(&paths::trust(), cwd)
 }
@@ -48,7 +49,8 @@ fn saved_in(file: &Path, cwd: &Path) -> anyhow::Result<Option<bool>> {
 }
 
 /// Remember an answer for `at`: the root of the project in `cwd`, or a
-/// directory above it, which then goes for the project too.
+/// directory above it, which then goes for everything under it too,
+/// nested repositories included.
 pub fn save(cwd: &Path, at: &Path, trusted: bool) -> anyhow::Result<()> {
     save_in(&paths::trust(), cwd, at, trusted)
 }
@@ -90,6 +92,8 @@ mod tests {
             fs::create_dir_all(repo.join(".git")).unwrap();
             fs::create_dir_all(repo.join("sub")).unwrap();
         }
+        let nested = one.join("tmp/inner");
+        fs::create_dir_all(nested.join(".git")).unwrap();
         let saved = |cwd: &Path| saved_in(&file, cwd).unwrap();
         assert_eq!(saved(&one), None);
         save_in(&file, &one.join("sub"), &root(&one.join("sub")), false).unwrap();
@@ -99,6 +103,11 @@ mod tests {
         assert_eq!((saved(&one), saved(&two), saved(&top)), (Some(true), Some(true), None));
         save_in(&file, &two, &two, false).unwrap();
         assert_eq!((saved(&one), saved(&two)), (Some(true), Some(false)));
+        // A repository inside a trusted one inherits its answer, until it has its own.
+        save_in(&file, &one, &one, true).unwrap();
+        assert_eq!((saved(&one), saved(&nested)), (Some(true), Some(true)));
+        save_in(&file, &nested, &nested, false).unwrap();
+        assert_eq!((saved(&one), saved(&nested)), (Some(true), Some(false)));
         // A link leads to the same answer.
         std::os::unix::fs::symlink(&two, top.join("link")).unwrap();
         assert_eq!(saved(&top.join("link")), Some(false));

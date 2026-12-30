@@ -1,10 +1,18 @@
 # odla in tmux
 
-odla leaves to tmux what would otherwise need code and memory of its own. In a
-tmux pane, the model gets two more tools, `scout` ([what it is for](mcp.md#scouts)), and your own
-[types of agents](agents.md):
+Odla runs in a plain terminal. The built-in [terminal adapter](extensions.md#terminal-adapters)
+for tmux enables pane features when Odla starts inside a live tmux pane and can run
+`tmux`. The setting below turns the adapter off in `~/.odla/init.lua`.
 
-- `tmux_run` starts a command in a pane, for servers and long builds. The model does
+```lua
+extensions.tmux = false
+```
+
+With the adapter active, the model gets `pane_run` and, with the
+[`agents` extension](extensions.md), `agent`, [scouts](mcp.md#scouts) once set up,
+and your own [types of agents](agents.md).
+
+- `pane_run` starts a command in a pane, for servers and long builds. The model does
   not wait: when the command ends, it is told the exit code and the output, during
   other work or as a new turn. The panes are in a window named `<this window>/jobs`.
   They go on when odla stops or exits, and what ended meanwhile is told when the
@@ -31,7 +39,7 @@ tmux pane, the model gets two more tools, `scout` ([what it is for](mcp.md#scout
   much of it, such as a second look. The copy is a session of its own. In the same
   directory and with the same model, most of it comes from the provider's cache.
 
-`odla "..."` has no later turn to be told anything in. There, `tmux_wait` waits for a
+`odla "..."` has no later turn to be told anything in. There, `pane_wait` waits for a
 pane and returns its output and exit code, or the reply of the agent in it.
 
 While agents work, a tree above the prompt shows them, each below the one
@@ -49,7 +57,7 @@ arguments. It clears when that turn ends. An unavailable or older peer still
 shows its tmux status. Activity is only for the display: it is not saved or
 sent to the model. The final `Report` still reaches the parent as before.
 
-`/fork-tmux` opens a [fork](sessions.md) of the session in a new pane of the same window,
+`/fork-pane` opens a [fork](sessions.md) of the session in a new pane of the same window,
 also while the agent works, and goes there. It has the same model and effort. It is
 yours, not an agent of this one: nothing is reported, and the pane closes when you quit.
 
@@ -61,4 +69,6 @@ For status bars, sidebars and tmux-resurrect, odla sets options on its pane:
 - `@pi_agent_status`: `ready`, `working`, or `done-unseen` when it finished out of
   view. The name is that of pi's extension, so that the same tools show both.
 - `@odla_result`: `done <session file>` or `failed <error>` after each turn
+- `@odla_topic`: what the session is about, in a line, when the `topic`
+  extension supplied one (off with `extensions.topic = false`)
 - `@odla_session_resurrect_v1`: the session to reopen, in base64url of JSON

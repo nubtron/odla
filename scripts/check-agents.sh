@@ -151,7 +151,7 @@ ok "for the one that started it" "$(until_is 5 3 shown %2 'A message from the ag
 back(){ [ "$(shown %0 "The agent you started (pane %2, session $id")" -gt 0 ] && echo yes; }
 ok "which gets its reply" "$(until_is 10 yes back)" yes
 until_is 5 ready status %2 > /dev/null; until_is 5 ready status %0 > /dev/null
-say %0 "lua:print(pcall(agent_send, \"%1\", \"x\"))"; ok "its old pane is no address" "$(until_is 5 2 shown %0 'is opened again by its session')" 2
+say %0 "lua:print(pcall(agent_send, \"%1\", \"x\"))"; ok "its old pane is no address" "$(until_is 5 2 shown %0 'Use the session ID')" 2
 until_is 5 ready status %0 > /dev/null; before=$(shown %0 'The agent you started')
 say %0 'lua:for i = 1, 5 do agent("say hello") end'; ok "several report" "$(until_is 25 $((before + 5)) shown %0 'The agent you started')" $((before + 5))
 ok "the last ones stay open" "$(until_is 5 3 count)" 3; until_is 5 ready status %0 > /dev/null

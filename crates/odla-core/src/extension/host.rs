@@ -15,7 +15,8 @@ use futures::future::BoxFuture;
 use rmcp::model::Tool as McpTool;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel};
-use tokio::sync::{Notify, watch};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
@@ -24,14 +25,14 @@ use crate::agent::{CallKind, Command, Event};
 use crate::config::{Config, ModelConfig};
 use crate::decision::DecisionModel;
 use crate::dialog::{Choices, Dialog, Input, Step, WaitReason};
-use crate::extension::{Extension, LOOKING, Loaded};
+use crate::extension::{Extension, LOOKING, Loaded, terminal::TerminalWorkspace, panes::Panes};
 use crate::mcp::Servers;
 use crate::mcp::auth::McpSignIn;
 use crate::message::{ToolCall, ToolFunction};
 use crate::model::{Delta, Effort, ModelClient, ModelError, Pricing, Request, Turn, Usage};
 use crate::provider::{ModelInfo, RigClient};
 use crate::session::Session;
-use crate::tools::{Env, Mcp, Tool, ToolCtx, ToolOutput, mcp, tmux};
+use crate::tools::{Env, Mcp, Tool, ToolCtx, ToolOutput, mcp};
 use crate::view::{Color, Line, Panel, Place, View};
 
 pub use calls::{JOBS, RunningCall, Waiting};
@@ -56,10 +57,7 @@ struct Shared {
     info: InfoSource,
     mcp: Arc<Servers>,
     calls: Mutex<Calls>,
-    /// A command or an agent was started in a tmux pane.
-    opened: Notify,
-    /// Agents that this one started may have something to do.
-    agents: Notify,
+    observers: TaskTracker,
     dialogs: Mutex<Dialogs>,
     /// Only one is open at a time.
     dialog_turn: Arc<tokio::sync::Mutex<()>>,
@@ -205,7 +203,7 @@ impl Host {
     /// `mcp`: the servers of the session, which extensions then share with the model.
     pub fn with_mcp(info: InfoSource, mcp: Arc<Servers>) -> Self {
         let servers = Arc::clone(&mcp);
-        let host = Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), info, mcp, calls: Mutex::default(), opened: Notify::new(), agents: Notify::new(), dialogs: Mutex::default(), dialog_turn: Arc::default(), asking: watch::Sender::new(0) }) };
+        let host = Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), info, mcp, calls: Mutex::default(), observers: TaskTracker::new(), dialogs: Mutex::default(), dialog_turn: Arc::default(), asking: watch::Sender::new(0) }) };
         let offered = host.clone();
         servers.set_sign_in_hook(Arc::new(move |sign_in| offered.mcp_sign_in(sign_in)));
         host
@@ -268,15 +266,24 @@ impl Host {
         self.shared.link.lock().unwrap().extensions = Some(extensions);
     }
 
+    fn extensions(&self) -> Option<Arc<Loaded>> {
+        self.shared.link.lock().unwrap().extensions.as_ref().and_then(Weak::upgrade)
+    }
+
     /// Another extension, to use what it offers. `None` when it is off or has no use
     /// here.
     pub fn extension<T: Extension>(&self) -> Option<Arc<T>> {
-        let all = self.shared.link.lock().unwrap().extensions.as_ref().and_then(Weak::upgrade)?;
-        all.iter().find_map(|(one, _)| {
+        self.extensions()?.iter().find_map(|(one, _)| {
             let one: Arc<dyn Any + Send + Sync> = Arc::clone(one) as _;
             one.downcast().ok()
         })
     }
+
+    /// This session's terminal workspace, if an enabled adapter was detected.
+    pub fn terminal_workspace(&self) -> Option<Arc<dyn TerminalWorkspace>> {
+        self.extension::<Panes>().map(|panes| Arc::clone(panes.workspace()))
+    }
+
     /// Offer a sign-in to the extensions, until one takes its answer. See
     /// [`Extension::mcp_sign_in`].
     pub(crate) fn mcp_sign_in(&self, sign_in: &mut McpSignIn) {
@@ -376,7 +383,7 @@ impl Host {
         // The next session comes only after the wait: what an agent that is still
         // there starts meanwhile would otherwise belong to it, and never end.
         self.left().cancel();
-        for tasks in [&self.shared.tasks, &self.shared.idle] {
+        for tasks in [&self.shared.tasks, &self.shared.idle, &self.shared.observers] {
             tasks.close();
             tasks.wait().await;
             tasks.reopen();
@@ -389,10 +396,22 @@ impl Host {
         self.shared.tasks.spawn(until(self.left(), work));
     }
 
+    /// Let work that may already have taken effect finish even if its caller
+    /// goes away. A full shutdown waits for it to settle.
+    pub(super) fn finish<T: Send + 'static>(&self, work: impl Future<Output = T> + Send + 'static) -> JoinHandle<T> {
+        self.shared.tasks.spawn(work)
+    }
+
     /// The same for what mostly waits, and goes on after a restart: it does not
     /// make this busy.
     pub fn spawn_idle(&self, work: impl Future<Output = ()> + Send + 'static) {
         self.shared.idle.spawn(until(self.left(), work));
+    }
+
+    /// Observe the session until it is left. Use `before_sleep` if any of the
+    /// work being observed needs the session to stay awake.
+    pub fn observe(&self, work: impl Future<Output = ()> + Send + 'static) {
+        self.shared.observers.spawn(until(self.left(), work));
     }
 
     /// Do `work` once the session that is open now is left, such as to write down what
@@ -423,14 +442,26 @@ impl Host {
         }
     }
 
+    /// Tell extensions that the front end has processed the turn and is idle.
+    pub fn foreground_idle(&self) {
+        if let Some(extensions) = self.extensions() {
+            for (extension, host) in &*extensions {
+                extension.foreground_idle(host);
+            }
+        }
+    }
+
     /// Fails with what there is to look after, also what goes on after a restart: a
     /// trigger, or a command or an agent in another pane.
     pub(crate) async fn rests(&self) -> anyhow::Result<()> {
-        let (session, _) = self.session().context("there is no session")?;
+        self.session().context("there is no session")?;
         ensure!(!self.is_busy() && !self.has_jobs(), "something runs in the background");
         ensure!(self.shared.idle.is_empty(), "an extension waits for something, such as a trigger");
-        ensure!(tmux::running(&session).await.is_empty(), "a command runs in another pane");
-        ensure!(!tmux::pane().is_some_and(|pane| tmux::agents_work(&pane)), "another agent works for this one");
+        if let Some(extensions) = self.extensions() {
+            for (extension, host) in &*extensions {
+                extension.before_sleep(host).await?;
+            }
+        }
         Ok(())
     }
 
@@ -476,23 +507,10 @@ impl Host {
         self.command(Command::JobEnded { text: from(self.name, text), images: Vec::new(), calls: Vec::new() });
     }
 
-    pub(crate) fn opened(&self) -> &Notify {
-        &self.shared.opened
-    }
-
-    pub(crate) fn agents_may_work(&self) -> &Notify {
-        &self.shared.agents
-    }
-
-    /// Look which agents work, to show them.
-    pub(crate) fn look_for_agents(&self) {
-        self.shared.agents.notify_one();
-    }
-
     /// The colour the extensions give `provider`, such as for the model in the
     /// status bar. The first to give one wins; `None` when none does.
     pub fn provider_color(&self, provider: &str) -> Option<Color> {
-        let all = self.shared.link.lock().unwrap().extensions.as_ref().and_then(Weak::upgrade)?;
+        let all = self.extensions()?;
         all.iter().find_map(|(extension, _)| extension.provider_color(provider))
     }
 
@@ -730,7 +748,7 @@ impl Host {
             let Some(extensions) = extensions else { return ToolOutput::error("No session is open") };
             let id = format!("{}/{}", self.name, NEXT.fetch_add(1, Ordering::Relaxed));
             let call = ToolCall::from_wire(id, ToolFunction::new(mcp::NAME.try_into().expect("the name of a tool"), arguments));
-            let changed = match super::tool_call(&extensions, &call).await {
+            let changed = match super::tool_call(&extensions, &call, None).await {
                 Ok(changed) => changed,
                 Err(reason) => return ToolOutput::error(reason),
             };
@@ -988,7 +1006,7 @@ mod tests {
             "guard"
         }
 
-        async fn tool_call(&self, call: &ToolCall, host: &Host) -> Decision {
+        async fn tool_call(&self, call: &ToolCall, _: Option<&dyn Tool>, host: &Host) -> Decision {
             let mut call = call.clone();
             match call.function.arguments["server"].as_str() {
                 Some("forbidden") => Decision::Block("not that one".into()),

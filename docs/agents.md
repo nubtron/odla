@@ -46,7 +46,7 @@ MCP servers go to every type, unless one says otherwise with
 type. They are never offered, also those of extensions. It is for this odla only: an
 agent that it starts has the tools of its own type, so exclude `agent` too if that matters.
 
-Without `bash`, there is also no `tmux_run` and no `trigger`, which run commands, and the
+Without `bash`, there is also no `pane_run` and no `trigger`, which run commands, and the
 model gets [each tool by itself](scripts.md) instead of scripts, as a script can write files and load
 C code. Without `write` and `edit` but with `bash`, scripts stay: a command could
 change files anyway, so tell such an agent not to in its `prompt`.

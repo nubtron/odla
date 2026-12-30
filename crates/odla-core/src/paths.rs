@@ -51,11 +51,6 @@ pub fn run() -> PathBuf {
     home().join("run")
 }
 
-/// What was started in tmux panes, until the model is told how it ended.
-pub fn jobs() -> PathBuf {
-    home().join("jobs")
-}
-
 /// Tool output too long to show, saved to files and pruned as they grow old.
 pub fn output() -> PathBuf {
     home().join("output")

@@ -3,6 +3,7 @@
 # Usage: scripts/slot.sh                 list the slots
 #        scripts/slot.sh take <branch>   check out a branch, new from main, in a free slot
 #        scripts/slot.sh free <slot>     give a slot back once its branch is in main
+#        scripts/slot.sh check           print the slots, exit 0 if one can be taken
 # They are next to the main checkout, or in the folder that this names, which must exist:
 #        git config odla.slots /mnt/fast/odla.worktrees
 # There are up to 5, made when needed. To have another number:
@@ -75,6 +76,14 @@ lock(){
 
 case $1 in
 "") list ;;
+check)
+    list
+    for i in $(seq "$count"); do
+        case $(state "$dir/slot-$i") in
+        free|"not made yet") exit 0 ;;
+        esac
+    done
+    exit 1 ;;
 take)
     [ -n "$2" ] || die "Name the branch, such as feat/something."
     lock; new=; git -C "$common" show-ref -q --verify "refs/heads/$2" || new=1
@@ -97,5 +106,5 @@ free)
     was=$(branch "$slot"); git -C "$slot" checkout -q --detach "$main" || exit 1
     [ -z "$was" ] || git -C "$slot" branch -q -d "$was"
     keep "$slot/$prefix" ;;
-*) die "Usage: scripts/slot.sh [take <branch> | free <slot>]" ;;
+*) die "Usage: scripts/slot.sh [take <branch> | free <slot> | check]" ;;
 esac

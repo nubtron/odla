@@ -4,7 +4,7 @@
 # Its parts do not depend on each other, so they run at the same time.
 if [ $# = 1 ]; then
     out=$(mktemp -d)
-    for part in key paste resize message lock timer busy missing broken; do "$0" "$1" $part > "$out/$part" 2>&1 & done
+    for part in key paste resize message lock timer busy missing broken keys; do "$0" "$1" $part > "$out/$part" 2>&1 & done
     wait; cat "$out"/*; rm -r "$out"; exit
 fi
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir -p "$T/one" "$T/two" "$T/home"
@@ -18,6 +18,20 @@ state=$T/home
 export ODLA_HOME=$state
 echo 'default_model = "openrouter/z-ai/glm-5.3-flash" show_results = true' > "$state/init.lua"
 [ "$2" != timer ] || echo 'sleep_after = 0.03' >> "$T/home/init.lua"
+if [ "$2" = keys ]; then
+    # Not through a broker, so the tokens are this odla's own to keep over sleep:
+    # two of them, more together than one pipe of 4096 bytes holds.
+    export ODLA_NO_MCP_BROKER=1
+    cat > "$T/token.sh" <<EOF
+#!/bin/sh
+echo run >> "$T/runs"
+printf 'x%.0s' \$(seq 3000)
+EOF
+    chmod +x "$T/token.sh"
+    cat > "$T/home/mcp.json" <<EOF
+{"mcpServers": {"sig": {"command": "python3", "args": ["-I", "$here/mock-mcp.py", "stdio"], "env": {"KEY": "!$T/token.sh a", "KEY2": "!$T/token.sh b"}}}}
+EOF
+fi
 ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; for p in $(X list-panes -a -F '#{pane_id}'); do echo "--- $p"; X capture-pane -p -J -t "$p" -S -; done; fi; }
 # until_is <seconds> <want> <command...>: what the command prints, once it is that or time is up.
 until_is(){ local end=$((SECONDS+$1)) want=$2 got; shift 2; while got=$("$@"); [ "$got" != "$want" ] && [ $SECONDS -lt $end ]; do sleep .05; done; echo "$got"; }
@@ -37,16 +51,21 @@ open %0
 
 case $2 in
 key)
+command_files(){
+    say %0 '!!echo files-$(ls /dev/fd | wc -l | tr -d " ") sparing-$(env | grep -c MallocSpace)'
+    until_is 5 "$1" shown %0 '  files-' >/dev/null
+    X capture-pane -p -J -t %0 -S - | grep -o '^  files-.*' | tail -1
+}
 say %0 /sleep; ok "not without a session" "$(until_is 5 1 shown %0 'Not now: ')/$(runs %0)" 1/odla
-hello %0; before=$(pid %0); asleep %0
+hello %0; before=$(pid %0); original=$(command_files 1); asleep %0
 ok "in the same process" "$(pid %0)" "$before"
 X send-keys -t %0 x; ok "a key wakes it" "$(until_is 5 odla runs %0)" odla
 ok "and is not lost" "$(until_is 5 1 shown %0 '› x')" 1
 ok "in the same process again" "$(pid %0)" "$before"
 ok "nothing is shown twice" "$(shown %0 '› hello')/$(shown %0 LAST-LINE)/$(shown %0 asleep)/$(shown %0 'glm-5.3-flash 1M')" 1/1/0/1
 X send-keys -t %0 BSpace; say %0 again; ok "it goes on" "$(until_is 5 2 shown %0 LAST-LINE)" 2; until_is 5 ready status %0 > /dev/null
-say %0 '!!echo files-$(ls /dev/fd | wc -l | tr -d " ") sparing-$(env | grep -c MallocSpace)'; new=$(until_is 5 1 shown %0 '  files-' > /dev/null; X capture-pane -p -t %0 | grep -o '^  files-.*')
-ok "commands get nothing of it" "$new" "  files-5 sparing-0"
+new=$(command_files 2)
+ok "commands get nothing of it" "$([[ "$new" == "$original" && "$new" == *' sparing-0' ]] && echo yes)" yes
 X send-keys -t %0 C-o; asleep %0; X send-keys -t %0 x; until_is 5 1 shown %0 '› x' > /dev/null
 X send-keys -t %0 BSpace; before=$(shown %0 LAST-LINE); say %0 usetool; until_is 5 $((before + 1)) shown %0 LAST-LINE > /dev/null; until_is 5 ready status %0 > /dev/null
 ok "results stay hidden" "$(X capture-pane -p -J -t %0 -S - | grep -cE '^  [89] *$')" 0
@@ -103,9 +122,10 @@ ok "until it ends" "$(until_is 5 1 shown %1 'glm-5.3-flash 1M')" 1
 timer)
 sleep 3; ok "an empty session stays" "$(runs %0)" odla
 hello %0; ok "it sleeps by itself" "$(until_is 6 odla-ghost runs %0)" odla-ghost
-X send-keys -t %0 x; until_is 5 1 shown %0 '› x' > /dev/null
+X send-keys -t %0 draft-marker-xyz; until_is 5 1 shown %0 '› draft-marker-xyz' > /dev/null
 ok "also with a draft" "$(until_is 6 odla-ghost runs %0)" odla-ghost
-X send-keys -t %0 y; ok "and the draft is still there" "$(until_is 5 1 shown %0 '› xy')" 1
+ok "but not in the ghost's command line" "$(ps -o args= -p "$(pid %0)" | grep -c 'draft-marker-xyz')" 0
+X send-keys -t %0 y; ok "and the draft is still there" "$(until_is 5 1 shown %0 '› draft-marker-xyzy')" 1
 ;;
 busy)
 hello %0; say %0 'lua:trigger("later", {at = "+1h", run = "true"})'; until_is 5 2 shown %0 LAST-LINE > /dev/null; until_is 5 ready status %0 > /dev/null
@@ -129,5 +149,18 @@ X send-keys -t %0 x; ok "a mistake in init.lua does not end it" "$(until_is 5 od
 ok "and it says so" "$(until_is 5 1 shown %0 'built-in settings instead')" 1
 ok "and the history is still there" "$(shown %0 '› hello')/$(shown %0 LAST-LINE)" 1/1
 X send-keys -t %0 BSpace; say %0 again; ok "and it goes on" "$(until_is 5 2 shown %0 LAST-LINE)" 2
+;;
+keys)
+hello %0
+say %0 'lua:print(mcp.sig.search_issues{text = "keyed"}.data.found[1])'
+ok "large tokens are fetched once each" "$(until_is 5 1 shown %0 '  keyed')/$(grep -c run "$T/runs")" 1/2
+say %0 'lua:trigger("later", {at = "+1h", run = "true"})'; until_is 5 2 shown %0 LAST-LINE > /dev/null; until_is 5 ready status %0 > /dev/null
+say %0 /sleep; ok "a refused sleep stops nothing" "$(until_is 5 1 shown %0 'Not now: ')/$(runs %0)" 1/odla
+say %0 '/triggers delete later'; sleep .5
+asleep %0
+X send-keys -t %0 x; until_is 5 1 shown %0 '› x' > /dev/null
+X send-keys -t %0 BSpace
+say %0 'lua:print(mcp.sig.search_issues{text = "keyed"}.data.found[1])'
+ok "they are kept over sleep, not fetched again" "$(until_is 10 2 shown %0 '  keyed')/$(grep -c run "$T/runs")" 2/2
 ;;
 esac

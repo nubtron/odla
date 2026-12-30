@@ -7,6 +7,7 @@ These are parts of odla that can be turned off, or set up in
 extensions.triggers = {every = 60, sure_no = 0.25, judging = 30, judged = 100}
 -- `extensions.triggers = false` turns it off
 extensions.agents = {limit = 50}   -- messages; see below
+-- extensions.tmux = false       -- turn off the tmux integration
 extensions["pr-guard"] = {allowed = {"me/my-project"}} -- off unless set; see below
 extensions["provider-colors"] = {openrouter = "#a277d6"} -- colour of a provider's models; see below
 ```
@@ -125,10 +126,23 @@ A mistake in one of these turns off only the extension it is about, and is shown
   to set a trigger; the extension does not set one or run commands. Set
   `extensions.continuations = false` in `init.lua` to stop these automatic checks.
 
-- `agents` lets open odlas send each other messages, in tmux or not. `agents` and
-  `/agents` list them, and `agent_send` writes to one by its tmux pane, its session, or
-  as `parent`. An agent that odla started can be closed: a message to its session opens
-  it again in a new pane, with all it knew, its model and its directory. A message reaches the other with its next request, or starts a new turn,
+- [`tmux`](tmux.md) is the built-in terminal adapter. In a usable tmux pane it
+  enables Odla's shared pane jobs, agent launches, popups, and session restoration.
+
+- `topic` says what this session is about on its terminal pane, in a line, so
+  that a sidebar or status bar can tell one session from another by more than
+  its command. It is the name the session was given, or else its first prompt
+  shortened, and it goes away when the session is left. A terminal adapter
+  records it — in tmux as `@odla_topic` (see [tmux](tmux.md)). Set a model
+  role to have the label reworded by a model instead, at the session's cost:
+  `extensions.topic = {role = "flash"}`. The name or first prompt, bounded, is
+  sent to that model. Turning it off may leave a stale label until the session
+  is left. Set `extensions.topic = false` in `init.lua` to turn it off.
+
+- `agents` lets open odlas send each other messages in any terminal. `agents` and
+  `/agents` list them, and `agent_send` writes to one by its session ID, its pane if available, or
+  as `parent`. With a [terminal adapter](#terminal-adapters), a message to a closed
+  child opens it in a new pane with its conversation, model, and directory. A message reaches the other with its next request, or starts a new turn,
   and is marked as not from you. With `delivery = "followUp"` it waits until the other is
   done with its work. An agent that odla started reports to its parent after
   each turn. The model can send 20 messages (`limit`) until you say something, so that
@@ -185,9 +199,13 @@ With `keys` it can suggest a key for a command, as `("alt+r", "/recap")`, in the
 off, and choose another for the command. If odla or an extension before it uses the key
 already, that stays.
 
-What it shows is data, a `View` of `crates/odla-core/src/view.rs`: styled lines, code
-and Markdown. The interface draws it, so an extension needs no change there.
-`host.panel(key, place, view)` keeps one above or below the prompt until
+What it shows is data, a `View` of `crates/odla-core/src/view.rs`: styled lines, code,
+Markdown and labelled fields. The interface draws it, so an extension needs no change
+there. A report card is `View::card(title, back, rows)` of `Field::new(label, value)`
+rows: the interface sets each value beside its label, hanging under its start when
+it wraps, stacks the label above it in a narrow pane, fills `back` to the edge of
+the pane, and cuts whole rows when a panel has no room left, saying how many lines
+went. `host.panel(key, place, view)` keeps one above or below the prompt until
 `close_panel(key)`, such as a summary or the state of a monitor. Spinners and the
 time since something started move by themselves.
 `provider_color(provider)` in the trait says the colour a provider's models are shown in, such as in the status bar and `/model`; the first extension to give one wins, and `host.provider_color(provider)` asks them all. `provider-colors` is one such extension, and `host.extension::<ProviderColors>()` gives it to another extension.
@@ -268,7 +286,7 @@ the address whole or from the path; the path and query are enough. The first
 extension to take it wins, and if none does, nothing changes. It is for
 compiled-in extensions, and the carrying itself must be spawned, never waited for.
 
-`host.set_env(env)` changes the environment of all commands of the session, also in tmux
+`host.set_env(env)` changes the environment of all commands of the session, also in terminal
 panes and with `!`, such as to use a project's virtual environment. `user_command` can
 refuse what the user runs with `!`.
 
@@ -277,6 +295,50 @@ is not saved yet: at an exit, `/new`, `/resume` or `/reload`, or on going elsewh
 tree, but not when only the model changes. It has a second. An exit and a reload wait for it.
 Its counterpart is `session_start`. After a change of the model, `agent_replaced` comes
 instead: what `host.wake` or `host.queue` gave the last agent may be lost.
+
+Use `host.observe(work)` for a session observer that can be dropped during sleep.
+If the observed work needs the session to stay awake, return an error explaining
+why from `before_sleep`. `foreground_idle` runs once the front end has processed
+a turn and has no prompts left to send. For a prompt sent to the model,
+`wake_preview` can choose what text to show in the terminal.
+
+## Terminal adapters
+
+By default Odla tries enabled local adapters in order, followed by tmux. Set
+`terminal_workspace` in `~/.odla/init.lua` to `"auto"` for that behavior, a
+registered name such as `"tmux"` to use only that adapter, or `"none"` to turn
+off workspace features. Use Lua's `os.getenv` to read an override for each launch.
+
+~~~lua
+terminal_workspace = os.getenv("ODLA_TERMINAL_WORKSPACE") or "auto"
+~~~
+
+With this setting, `ODLA_TERMINAL_WORKSPACE=none odla` opens Odla without a
+workspace. Sessions, `bash`, and agent messaging still work. A named adapter
+must be enabled and able to reach the current pane. `extensions.tmux = false`
+disables tmux specifically.
+
+`host.terminal_workspace()` gives an extension the active adapter, or `None`
+when Odla has no workspace. The `extension::terminal::TerminalWorkspace` trait
+lets it open, inspect, and close panes. An adapter may map a pane to a tab or
+another terminal surface. Check `can_capture()` for command output and
+`can_show_popup()` for popups. Record what a session is about with
+`PaneChange::Topic`; clearing its pane takes the topic away.
+
+For a terminal such as Warp or cmux, implement `TerminalWorkspace` in a module under
+`crates/odla-core/src/extension/local/` and register its detector in
+`local::TERMINAL_WORKSPACES` as `("name", module::detect)`. The detector receives
+the settings and returns an adapter when it can reach the current pane.
+`extensions.name = false` disables that adapter.
+
+Use stable pane IDs within a terminal instance and make the panes, ownership
+and status updates visible to other Odla processes in that instance. Odla uses
+those operations for `/fork-pane`, agent launches, reporting and cleanup.
+`pane_run` needs output capture, and `/diff` and `/log` need popups.
+
+A tool that passes text to a shell declares those argument names with
+`Tool::shell_arguments`. Odla excludes those tools when `bash` is excluded, and
+`pr-guard` checks their shell arguments.
 
 A tool says with `show` how its calls look, and can give its result a `view`, as `edit`
 does with what it changed. `tool_result` can set that for the tools of others, too.

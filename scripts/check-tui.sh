@@ -320,7 +320,8 @@ stash(){
     keys C-s "/unstash" Enter; await 'n "› my draft"' 1; keys C-c "/unstash" Enter
     ok "/unstash without a stash" 'n "There is no stashed prompt"' 1
     keys -- "- my draft" S-Enter "line two" C-s; await 'n "prompt stashed"' 1; before=$(pid); keys "$reload" Enter
-    LIMIT=$build ok "a stashed prompt survives $reload" 'resumed "--draft=- my draft"' 1; await raw 1
+    LIMIT=$build ok "a stashed prompt survives $reload" 'resumed "--draft-fd="' 1; await raw 1
+    ok "without its text in the command line" 'resumed "- my draft"' 0
     ok "and is in the editor" 'n "› - my draft" "  line two"' 1/1
 }
 

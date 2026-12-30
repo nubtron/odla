@@ -69,7 +69,7 @@ ok "not both" "$("$B" --approve --no-approve x 2>&1 | grep -c 'cannot be used wi
 ;;
 agent)
 open one; sees 'Do you trust' > /dev/null; keys Down Down Enter; sees 'Instructions:' > /dev/null
-keys -l 'lua:print(tmux_wait(agent("hi"), {timeout = 8}))'; X send-keys Enter; sleep 3
+keys -l 'lua:print(pane_wait(agent("hi"), {timeout = 8}))'; X send-keys Enter; sleep 3
 child=$(X list-panes -a -f '#{@odla_owner}' -F '#{pane_id}')
 ok "an agent gets the answer" "$(X capture-pane -p -t "$child" -S - | grep -cE 'Instructions:|Do you trust')/$(saved)" 1/
 ;;
@@ -78,7 +78,7 @@ elsewhere)
 newest(){ X list-panes -a -f '#{@odla_owner}' -F '#{pane_id}' | sort -t% -k2 -n | tail -1; }
 worker(){
     local last child text; last=$(newest)
-    keys -l "lua:print(tmux_wait(agent('system:$2', {cwd = '$1'}), {timeout = 8}).output)"; X send-keys Enter
+    keys -l "lua:print(pane_wait(agent('system:$2', {cwd = '$1'}), {timeout = 8}).output)"; X send-keys Enter
     for _ in $(seq 100); do child=$(newest); [ "$child" = "$last" ] || [ -z "$(X show-options -pqv -t "$child" @odla_seen)" ] || break; sleep .1; done
     text=$(X capture-pane -p -J -t "$child" -S -)
     echo "$(X display-message -p -t "$child" '#{pane_current_path}' | sed "s|^$T||") $(grep -c 'Instructions:' <<< "$text")$(grep -c 'Do you trust' <<< "$text") $(grep -oE 'SYSTEM-(YES|NO)' <<< "$text")"

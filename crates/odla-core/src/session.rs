@@ -344,6 +344,13 @@ fn listed_title(path: &Path) -> Option<String> {
     Some(name.unwrap_or(prompt))
 }
 
+/// The name the session at `path` was given, or else what the user first asked.
+/// `None` when the file holds no prompt or cannot be read.
+pub(crate) fn title(path: &Path) -> Option<String> {
+    let (prompt, name) = title_parts(path).ok()?;
+    name.or(prompt)
+}
+
 /// How the line of an [`Entry::Name`] starts.
 const NAME: &str = r#"{"type":"name""#;
 
