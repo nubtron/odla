@@ -110,7 +110,7 @@ for p in 1 2 3 4 5; do until_is 5 ready status %$p > /dev/null; done
 # Only a reload passes the model as an argument.
 again(){ for p in 0 1 2 3 4 5; do ps -o args= -p "$(X display -p -t %$p '#{pane_pid}')" | grep -c -- --effort; done | tr -d '\n'; }
 say %1 hello; until_is 5 1 shown %1 LAST-LINE > /dev/null
-say %3 'lua:trigger("go", {wait_for = "test -e go || exit 1", every = 1})'; until_is 5 1 shown %3 LAST-LINE > /dev/null; until_is 5 ready status %3 > /dev/null
+say %3 'lua:trigger("go", {wait_for = "test -e go || exit 1", fail_for = "never: a peer creates the file", every = 1})'; until_is 5 1 shown %3 LAST-LINE > /dev/null; until_is 5 ready status %3 > /dev/null
 X send-keys -t %2 -l "a draft"; say %4 "slow one"; until_is 5 working status %4 > /dev/null
 X send-keys -t %5 -l "stashed one"; X send-keys -t %5 C-s; until_is 5 1 shown %5 "prompt stashed" > /dev/null
 say %0 "/reload-quick all"; ok "the free ones reload at once" "$(until_is 8 110101 again)" 110101
