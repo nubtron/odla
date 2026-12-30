@@ -102,6 +102,26 @@ impl<T: Into<Span>> From<T> for Line {
     }
 }
 
+/// One labelled row of [`Block::Fields`]: the front end sets `value` beside
+/// `label`, or under it when there is no room beside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Field {
+    pub label: Line,
+    pub value: Line,
+}
+
+impl Field {
+    pub fn new(label: impl Into<Line>, value: impl Into<Line>) -> Self {
+        Self { label: label.into(), value: value.into() }
+    }
+}
+
+impl From<(Line, Line)> for Field {
+    fn from((label, value): (Line, Line)) -> Self {
+        Self { label, value }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Block {
     /// A line that does not fit goes on in the next row, or is cut off.
@@ -109,6 +129,10 @@ pub enum Block {
     /// In the colours of `language`, if the front end knows it.
     Code { language: String, text: String },
     Markdown(String),
+    /// Labelled rows under an optional title, on `back`. The front end lays them
+    /// out for the width it has, with a value hanging under its own start, so a
+    /// wrapped row stays inside whatever marks the block.
+    Fields { title: Option<Line>, back: Color, rows: Vec<Field> },
 }
 
 /// Blocks below each other.
@@ -147,6 +171,18 @@ impl View {
         Self(vec![Block::Code { language: language.into(), text: text.into() }])
     }
 
+    /// Labelled rows under `title`, with `back` behind every row: the front end
+    /// puts each label beside its value when both fit, above it when the pane
+    /// is narrow, and the background to the edge of the pane.
+    pub fn card(title: Option<Line>, back: Color, rows: Vec<Field>) -> Self {
+        Self(vec![Block::Fields { title, back, rows }])
+    }
+
+    /// Labelled rows with no title and no background.
+    pub fn fields(rows: Vec<Field>) -> Self {
+        Self::card(None, Color::Default, rows)
+    }
+
     fn lines(lines: Vec<Line>, wraps: bool) -> Self {
         Self(vec![Block::Lines { lines, wraps }])
     }
@@ -170,11 +206,23 @@ impl View {
         for block in &mut self.0 {
             match block {
                 Block::Code { text, .. } | Block::Markdown(text) => cut(text),
-                Block::Lines { lines, .. } => for span in lines.iter_mut().flat_map(|line| &mut line.0) {
-                    if let Content::Text(text) = &mut span.content {
-                        cut(text);
+                Block::Lines { lines, .. } => for line in lines.iter_mut() {
+                    for span in &mut line.0 {
+                        if let Content::Text(text) = &mut span.content {
+                            cut(text);
+                        }
                     }
                 },
+                Block::Fields { title, rows, .. } => {
+                    let lines = title.iter_mut().chain(rows.iter_mut().flat_map(|field| [&mut field.label, &mut field.value]));
+                    for line in lines {
+                        for span in &mut line.0 {
+                            if let Content::Text(text) = &mut span.content {
+                                cut(text);
+                            }
+                        }
+                    }
+                }
             }
         }
         self
@@ -186,19 +234,33 @@ impl View {
             let text = if let Content::Text(text) = &span.content { text.len() } else { 0 };
             size_of::<Span>() + text + span.link.as_ref().map_or(0, String::len)
         };
+        let line = |line: &Line| size_of::<Line>() + line.0.iter().map(span).sum::<usize>();
         self.0.iter().map(|block| size_of::<Block>() + match block {
             Block::Code { text, .. } | Block::Markdown(text) => text.len(),
-            Block::Lines { lines, .. } => lines.iter().map(|line| size_of::<Line>() + line.0.iter().map(span).sum::<usize>()).sum(),
+            Block::Lines { lines, .. } => lines.iter().map(line).sum(),
+            Block::Fields { title, rows, .. } => title.iter().map(line).sum::<usize>() + rows.iter().map(|field| line(&field.label) + line(&field.value)).sum::<usize>(),
         }).sum()
     }
 
     /// The contents that change by themselves, for a front end to draw in time.
     pub fn moving(&self) -> impl Iterator<Item = &Content> {
-        let lines = self.0.iter().flat_map(|block| match block {
-            Block::Lines { lines, .. } => lines.as_slice(),
-            _ => &[],
-        });
-        lines.flat_map(|line| &line.0).map(|span| &span.content).filter(|content| !matches!(content, Content::Text(_)))
+        self.all_lines().into_iter().flat_map(|line| &line.0).map(|span| &span.content).filter(|content| !matches!(content, Content::Text(_)))
+    }
+
+    /// Every line in order, whatever block it is in.
+    fn all_lines(&self) -> Vec<&Line> {
+        let mut lines = Vec::new();
+        for block in &self.0 {
+            match block {
+                Block::Lines { lines: in_block, .. } => lines.extend(in_block),
+                Block::Fields { title, rows, .. } => {
+                    lines.extend(title.iter());
+                    lines.extend(rows.iter().flat_map(|field| [&field.label, &field.value]));
+                }
+                _ => {}
+            }
+        }
+        lines
     }
 }
 
@@ -235,6 +297,16 @@ mod tests {
     fn long_views_are_shortened() {
         let view = View::from("éé").and(View::code("sh", "abc")).and("rest").shortened(4);
         assert_eq!(view, View::from("éé").and(View::code("sh", "ab")).and(Line::from("")));
+    }
+
+    #[test]
+    fn fields_carry_a_title_and_what_moves_in_them() {
+        let view = View::card(Some("head".into()), Color::Gray, vec![Field::new("Goal", Line(vec![Span::spinner(Style::WARN)]))]);
+        assert!(matches!(&view.0[0], Block::Fields { back: Color::Gray, rows, .. } if rows.len() == 1));
+        assert_eq!(view.moving().count(), 1);
+        let cut = View::fields(vec![Field::new("Goal", "rest")]).shortened(6);
+        assert_eq!(cut, View::fields(vec![Field::new("Goal", "re")]));
+        assert!(cut.size() < View::fields(vec![Field::new("Goal", "rest")]).size());
     }
 
     #[test]
