@@ -185,9 +185,13 @@ With `keys` it can suggest a key for a command, as `("alt+r", "/recap")`, in the
 off, and choose another for the command. If odla or an extension before it uses the key
 already, that stays.
 
-What it shows is data, a `View` of `crates/odla-core/src/view.rs`: styled lines, code
-and Markdown. The interface draws it, so an extension needs no change there.
-`host.panel(key, place, view)` keeps one above or below the prompt until
+What it shows is data, a `View` of `crates/odla-core/src/view.rs`: styled lines, code,
+Markdown and labelled fields. The interface draws it, so an extension needs no change
+there. A report card is `View::card(title, back, rows)` of `Field::new(label, value)`
+rows: the interface sets each value beside its label, hanging under its start when
+it wraps, stacks the label above it in a narrow pane, fills `back` to the edge of
+the pane, and cuts whole rows when a panel has no room left, saying how many lines
+went. `host.panel(key, place, view)` keeps one above or below the prompt until
 `close_panel(key)`, such as a summary or the state of a monitor. Spinners and the
 time since something started move by themselves.
 `provider_color(provider)` in the trait says the colour a provider's models are shown in, such as in the status bar and `/model`; the first extension to give one wins, and `host.provider_color(provider)` asks them all. `provider-colors` is one such extension, and `host.extension::<ProviderColors>()` gives it to another extension.

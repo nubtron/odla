@@ -21,26 +21,112 @@ pub fn lines(view: &View, width: usize) -> Vec<Line<'static>> {
     parts(view, width).into_iter().flat_map(fit).collect()
 }
 
+/// [`lines`] in at most `most` rows, where a Fields block cuts its own rows
+/// whole fields at a time instead of leaving the cut to whoever cuts the result.
+pub fn lines_within(view: &View, width: usize, most: usize) -> Vec<Line<'static>> {
+    let now = SystemTime::now();
+    let mut out = Vec::new();
+    let mut room = most;
+    for block in &view.0 {
+        let got = match block {
+            Block::Fields { title, back, rows } => fields(title.as_ref(), *back, rows, width, now, room),
+            _ => block_parts(block, width, now).into_iter().flat_map(|(line, wraps)| if wraps { wrap(&line, width, &[]) } else { vec![cut(line, width)] }).collect(),
+        };
+        room = room.saturating_sub(got.len());
+        out.extend(got);
+    }
+    out
+}
+
 /// The lines as they are, each with whether it wraps or is cut off where it does not fit.
 pub fn parts(view: &View, width: usize) -> Vec<(Line<'static>, bool)> {
     let now = SystemTime::now();
-    let mut out = Vec::new();
-    for block in &view.0 {
-        match block {
-            Block::Lines { lines, wraps } => {
-                out.extend(lines.iter().map(|line| (Line::from_iter(line.0.iter().map(|part| span(part, now))), *wraps)));
-            }
-            Block::Code { language, text } => {
-                let mut colors = Code::new(language);
-                for line in clean(text).lines() {
-                    let spans = colors.as_mut().map_or_else(|| vec![Span::raw(line.to_owned())], |colors| colors.line(line));
-                    out.push((Line::from(spans), true));
-                }
-            }
-            Block::Markdown(text) => out.extend(markdown::render(&clean(text), width).into_iter().map(|line| (line, false))),
+    view.0.iter().flat_map(|block| block_parts(block, width, now)).collect()
+}
+
+fn block_parts(block: &Block, width: usize, now: SystemTime) -> Vec<(Line<'static>, bool)> {
+    match block {
+        Block::Lines { lines, wraps } => lines.iter().map(|line| (ratatui_line(line, now), *wraps)).collect(),
+        Block::Code { language, text } => {
+            let mut colors = Code::new(language);
+            clean(text).lines().map(|line| {
+                let spans = colors.as_mut().map_or_else(|| vec![Span::raw(line.to_owned())], |colors| colors.line(line));
+                (Line::from(spans), true)
+            }).collect()
         }
+        Block::Markdown(text) => markdown::render(&clean(text), width).into_iter().map(|line| (line, false)).collect(),
+        // Already laid out for this width, so there is nothing left to wrap.
+        Block::Fields { title, back, rows } => fields(title.as_ref(), *back, rows, width, now, usize::MAX).into_iter().map(|line| (line, false)).collect(),
     }
-    out
+}
+
+fn ratatui_line(line: &view::Line, now: SystemTime) -> Line<'static> {
+    Line::from_iter(line.0.iter().map(|part| span(part, now)))
+}
+
+/// A Fields block in `width`, at most `most` rows: labels beside values while
+/// they fit and above them when they do not, every continuation hanging under
+/// its value, and `back` behind every row, to the edge of the pane.
+fn fields(title: Option<&view::Line>, back: view::Color, rows: &[view::Field], width: usize, now: SystemTime, most: usize) -> Vec<Line<'static>> {
+    if most == 0 {
+        return Vec::new();
+    }
+    let width = width.max(1);
+    let back = color(back).map(|back| Style::new().bg(back));
+    let head: Vec<Line<'static>> = title.map_or_else(Vec::new, |title| wrap(&ratatui_line(title, now), width, &[]).into_iter().map(|line| on_back(line, back)).collect());
+    let labels: Vec<Line<'static>> = rows.iter().map(|field| ratatui_line(&field.label, now)).collect();
+    let gutter = labels.iter().map(Line::width).max().unwrap_or(0);
+    // Beside its label a value needs room to read; under it, less is wasted.
+    let stacked = gutter > 0 && gutter > width / 3;
+    let mut body: Vec<Vec<Line<'static>>> = Vec::with_capacity(rows.len());
+    for (field, label) in rows.iter().zip(labels) {
+        let value = ratatui_line(&field.value, now);
+        let mut got = Vec::new();
+        if stacked {
+            if label.width() > 0 {
+                got.push(on_back(cut(label, width), back));
+            }
+            // The indent is in the value itself: `wrap` hangs only the rows after the first.
+            let mut spans = vec![Span::raw("  ")];
+            spans.extend(value.spans);
+            got.extend(wrap(&Line::from(spans), width, &[Span::raw("  ")]).into_iter().map(|line| on_back(line, back)));
+        } else {
+            let label_width = label.width();
+            let mut spans = label.spans;
+            spans.push(Span::raw(" ".repeat(gutter - label_width + 1)));
+            spans.extend(value.spans);
+            let mut line = Line::from(spans);
+            if let Some(style) = back {
+                line = line.patch_style(style);
+            }
+            let hang = [Span::raw(" ".repeat(gutter + 1))];
+            got.extend(wrap(&line, width, &hang).into_iter().map(|line| on_back(line, back)));
+        }
+        body.push(got);
+    }
+    let whole = head.len() + body.iter().map(Vec::len).sum::<usize>();
+    if whole <= most {
+        return head.into_iter().chain(body.into_iter().flatten()).collect();
+    }
+    // Cut whole fields, not a field in the middle, and say how many lines went.
+    let keep = most.saturating_sub(1);
+    let mut kept: Vec<Line<'static>> = head.into_iter().take(keep).collect();
+    for field in &body {
+        if kept.len() + field.len() > keep {
+            break;
+        }
+        kept.extend(field.iter().cloned());
+    }
+    let omitted = whole - kept.len();
+    kept.push(on_back(cut(Line::styled(format!("… {omitted} more lines"), dim()), width), back));
+    kept
+}
+
+fn on_back(line: Line<'static>, back: Option<Style>) -> Line<'static> {
+    match back {
+        Some(back) => line.patch_style(back),
+        None => line,
+    }
 }
 
 /// For the status bar, where what has no style is dim.
@@ -110,7 +196,7 @@ impl Panels {
     pub fn lines(&self, place: Place, width: usize, height: usize) -> Vec<Line<'static>> {
         let mut out = Vec::new();
         for panel in self.0.values().filter(|panel| panel.place == place) {
-            out.extend(limited(lines(&panel.view, width), ROWS, width));
+            out.extend(limited(lines_within(&panel.view, width, ROWS), ROWS, width));
         }
         limited(out, (height / 3).max(1), width)
     }
@@ -173,6 +259,40 @@ mod tests {
         let line = view::Line(vec!["PR ".into(), view::Span::new("ok", view::Style::GOOD)]);
         let colors: Vec<_> = status(&line).map(|span| span.style.fg).collect();
         assert_eq!(colors, [dim().fg, Some(Color::Green)]);
+    }
+
+    fn recap() -> View {
+        View::card(Some(view::Line::styled("RECAP", view::Style::STRONG)), view::Color::Rgb(10, 20, 30), vec![
+            view::Field::new("Goal", "one two three four"),
+            view::Field::new("Now", "short"),
+        ])
+    }
+
+    #[test]
+    fn fields_hang_under_the_value_and_carry_their_background() {
+        let shown = lines(&recap(), 20);
+        assert_eq!(text(&shown), ["RECAP", "Goal one two three", "     four", "Now  short"]);
+        assert!(shown.iter().all(|line| line.style.bg == Some(Color::Rgb(10, 20, 30))));
+    }
+
+    #[test]
+    fn fields_stack_the_label_above_the_value_in_a_narrow_pane() {
+        assert_eq!(text(&lines(&recap(), 11)), ["RECAP", "Goal", "  one two", "  three", "  four", "Now", "  short"]);
+    }
+
+    #[test]
+    fn a_panel_cuts_fields_whole_and_says_how_many_lines_went() {
+        let rows = (0..12).map(|at| view::Field::new("k", format!("v{at}"))).collect();
+        let view = View::card(Some("RECAP".into()), view::Color::Default, rows);
+        assert_eq!(lines(&view, 20).len(), 13);
+        let mut panels = Panels::default();
+        panels.set("recap", "a".into(), panel(Place::Above, view));
+        let shown = panels.lines(Place::Above, 20, 30);
+        assert_eq!(shown.len(), 10);
+        assert_eq!(text(&shown)[0], "RECAP");
+        assert_eq!(text(&shown)[1], "k v0");
+        assert_eq!(text(&shown)[8], "k v7");
+        assert_eq!(text(&shown)[9], "… 4 more lines");
     }
 
     #[test]
