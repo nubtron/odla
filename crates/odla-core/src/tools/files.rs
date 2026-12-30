@@ -66,7 +66,14 @@ fn find(args: GlobArgs, ctx: &ToolCtx) -> anyhow::Result<ToolOutput> {
     let root = ctx.resolve(args.cwd.as_deref().unwrap_or(".")).canonicalize()?;
     anyhow::ensure!(root.is_dir(), "{} is not a directory", root.display());
     anyhow::ensure!(Path::new(&args.pattern).is_relative(), "use a relative pattern and set cwd");
-    let pattern = format!("{}/{}", glob::Pattern::escape(&root.to_string_lossy()), args.pattern);
+    // Forward slashes only: glob treats a backslash as an escape, names
+    // are shown (and matched by models) with `/` on every OS, and a
+    // canonicalized Windows root carries a `\\?\` prefix glob cannot walk.
+    let root = root.to_string_lossy().into_owned();
+    let root = root.strip_prefix("\\\\?\\UNC\\").map_or_else(|| root.strip_prefix("\\\\?\\").map(str::to_owned).unwrap_or(root.clone()), |rest| format!("\\{rest}"));
+
+    let root = root.replace(char::from(92u8), "/");
+    let pattern = format!("{}/{}", glob::Pattern::escape(&root), args.pattern);
     let options = glob::MatchOptions { require_literal_leading_dot: true, ..glob::MatchOptions::new() };
     let mut files = Vec::new();
     let mut bytes = 0;
@@ -74,7 +81,8 @@ fn find(args: GlobArgs, ctx: &ToolCtx) -> anyhow::Result<ToolOutput> {
         anyhow::ensure!(!ctx.cancel.is_cancelled(), "Cancelled");
         let path = path?;
         if path.is_file() {
-            let name = path.strip_prefix(&root)?.to_string_lossy().into_owned();
+            let flat = path.to_string_lossy().replace(char::from(92u8), "/");
+            let name = flat.strip_prefix(&format!("{root}/")).unwrap_or(&flat).to_owned();
             bytes += name.len() + 1;
             anyhow::ensure!(bytes <= MAX_WHOLE, "too many matches; use a narrower pattern");
             files.push(name);

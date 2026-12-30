@@ -1378,6 +1378,8 @@ mod tests {
         assert!(text.contains("were cut here") && text.len() < MAX_PRINTED + 400, "{} {}", text.len(), text);
     }
 
+    // os.execute/io.popen speak the host shell's syntax (cmd.exe on Windows).
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_standard_library_works_as_usual() {
         let dir = tempfile::tempdir().unwrap();
