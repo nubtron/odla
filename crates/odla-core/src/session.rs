@@ -209,9 +209,10 @@ impl TreeNode {
         #[derive(Deserialize)]
         struct Link { id: Uuid, parent: Option<Uuid> }
         let mut parents = HashMap::new();
-        for line in BufReader::new(File::open(path)?).lines() {
+        for line in whole_lines(path)? {
+            let (_, line) = line?;
             // The others are no messages.
-            if let Ok(Link { id, parent }) = serde_json::from_str(&line?) {
+            if let Ok(Link { id, parent }) = serde_json::from_slice(&line) {
                 parents.insert(id, parent);
             }
         }
@@ -367,8 +368,7 @@ const NAME: &str = r#"{"type":"name""#;
 /// All messages in the file at `path`, summed up or not, read one by one.
 /// Another process may be writing it, so a last line cut short is left alone.
 pub fn messages(path: &Path) -> anyhow::Result<impl Iterator<Item = Message>> {
-    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    Ok(BufReader::new(file).lines().map_while(Result::ok).filter_map(|line| match serde_json::from_str(&line) {
+    Ok(whole_lines(path)?.map_while(Result::ok).filter_map(|(_, line)| match serde_json::from_slice(&line) {
         Ok(Entry::Message { message, .. }) => Some(message),
         _ => None,
     }))
@@ -746,11 +746,8 @@ impl Session {
 
     /// Whether the file at `path` starts with a whole session header.
     pub fn has_header(path: &Path) -> bool {
-        let Ok(file) = File::open(path) else { return false };
-        let mut line = String::new();
-        BufReader::new(file).read_line(&mut line).is_ok()
-            && line.ends_with('\n')
-            && matches!(serde_json::from_str::<Link>(&line), Ok(Link::Session { .. }))
+        let Ok(mut lines) = whole_lines(path) else { return false };
+        matches!(lines.next(), Some(Ok((_, line))) if matches!(serde_json::from_slice::<Link>(&line), Ok(Link::Session { .. })))
     }
 
     /// What finds the session at `path` again from `cwd`: its id if it was started
@@ -798,10 +795,10 @@ impl Session {
         }
         for directory in fs::read_dir(root)? {
             let path = directory?.path().join(format!("{id}.jsonl"));
-            let Ok(file) = File::open(&path) else { continue };
-            let mut header = String::new();
-            BufReader::new(file).read_line(&mut header)?;
-            if let Entry::Session { cwd, forked, starter: Some(by), .. } = serde_json::from_str(&header)?
+            let Ok(mut lines) = whole_lines(&path) else { continue };
+            // A header that cannot be read hides only this file, not the others.
+            let Some(Ok((_, header))) = lines.next() else { continue };
+            if let Ok(Entry::Session { cwd, forked, starter: Some(by), .. }) = serde_json::from_slice(&header)
                 && by.session == starter
             {
                 return Ok(Some(AgentSession { path, cwd, agent: by.agent, fork: forked.is_some() }));
@@ -844,10 +841,10 @@ impl Session {
         let mut tools = HashMap::new();
         let mut groups = HashMap::new();
         let mut last = None;
-        for line in BufReader::new(File::open(path)?).lines() {
-            let line = line?;
-            if line.is_empty() { continue; }
-            let (id, mut parent, label, prompt) = match serde_json::from_str(&line)? {
+        for line in whole_lines(path)? {
+            let (at, line) = line?;
+            if line == b"\n" { continue; }
+            let (id, mut parent, label, prompt) = match serde_json::from_slice(&line).with_context(|| format!("{}:{at}", path.display()))? {
                 Entry::Session { .. } | Entry::Spent { .. } | Entry::Name { .. } => continue,
                 Entry::Branch { parent } => {
                     last = parent;
@@ -1234,6 +1231,58 @@ mod tests {
         let (_, messages) = Session::open(&path).unwrap();
         assert_eq!(messages, [Message::user("one"), Message::assistant("two")]);
         assert_eq!(Session::list_in(root.path(), cwd).unwrap()[0].title, "one");
+    }
+
+    #[test]
+    fn every_reader_leaves_out_a_torn_last_line() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = Session::create_in(root.path(), Path::new("/p"));
+        let path = session.path.clone();
+        session.append(&Message::user("one")).unwrap();
+        session.append(&Message::assistant("two")).unwrap();
+        drop(session);
+        // Torn two ways: cut short, and cut inside a multibyte character.
+        let whole = fs::read(&path).unwrap();
+        for torn in [&b"{\"type\":\"mess"[..], &b"{\"type\":\"\xc3"[..]] {
+            OpenOptions::new().append(true).open(&path).unwrap().write_all(torn).unwrap();
+            assert_eq!(messages(&path).unwrap().collect::<Vec<_>>(), [Message::user("one"), Message::assistant("two")]);
+            assert_eq!(title(&path).as_deref(), Some("one"));
+            assert!(Session::has_header(&path));
+            let nodes = Session::tree(&path).unwrap();
+            assert_eq!(nodes.len(), 2);
+            assert_eq!(nodes[1].entries(&path).unwrap().len(), 2);
+            assert_eq!(entries(&path).unwrap().count(), 2);
+            fs::write(&path, &whole).unwrap();
+        }
+        // A header cut short is not a header; whole, it is.
+        let header = root.path().join("header.jsonl");
+        fs::write(&header, br#"{"type":"session","version":1,"id":"x","cwd":"/p"}"#).unwrap();
+        assert!(!Session::has_header(&header));
+        OpenOptions::new().append(true).open(&header).unwrap().write_all(b"\n").unwrap();
+        assert!(Session::has_header(&header));
+        // A whole line that cannot be read is told by the strict readers, skipped by the others.
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push_str("{}\n");
+        fs::write(&path, text).unwrap();
+        assert!(Session::tree(&path).unwrap_err().to_string().ends_with(".jsonl:4"));
+        assert!(entries(&path).is_err());
+        assert_eq!(messages(&path).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_corrupt_header_does_not_hide_an_agent_session() {
+        let root = tempfile::tempdir().unwrap();
+        let mut one = Session::create_in(root.path(), Path::new("/p"));
+        one.append(&Message::user("one")).unwrap();
+        let mut scout = Session::create_in(root.path(), Path::new("/other"));
+        scout.starter = Some(Box::new(Starter { session: one.id.clone(), agent: Some("scout".into()) }));
+        scout.append(&Message::user("two")).unwrap();
+        // The same file name, in another directory, with a header that cannot be read.
+        let elsewhere = root.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join(format!("{}.jsonl", scout.id)), "not a header\n").unwrap();
+        let found = AgentSession { path: scout.path.clone(), cwd: "/other".into(), agent: Some("scout".into()), fork: false };
+        assert_eq!(Session::started_by_in(root.path(), &one.id, &scout.id).unwrap(), Some(found));
     }
 
     #[test]
