@@ -64,6 +64,36 @@ end
 on typing. The same key replaces it, and `panel(key)` closes it. It has at most 10 rows and a third of
 the screen, and is gone when the script ends: say the outcome in your reply.
 
+## The panel of a trigger
+
+A trigger has a `panel` of its own, that goes on without a script and without turns of yours. It is
+Lua that returns a view, run after each look:
+
+```lua
+trigger("ci", {
+  wait_for = [[c=$(gh pr checks 42 --json name,bucket -q '.[] | .bucket + " " + .name') && [ -n "$c" ] || exit 1
+    echo "$c"; ! grep -qE '^(pending|fail|cancel)' <<< "$c"]],
+  fail_for = [[gh pr checks 42 --json name,bucket -q '.[] | .bucket + " " + .name' | grep -E '^(fail|cancel)']],
+  prompt = "Say how CI went",
+  panel = [[
+    if phase == "there" then return {banner = "good", title = "CI passed", text = "PR 42"} end
+    if phase == "failed" then return {banner = "bad", title = "CI failed", text = output} end
+    local styles, parts = {pass = "good", fail = "bad", pending = "warn"}, {}
+    for bucket, check in output:gmatch("(%S+) ([^\n]+)") do
+      parts[#parts + 1] = {line = {{text = "● ", style = styles[bucket] or "dim"}, check}}
+    end
+    return parts
+  ]],
+})
+```
+
+It gets `output`, all that the script printed (at most the last 32 KB), or `fail_for` once that succeeded;
+`phase`, which is `waiting` (always, for a `watch`), `there` or `failed`; `why` it failed; `name`; `now` in
+seconds; and `state`, a table of at most 16 KB for what it needs at the next look, such as the values of a
+chart. That starts empty when the session is opened again. It has `string`, `math`, `table` and `utf8`, but no tools.
+Setting the trigger tries all three phases with the output of now, so it must take any output.
+How it ended stays until the user's next message.
+
 ## Views
 
 A text, a part, or a list of parts below each other:
@@ -75,6 +105,8 @@ A text, a part, or a list of parts below each other:
 - `{code = "...", language = "rust"}`: also `diff`.
 - `{fields = {{"Label", "value"}, ...}, title=, back=}`: values beside their labels.
 - `{chart=, series=, x=, y=, height=}`
+- `{banner = "good", title = "CI passed", text = "5 checks"}`: how something ended, on a colored background with a
+  big sign: `good` is green with a tick, `bad` red with an exclamation mark, `warn` yellow, `accent` blue. 5 rows.
 
 ## Drawings
 

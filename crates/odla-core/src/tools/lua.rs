@@ -1001,7 +1001,7 @@ fn tables(lua: &Lua, results: Vec<ToolOutput>) -> mlua::Result<Vec<Table>> {
         .collect()
 }
 
-fn to_json(lua: &Lua, value: LuaValue) -> mlua::Result<Value> {
+pub(crate) fn to_json(lua: &Lua, value: LuaValue) -> mlua::Result<Value> {
     let mut value: Value = lua.from_value(value).map_err(|error| mlua::Error::runtime(message(&error)))?;
     whole_numbers(&mut value);
     Ok(value)

@@ -116,7 +116,16 @@ with `host.spawn` is not held to this: a panic there ends only that work.
   minutes.
 
   Those of the session are shown above the prompt: what each waits for or its next time,
-  what the last look got, and what it is for. `/triggers` lists them in full, and
+  what the last look got, and what it is for. With a `panel` the model draws more than that
+  line: the state of each check, a trend, or whatever fits. It is a piece of Lua that runs after
+  each look and returns a [view](scripts.md#dialogs-panels-and-charts), without a turn; it can
+  only draw, and has `output`, `phase`, `why`, `now` and a small `state` to remember things in.
+  How a `wait_for` ended stays in view, big and green or red with an exclamation mark,
+  until your next message, also when odla slept or was closed meanwhile; `/triggers delete`
+  with its name takes it away. Without a `panel`, or if that fails, odla shows the end itself.
+  With `quiet` the model is not told at all: "show me the CI of PR 42, no need to say anything".
+
+  `/triggers` lists them in full, and
   `/triggers pause`, `resume`, `run` or `delete` with a name change one; `pause` and
   `resume` without a name are for all. What was due by then comes when it goes on. `/triggers log` shows what happened. It is kept
   in a journal next to the session's file, ending in `.triggers`.

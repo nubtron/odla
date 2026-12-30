@@ -453,6 +453,9 @@ fn mistakes_in_the_arguments_are_named() {
         (json!({"name": "a", "at": "09:00", "prompt": "x", "tz": "Rome"}), "not a timezone"),
         (json!({"name": "a", "watch": "ls", "prompt": "x", "run": "y"}), "only one of"),
         (json!({"name": "a", "at": "+1m", "prompt": "x", "only_if": "y"}), "`at` has none"),
+        (json!({"name": "a", "at": "+1m", "prompt": "x", "panel": "return ''"}), "`panel` and `quiet` are for"),
+        (json!({"name": "a", "watch": "ls", "quiet": true}), "needs a `panel`"),
+        (json!({"name": "a", "watch": "ls", "quiet": true, "panel": "return ''", "prompt": "x"}), "leave out `prompt`"),
     ] {
         let args: Args = serde_json::from_value(arguments).unwrap();
         let error = args.spec(&Settings::default()).unwrap_err().to_string();
@@ -879,7 +882,7 @@ async fn a_lua_script_that_takes_too_long_is_stopped() {
     let host = Host::new(|_| None);
     for script in ["while true do end", "bash('sleep .3; touch late')"] {
         let when = When::Watch { script: script.into(), every: 1, lua: true, timeout: None, within: None };
-        let Look::Failed { why, .. } = look(&when, None, dir.path(), &host, 0).await else { panic!("{script}") };
+        let (Look::Failed { why, .. }, _) = look(&when, None, dir.path(), &host, 0).await else { panic!("{script}") };
         assert_eq!(why, "the script did not finish");
     }
     sleep(Duration::from_millis(800)).await;
@@ -887,7 +890,7 @@ async fn a_lua_script_that_takes_too_long_is_stopped() {
 }
 
 fn script(when: When, prompt: &str) -> Spec {
-    Spec { when, only_if: None, judging: None, judged: None, prompt: Some(prompt.into()), run: None }
+    Spec { when, only_if: None, judging: None, judged: None, prompt: Some(prompt.into()), run: None, panel: None, quiet: false }
 }
 
 #[tokio::test]
@@ -1005,4 +1008,137 @@ async fn one_is_not_set_in_a_session_opened_meanwhile() {
     let (set, ()) = tokio::join!(one.triggers.set(&other, "it", slow), leave);
     assert!(set.unwrap_err().to_string().contains("was left"));
     assert!(one.triggers.list().is_empty());
+}
+
+/// The panels there are now, by key, as plain text.
+fn shown(one: &One) -> BTreeMap<String, String> {
+    one.triggers.0.shown.lock().unwrap().iter().map(|(key, view)| (key.clone(), view.plain())).collect()
+}
+
+fn user_goes_on(one: &One) {
+    one.event(user_prompt());
+    one.event(Event::Idle(Outcome::Done));
+}
+
+#[tokio::test]
+async fn a_panel_follows_the_looks_and_stays_with_the_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = dir.path().join("status");
+    fs::write(&status, "lint 1").unwrap();
+    let mut first = one(dir.path());
+    let code = r#"
+        state.looks = (state.looks or 0) + 1
+        if phase == "failed" then return {banner = "bad", title = "CI failed", text = output} end
+        if phase == "there" then return {banner = "good", title = "CI passed", text = state.looks > 1 and output or "?"} end
+        return "now " .. output
+    "#;
+    let ci = json!({"name": "ci", "wait_for": "cat status; grep -q ok status", "fail_for": "grep bad status", "panel": code, "prompt": "Merge it"});
+    let set = first.set(ci.clone()).await;
+    assert!(!set.is_error, "{}", set.text);
+    first.until(|one| shown(one).get("ci").is_some_and(|text| text == "• ci  waiting\nnow lint 1")).await;
+    // All that is printed gets there, not only what is new or last.
+    fs::write(&status, "lint 1\ntest 2").unwrap();
+    first.until(|one| shown(one)["ci"].ends_with("now lint 1\ntest 2")).await;
+    fs::write(&status, "ok").unwrap();
+    let text = first.told().await;
+    assert_eq!(shown(&first)["ci"], "• ci  is worked on\nCI passed\nok");
+    first.begin(&text);
+    first.event(Event::Idle(Outcome::Done));
+    assert_eq!(first.command("").await, "There are no triggers in this session.");
+    assert!(shown(&first)["ci"].contains("  ended ") && shown(&first)["ci"].ends_with("\nCI passed\nok"));
+    first.close().await;
+
+    // Also after odla slept or was closed, until the user goes on.
+    let mut two = one(dir.path());
+    assert!(shown(&two)["ci"].ends_with("\nCI passed\nok"));
+    user_goes_on(&two);
+    assert!(shown(&two).is_empty());
+
+    fs::write(&status, "lint").unwrap();
+    two.set(ci).await;
+    fs::write(&status, "bad").unwrap();
+    two.turn().await;
+    assert!(shown(&two)["ci"].ends_with("\nCI failed\nbad"), "{:?}", shown(&two));
+    assert_eq!(two.command("delete ci").await, "Deleted.");
+    assert!(shown(&two).is_empty());
+}
+
+
+#[tokio::test]
+async fn the_end_is_shown_without_a_panel_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut one = one(dir.path());
+    for (wait, fail, end) in [
+        ("echo 5 checks", "exit 1", json!({"banner": "good", "title": "x: it is there", "text": "5 checks"})),
+        ("echo 5 checks", "never: a test", json!({"banner": "accent", "title": "x: it is there", "text": "5 checks"})),
+        ("exit 1", "echo lint", json!({"banner": "bad", "title": "x: its failure check succeeded", "text": "lint"})),
+    ] {
+        one.command("delete x").await;
+        // The first look must not fail yet.
+        fs::write(dir.path().join("wait"), "").unwrap();
+        let fail = if fail.starts_with("never") { fail.to_owned() } else { format!("[ -e wait ] && exit 1; {fail}") };
+        let set = one.set(json!({"name": "x", "wait_for": format!("[ -e wait ] && exit 1; {wait}"), "fail_for": fail})).await;
+        assert!(!set.is_error, "{}", set.text);
+        assert_eq!(shown(&one)[""].lines().count(), 1);
+        fs::remove_file(dir.path().join("wait")).unwrap();
+        one.turn().await;
+        assert_eq!(one.triggers.0.now.lock().unwrap().all.left["x"].1, end);
+        assert!(!shown(&one).contains_key(""));
+    }
+}
+
+#[tokio::test]
+async fn a_quiet_one_only_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("list");
+    fs::write(&list, "a\n").unwrap();
+    let mut one = one(dir.path());
+    let set = one.set(json!({"name": "list", "watch": "cat list", "quiet": true, "panel": "return output"})).await;
+    assert!(set.text.contains("you are not told"), "{}", set.text);
+    fs::write(&list, "a\nb\n").unwrap();
+    one.until(|one| shown(one).get("list").is_some_and(|text| text.ends_with("a\nb"))).await;
+    // Looks that fail show, and the last view stays.
+    fs::remove_file(&list).unwrap();
+    one.until(|one| shown(one)["list"].contains("the script failed") && shown(one)["list"].ends_with("a\nb")).await;
+    one.quiet().await;
+    fs::write(&list, "c").unwrap();
+    one.until(|one| shown(one)["list"] == "• list  watching\nc").await;
+    assert!(one.command("run list").await.contains("nothing to do"));
+    one.command("delete list").await;
+    assert!(shown(&one).is_empty());
+
+    one.set(json!({"name": "ci", "wait_for": "test -e done", "fail_for": "never: a test", "quiet": true})).await;
+    fs::write(dir.path().join("done"), "").unwrap();
+    one.until(|one| shown(one).get("ci").is_some_and(|text| text.contains("ended"))).await;
+    one.quiet().await;
+    assert_eq!(one.command("").await, "There are no triggers in this session.");
+}
+
+#[tokio::test]
+async fn a_panel_that_breaks_is_named_and_does_not_stop_the_trigger() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut one = one(dir.path());
+    let bad = one.set(json!({"name": "ci", "wait_for": "exit 1", "fail_for": "never: a test", "panel": "return phase == 'there' and nil + 1 or ''"})).await;
+    assert!(bad.is_error && bad.text.contains("`phase` as `there`") && bad.text.contains("arithmetic"), "{}", bad.text);
+    let set = one.set(json!({"name": "ci", "wait_for": "cat status; test -e there", "fail_for": "never: a test", "panel": "if output == 'odd' then error('no idea') end return output"})).await;
+    assert!(!set.is_error, "{}", set.text);
+    fs::write(dir.path().join("status"), "odd").unwrap();
+    one.until(|one| shown(one).get("").is_some_and(|text| text.contains("its `panel` failed: ") && text.contains("no idea"))).await;
+    fs::write(dir.path().join("there"), "").unwrap();
+    let text = one.turn().await;
+    assert!(text.contains("[The user sees less than you meant, as its `panel` failed"), "{text}");
+    assert!(shown(&one)["ci"].ends_with("ci: it is there\nodd"));
+}
+
+#[tokio::test]
+async fn what_the_filter_leaves_out_does_not_look_like_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut one = one(dir.path());
+    let status = dir.path().join("status");
+    fs::write(&status, "drop").unwrap();
+    one.set(json!({"name": "ci", "wait_for": "cat status", "fail_for": "never: a test", "only_if": {"keep": "return event == 'keep'"}, "panel": "return phase .. ' ' .. output"})).await;
+    one.until(|one| shown(one).get("ci").is_some_and(|text| text.ends_with("\nwaiting drop"))).await;
+    fs::write(&status, "keep").unwrap();
+    one.turn().await;
+    assert!(shown(&one)["ci"].ends_with("\nthere keep"));
 }

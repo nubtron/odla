@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -83,6 +84,12 @@ pub struct Spec {
     pub prompt: Option<String>,
     /// What is run instead of telling the agent.
     pub run: Option<String>,
+    /// Lua that makes a view for the user after each look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel: Option<String>,
+    /// Only the user sees what comes of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quiet: bool,
 }
 
 impl Spec {
@@ -98,6 +105,7 @@ impl Spec {
             When::At(schedule) => {
                 ensure!(self.prompt.is_some() || self.run.is_some(), "say what to do then, with `prompt` or `run`");
                 ensure!(self.only_if.is_none(), "`only_if` is about what a script printed, and `at` has none");
+                ensure!(self.panel.is_none() && !self.quiet, "`panel` and `quiet` are for `wait_for` or `watch`");
                 ensure!(schedule.next(Timestamp::now(), &TimeZone::system()).is_some(), "this schedule never comes: {schedule:?}");
             }
             When::WaitFor { every, fail_for, cant_fail, .. } => {
@@ -115,6 +123,10 @@ impl Spec {
             ensure!(self.judging.is_none() && self.judged.is_none(), "`judging` and `judged` need an `only_if` filter");
         }
         ensure!(self.prompt.is_none() || self.run.is_none(), "give only one of `prompt` and `run`");
+        if self.quiet {
+            ensure!(self.prompt.is_none() && self.run.is_none() && self.only_if.is_none(), "nothing is told or run with `quiet`, so leave out `prompt`, `run` and `only_if`");
+            ensure!(self.panel.is_some() || self.is_once(), "`quiet` needs a `panel`, as nothing else shows what comes");
+        }
         Ok(())
     }
 
@@ -242,6 +254,9 @@ pub enum What {
     Paused,
     Resumed,
     Ended,
+    /// How it ended stays to be seen, until the user goes on.
+    Left { view: serde_json::Value },
+    Cleared,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -252,13 +267,41 @@ pub struct Record {
     pub what: What,
 }
 
-pub type All = BTreeMap<String, Trigger>;
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct All {
+    triggers: BTreeMap<String, Trigger>,
+    /// Of triggers that are over: when that was, and what is still shown of them.
+    pub left: BTreeMap<String, (Timestamp, serde_json::Value)>,
+}
+
+impl Deref for All {
+    type Target = BTreeMap<String, Trigger>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.triggers
+    }
+}
+
+impl DerefMut for All {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.triggers
+    }
+}
 
 /// Do what `record` says to `all`.
 pub fn apply(all: &mut All, record: &Record) {
     let Record { at, name, what } = record;
     match what {
+        What::Left { view } => {
+            all.left.insert(name.clone(), (*at, view.clone()));
+            return;
+        }
+        What::Cleared => {
+            all.left.remove(name);
+            return;
+        }
         What::Created { spec } => {
+            all.left.remove(name);
             all.insert(name.clone(), Trigger { spec: spec.clone(), phase: Phase::Waiting, since: *at, armed: true, known: None, left_out: 0, held: None });
             return;
         }
@@ -312,7 +355,7 @@ pub fn apply(all: &mut All, record: &Record) {
             trigger.phase = trigger.held.take().map_or(Phase::Waiting, Phase::Due);
             trigger.since = *at;
         }
-        What::Created { .. } | What::Kept { .. } | What::Ended => {}
+        What::Created { .. } | What::Kept { .. } | What::Ended | What::Left { .. } | What::Cleared => {}
     }
 }
 
@@ -345,7 +388,7 @@ pub fn beside(session: &Path) -> PathBuf {
 
 /// The lines that can be read, and how many there are. A last one may be cut short.
 pub fn read(path: &Path, last: usize) -> anyhow::Result<(Vec<Record>, All)> {
-    let (mut all, mut records) = (All::new(), std::collections::VecDeque::new());
+    let (mut all, mut records) = (All::default(), std::collections::VecDeque::new());
     let file = match File::open(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok((Vec::new(), all)),
         file => file.with_context(|| format!("opening {}", path.display()))?,
@@ -416,7 +459,10 @@ impl Journal {
             for record in judged[judged.len().saturating_sub(JUDGED)..].iter().copied().chain(last) {
                 journal.write(record)?;
             }
-            for (name, state) in &all {
+            for (name, (at, view)) in &all.left {
+                journal.write(&Record { at: *at, name: name.clone(), what: What::Left { view: view.clone() } })?;
+            }
+            for (name, state) in all.iter() {
                 journal.write(&Record { at: Timestamp::now(), name: name.clone(), what: What::Kept { state: Box::new(state.clone()) } })?;
             }
             fs::rename(&new, path)?;
@@ -445,7 +491,7 @@ mod tests {
     }
 
     fn watch() -> What {
-        What::Created { spec: Spec { when: When::Watch { script: "ls".into(), every: 5, lua: false, timeout: None, within: None }, only_if: None, judging: None, judged: None, prompt: None, run: None } }
+        What::Created { spec: Spec { when: When::Watch { script: "ls".into(), every: 5, lua: false, timeout: None, within: None }, only_if: None, judging: None, judged: None, prompt: None, run: None, panel: None, quiet: false } }
     }
 
     fn due() -> What {
@@ -472,7 +518,7 @@ mod tests {
             ),
         ] {
             let record: Record = serde_json::from_str(line).unwrap();
-            let mut all = All::new();
+            let mut all = All::default();
             apply(&mut all, &record);
             assert_eq!(all["w"].spec.when, want);
         }
@@ -482,7 +528,7 @@ mod tests {
     fn triggers_are_as_they_were() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.triggers");
-        let mut live = All::new();
+        let mut live = All::default();
         for what in [
             watch(), What::Seen { lines: vec![1, 2] }, due(), What::Started { seen: vec![3] }, What::Done,
             due(), What::Gone, What::Paused, What::Resumed, due(),
@@ -509,10 +555,15 @@ mod tests {
             journal.write(&record("gone", watch())).unwrap();
             journal.write(&record("gone", What::Ended)).unwrap();
         }
+        journal.write(&record("gone", What::Left { view: "bye".into() })).unwrap();
+        for _ in 0..KEEP {
+            journal.write(&record("old", What::Armed)).unwrap();
+        }
         drop(journal);
         let (journal, all) = open(&path);
+        assert_eq!(all.left["gone"].1, "bye");
         assert_eq!(all.keys().collect::<Vec<_>>(), ["old"]);
-        assert_eq!(read(&path, LONG).unwrap().0.len(), KEEP + 1);
+        assert_eq!(read(&path, LONG).unwrap().0.len(), KEEP + 2);
         // The new file is locked, too.
         assert!(matches!(Journal::open(&path).unwrap(), Opened::Elsewhere(others) if others == all));
         drop(journal);
@@ -551,7 +602,7 @@ mod tests {
 
     #[test]
     fn work_that_was_interrupted_is_told_and_not_repeated() {
-        let mut all = All::new();
+        let mut all = All::default();
         for what in [watch(), due(), What::Started { seen: vec![1] }, What::Interrupted] {
             apply(&mut all, &record("w", what));
         }
