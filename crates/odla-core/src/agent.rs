@@ -335,7 +335,7 @@ impl Agent {
         if name == crate::extension::JOBS {
             return text.lines().next().unwrap_or_default().trim_end_matches(" Its result:");
         }
-        self.extensions.iter().find(|(ext, _)| ext.name() == name).map_or(text, |(ext, _)| ext.wake_preview(text))
+        self.extensions.iter().find(|(ext, _)| ext.name() == name).map_or(text, |(ext, host)| extension::guard(host, &**ext, "wake_preview", || ext.wake_preview(text)).unwrap_or(text))
     }
 
     /// The commands that extensions add.
@@ -1285,7 +1285,7 @@ impl Worker {
             let (caller, call, this, host) = (Arc::clone(&self.caller), call.clone(), Arc::clone(&this), host.clone());
             async move {
                 let output = AssertUnwindSafe(caller.run_tool(&call, truncated, running)).catch_unwind().await;
-                let output = output.unwrap_or_else(|_| ToolOutput::error("[The call crashed]"));
+                let output = output.unwrap_or_else(|payload| ToolOutput::error(format!("[The call crashed: {}]", extension::describe_crash(&*payload))));
                 if let Err(output) = tx.send(output) {
                     host.job_ended(&this, output);
                 }
