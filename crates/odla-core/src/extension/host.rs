@@ -646,7 +646,7 @@ impl Host {
                     return Some(chosen);
                 },
                 Input::Closed => return None,
-                Input::Paste(_) | Input::Resize(_) => {}
+                Input::Paste(_) | Input::Resize(_) | Input::Click { .. } => {}
             }
         }
     }

@@ -135,7 +135,7 @@ async fn ask(mut dialog: Dialog, to: &str, arguments: &Map<String, Value>) -> Op
                 }
                 continue;
             }
-            Input::Resize(_) => continue,
+            Input::Resize(_) | Input::Click { .. } => continue,
             Input::Closed => return Some(String::new()),
         };
         match press.key {

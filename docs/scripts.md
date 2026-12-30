@@ -125,7 +125,10 @@ A [scout](mcp.md#scouts) has only `history`.
 A script can be a small interface. `dialog(title)` takes the place of the prompt and gives
 the script all keys, so the model can build what a task needs: a queue of findings to
 accept or skip, a form, or a picker that shows what each choice looks like. Ask for it
-in plain words: "let me go through these one by one".
+in plain words: "let me go through these one by one". While a dialog is open it also gets left clicks:
+`ui.next()` then returns `"click"` with the column and row, counted from 1 from the top-left of the dialog
+as drawn, its title line included. That makes buttons drawn as text clickable: hit-test the rectangle that
+was drawn there and show the next view. `ui.choose` and `ui.input` stay answered with keys.
 
 ```lua
 local ui = dialog("Test times")
