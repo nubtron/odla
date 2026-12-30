@@ -400,7 +400,14 @@ fn lock_once(path: &Path) -> anyhow::Result<Option<File>> {
 impl Journal {
     pub fn open(path: &Path) -> anyhow::Result<Opened> {
         let Some(file) = lock(path)? else {
-            return Ok(Opened::Elsewhere(read(path, 0)?.1));
+            // On Windows the holder's lock bars even reading, so the state
+            // another odla has is simply not there to read.
+            let all = match read(path, 0) {
+                Ok((_, all)) => all,
+                Err(error) if error.chain().any(|cause| cause.downcast_ref::<std::io::Error>().is_some_and(|io| io.raw_os_error() == Some(33))) => All::new(),
+                Err(error) => return Err(error),
+            };
+            return Ok(Opened::Elsewhere(all));
         };
         Self::open_locked(path, file)
     }

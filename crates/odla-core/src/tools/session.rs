@@ -413,6 +413,7 @@ mod tests {
         (Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(call)])), Message::User { content: vec![UserContent::ToolResult(result)] })
     }
 
+    #[cfg(unix)]
     #[test]
     fn finds_what_was_summed_up_but_not_other_branches_or_itself() {
         let root = tempfile::tempdir().unwrap();

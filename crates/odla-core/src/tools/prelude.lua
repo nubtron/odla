@@ -340,7 +340,8 @@ end
 
 if host.cwd then
   local function at(path)
-    if type(path) ~= "string" or path:sub(1, 1) == "/" then return path end
+    -- Absolute on Unix, or a Windows drive or UNC path.
+    if type(path) ~= "string" or path:sub(1, 1) == "/" or path:sub(2, 2) == ":" or path:sub(1, 2) == "\\\\" then return path end
     return host.cwd .. "/" .. path
   end
   for library, names in pairs({

@@ -1194,6 +1194,7 @@ impl Session {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn reopens_and_drops_a_torn_last_line() {
         let root = tempfile::tempdir().unwrap();
@@ -1213,6 +1214,7 @@ mod tests {
         assert_eq!(Session::list_in(root.path(), cwd).unwrap()[0].title, "one");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_fork_copies_only_the_current_branch_and_leaves_the_source_alone() {
         let root = tempfile::tempdir().unwrap();
@@ -1248,6 +1250,7 @@ mod tests {
         assert_eq!(titles, ["kept"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failed_write_leaves_no_partial_line_for_the_next_one() {
         let root = tempfile::tempdir().unwrap();
@@ -1274,6 +1277,7 @@ mod tests {
         assert_eq!(Session::list_in(root.path(), cwd).unwrap()[0].title, "named");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_torn_last_line_that_is_not_utf8_does_not_break_the_list() {
         let root = tempfile::tempdir().unwrap();
@@ -1312,6 +1316,7 @@ mod tests {
         assert_eq!((list[0].path.as_path(), list[0].title.as_str()), (session.path.as_path(), "one"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_bad_line_in_the_middle_does_not_hide_a_later_name() {
         let root = tempfile::tempdir().unwrap();
@@ -1326,6 +1331,7 @@ mod tests {
         assert_eq!(Session::list_in(root.path(), cwd).unwrap()[0].title, "named");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_saved_title_saves_reading_the_file_and_a_name_clears_it() {
         let root = tempfile::tempdir().unwrap();
@@ -1354,6 +1360,7 @@ mod tests {
         assert_eq!(SavedTitle::read(&path).unwrap().prompt, "one");
     }
 
+    #[cfg(unix)]
     #[test]
     fn who_started_an_agent_finds_its_session() {
         let root = tempfile::tempdir().unwrap();
@@ -1376,6 +1383,7 @@ mod tests {
         assert_eq!((read(r#"{"session": "a", "scout": false}"#), read(r#"{"session": "a"}"#)), (None, None));
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_one_odla_writes_to_a_session() {
         let root = tempfile::tempdir().unwrap();
@@ -1401,6 +1409,7 @@ mod tests {
         assert_eq!(Session::open(&path).unwrap().1, [Message::user("one")]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_fork_has_the_conversation_without_the_reply_that_asks_for_it() {
         use crate::message::{AssistantContent, AssistantMessage, ToolCall, ToolFunction};
@@ -1454,6 +1463,7 @@ mod tests {
         assert!(!Session::in_use(&path));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_copy_of_a_session_in_use_is_nobodys_agent() {
         let root = tempfile::tempdir().unwrap();
@@ -1476,6 +1486,7 @@ mod tests {
         assert_eq!(Session::started_by_in(root.path(), &id, &session.id).unwrap(), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_name_comes_before_the_first_prompt_and_goes_along_with_a_copy() {
         let root = tempfile::tempdir().unwrap();
@@ -1508,6 +1519,7 @@ mod tests {
         assert_eq!((title(&copy).as_deref(), title(&session.path).as_deref()), (Some("three"), Some("second")));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_session_knows_what_each_branch_used() {
         let root = tempfile::tempdir().unwrap();
@@ -1557,6 +1569,7 @@ mod tests {
         assert_eq!(reply(&mut reopened, 40_000, 0), Some((40_000, false)));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_session_knows_its_context_and_cost() {
         let root = tempfile::tempdir().unwrap();
@@ -1594,6 +1607,7 @@ mod tests {
         assert_eq!(lines, 2);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_entries_tell_of_time_use_and_branches() {
         let root = tempfile::tempdir().unwrap();
@@ -1654,6 +1668,7 @@ mod tests {
         assert!(entries(&fork).err().unwrap().to_string().ends_with(".jsonl:1"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_compacted_session_reopens_compacted() {
         let root = tempfile::tempdir().unwrap();
@@ -1675,6 +1690,7 @@ mod tests {
         assert_eq!(last_reply(&session.path).unwrap(), "the reply");
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_tree_groups_calls_up_to_a_fork_and_selects_the_last_result() {
         use crate::message::{AssistantContent, AssistantMessage, ToolCall, ToolResultContent};
@@ -1706,6 +1722,7 @@ mod tests {
         assert_eq!((tree[2].parent, tree[3].parent), (Some(1), Some(1)));
     }
 
+    #[cfg(unix)]
     #[test]
     fn branches_reopen_with_only_their_own_history() {
         let root = tempfile::tempdir().unwrap();
@@ -1735,6 +1752,7 @@ mod tests {
         assert_eq!(Session::tree(&path).unwrap().len(), 7);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_tree_shows_the_summary_of_a_branch_on_the_other() {
         let root = tempfile::tempdir().unwrap();
@@ -1755,6 +1773,7 @@ mod tests {
         assert_eq!(tree[4].select(&path).unwrap().1[2..], [branch_message("it failed")]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_tree_does_not_offer_an_extensions_message_as_a_prompt() {
         let root = tempfile::tempdir().unwrap();
@@ -1796,6 +1815,7 @@ mod tests {
         assert!(!path.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_file_left_before_its_header_is_started_anyway() {
         let root = tempfile::tempdir().unwrap();
@@ -1812,6 +1832,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn latest_passes_over_a_file_with_no_whole_header() {
         let root = tempfile::tempdir().unwrap();

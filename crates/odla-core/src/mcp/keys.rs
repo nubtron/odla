@@ -169,7 +169,7 @@ mod tests {
     #[test]
     fn a_failure_is_not_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let command = format!("cat {}/key", dir.path().display());
+        let command = format!("cat {}/key", dir.path().to_string_lossy().replace('\\', "/"));
         assert!(get(&command, None).is_err());
         std::fs::write(dir.path().join("key"), "k").unwrap();
         assert_eq!(get(&command, None).unwrap(), "k");
