@@ -6,9 +6,8 @@ here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp 
 export SSH_CONNECTION=test ODLA_HOME=$T/home; unset TMUX
 python3 -I "$here/mock-server.py" "$T/port" & model=$!; python3 -I "$here/mock-mcp.py" http "$T/mcp" & mcp=$!; disown -a
 X="tmux -L odlamcp-$$ -f /dev/null"; trap 'kill $model $mcp; $X kill-server 2>/dev/null; rm -rf "$T"' EXIT
-until [ -s "$T/port" ] && [ -s "$T/mcp" ]; do sleep .1; done; url=http://127.0.0.1:$(cat "$T/mcp"); : > "$T/mcp.log"
+. "$here/lib.sh"; wait_file "$T/port"; wait_file "$T/mcp"; url=http://127.0.0.1:$(cat "$T/mcp"); : > "$T/mcp.log"
 export OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") ODLA_MODEL=openrouter/z-ai/glm-5.3-flash
-ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; fi; }
 # Stands in for the keychain, which has to keep the user's own. It gives up while $T/locked is there.
 mkdir "$T/bin"; cat > "$T/bin/security" <<END
 #!/bin/bash
@@ -87,7 +86,8 @@ ok "a word finds some of many" "$(say 'lua:print(mcp.help("many", "logs"))' | cu
 ok "a decision model finds those for a task" "$(say "lua:print(mcp.help('many', $slow))" | sed -n '1p;2p;$=' | tr '\n' ' ')" "Those that fit best, of 50: start_trace{}: Records what the page does 11 "
 ok "a wrong name of many" "$(say 'lua:print(pcall(mcp.many.serch_log))' | sed -n '1p;2p' | tr '\n' ' ')" "false	mcp: \`many\` has no tool \`serch_log\`. The closest are: search_logs{}: Searches log lines "
 decisions wrong; ok "by words when the decision model fails" "$(say "lua:print(mcp.help('many', $slow))" | head -3 | cut -c1-75 | tr '\n' '|')" "[Searched by words only: asking box/typesafe/jev-1.16: 401 Unauthorized: wr|Those with the most of these words, of 50:|start_trace{}: Records what the page does|"
-ok "local servers end with odla" "$(sleep .5; pgrep -f "$T/tools/mock-mcp.py stdio" | wc -l | tr -d ' ')" 0
+toolprocs(){ pgrep -f "$T/tools/mock-mcp.py stdio" | wc -l | tr -d ' '; }
+ok "local servers end with odla" "$(until_is 5 0 toolprocs)" 0
 
 }
 
@@ -104,6 +104,7 @@ ok "a server that wants one's own app" "$(browser noapp > /dev/null; grep -c 'ta
 ok "only the user can read it" "$(stat -f %Lp "$T/home/mcp-auth" "$T/home/mcp-auth/slack.json" 2>/dev/null | tr '\n' ' ' || stat -c %a "$T/home/mcp-auth" "$T/home/mcp-auth/slack.json" | tr '\n' ' ')" "700 600 "
 ok "sign-ins are not in plain text" "$(cd "$T/home/mcp-auth"; grep -lE '"secret":"sealed:' *.json | tr '\n' ' '; grep -lE 'access_token|refresh|s3cret' *.json)" "atlassian.json slack.json "
 ok "a registered app whose sign-in page is elsewhere" "$(browser far)" "Signed in."
+# The mock's sign-ins go stale after 2 s: these three waits are for its clock, not for output.
 sleep 2.1; renewing=
 for s in atlassian slack; do for i in 1 2 3; do say "lua:print(mcp.$s.search_issues{text = \"$i\"}.data.found[1])" > "$T/$s.$i" & renewing+=" $!"; done; done; wait $renewing
 ok "access is renewed, by one odla at a time" "$(cat "$T"/{atlassian,slack}.[123] | tr '\n' ' ')$(grep -vc renewed "$T/mcp.log")" "1 2 3 1 2 3 0"
@@ -124,34 +125,41 @@ ok "a stale sign-in is forgotten when it is used" "$(say 'lua:print(pcall(mcp.st
 
 $X new-session -d -x 200 -y 40 -e ODLA_TEST_SIGN_IN_SOCKET=$T/signin.sock "$B --hide-compact"
 shot(){ $X capture-pane -p -S - ; }
-for i in $(seq 100); do shot | grep -q 'glm-5.3-flash 1M ' && break; sleep .1; done
+has(){ shot | grep -cE -- "$1"; }
+hasf(){ shot | grep -cF -- "$1"; }
+started(){ $X capture-pane -p -t "$1" | grep -cF 'glm-5.3-flash 1M '; }
+scoutlooker(){ $X capture-pane -p -t scout | grep -cE '^(→ |  )(●|○) looker .*stdio$'; }
+onlylooker(){ $X capture-pane -p -t only | grep -cE '^(→ |  )(●|○) looker  x · not for main$'; }
+lastline(){ shot | grep -c LAST-LINE; }
+homeprocs(){ pgrep -f "$T/home/mock-mcp.py stdio" | wc -l | tr -d ' '; }
+until_is 10 1 hasf 'glm-5.3-flash 1M ' >/dev/null
 ok "server count at the start" "$(shot | grep -c 'MCP: [1-9]')" 1
-$X send-keys /context Enter; sleep .4
-ok "/context names the servers" "$(shot | grep -c 'atlassian, broken')" 1
-$X send-keys "/mcp" Enter; sleep .4; found=$(shot | grep -cE '^(→ |  )(●|○) atlassian .*dcr/mcp · needs sign-in$')
-$X send-keys "slack"; sleep .4; found="$found$(shot | grep -cE '^(→ |  )(●|○) slack .*own/mcp · signed in$')"; ok "/mcp" "$found" 11
+$X send-keys /context Enter
+ok "/context names the servers" "$(until_is 5 1 hasf 'atlassian, broken')" 1
+$X send-keys "/mcp" Enter; found=$(until_is 5 1 has '^(→ |  )(●|○) atlassian .*dcr/mcp · needs sign-in$')
+$X send-keys "slack"; sleep .4; found="$found$(until_is 5 1 has '^(→ |  )(●|○) slack .*own/mcp · signed in$')"; ok "/mcp" "$found" 11  # .4: the filter settles before End below scrolls the list, not the filter
 $X send-keys End; sleep .4; for i in $(seq 20); do shot | grep -qE '^(→ |  )(●|○) looker .*stdio · not for main$' && break; $X send-keys End; sleep .2; done; ok "/mcp shows those for other agents" "$(shot | grep -cE '^(→ |  )(●|○) looker .*stdio · not for main$')" 1
-ok "a scout has them as its own" "$($X new-session -d -x 200 -y 40 -s scout "$B --agent scout --model $ODLA_MODEL --hide-compact"; sleep 1; $X send-keys -t scout /mcp Enter; sleep .4; $X capture-pane -p -t scout | grep -cE '^(→ |  )(●|○) looker .*stdio$'; $X kill-session -t scout)" 1
+ok "a scout has them as its own" "$($X new-session -d -x 200 -y 40 -s scout "$B --agent scout --model $ODLA_MODEL --hide-compact"; until_is 10 1 started scout >/dev/null; $X send-keys -t scout /mcp Enter; until_is 5 1 scoutlooker >/dev/null; scoutlooker; $X kill-session -t scout)" 1
 mkdir "$T/only"; echo '{"mcpServers": {"looker": {"command": "x", "scout": true}}}' > "$T/only/mcp.json"
-ok "a server only for other agents is not none" "$($X new-session -d -x 200 -y 40 -s only "ODLA_HOME=$T/only $B --hide-compact"; sleep 1; $X send-keys -t only /mcp Enter; sleep .4; $X capture-pane -p -t only | grep -cE '^(→ |  )(●|○) looker  x · not for main$'; $X kill-session -t only)" 1
-$X send-keys Escape; sleep .4; $X send-keys "/mcp" Enter; sleep .4; $X send-keys "jira"; sleep .4; ok "/mcp searches what servers are for" "$(shot | grep -cE 'MCP servers  › jira|Issues of the team')" 2
-$X send-keys Escape; sleep .4; $X send-keys "/mcp" Enter Enter; sleep .4; ok "Enter on a server opens what can be done with it" "$(shot | grep -c '^→ Sign in$')" 1
-$X send-keys Escape; sleep .4; $X send-keys "/mcp slack" Enter; sleep .4; ok "/mcp <server> opens it" "$(shot | grep -c '^→ Sign out$')" 1
-$X send-keys Escape; sleep .4; $X send-keys "/mcp stale" Enter; sleep .4; ok "/mcp offers Sign in for a forgotten sign-in" "$(shot | grep -c '^→ Sign in$')" 1
+ok "a server only for other agents is not none" "$($X new-session -d -x 200 -y 40 -s only "ODLA_HOME=$T/only $B --hide-compact"; until_is 10 1 started only >/dev/null; $X send-keys -t only /mcp Enter; until_is 5 1 onlylooker >/dev/null; onlylooker; $X kill-session -t only)" 1
+$X send-keys Escape; $X send-keys "/mcp" Enter; $X send-keys "jira"; ok "/mcp searches what servers are for" "$(until_is 5 2 has 'MCP servers  › jira|Issues of the team')" 2
+$X send-keys Escape; $X send-keys "/mcp" Enter Enter; ok "Enter on a server opens what can be done with it" "$(until_is 5 1 hasf '→ Sign in')" 1
+$X send-keys Escape; $X send-keys "/mcp slack" Enter; ok "/mcp <server> opens it" "$(until_is 5 1 hasf '→ Sign out')" 1
+$X send-keys Escape; $X send-keys "/mcp stale" Enter; ok "/mcp offers Sign in for a forgotten sign-in" "$(until_is 5 1 hasf '→ Sign in')" 1
 python3 "$here/mock-signin-helper.py" "$T/signin.sock" "$T/helper.log" & for i in $(seq 20); do test -S "$T/signin.sock" && break; sleep .2; done
-$X send-keys Escape; sleep .4; $X send-keys "/mcp login rescued" Enter; for i in $(seq 20); do shot | grep -q 'Signed in to rescued' && break; sleep .5; done; ok "an extension can answer a sign-in" "$(shot | grep -c 'Signed in to rescued')$(grep -c forwarded "$T/helper.log")" "11"
-$X send-keys Escape; sleep .4
-$X send-keys "/mcp login atlassian" Enter; sleep 1; ok "the page to sign in at" "$(shot | grep -c 'dcr/authorize')" 1
-$X send-keys Escape; sleep .4; ok "Esc cancels" "$(shot | grep -c 'Not signed in.')" 1
-$X send-keys "/mcp login atlassian" Enter; sleep 1
+$X send-keys Escape; $X send-keys "/mcp login rescued" Enter; for i in $(seq 20); do shot | grep -q 'Signed in to rescued' && break; sleep .5; done; ok "an extension can answer a sign-in" "$(shot | grep -c 'Signed in to rescued')$(grep -c forwarded "$T/helper.log")" "11"
+$X send-keys Escape
+$X send-keys "/mcp login atlassian" Enter; ok "the page to sign in at" "$(until_is 5 1 hasf 'dcr/authorize')" 1
+$X send-keys Escape; ok "Esc cancels" "$(until_is 5 1 hasf 'Not signed in.')" 1
+$X send-keys "/mcp login atlassian" Enter; until_is 5 1 hasf 'dcr/authorize' >/dev/null
 page=$(shot | tr -d '\n ' | sed "s#.*\($url/dcr/authorize.*\)Ifthebrowser.*#\1#"); to=$(curl -s -o /dev/null -w '%{redirect_url}' "$page")
-$X set-buffer "$to"; $X paste-buffer -p; sleep 1; ok "the address can be pasted" "$(shot | grep -c 'Signed in to atlassian.')" 1
+$X set-buffer "$to"; $X paste-buffer -p; ok "the address can be pasted" "$(until_is 5 1 hasf 'Signed in to atlassian.')" 1
 before=$(shot | grep -c LAST-LINE); $X send-keys "lua:print(mcp.atlassian.slow().text, mcp.my_jira.slow().text)" Enter; for i in $(seq 40); do test "$(shot | grep -c LAST-LINE)" -gt "$before" && break; sleep .5; done; $X send-keys "/mcp" Enter; for i in $(seq 20); do test "$(shot | grep -c 'running, [45] tools')" -ge 2 && break; sleep .5; done
 ok "they stay running" "$(shot | grep -c 'running, [45] tools')" 2
 ok "running servers have a filled dot at the left" "$(shot | grep -cE '● (atlassian|my-jira) .*running, [0-9]+ tools')" 2
-$X send-keys Escape; sleep .4; $X send-keys "lua:print(pcall(mcp.broken.x))" Enter; sleep 3; $X send-keys "/mcp" Enter; sleep .4
-ok "a server whose last start failed has a filled dot at the left" "$(shot | grep -cE '● broken .*last try failed')" 1
+$X send-keys Escape; before2=$(lastline); $X send-keys "lua:print(pcall(mcp.broken.x))" Enter; until_is 10 $((before2 + 1)) lastline >/dev/null; $X send-keys "/mcp" Enter
+ok "a server whose last start failed has a filled dot at the left" "$(until_is 8 1 has '● broken .*last try failed')" 1
 ok "calls are shown" "$(shot | grep -c 'mcp atlassian.slow')" 1
-$X send-keys Escape; sleep .4; $X send-keys C-d; sleep 1; ok "and end with the interface" "$(pgrep -f "$T/home/mock-mcp.py stdio" | wc -l | tr -d ' ')" 0
+$X send-keys Escape; $X send-keys C-d; ok "and end with the interface" "$(until_is 8 0 homeprocs)" 0
 }
 calling > "$T/calling" & part=$!; signing_in; wait $part; cat "$T/calling"

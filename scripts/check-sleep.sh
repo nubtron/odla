@@ -12,7 +12,8 @@ unset TMUX TMUX_PANE ODLA_CHILD
 X(){ tmux -L "odlasleep-$$" -f /dev/null "$@"; }
 python3 -I "$here/mock-server.py" "$T/port" & mock=$!; disown
 trap 'X kill-server 2>/dev/null; kill $mock; rm -rf "$T"' EXIT
-until [ -s "$T/port" ]; do sleep .1; done
+. "$here/lib.sh"
+wait_file "$T/port"
 export OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") PS1='$ '
 state=$T/home
 export ODLA_HOME=$state
@@ -32,9 +33,8 @@ EOF
 {"mcpServers": {"sig": {"command": "python3", "args": ["-I", "$here/mock-mcp.py", "stdio"], "env": {"KEY": "!$T/token.sh a", "KEY2": "!$T/token.sh b"}}}}
 EOF
 fi
-ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; for p in $(X list-panes -a -F '#{pane_id}'); do echo "--- $p"; X capture-pane -p -J -t "$p" -S -; done; fi; }
-# until_is <seconds> <want> <command...>: what the command prints, once it is that or time is up.
-until_is(){ local end=$((SECONDS+$1)) want=$2 got; shift 2; while got=$("$@"); [ "$got" != "$want" ] && [ $SECONDS -lt $end ]; do sleep .05; done; echo "$got"; }
+diag(){ for p in $(X list-panes -a -F '#{pane_id}'); do echo "--- $p"; X capture-pane -p -J -t "$p" -S -; done; }
+POLL=.05
 shown(){ X capture-pane -p -J -t "$1" -S - | grep -cF -- "$2"; }
 wrapped(){ X capture-pane -p -t %0 -S - | grep -c '^   narrow, with code in it\.'; }
 status(){ X show-options -pqv -t "$1" @pi_agent_status | sed 's/done-unseen/ready/'; }
