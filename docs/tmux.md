@@ -42,19 +42,23 @@ and your own [types of agents](agents.md).
 pane and returns its output and exit code, or the reply of the agent in it.
 
 While agents work, a tree above the prompt shows them, each below the one
-that started it, with its pane, its status, its latest activity and its task:
+that started it, with its pane, its status, for how long, its latest activity
+with the call it runs, and its task. An agent that finished stays in the tree
+for half a minute after its reply was collected, so its end can still be seen:
 
 ```
-├─ agent %5 working (reading files) · Port the parser to the new API
-│  └─ scout %7 working (searching) · When was tmux 3.6 released?
-└─ scout %6 starting · Which crates read EXIF data?
+├─ agent %5 working for 2m 05s (reading files · read src/parser.rs) · Port the parser to the new API
+│  └─ scout %7 working for 12s (searching · web_search tmux 3.6 release date) · When was tmux 3.6 released?
+└─ scout %6 starting for 1s · Which crates read EXIF data?
 ```
 
 The tree asks the socket of each working pane once per refresh for its current
-`Who` snapshot. The optional `activity` field is a phase, not output or tool
-arguments. It clears when that turn ends. An unavailable or older peer still
-shows its tmux status. Activity is only for the display: it is not saved or
-sent to the model. The final `Report` still reaches the parent as before.
+`Who` snapshot. The optional `activity` field is a phase, and `doing` the call
+it runs in a few words, as it is named everywhere else: its tool and its first
+argument, shortened. It clears when that turn ends. An unavailable or older
+peer still shows its tmux status. Activity is only for the display: it is not
+saved or sent to the model. The final `Report` still reaches the parent as
+before, and is printed in its chat as a report, with the model it ran on.
 
 `/fork-pane` opens a [fork](sessions.md) of the session in a new pane of the same window,
 also while the agent works, and goes there. It has the same model and effort. It is

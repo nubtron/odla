@@ -469,6 +469,7 @@ impl Setup {
         if !child {
             agents.push(Kind {
                 name: "agent".into(),
+                model: self.model.name.clone(),
                 about: "Give a task to another agent like you. It costs as much as you do: use it when the user asks \
                         for it, or for separate work that is large."
                     .into(),
@@ -492,9 +493,11 @@ impl Setup {
                 Some(model) => vec!["--model", model],
                 None => vec!["--model", &self.model.name, "--effort", self.effort.name()],
             };
+            let shown = agent.model_name.clone().or_else(|| agent.model.clone()).unwrap_or_else(|| self.model.name.clone());
             agents.push(Kind {
                 name: name.clone(),
                 about,
+                model: shown,
                 command: command(&[&["--agent", name], &model[..]].concat()),
                 trust: self.trust_argument(),
                 peer: false,
