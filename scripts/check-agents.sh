@@ -116,7 +116,7 @@ X send-keys -t %5 -l "stashed one"; X send-keys -t %5 C-s; until_is 5 1 shown %5
 say %0 "/reload-quick all"; ok "the free ones reload at once" "$(until_is 8 110101 again)" 110101
 ok "in the same session" "$(ps -o args= -p "$(X display -p -t %1 '#{pane_pid}')" | grep -c -- "--session $T/home/")" 1
 ok "the others say so" "$(shown %2 'once it is free')$(shown %4 'once it is free')" 11
-ok "a stashed prompt goes along" "$(until_is 5 1 shown %5 "› stashed one")" 1
+ok "a stashed prompt goes along" "$(until_is 5 1 shown %5 "stashed one")" 1
 sleep 2; ok "and wait" "$(again)" 110101; ok "with the draft" "$(shown %2 '› a draft')" 1
 X send-keys -t %2 C-c; ok "until the draft is gone" "$(until_is 5 111101 again)" 111101
 touch "$T/two/go"; ok "a trigger goes on after it" "$(until_is 8 1 shown %3 'The trigger `go` fired')" 1
@@ -128,7 +128,7 @@ child)
 say %0 'lua:print(agent("say hello"))'
 ok "a child's reply wakes its parent" "$(until_is 10 1 shown %0 'The agent you started (pane %1, session ')/$(until_is 5 3 shown %0 LAST-LINE)" 1/3
 ok "and counts as collected" "$(X show-options -pqv -t %1 @odla_seen | grep -c .)" 1
-until_is 5 ready status %0 > /dev/null; result=$(X show-options -pqv -t %1 @odla_result); say %1 /reload; until_is 10 2 shown %1 '› say hello' > /dev/null  # shown again by the new process
+until_is 5 ready status %0 > /dev/null; result=$(X show-options -pqv -t %1 @odla_result); say %1 /reload; until_is 10 2 shown %1 'say hello' > /dev/null  # shown again by the new process
 ok "a reload leaves its result" "$(X show-options -pqv -t %1 @odla_result)" "${result:-a result}"
 say %1 'lua:print(agent_send("parent", "a question"))'
 ok "a child can ask" "$(until_is 5 1 shown %0 'a question')" 1
@@ -145,7 +145,7 @@ until_is 5 ready status %0 > /dev/null
 id=$(X capture-pane -p -J -t %0 -S - | sed -n 's/.*(pane %1, session \([0-9a-f-]*\),.*/\1/p' | head -1); X kill-pane -t %1
 say %0 "lua:parallel({agent_send, \"$id\", \"are you back\"}, {agent_send, \"$id\", \"and still there\"})"
 ok "one that was closed is opened again, once" "$(until_is 15 "%2 " panes)/$(until_is 10 1 shown %2 'are you back')" "%2 /1"
-ok "with all it knew" "$(until_is 5 1 shown %2 '› say hello')/$(shown %2 'a follow-up')" 1/1
+ok "with all it knew" "$(until_is 5 1 shown %2 'say hello')/$(shown %2 'a follow-up')" 1/1
 # One is from before.
 ok "for the one that started it" "$(until_is 5 3 shown %2 'A message from the agent that started you')" 3
 back(){ [ "$(shown %0 "The agent you started (pane %2, session $id")" -gt 0 ] && echo yes; }
