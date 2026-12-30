@@ -16,6 +16,15 @@ extensions["pane-names"] = {every = 5}   -- seconds between looks at the termina
 A mistake in one of these turns off only the extension it is about, and is shown at the start
 (`pr-guard` stays on, and refuses all).
 
+A panic in an extension's hook is caught, so it cannot take down the turn or the calls
+that follow it. The user is told once per extension what crashed and where, and that
+hook is skipped for the rest of that call, while the other extensions are still asked.
+A crash while looking at a call (`tool_call`, and `user_command` for `!`) refuses the
+call instead, so a crashed guard cannot let through what it was to refuse; the model is
+told what crashed. A tool that crashes for its own reasons says so the same way, in
+`[The call crashed: …]`, with the panic's message and place. Work an extension starts
+with `host.spawn` is not held to this: a panic there ends only that work.
+
 - `triggers` tell the model at a time or when something happens outside, without spending
   turns on looking. Ask for them in plain words: "every weekday at 9, sum up my open
   PRs", "tell me when CI is done", "handle new comments on PR 42". The model sets one of
