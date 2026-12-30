@@ -1246,7 +1246,7 @@ impl App {
             {
                 last.spans.push(Span::styled(format!(" {ran}"), dim()));
             } else {
-                call_lines.push(Line::styled(format!("│  {ran}"), dim()));
+                call_lines.push(Line::styled(format!("│ {ran}"), dim()));
             }
             lines.extend(call_lines);
         }
@@ -2372,10 +2372,10 @@ fn mark(tell: bool) -> &'static str {
 /// A call: its name, and what the tool shows of it.
 fn about_lines(name: &str, about: &View, width: usize, dot: Style, results: bool) -> Vec<Line<'static>> {
     // What follows a tool row goes on under the rail, as the reply above it does, aligned with the name.
-    let hang = [Span::styled("│  ", dim())];
+    let hang = [Span::styled("│ ", dim())];
     let mut lines = Vec::new();
-    let mut parts = view::parts(about, width.saturating_sub(3).max(1));
-    let mark = Span::styled(if name.starts_with('!') { "●  " } else { "├  " }, dot);
+    let mut parts = view::parts(about, width.saturating_sub(2).max(1));
+    let mark = Span::styled(if name.starts_with('!') { "● " } else { "├ " }, dot);
     // A drawing has to stay in one piece, so it goes below the name.
     let drawn = parts.iter().any(|(_, wraps)| !wraps);
     if parts.is_empty() || drawn {
@@ -2400,7 +2400,7 @@ fn about_lines(name: &str, about: &View, width: usize, dot: Style, results: bool
             lines.truncate(most);
             // Hidden results hide even the …: nothing stands in for what is not there.
             if results {
-                lines.push(Line::styled("│  …", dim()));
+                lines.push(Line::styled("│ …", dim()));
             }
             break;
         }
@@ -2461,11 +2461,11 @@ fn text_rows(text: &str, most: usize) -> Vec<Row> {
     let hidden = shown.len().saturating_sub(most);
     let mut lines = Vec::new();
     if hidden > 0 {
-        lines.push(row(format!("  … {hidden} earlier lines"), dim(), false));
+        lines.push(row(format!(" … {hidden} earlier lines"), dim(), false));
     }
     for line in &shown[hidden..] {
         // A long line, such as minified code, gets two rows.
-        lines.push(row(format!("  {line}"), dim(), true));
+        lines.push(row(format!(" {line}"), dim(), true));
     }
     lines
 }
