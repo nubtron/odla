@@ -93,7 +93,7 @@ Shift+Enter needs a terminal that reports modified Enter keys. In tmux, use
 
 The conversation uses the terminal's theme. **◆ You** and **● Odla** mark the
 start of a turn, with its local time. `├` marks a tool call, `╰─` the answer.
-The editor sits between two rules when there is room. Code blocks have
+The editor is marked by `›`, with the status line under it; on a short screen that line sheds the window size, directory and cost, keeping the model, effort and context share. Code blocks have
 colors in Lua, shell, Rust, Python, SQL, JSON, YAML, TOML, diffs, and languages like
 JavaScript, Go, C and Java.
 
