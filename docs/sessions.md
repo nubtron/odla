@@ -114,7 +114,12 @@ instructions and skills. The answer is for the whole repository, or for the
 current directory outside one, and you can give it for all of the directory
 above. `/trust` changes it.
 
-Answers are kept in `~/.odla/trust.json`; the closest directory's counts. With a
+Answers are kept in `~/.odla/trust.json`; the closest directory's counts. An
+answer covers that directory and everything under it, including a repository
+nested inside a trusted one: trusting a repository also trusts any clone
+inside it, such as one under `tmp/`, without asking again there. To leave
+such a nested repository out, give it its own answer; being the closest,
+that one counts instead. With a
 prompt as argument or on stdin, odla cannot ask, and leaves those files out
 unless there is an answer. `--approve` and `--no-approve` decide for one run. An
 agent that odla starts in the same project gets the same answer. In another one,
