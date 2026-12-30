@@ -50,7 +50,7 @@ impl Default for Shows {
 
 pub enum Item {
     /// Drawn again each time, as it takes no room that way.
-    Logo { big: bool },
+    Logo,
     Prompt(String),
     /// Markdown, and what an extension shows instead.
     Reply { text: String, shown: Option<String> },
@@ -96,7 +96,7 @@ impl Item {
 
     fn lines(&self, width: usize, shows: Shows) -> Vec<Line<'static>> {
         match self {
-            Self::Logo { big } => logo::lines(*big, width),
+            Self::Logo => logo::lines(width),
             // As it was in the editor, so that it is easy to find when scrolling back.
             Self::Prompt(text) => {
                 let lines = prompt_lines(text, width, Style::new().add_modifier(Modifier::BOLD));
@@ -170,7 +170,7 @@ impl Item {
         let line = |line: &Line| size_of::<Row>() + line.spans.iter().map(|span| size_of::<Span>() + span.content.len()).sum::<usize>();
         size_of::<Self>()
             + match self {
-                Self::Logo { .. } => 0,
+                Self::Logo => 0,
                 Self::Prompt(text) | Self::Thought(text) | Self::Note(text, ..) | Self::Separator(text) => text.len(),
                 Self::Retry { text, error, .. } => text.len() + error.len(),
                 Self::Reply { text, shown } => text.len() + shown.as_ref().map_or(0, String::len),
