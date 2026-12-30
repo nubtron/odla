@@ -176,6 +176,32 @@ async fn a_watch_look_that_takes_too_long_fails_and_goes_on() {
 }
 
 #[tokio::test]
+async fn a_watch_ends_when_its_script_exits_with_another_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut one = one(dir.path());
+    // At creation, a script that is already over is a mistake showing at once.
+    let over = one.set(json!({"name": "over", "watch": "echo merged; exit 2", "prompt": "Read it"})).await;
+    assert!(over.is_error && over.text.contains("the script ended (exit code 2): merged"), "{}", over.text);
+    let script = "if [ -e done ]; then echo merged; exit 2; else echo open; fi";
+    one.set(json!({"name": "pr", "watch": script, "prompt": "Read it"})).await;
+    fs::write(dir.path().join("done"), "").unwrap();
+    let text = one.turn().await;
+    assert!(text.contains("About the trigger `pr`: the script ended (exit code 2).") && text.contains("merged"), "{text}");
+    assert_eq!(one.command("").await, "There are no triggers in this session.");
+    assert!(one.command("log").await.contains("ended"));
+
+    // Exit 1 is a failed look: it goes on looking, and is still there afterwards.
+    fs::remove_file(dir.path().join("done")).unwrap();
+    let retry = "if [ -e done ]; then echo nope; exit 1; else echo open; fi";
+    one.set(json!({"name": "retry", "watch": retry, "prompt": "Read it"})).await;
+    fs::write(dir.path().join("done"), "").unwrap();
+    let text = one.turn().await;
+    assert!(text.contains("the script failed (exit code 1), 3 times in a row. It goes on looking"), "{text}");
+    assert!(one.command("").await.contains("retry"));
+    one.command("delete retry").await;
+}
+
+#[tokio::test]
 async fn the_first_look_shows_what_was_printed() {
     let dir = tempfile::tempdir().unwrap();
     let mut one = one(dir.path());
@@ -874,6 +900,18 @@ async fn a_watch_can_be_in_lua() {
     fs::write(dir.path().join("list"), "new\n").unwrap();
     let text = one.turn().await;
     assert!(text.contains("there is a new line.\n\nLook\n\n") && text.contains("instructions:\nnew\n</from>"), "{text}");
+    // `os.exit(2)` is the script saying it is finished, as exit 2 is in bash.
+    let over = one.set(json!({"name": "over", "watch": "print('before') os.exit(2)", "lua": true})).await;
+    assert!(over.is_error && over.text.contains("the script ended (exit code 2): before"), "{}", over.text);
+    let retry = one.set(json!({"name": "retry", "watch": "print('before') os.exit(1)", "lua": true})).await;
+    assert!(retry.is_error && retry.text.contains("the script failed (exit code 1): before"), "{}", retry.text);
+    let set = one.set(json!({"name": "pr", "watch": "if io.open('done') then print('merged') os.exit(2) else print('open') end", "lua": true, "prompt": "Look"})).await;
+    assert!(!set.is_error, "{}", set.text);
+    fs::write(dir.path().join("done"), "").unwrap();
+    let text = one.turn().await;
+    assert!(text.contains("the script ended (exit code 2)") && text.contains("merged"), "{text}");
+    let list = one.command("").await;
+    assert!(list.contains("list") && !list.contains("pr ·"), "{list}");
 }
 
 #[tokio::test]
@@ -1141,4 +1179,19 @@ async fn what_the_filter_leaves_out_does_not_look_like_the_end() {
     fs::write(&status, "keep").unwrap();
     one.turn().await;
     assert!(shown(&one)["ci"].ends_with("\nthere keep"));
+}
+
+#[tokio::test]
+async fn a_watch_that_its_script_ends_shows_how() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut one = one(dir.path());
+    for (panel, end) in [(Value::Null, "build: the script ended (exit code 2)\na"), ("return phase .. ', ' .. why".into(), "there, the script ended (exit code 2)")] {
+        fs::write(dir.path().join("list"), "a").unwrap();
+        let set = one.set(json!({"name": "build", "watch": "cat list; [ ! -e done ] || exit 2", "panel": panel})).await;
+        assert!(!set.is_error, "{}", set.text);
+        fs::write(dir.path().join("done"), "").unwrap();
+        one.turn().await;
+        assert!(shown(&one)["build"].ends_with(end), "{:?}", shown(&one));
+        fs::remove_file(dir.path().join("done")).unwrap();
+    }
 }

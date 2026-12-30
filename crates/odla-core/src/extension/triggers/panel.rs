@@ -20,7 +20,7 @@ const VIEW: usize = 32 * 1024;
 /// Text patterns can take long without an instruction that counts.
 const TIME: Duration = Duration::from_secs(2);
 
-/// Still to come, or a `watch` that goes on.
+/// Still to come, or a `watch` that goes on. One whose script ended it is [`THERE`].
 pub const WAITING: &str = "waiting";
 pub const THERE: &str = "there";
 pub const FAILED: &str = "failed";
@@ -88,7 +88,7 @@ fn evaluate(code: &str, scene: Scene, state: Value) -> Result<(Option<Value>, Va
 pub fn ending(scene: &Scene, can_fail: bool) -> Value {
     let (banner, title) = match scene.phase {
         FAILED => ("bad", format!("{}: {}", scene.name, scene.why)),
-        _ => (if can_fail { "good" } else { "accent" }, format!("{}: it is there", scene.name)),
+        _ => (if can_fail { "good" } else { "accent" }, format!("{}: {}", scene.name, if scene.why.is_empty() { "it is there" } else { &scene.why })),
     };
     let lines: Vec<&str> = scene.output.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
     json!({"banner": banner, "title": title, "text": lines[lines.len().saturating_sub(3)..].join("\n")})

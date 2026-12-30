@@ -41,9 +41,12 @@ prompt: "Address the new comments"
   printed. `gh` exits with 1 also without a network or a login, and that would look like
   "not yet" for ever. `/triggers` shows the last line of the last look for the same reason.
 - `watch` takes its first look when it is made, as what is known already, so nothing fires
-  for old lines and a mistake in the script shows at once. Any exit other than 0 is a
-  failed look, not "nothing there": `gh` exits with 1 when the network is down, and that
-  must not make every old comment look new afterwards.
+  for old lines and a mistake in the script shows at once. Exit 1 is a failed look, not
+  "nothing there": `gh` exits with 1 when the network is down, and that must not make
+  every old comment look new afterwards. Another exit code (2, say, or `os.exit(2)` in a
+  Lua watch) ends it: what the script printed is told once, as the last time, and the
+  trigger is over. A script that finds the work finished says so that way, one look,
+  instead of going on looking until `within` gives up about nothing.
 - `within` is a prediction, in seconds. When a `wait_for` has not fired by then, it ends
   and the agent is told.
 - `fail_for` (with `wait_for`) is required at creation, or an explicit `never: <why it cannot fail>`:

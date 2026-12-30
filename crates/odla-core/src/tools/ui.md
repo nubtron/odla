@@ -88,7 +88,7 @@ trigger("ci", {
 ```
 
 It gets `output`, all that the script printed (at most the last 32 KB), or `fail_for` once that succeeded;
-`phase`, which is `waiting` (always, for a `watch`), `there` or `failed`; `why` it failed; `name`; `now` in
+`phase`, which is `waiting`, `there` (for a `watch`, once its script ended it) or `failed`; `why` it failed or ended; `name`; `now` in
 seconds; and `state`, a table of at most 16 KB for what it needs at the next look, such as the values of a
 chart. That starts empty when the session is opened again. It has `string`, `math`, `table` and `utf8`, but no tools.
 Setting the trigger tries all three phases with the output of now, so it must take any output.

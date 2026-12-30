@@ -535,7 +535,7 @@ impl State {
             });
             match first {
                 Ok(Look::First(lines)) => seen = Some(lines),
-                Ok(Look::Failed { why, text }) => bail!("{why}: {text}"),
+                Ok(Look::Failed { why, text } | Look::Over { why, text }) => bail!("{why}: {text}"),
                 Ok(Look::No(text)) if text.is_empty() => found = " It is not there yet.".into(),
                 Ok(Look::No(text)) => {
                     found = format!(" It is not there yet. If this shows a mistake, set it again, as it would wait for ever:\n{text}\n");
@@ -882,7 +882,7 @@ fn describe(spec: &Spec, cutoff: Option<f64>) -> String {
             text
         }
         When::Watch { script, every, within, timeout, .. } => {
-            let mut text = format!("watches `{script}` every {every} s");
+            let mut text = format!("watches `{script}` every {every} s · ends on another exit code");
             if let Some(within) = within {
                 text += &format!(" · gives up after {within} s without a new line");
             }
@@ -938,7 +938,10 @@ enum Look {
     First(Vec<u64>),
     /// With what there is to judge: the new lines, or all that a `WaitFor` printed.
     Yes(Due, Vec<String>),
+    /// Exit 1, or it did not finish: a failed look, and it goes on looking.
     Failed { why: String, text: String },
+    /// Another exit code: the script is finished, and is told once, as the last time.
+    Over { why: String, text: String },
 }
 
 impl Look {
@@ -946,7 +949,7 @@ impl Look {
     fn got(&self) -> String {
         let (why, text) = match self {
             Self::No(text) => ("", text),
-            Self::Failed { why, text } => (why.as_str(), text),
+            Self::Failed { why, text } | Self::Over { why, text } => (why.as_str(), text),
             Self::First(_) | Self::Yes(..) => return String::new(),
         };
         let line: String = text.lines().last().unwrap_or_default().chars().take(100).collect();
@@ -1016,6 +1019,7 @@ async fn look(when: &When, known: Option<&[u64]>, cwd: &Path, host: &Host, secon
             let new: Vec<String> = lines.filter(|line| !known.contains(&hash(line))).map(str::to_owned).collect();
             if new.is_empty() { Look::No(String::new()) } else { Look::Yes(new_lines(&new), new) }
         }
+        (When::Watch { .. }, Some(code)) if code > 1 => Look::Over { why: format!("the script ended (exit code {code})"), text },
         (_, Some(code)) => Look::Failed { why: format!("the script failed (exit code {code})"), text },
         (_, None) => Look::Failed { why: "the script did not finish".into(), text },
     };
@@ -1041,8 +1045,8 @@ async fn in_lua(script: &str, ctx: &ToolCtx, host: &Host, seconds: u64) -> ToolO
     });
     // What it does ends when it is dropped.
     match timeout(Duration::from_secs(seconds), run).await {
-        // As the program `lua` ends.
-        Ok(output) => ToolOutput { exit_code: Some(output.is_error.into()), ..output },
+        // As the program `lua` ends. An ordinary error is a failed look, as exit code 1 is for bash.
+        Ok(output) => ToolOutput { exit_code: Some(output.exit_code.unwrap_or(if output.is_error { 1 } else { 0 })), ..output },
         Err(_) => ToolOutput::error(String::new()),
     }
 }
@@ -1308,7 +1312,7 @@ impl Tend {
             match &look {
                 Look::Yes(..) => _ = self.there.get_or_insert_with(Timestamp::now),
                 Look::No(_) => self.there = None,
-                Look::First(_) | Look::Failed { .. } => {}
+                Look::First(_) | Look::Failed { .. } | Look::Over { .. } => {}
             }
             match look {
                 Look::Yes(due, events) if armed && !goes_on => {
@@ -1336,6 +1340,10 @@ impl Tend {
                 Look::First(lines) => {
                     self.record(What::Seen { lines })?;
                     self.draw(spec, WAITING, "", false).await;
+                }
+                Look::Over { why, text } => {
+                    self.draw(spec, THERE, &why, true).await;
+                    return Ok(Due { text, last: true, ..Due::new(Kind::Report, why) });
                 }
                 Look::Failed { why, text } if once => {
                     self.draw(spec, FAILED, &why, true).await;
@@ -1377,7 +1385,7 @@ impl Tend {
                 },
                 Look::No(_) | Look::First(_) => return self.record(What::Gone),
                 // Better what was there than nothing.
-                Look::Failed { .. } => {}
+                Look::Failed { .. } | Look::Over { .. } => {}
             }
         }
         if let Some(command) = trigger.spec.run.as_ref().filter(|_| due.kind != Kind::Report) {
@@ -1641,7 +1649,8 @@ impl Tool for Create {
                     "watch": {
                         "type": "string",
                         "description": "A bash script that prints a list, one line for each thing, with its id. It fires for \
-                                        lines that were not there before, so leave out what always changes, such as ages"
+                                        lines that were not there before, so leave out what always changes, such as ages. Exit 1 is a failed look, \
+                                        and it goes on looking; another exit code ends it, with what it printed told once (`os.exit(2)` in Lua)"
                     },
                     "every": {
                         "type": "integer", "minimum": 1,
@@ -1669,8 +1678,8 @@ impl Tool for Create {
                                         big, as it stays until the user goes on: `{{banner=\"good\", title=\"CI passed\", text=\"5 checks\"}}` is green with a \
                                         tick, `bad` is red with an exclamation mark, also `warn` and `accent`. Other parts are such as \
                                         `{{line={{{{text=\"● \", style=\"good\"}}, \"lint\"}}}}` and `{{chart=\"spark\", series={{{{\"ms\", state.ms}}}}}}`; {} has all, under Views. \
-                                        It has `output` (all that the script printed, so print what it needs), `phase` (`waiting`, or for `wait_for` `there`; \
-                                        `failed`), `why` it failed, `now` in seconds, and `state`, a table kept between looks; no tools. \
+                                        It has `output` (all that the script printed, so print what it needs), `phase` (`waiting`; `there`, of a `watch` once \
+                                        its script ended it; `failed`), `why` it failed or ended, `now` in seconds, and `state`, a table kept between looks; no tools. \
                                         It must take any output, also none", ui::GUIDE_PATH)
                     },
                     "quiet": {"type": "boolean", "description": "With `wait_for` or `watch`: only show the panel, and never tell you, for when the user just wants to see it"},

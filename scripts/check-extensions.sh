@@ -71,7 +71,7 @@ ok "and the panel is gone" "$(gone 3 '• ci  waiting')" 0
 sleep .5; ok "the model answers" "$(n LAST-LINE)" 2
 ok "the session says who spoke" "$(cat "$T"/home/sessions/*/*.jsonl | grep -c '<from extension=')" 1
 key 'lua:print(trigger("broken", {wait_for = "test -e green2 && echo green || exit 1", fail_for = "test -e failed && echo it has failed || exit 1", prompt = "Look into it"}))' Enter; ok "a wait can have a failure check" "$(until_ 5 'The trigger `broken` is set.' > /dev/null; sleep .1; n 'The trigger `broken` is set.')" 2
-touch failed; ok "its failure wakes the agent" "$(until_ 5 'its failure check succeeded' > /dev/null; shot | grep -c '^it has failed')" 1; ok "and ends the wait" "$(gone 3 '• broken  waiting')" 0
+touch failed; ok "its failure wakes the agent" "$(until_ 5 'About the trigger `broken`' > /dev/null; sleep .3; shot | grep -c '^it has failed')" 1; ok "and ends the wait" "$(gone 3 '• broken  waiting')" 0
 key 'lua:print(trigger("bad", {wait_for = "echo oops; exit 3", fail_for = "never: the check itself fails loudly"}))' Enter; ok "a script that fails is refused" "$(until_ 5 'the script failed (exit code 3): oops' > /dev/null; sleep .3; n 'the script failed (exit code 3): oops')/$(n 'The trigger `bad`')" 2/0
 sleep .5; key 'lua:trigger("soon", {at = "+1s", prompt = "Stretch"})' Enter; ok "a time" "$(until_ 6 '^Stretch' > /dev/null; until_ 6 'The trigger `soon` fired: it is ')" 1
 sleep .5; key 'lua:trigger("copy", {at = "+1s", run = "touch ran"})' Enter; for _ in $(seq 50); do [ -e ran ] && break; sleep .1; done; ok "a command" "$(ls ran)/$(n 'he trigger `copy` fired')" ran/0
