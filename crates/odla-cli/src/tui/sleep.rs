@@ -191,6 +191,7 @@ mod tests {
         assert_eq!(woken.seen.width, 46);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_draft_comes_back_from_its_file() {
         // Larger than any pipe, and starting with a dash, as a draft may.

@@ -1237,6 +1237,7 @@ fn reopen(t: &mut Fixture, writer: &Arc<Script>, judge: Option<Arc<DecisionModel
 
 #[tokio::test]
 async fn a_written_summary_survives_a_reload() {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let steps = vec![Step::Fill("one", 440), Step::Fill("two", 450), Step::Say("three")];
     let (mut t, writer) = with_writer(steps, vec![Step::Say("S")], None, None);
@@ -1244,6 +1245,7 @@ async fn a_written_summary_survives_a_reload() {
     t.turn("second").await;
     t.logged(WRITTEN, 1).await;
     let file = t.path.with_extension("summary");
+    #[cfg(unix)]
     assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     let old = std::fs::read(&file).unwrap();
 
