@@ -46,6 +46,11 @@ prompt: "Address the new comments"
   must not make every old comment look new afterwards.
 - `within` is a prediction, in seconds. When a `wait_for` has not fired by then, it ends
   and the agent is told.
+- `fail_for` (with `wait_for`) is required at creation, or an explicit `never: <why it cannot fail>`:
+  a second script looked at only while the first exits 1; exiting 0 ends the wait as a failure,
+  with its output, through the same path as a script that fails. Without it, a failure that exits 1
+  is indistinguishable from still waiting until `within`. The reason for `never` is stored and
+  shown with the trigger, so leaving it out is a visible claim, not a silent default.
 - The names are not `until`, `in` and `repeat`, as those are words of Lua.
 - Times are compared with the wall clock, as a sleeping Mac stops the other one. What was
   missed while asleep or closed runs once, however often it was missed.
