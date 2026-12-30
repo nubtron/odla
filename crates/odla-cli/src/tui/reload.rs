@@ -89,7 +89,7 @@ pub fn ghost(binary: &Path) -> PathBuf {
     }
     #[cfg(not(windows))]
     {
-        return binary.with_file_name("odla-ghost");
+        binary.with_file_name("odla-ghost")
     }
 }
 
