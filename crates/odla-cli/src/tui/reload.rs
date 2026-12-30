@@ -26,8 +26,7 @@ impl Tool for Reload {
         ToolSpec {
             name: TOOL_NAME.into(),
             description: "Request /reload: rebuild and install Odla from its trusted checkout and resume this \
-                          session once idle. Use only if the user asks to reload Odla, and then at once: \
-                          no tests, linters or other checks first.".into(),
+                          session once idle.".into(),
             parameters: json!({"type": "object", "additionalProperties": false, "properties": {
                 "quick": {"type": "boolean", "description": "/reload-quick instead: a less optimised build, in seconds"},
             }}),
