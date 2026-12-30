@@ -31,8 +31,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, Event as Input, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags, poll, read,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event as Input, KeyCode, KeyEvent,
+    KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags, poll, read,
 };
 use crossterm::{cursor, execute, terminal};
 use ratatui::style::{Color, Modifier, Style};
@@ -153,7 +154,7 @@ impl RawMode {
         } else {
             let _ = execute!(out, PopKeyboardEnhancementFlags);
         }
-        let _ = execute!(out, DisableBracketedPaste, cursor::Show);
+        let _ = execute!(out, DisableBracketedPaste, DisableMouseCapture, cursor::Show);
         drop(out);
         let _ = terminal::disable_raw_mode();
     }
@@ -216,6 +217,12 @@ fn read_inputs() -> Inputs {
 pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: Option<String>, before: Before) -> anyhow::Result<()> {
     let mut raw = RawMode::enter()?;
     let mut screen = Screen::new(stdout());
+    // Before the thread that reads inputs starts: it owns crossterm's reader
+    // after that, and this asks the terminal itself. Where the cursor rests
+    // says where a click in a dialog falls, see `Screen::draw`.
+    if let Ok((_, row)) = cursor::position() {
+        screen.resume_row(usize::from(row));
+    }
     let mut signals = Signals::new()?;
     let asks = setup.unanswered() && !is_child();
     // Keys typed before the question can be seen are no answer to it.
@@ -584,6 +591,10 @@ struct App {
     approval: Option<(Approval, String)>,
     /// The one of an extension.
     dialog: Option<dialog::Open>,
+    /// First row of the dialog as last drawn, and rows of it drawn: where a
+    /// click falls in it, if both are known.
+    dialog_top: Option<usize>,
+    dialog_rows: usize,
     last_key: Option<Instant>,
     last_escape: Option<Instant>,
     /// There while a command's or skill's name is typed.
@@ -716,6 +727,8 @@ impl App {
             question: None,
             approval: None,
             dialog: None,
+            dialog_top: None,
+            dialog_rows: 0,
             last_key: None,
             last_escape: None,
             menu: None,
@@ -1222,7 +1235,22 @@ impl App {
             }
         }
         screen.title(self.title.as_ref().map(|(_, title)| title.as_str()))?;
-        screen.draw(size, &done, &self.live(size.0.max(1).into(), size.1.into()))?;
+        let live = self.live(size.0.max(1).into(), size.1.into());
+        screen.mouse(self.dialog.is_some())?;
+        screen.draw(size, &done, &live)?;
+        // Where the dialog starts on the terminal, for a click in it: the
+        // cursor rests at the last live row, and the dialog is the last of them
+        // (or the last rows that fit, when what is above it takes the rest).
+        let room = usize::from(size.1).saturating_sub(1).max(1);
+        let drawn = live.len().min(room);
+        self.dialog_top = match (self.dialog.as_ref(), screen.cursor_row()) {
+            (Some(_), Some(last)) if drawn > 0 => {
+                let shown = self.dialog_rows.min(drawn);
+                Some((last + 1).saturating_sub(drawn) + drawn - shown)
+            }
+            _ => None,
+        };
+        self.dialog_rows = if self.dialog.is_some() { self.dialog_rows.min(drawn) } else { 0 };
         Ok(())
     }
 
@@ -1332,7 +1360,9 @@ impl App {
             return lines;
         }
         if let Some(open) = &self.dialog {
-            lines.extend(open.lines());
+            let shown = open.lines();
+            self.dialog_rows = shown.len();
+            lines.extend(shown);
             return lines;
         }
         if let Some(picker) = &self.picker {
@@ -1759,9 +1789,29 @@ impl App {
                     self.update_menu();
                 }
             }
+            Input::Mouse(mouse) => {
+                if let Some(click) = self.click(mouse)
+                    && let Some(open) = &self.dialog {
+                    self.agent.send(Command::Dialog { id: open.id, input: click });
+                }
+            }
             _ => {}
         }
         Ok(())
+    }
+
+    /// A left click in the dialog as last drawn, told as a [`DialogInput`] tells it.
+    fn click(&mut self, mouse: MouseEvent) -> Option<DialogInput> {
+        if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            return None;
+        }
+        let (x, y) = dialog::click(mouse.column, mouse.row, self.dialog_top?, self.dialog_rows)?;
+        let last = self.last_key;
+        let Some(open) = &mut self.dialog else { return None };
+        if !open.click(last) {
+            return None;
+        }
+        Some(DialogInput::Click { x, y })
     }
 
     fn act(&mut self, action: Action) {

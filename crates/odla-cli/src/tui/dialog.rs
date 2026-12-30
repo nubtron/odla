@@ -29,9 +29,19 @@ impl Open {
     /// What `key` is to the extension, if it is meant for the dialog. `last` is when
     /// the one before it was typed.
     pub fn key(&mut self, key: KeyEvent, last: Option<Instant>) -> Option<Press> {
+        if self.accepts(last) { press(key) } else { None }
+    }
+
+    /// Whether a click may answer it yet, as in `key`: one meant for the
+    /// terminal just before the dialog was shown does not.
+    pub fn click(&mut self, last: Option<Instant>) -> bool {
+        self.accepts(last)
+    }
+
+    fn accepts(&mut self, last: Option<Instant>) -> bool {
         self.ready |= last.is_none_or(|last| last.elapsed() >= PAUSE);
         // It cannot be an answer to what is not shown yet.
-        if self.ready && !self.view.0.is_empty() { press(key) } else { None }
+        self.ready && !self.view.0.is_empty()
     }
 
     pub fn lines(&self) -> Vec<Line<'static>> {
@@ -53,6 +63,13 @@ impl Open {
 /// The room in a terminal of this size, whose first row stays free.
 pub fn area(width: u16, height: u16) -> Area {
     Area { width: width.max(1).into(), height: usize::from(height).saturating_sub(1).max(1) }
+}
+
+/// A click at (`column`, `row`) in a dialog drawn `rows` rows from `top` down,
+/// as 0-based columns and rows in it. `None` outside those rows.
+pub fn click(column: u16, row: u16, top: usize, rows: usize) -> Option<(usize, usize)> {
+    let y = usize::from(row).checked_sub(top)?;
+    (y < rows).then(|| (usize::from(column), y))
 }
 
 pub fn press(key: KeyEvent) -> Option<Press> {
@@ -109,5 +126,17 @@ mod tests {
         let shown = |height| Open { view: view.clone(), ..Open::new(1, area(20, height)) }.lines().iter().map(Line::to_string).collect::<Vec<_>>();
         assert_eq!(shown(4), ["1", "… 3 more lines", "yes or no"]);
         assert_eq!(shown(9), ["1", "2", "3", "4", "yes or no"]);
+    }
+
+    #[test]
+    fn a_click_in_the_dialog_as_drawn() {
+        assert_eq!(click(3, 7, 5, 4), Some((3, 2)));
+        assert_eq!(click(3, 4, 5, 4), None);
+        assert_eq!(click(3, 9, 5, 4), None);
+        // A click meant for the terminal just before it opened does not answer.
+        let mut open = Open { view: "Sure?".into(), ..Open::new(1, area(80, 24)) };
+        let recent = Instant::now().checked_sub(Duration::from_millis(10));
+        assert!(!open.click(recent));
+        assert!(open.click(None));
     }
 }

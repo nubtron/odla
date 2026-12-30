@@ -55,6 +55,10 @@ pub struct Area {
 pub enum Input {
     Key(Press),
     Paste(String),
+    /// A left click at (`x`, `y`): 0-based columns and rows from the top-left
+    /// of the dialog as drawn, the front end's title line included where it
+    /// adds one. A front end without a mouse never sends it.
+    Click { x: usize, y: usize },
     /// There is another [`Dialog::area`] now, so show another view if that matters.
     Resize(Area),
     /// The user closed it with Ctrl+C, or there is nobody to ask. Nothing follows.
@@ -110,7 +114,7 @@ impl Dialog {
                 }
                 Input::Closed => return None,
                 // It cannot be about what is not there yet.
-                Input::Key(_) | Input::Paste(_) => {}
+                Input::Key(_) | Input::Paste(_) | Input::Click { .. } => {}
             }
         }
     }

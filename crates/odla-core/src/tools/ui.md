@@ -21,7 +21,7 @@ ui.close()
 return verdict
 ```
 
-It takes the place of the prompt and gets all keys. The script is the loop: show a view, wait for a
+It takes the place of the prompt and gets all keys and clicks. The script is the loop: show a view, wait for a
 key, show the next one. That takes no turns of yours, so do all the user may want in one script,
 and return only what you need to know.
 
@@ -29,7 +29,12 @@ and return only what you need to know.
 - `ui.next()` waits for a key and returns its name: `"a"`, `"A"`, `"space"`, `"enter"`, `"esc"`, `"tab"`,
   `"shift+tab"`, `"backspace"`, `"delete"`, `"up"`, `"down"`, `"left"`, `"right"`, `"home"`, `"end"`, `"pageup"`,
   `"pagedown"`, `"f1"`, `"ctrl+x"`, `"alt+x"`. Also `"paste"`, with the text as a second value, and `"resize"`:
-  show the view again if it depends on the size. `ui.next(0.5)` returns `"timeout"` after so many seconds.
+  show the view again if it depends on the size. Also `"click"`, with its column and row as third and fourth
+  values (`local key, _, x, y = ui.next()`): counted from 1, from the top-left of the dialog as drawn, the
+  title line included, so what is drawn on the first row of a view is clicked at `y = 2`. While a dialog is
+  open the mouse is captured for it, so the terminal's own selection and links wait until it closes; a click
+  outside what is drawn does not reach it. In `choose` and `input` a click does nothing. `ui.next(0.5)`
+  returns `"timeout"` after so many seconds.
 - `ui.choose(view, options, {at=, keys=, row=})` has the user pick one of a list of texts, with the arrows
   and Enter. Returns its number, or nil after Esc. `at` is the one selected first, `keys = "yn"`
   gives each a letter, and `row = true` puts them next to each other.

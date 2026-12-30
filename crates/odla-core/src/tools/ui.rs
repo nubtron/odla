@@ -147,6 +147,8 @@ impl Screen {
                 let got = match input {
                     Input::Key(press) => json!({"key": name(press)}),
                     Input::Paste(text) => json!({"key": "paste", "text": text}),
+                    // Lua counts from 1, as `choose` does.
+                    Input::Click { x, y } => json!({"key": "click", "x": x + 1, "y": y + 1}),
                     Input::Resize(_) => json!({"key": "resize"}),
                     Input::Closed => {
                         self.refused = true;
@@ -176,7 +178,7 @@ impl Screen {
                             self.refused = true;
                             return self.data(json!({}));
                         }
-                        Input::Paste(_) | Input::Resize(_) => {}
+                        Input::Paste(_) | Input::Resize(_) | Input::Click { .. } => {}
                     }
                 }
             }
@@ -193,7 +195,7 @@ impl Screen {
                         Input::Key(Press { key: Key::Esc, .. }) => return self.data(json!({})),
                         Input::Key(press) => drop(field.key(press)),
                         Input::Paste(text) => field.paste(&text),
-                        Input::Resize(_) => {}
+                        Input::Resize(_) | Input::Click { .. } => {}
                         Input::Closed => {
                             self.refused = true;
                             return self.data(json!({}));
