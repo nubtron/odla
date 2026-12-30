@@ -496,6 +496,15 @@ impl Host {
         all.iter().find_map(|(extension, _)| extension.provider_color(provider))
     }
 
+    /// The human-readable name the extensions give the tmux pane `pane`, such
+    /// as `%5`. The first to give one wins; `None` when none does, as outside
+    /// tmux. It only looks up what an extension has gathered, so it is safe to
+    /// ask while drawing.
+    pub fn pane_name(&self, pane: &str) -> Option<String> {
+        let all = self.shared.link.lock().unwrap().extensions.as_ref().and_then(Weak::upgrade)?;
+        all.iter().find_map(|(extension, _)| extension.pane_name(pane, self))
+    }
+
     /// Show a few words in the status bar for as long as they hold. Each extension has
     /// one place. What has no style is as dim as the rest there.
     pub fn status(&self, text: Option<Line>) {

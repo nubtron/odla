@@ -9,6 +9,7 @@ extensions.triggers = {every = 60, sure_no = 0.25, judging = 30, judged = 100}
 extensions.agents = {limit = 50}   -- messages; see below
 extensions["pr-guard"] = {allowed = {"me/my-project"}} -- off unless set; see below
 extensions["provider-colors"] = {openrouter = "#a277d6"} -- colour of a provider's models; see below
+extensions["pane-names"] = {every = 5}   -- seconds between looks at the tmux panes; see below
 ```
 
 A mistake in one of these turns off only the extension it is about, and is shown at the start
@@ -156,6 +157,14 @@ A mistake in one of these turns off only the extension it is about, and is shown
   `extensions["provider-colors"] = false` for the plain blue every model had.
   A colour that is not like that turns only this extension off.
 
+- `pane-names` gives each tmux pane a human-readable name, such as its window
+  and what runs there, or the kind and task of the agent in it, where a bare
+  id such as `%113` would mean little. It looks at the panes every few seconds
+  (`every`, as above), keeps a name after its pane closes, and gets those of
+  this session's closed job panes back from their records, so that an old reply
+  still says which pane it meant. The id stays beside the name, and is what
+  commands keep using. Outside tmux there are no panes to name.
+
 To add one, implement `Extension` in a module of `crates/odla-core/src/extension`
 and add it to the list there. In a fork, use the directory `local` there, which odla
 itself never changes, so that merges have no conflicts. It is made by a function that gets a
@@ -190,7 +199,7 @@ and Markdown. The interface draws it, so an extension needs no change there.
 `host.panel(key, place, view)` keeps one above or below the prompt until
 `close_panel(key)`, such as a summary or the state of a monitor. Spinners and the
 time since something started move by themselves.
-`provider_color(provider)` in the trait says the colour a provider's models are shown in, such as in the status bar and `/model`; the first extension to give one wins, and `host.provider_color(provider)` asks them all. `provider-colors` is one such extension, and `host.extension::<ProviderColors>()` gives it to another extension.
+`provider_color(provider)` in the trait says the colour a provider's models are shown in, such as in the status bar and `/model`; the first extension to give one wins, and `host.provider_color(provider)` asks them all. `provider-colors` is one such extension, and `host.extension::<ProviderColors>()` gives it to another extension. `pane_name(pane)` in the trait says a human-readable name for a tmux pane, such as `%5`; the first extension to give one wins, and `host.pane_name(pane)` asks them all. The interface shows it beside the id in the agents tree, in `/agents`, in what opening a pane shows, and in shown replies, where core puts it after the id, so that no extension has to rewrite a reply to name a pane. Answer from what is gathered in the background, as `pane-names` does from `tmux::all_panes()` in `tools::tmux`: the interface asks while it draws, so it must be quick. `PaneInfo` there is one pane as tmux lists it.
 `host.status(line)` puts a few words in the status bar, and `host.title(title)` names the
 terminal's window or tab. `host.name_session(name)` names the session in `/resume`, for good
 or until it is changed; `None` goes back to the first prompt. A `Span` can be a `link` to a web page, in terminals that

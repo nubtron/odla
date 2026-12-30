@@ -378,6 +378,67 @@ async fn place(owner: &str, cwd: &Path, script: &Path) -> anyhow::Result<String>
     tmux(&[&["new-window", "-d", "-a", "-t", window, "-n", &name], &rest[..]].concat()).await
 }
 
+/// One pane of the tmux server, as [`all_panes`] tells it. What an extension
+/// makes of it is its name for the pane; see [`crate::extension::Extension::pane_name`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PaneInfo {
+    /// The pane's id, such as `%5`.
+    pub id: String,
+    /// Its window as `index:name`.
+    pub window: String,
+    /// The pane's title; tmux defaults it to the host name.
+    pub title: String,
+    /// The directory the pane is in.
+    pub cwd: PathBuf,
+    /// The program running in it.
+    pub command: String,
+    /// On a pane opened for an agent: the kind of agent and the start of its task.
+    pub agent: Option<String>,
+    /// Whether odla opened the pane, for a command or an agent.
+    pub owner: bool,
+}
+
+/// Field separator in [`all_panes`]: titles and tasks may hold any other character.
+const SEPARATOR: char = '\u{1f}';
+
+/// Every pane of the tmux server. An extension that names panes asks this in
+/// the background, from time to time, and answers [`crate::Host::pane_name`]
+/// from what it got.
+pub(crate) async fn all_panes() -> anyhow::Result<Vec<PaneInfo>> {
+    let format = format!("#{{pane_id}}{SEPARATOR}#{{window_index}}:#{{window_name}}{SEPARATOR}#{{pane_title}}{SEPARATOR}#{{pane_current_path}}{SEPARATOR}#{{pane_current_command}}{SEPARATOR}#{{=80:{AGENT}}}{SEPARATOR}#{{?{OWNER},1,0}}");
+    Ok(parse_panes(&tmux(&["list-panes", "-a", "-F", &format]).await?))
+}
+
+/// Those of [`all_panes`], as it lists them.
+fn parse_panes(text: &str) -> Vec<PaneInfo> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(7, SEPARATOR);
+            let pane = PaneInfo {
+                id: fields.next()?.to_owned(),
+                window: fields.next()?.to_owned(),
+                title: fields.next()?.to_owned(),
+                cwd: PathBuf::from(fields.next()?),
+                command: fields.next()?.to_owned(),
+                agent: fields.next().filter(|agent| !agent.is_empty()).map(str::to_owned),
+                owner: fields.next() == Some("1"),
+            };
+            is_id(&pane.id).then_some(pane)
+        })
+        .collect()
+}
+
+/// What `session` started in `pane`, as its job record says, also after the pane
+/// closed: `command ...` for a command, the kind and task for an agent.
+pub(crate) fn job_about(session: &str, pane: &str) -> Option<String> {
+    record::of(session, pane)?.about()
+}
+
+/// The panes of this tmux server that `session` started a job in, open or closed.
+pub(crate) fn job_panes(session: &str) -> Vec<String> {
+    record::all(session).into_iter().filter(|job| job.is_here()).map(|job| job.pane()).collect()
+}
+
 /// An agent that was started here, with those that it started.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgentPane {
@@ -476,7 +537,12 @@ impl Opener {
         self.host.opened().notify_one();
         self.host.look_for_agents();
         match opened {
-            Ok(pane) => ToolOutput::ok(pane),
+            // The text stays the id, for whoever is told to use it in a pane;
+            // what is shown gains the name an extension gives it, when it has one already.
+            Ok(pane) => match self.host.pane_name(&pane) {
+                Some(label) => ToolOutput::ok(pane.clone()).shown(format!("{pane} · {label}").into()),
+                None => ToolOutput::ok(pane),
+            },
             Err(error) => ToolOutput::error(format!("Could not open a pane: {error:#}")),
         }
     }
@@ -959,6 +1025,20 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         assert!(text.contains("\nexport ODLA_T='it'\\''s'\n") && text.contains("\nunset HOME\n"), "{text}");
         assert!(!text.contains("export HOME=") && !text.contains("a;b"));
+    }
+
+    #[test]
+    fn panes_are_read_as_they_are_listed() {
+        let sep = SEPARATOR.to_string();
+        let joined = |fields: [&str; 7]| fields.join(&sep);
+        let text = format!("{}\n{}\n{}", joined(["%113", "5:chezmoi/jobs", "host", "/workstation-config", "bash", "", "1"]), joined(["%42", "4:chezmoi", "π - odla", "/odla", "odla", "scout look | here", "1"]), joined(["nope", "0:x", "", "/", "zsh", "", ""]));
+        assert_eq!(
+            parse_panes(&text),
+            [
+                PaneInfo { id: "%113".into(), window: "5:chezmoi/jobs".into(), title: "host".into(), cwd: PathBuf::from("/workstation-config"), command: "bash".into(), agent: None, owner: true },
+                PaneInfo { id: "%42".into(), window: "4:chezmoi".into(), title: "π - odla".into(), cwd: PathBuf::from("/odla"), command: "odla".into(), agent: Some("scout look | here".into()), owner: true },
+            ]
+        );
     }
 
     #[test]
