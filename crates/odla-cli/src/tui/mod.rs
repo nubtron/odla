@@ -346,29 +346,13 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
         if let Some(Reload { build, quick, all, force, only_ghost, .. }) = app.build.take() {
             app.building = Some(Instant::now());
             app.draw(&mut screen)?;
-            let install = reload::install(&build, quick);
-            tokio::pin!(install);
-            let installed = loop {
-                tokio::select! {
-                    result = &mut install => break Some(result),
-                    input = inputs.recv() => match input {
-                        Some(Ok(Input::Key(key))) if key.kind != KeyEventKind::Release &&
-                            (key.code == KeyCode::Esc || (key.code == KeyCode::Char('c') &&
-                                key.modifiers.contains(KeyModifiers::CONTROL))) => break None,
-                        Some(Ok(Input::Resize(..))) => app.draw(&mut screen)?,
-                        Some(Ok(_)) => {},
-                        Some(Err(_)) | None => return Ok(()),
-                    },
-                    () = tokio::time::sleep(SPIN) => app.draw(&mut screen)?,
-                    () = until(app.reflow_at) => app.draw(&mut screen)?,
-                    _ = &mut signals.hangup => return Ok(()),
-                    _ = &mut signals.terminate => return Ok(()),
-                }
-            };
+            let installed = wait_install(&mut app, &mut screen, &mut inputs, &mut signals, &build, quick).await?;
             app.building = None;
             match installed {
-                Some(Ok(_)) if only_ghost => {}
-                Some(Ok(binary)) => {
+                Waited::Gone => return Ok(()),
+                Waited::Cancelled => app.note("Reload cancelled.", dim()),
+                Waited::Done(Ok(_)) if only_ghost => {}
+                Waited::Done(Ok(binary)) => {
                     if all {
                         let (told, missed) = restart_others(&binary).await;
                         app.note(&format!("{told} other sessions reload once they are free."), dim());
@@ -384,8 +368,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                         app.restart = Some((binary, true));
                     }
                 }
-                Some(Err(error)) => app.note(&format!("{error:#}"), Style::new().fg(Color::Red)),
-                None => app.note("Reload cancelled.", dim()),
+                Waited::Done(Err(error)) => app.note(&format!("{error:#}"), Style::new().fg(Color::Red)),
             }
         }
         if let Some(asked) = app.sleepy.take()
@@ -402,37 +385,11 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
             }
         }
         if let Some(server) = app.login.take() {
-            let (page_tx, mut page) = mpsc::unbounded_channel::<String>();
-            let (paste, mut pasted) = mpsc::unbounded_channel::<String>();
-            let mut show = move |page: &str| drop(page_tx.send(page.to_owned()));
-            let mut login = server.login(&mut show, Box::pin(async move { pasted.recv().await.unwrap_or_default() }));
-            app.note(&format!("Signing in to {}", server.name), dim());
-            let result = loop {
-                app.draw(&mut screen)?;
-                tokio::select! {
-                    result = &mut login => break Some(result),
-                    Some(page) = page.recv() => {
-                        open_page(&page);
-                        app.note(&format!("Sign in at this page:\n{page}\nIf the browser is on another computer, paste the address that it ends at here."), Style::new());
-                    }
-                    input = inputs.recv() => match input {
-                        Some(Ok(Input::Key(key))) if key.kind != KeyEventKind::Release &&
-                            (key.code == KeyCode::Esc || (key.code == KeyCode::Char('c') &&
-                                key.modifiers.contains(KeyModifiers::CONTROL))) => break None,
-                        Some(Ok(Input::Paste(text))) => drop(paste.send(text)),
-                        Some(Ok(_)) => {},
-                        Some(Err(_)) | None => return Ok(()),
-                    },
-                    // It is drawn above.
-                    () = until(app.reflow_at.into_iter().chain(app.recent_at).chain(app.jobs_at).min()) => {}
-                    _ = &mut signals.hangup => return Ok(()),
-                    _ = &mut signals.terminate => return Ok(()),
-                }
-            };
-            match result {
-                Some(Ok(())) => app.note(&format!("Signed in to {}.", server.name), dim()),
-                Some(Err(error)) => app.note(&format!("{error:#}"), Style::new().fg(Color::Red)),
-                None => app.note("Not signed in.", dim()),
+            match sign_in(&mut app, &mut screen, &mut inputs, &mut signals, &server).await? {
+                Waited::Gone => return Ok(()),
+                Waited::Done(Ok(())) => app.note(&format!("Signed in to {}.", server.name), dim()),
+                Waited::Done(Err(error)) => app.note(&format!("{error:#}"), Style::new().fg(Color::Red)),
+                Waited::Cancelled => app.note("Not signed in.", dim()),
             }
         }
         dirty = true;
@@ -454,6 +411,72 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
         println!("\x1b[2mTo resume this session:\x1b[0m\n{}{more} --session {name}", env!("CARGO_PKG_NAME"));
     }
     Ok(())
+}
+
+/// Build and install a reload, drawn while it runs, until it is done or the
+/// user cancels it with Esc or Ctrl+C. Nothing else is listened to: what
+/// comes in meanwhile waits, as it did in the loop this was.
+async fn wait_install(
+    app: &mut App,
+    screen: &mut Screen<Stdout>,
+    inputs: &mut Inputs,
+    signals: &mut Signals,
+    build: &reload::Build,
+    quick: bool,
+) -> anyhow::Result<Waited<anyhow::Result<PathBuf>>> {
+    let install = reload::install(build, quick);
+    tokio::pin!(install);
+    Ok(loop {
+        tokio::select! {
+            result = &mut install => break Waited::Done(result),
+            input = inputs.recv() => match input {
+                Some(Ok(Input::Key(key))) if cancels(&key) => break Waited::Cancelled,
+                Some(Ok(Input::Resize(..))) => app.draw(screen)?,
+                Some(Ok(_)) => {},
+                Some(Err(_)) | None => break Waited::Gone,
+            },
+            () = tokio::time::sleep(SPIN) => app.draw(screen)?,
+            () = until(app.reflow_at) => app.draw(screen)?,
+            _ = &mut signals.hangup => break Waited::Gone,
+            _ = &mut signals.terminate => break Waited::Gone,
+        }
+    })
+}
+
+/// Sign in to a server, opening each page it gives and taking the address it
+/// ends at from what is pasted, until it is done or cancelled as above.
+async fn sign_in(
+    app: &mut App,
+    screen: &mut Screen<Stdout>,
+    inputs: &mut Inputs,
+    signals: &mut Signals,
+    server: &Arc<Server>,
+) -> anyhow::Result<Waited<anyhow::Result<()>>> {
+    let (page_tx, mut page) = mpsc::unbounded_channel::<String>();
+    let (paste, mut pasted) = mpsc::unbounded_channel::<String>();
+    let mut show = move |page: &str| drop(page_tx.send(page.to_owned()));
+    let mut login = server.login(&mut show, Box::pin(async move { pasted.recv().await.unwrap_or_default() }));
+    app.note(&format!("Signing in to {}", server.name), dim());
+    Ok(loop {
+        app.draw(screen)?;
+        tokio::select! {
+            result = &mut login => break Waited::Done(result),
+            Some(page) = page.recv() => {
+                open_page(&page);
+                app.note(&format!("Sign in at this page:\n{page}\nIf the browser is on another computer, paste the address that it ends at here."), Style::new());
+            }
+            input = inputs.recv() => match input {
+                Some(Ok(Input::Key(key))) if cancels(&key) => break Waited::Cancelled,
+                Some(Ok(Input::Paste(text))) => drop(paste.send(text)),
+                Some(Ok(_)) => {},
+                Some(Err(_)) | None => break Waited::Gone,
+            },
+            // It is drawn above.
+            () = until(app.reflow_at.into_iter().chain(app.recent_at).chain(app.jobs_at).min()) => {}
+            _ = &mut signals.hangup => break Waited::Gone,
+            _ = &mut signals.terminate => break Waited::Gone,
+        }
+    })
 }
 
 /// Go on with this session in `binary`. Returns only if that fails.
@@ -509,6 +532,21 @@ async fn ask(setup: &mut Setup, screen: &mut Screen<Stdout>, inputs: &mut Inputs
     }
 }
 
+/// How a wait that a key can end turned out. `Gone` is the terminal or a
+/// signal, where the caller returns at once, as each wait did on the spot.
+enum Waited<T> {
+    Done(T),
+    Cancelled,
+    Gone,
+}
+
+/// Whether `key` ends such a wait: Esc, or Ctrl+C, on press and repeat.
+fn cancels(key: &KeyEvent) -> bool {
+    key.kind != KeyEventKind::Release
+        && (key.code == KeyCode::Esc
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)))
+}
+
 /// Wait until `at`, or for ever without one.
 async fn until(at: Option<Instant>) {
     match at {
@@ -529,6 +567,40 @@ struct Reload {
     by_model: bool,
     /// Whether this odla is new already, and only `odla-ghost` is missing.
     only_ghost: bool,
+}
+
+/// Which of the overlays that take the prompt is in front, in the order they
+/// take the screen and the keys: an extension's dialog first, then leaving
+/// for the tree, then the pickers and questions of our own. Several can be
+/// set at once (a dialog opens over a question), and this says which is
+/// shown and answers; the others wait underneath. The menu is not one of
+/// these: it sits under the editor, and blocks nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Front {
+    Dialog,
+    Leaving,
+    Picker,
+    Answers,
+    Approval,
+    Question,
+}
+
+fn front_of(dialog: bool, leaving: bool, picker: bool, answers: bool, approval: bool, question: bool) -> Option<Front> {
+    if dialog {
+        Some(Front::Dialog)
+    } else if leaving {
+        Some(Front::Leaving)
+    } else if picker {
+        Some(Front::Picker)
+    } else if answers {
+        Some(Front::Answers)
+    } else if approval {
+        Some(Front::Approval)
+    } else if question {
+        Some(Front::Question)
+    } else {
+        None
+    }
 }
 
 struct App {
@@ -995,7 +1067,11 @@ impl App {
         };
         self.session = session.path.clone();
         self.agent = Agent::spawn(config, session, history);
-        if let Some(reason) = self.approval.as_ref().map(|_| WaitReason::Approval).or(self.question.as_ref().map(|_| WaitReason::Trust)) {
+        if let Some(reason) = match self.front() {
+            Some(Front::Approval) => Some(WaitReason::Approval),
+            Some(Front::Question) => Some(WaitReason::Trust),
+            _ => None,
+        } {
             self.agent.send(Command::UserWait(Some(reason)));
         }
         Ok(())
@@ -1305,8 +1381,7 @@ impl App {
         // where the idle prompt alone would look like nothing is left to come.
         self.jobs_at = None;
         if !self.asleep && self.working.is_none() && self.shell.is_none()
-            && self.dialog.is_none() && self.picker.is_none() && self.answers.is_none()
-            && self.question.is_none() && self.approval.is_none()
+            && !matches!(self.front(), Some(Front::Dialog | Front::Picker | Front::Answers | Front::Approval | Front::Question))
             && self.setup.shared.host.has_jobs()
         {
             // A call in a script resolves to the script's job, so a job is
@@ -1351,31 +1426,42 @@ impl App {
         } else if self.restart.is_some() && !self.can_restart() {
             lines.push(cut(Line::styled("New Odla installed · reloads when this session is free", dim()), width));
         }
-        if self.leaving.is_some() {
-            return lines;
-        }
-        if let Some(open) = &self.dialog {
-            let shown = open.lines();
-            self.dialog_rows = shown.len();
-            self.dialog_shown = Some(open.snapshot(&shown));
-            lines.extend(shown);
-            return lines;
-        }
-        if let Some(picker) = &self.picker {
-            lines.extend(picker.lines(width, height));
-            return lines;
-        }
-        if let Some(answers) = &self.answers {
-            lines.extend(answers.lines(width, height, self.keys.of(Action::Submit).as_deref()));
-            return lines;
-        }
-        if let Some((approval, _)) = &self.approval {
-            lines.extend(approval.lines(width));
-            return lines;
-        }
-        if let Some(question) = &self.question {
-            lines.extend(question.lines(width));
-            return lines;
+        match self.front() {
+            Some(Front::Leaving) => return lines,
+            Some(Front::Dialog) => {
+                if let Some(open) = &self.dialog {
+                    let shown = open.lines();
+                    self.dialog_rows = shown.len();
+                    self.dialog_shown = Some(open.snapshot(&shown));
+                    lines.extend(shown);
+                }
+                return lines;
+            }
+            Some(Front::Picker) => {
+                if let Some(picker) = &self.picker {
+                    lines.extend(picker.lines(width, height));
+                }
+                return lines;
+            }
+            Some(Front::Answers) => {
+                if let Some(answers) = &self.answers {
+                    lines.extend(answers.lines(width, height, self.keys.of(Action::Submit).as_deref()));
+                }
+                return lines;
+            }
+            Some(Front::Approval) => {
+                if let Some((approval, _)) = &self.approval {
+                    lines.extend(approval.lines(width));
+                }
+                return lines;
+            }
+            Some(Front::Question) => {
+                if let Some(question) = &self.question {
+                    lines.extend(question.lines(width));
+                }
+                return lines;
+            }
+            None => {}
         }
         if width >= 32 && height >= 23 && self.working.is_none() && self.editor.is_empty() {
             lines.extend(self.welcome(width, height));
@@ -1686,7 +1772,7 @@ impl App {
                 let last_key = self.last_key.replace(Instant::now());
                 let control = key.modifiers.contains(KeyModifiers::CONTROL);
                 if control && key.code == KeyCode::Char('c') {
-                    let picking = self.picker.is_some() || self.answers.is_some();
+                    let picking = matches!(self.front(), Some(Front::Picker | Front::Answers));
                     self.interrupt();
                     if picking {
                         self.unstash();
@@ -1695,17 +1781,23 @@ impl App {
                     return Ok(());
                 }
                 self.quit_asked = false;
-                if let Some(open) = &mut self.dialog {
-                    if let Some(press) = open.key(key, last_key) {
-                        self.agent.send(Command::Dialog { id: open.id, input: DialogInput::Key(press) });
+                let front = self.front();
+                match front {
+                    Some(Front::Dialog) => {
+                        if let Some(open) = &mut self.dialog
+                            && let Some(press) = open.key(key, last_key)
+                        {
+                            self.agent.send(Command::Dialog { id: open.id, input: DialogInput::Key(press) });
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
-                }
-                if self.leaving.is_some() {
-                    if key.code == KeyCode::Esc {
-                        self.stop();
+                    Some(Front::Leaving) => {
+                        if key.code == KeyCode::Esc {
+                            self.stop();
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
+                    _ => {}
                 }
                 // The keys that only change what is shown work also while a
                 // prompt of ours waits for an answer, a picker or /reply
@@ -1715,23 +1807,23 @@ impl App {
                     self.act(action);
                     return Ok(());
                 }
-                if self.picker.is_some() {
+                if front == Some(Front::Picker) {
                     self.pick_key(key);
                     self.unstash();
                     self.update_menu();
                     return Ok(());
                 }
-                if self.answers.is_some() {
+                if front == Some(Front::Answers) {
                     self.answers_key(key);
                     self.unstash();
                     self.update_menu();
                     return Ok(());
                 }
-                if self.approval.is_some() {
+                if front == Some(Front::Approval) {
                     self.approval_key(key);
                     return Ok(());
                 }
-                if self.question.is_some() {
+                if front == Some(Front::Question) {
                     self.trust_key(key);
                     return Ok(());
                 }
@@ -1770,15 +1862,27 @@ impl App {
             }
             Input::Paste(text) => {
                 self.last_escape = None;
-                if let Some(open) = &self.dialog {
-                    self.agent.send(Command::Dialog { id: open.id, input: DialogInput::Paste(text) });
-                } else if let Some(picker) = &mut self.picker {
-                    picker.paste(&text);
-                } else if let Some(answers) = &mut self.answers {
-                    answers.paste(&text);
-                } else if self.question.is_none() && self.approval.is_none() && self.leaving.is_none() {
-                    self.editor.paste(&text);
-                    self.update_menu();
+                match self.front() {
+                    Some(Front::Dialog) => {
+                        if let Some(open) = &self.dialog {
+                            self.agent.send(Command::Dialog { id: open.id, input: DialogInput::Paste(text) });
+                        }
+                    }
+                    Some(Front::Picker) => {
+                        if let Some(picker) = &mut self.picker {
+                            picker.paste(&text);
+                        }
+                    }
+                    Some(Front::Answers) => {
+                        if let Some(answers) = &mut self.answers {
+                            answers.paste(&text);
+                        }
+                    }
+                    Some(Front::Approval | Front::Question | Front::Leaving) => {}
+                    None => {
+                        self.editor.paste(&text);
+                        self.update_menu();
+                    }
                 }
             }
             Input::Mouse(mouse) => {
@@ -1880,7 +1984,7 @@ impl App {
                 if matches!(name.as_str(), "model" | "mcp") {
                     match self.command(&name) {
                         // Empty list: leave /model ready for a full ID.
-                        Ok(_) if name == "model" && self.picker.is_none() && self.approval.is_none() => {}
+                        Ok(_) if name == "model" && !matches!(self.front(), Some(Front::Picker | Front::Approval)) => {}
                         Ok(_) => self.editor.set(""),
                         Err(error) => self.note(&format!("{error:#}"), Style::new().fg(Color::Red)),
                     }
@@ -1893,22 +1997,38 @@ impl App {
     }
 
     fn interrupt(&mut self) {
-        if let Some(open) = self.dialog.take() {
-            // It goes at once, whatever the extension does.
-            self.agent.send(Command::Dialog { id: open.id, input: DialogInput::Closed });
-        } else if self.picker.take().is_some() || self.answers.take().is_some() {
-        } else if self.question.take().is_some() || self.approval.take().is_some() {
-            self.agent.send(Command::UserWait(None));
-        } else if !self.editor.is_empty() {
-            self.editor.set("");
-        } else if self.shell.is_some() {
-            self.agent.send(Command::StopShell);
-        } else if self.working.is_some() {
-            self.stop();
-        } else if self.quit_asked {
-            self.quit = true;
-        } else {
-            self.quit_asked = true;
+        match self.front() {
+            Some(Front::Dialog) => {
+                // It goes at once, whatever the extension does.
+                if let Some(open) = self.dialog.take() {
+                    self.agent.send(Command::Dialog { id: open.id, input: DialogInput::Closed });
+                }
+            }
+            Some(Front::Picker) => drop(self.picker.take()),
+            Some(Front::Answers) => drop(self.answers.take()),
+            Some(Front::Approval) => {
+                drop(self.approval.take());
+                self.agent.send(Command::UserWait(None));
+            }
+            Some(Front::Question) => {
+                drop(self.question.take());
+                self.agent.send(Command::UserWait(None));
+            }
+            // Leaving is not interrupted here: Ctrl+C falls through to the
+            // editor and the work under it, as it did before.
+            Some(Front::Leaving) | None => {
+                if !self.editor.is_empty() {
+                    self.editor.set("");
+                } else if self.shell.is_some() {
+                    self.agent.send(Command::StopShell);
+                } else if self.working.is_some() {
+                    self.stop();
+                } else if self.quit_asked {
+                    self.quit = true;
+                } else {
+                    self.quit_asked = true;
+                }
+            }
         }
     }
 
@@ -1954,7 +2074,7 @@ impl App {
     /// Bring back the stashed prompt, unless that would replace another. While
     /// a picker or /reply is open it waits, as those may put a prompt in the editor.
     fn unstash(&mut self) {
-        if self.picker.is_none() && self.answers.is_none() && self.leaving.is_none() && self.editor.text().trim().is_empty() && let Some(text) = self.stash.take() {
+        if !matches!(self.front(), Some(Front::Picker | Front::Answers | Front::Leaving)) && self.editor.text().trim().is_empty() && let Some(text) = self.stash.take() {
             self.editor.set(&text);
         }
     }
@@ -2026,14 +2146,24 @@ impl App {
         self.is_free() || (self.restart.as_ref().is_some_and(|(_, draft)| *draft) && self.is_idle())
     }
 
+    /// The overlay in front, by `front_of`. Leaving is in it, although it
+    /// does not by itself stop the session being idle: the summarising it
+    /// waits for does, through `working`.
+    fn front(&self) -> Option<Front> {
+        front_of(
+            self.dialog.is_some(),
+            self.leaving.is_some(),
+            self.picker.is_some(),
+            self.answers.is_some(),
+            self.approval.is_some(),
+            self.question.is_some(),
+        )
+    }
+
     fn is_idle(&self) -> bool {
         self.working.is_none()
             && self.shell.is_none()
-            && self.picker.is_none()
-            && self.answers.is_none()
-            && self.question.is_none()
-            && self.approval.is_none()
-            && self.dialog.is_none()
+            && !matches!(self.front(), Some(Front::Dialog | Front::Picker | Front::Answers | Front::Approval | Front::Question))
             && !self.setup.shared.host.is_busy()
     }
 
@@ -2576,5 +2706,27 @@ mod tests {
         // The script `a` waits for two calls, `ab` has none yet.
         assert_eq!(shown(&["a", "a/1", "a/2", "ab"], &["a/2"]), "◑◐◑");
         assert_eq!(shown(&["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"], &["9"]), "◑◑◑◑◑◑◑◑ +2");
+    }
+
+    #[test]
+    fn the_front_panel_is_the_first_of_those_set() {
+        assert_eq!(front_of(false, false, false, false, false, false), None);
+        assert_eq!(front_of(true, true, true, true, true, true), Some(Front::Dialog));
+        assert_eq!(front_of(false, true, true, true, true, true), Some(Front::Leaving));
+        assert_eq!(front_of(false, false, true, true, true, true), Some(Front::Picker));
+        assert_eq!(front_of(false, false, false, true, true, true), Some(Front::Answers));
+        assert_eq!(front_of(false, false, false, false, true, true), Some(Front::Approval));
+        assert_eq!(front_of(false, false, false, false, false, true), Some(Front::Question));
+    }
+
+    #[test]
+    fn esc_and_ctrl_c_cancel_a_wait_but_a_release_does_not() {
+        assert!(cancels(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(cancels(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+        assert!(!cancels(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE)));
+        assert!(!cancels(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        let mut release = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        release.kind = KeyEventKind::Release;
+        assert!(!cancels(&release));
     }
 }
