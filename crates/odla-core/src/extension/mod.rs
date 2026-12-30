@@ -15,6 +15,7 @@ mod pane_names;
 pub mod panes;
 mod pr_guard;
 mod provider_colors;
+mod recap;
 mod redact;
 pub mod terminal;
 mod tmux;
@@ -329,6 +330,7 @@ const BUILT_IN: &[(&str, Load)] = &[
     (triggers::NAME, triggers::load),
     (continuations::NAME, continuations::load),
     (topic::NAME, topic::load),
+    (recap::NAME, recap::load),
     (pr_guard::NAME, pr_guard::load),
     (provider_colors::NAME, provider_colors::load),
     (redact::NAME, redact::load),

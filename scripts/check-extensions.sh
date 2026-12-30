@@ -4,7 +4,7 @@
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); shift
 # Each section has a home of its own, as they count what is in the sessions there.
 if [ $# != 1 ]; then
-  out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; sections=${*:-fire keep judge continuations lua settings guard}
+  out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; sections=${*:-fire keep judge continuations lua settings guard recap}
   for section in $sections; do "$here/check-extensions.sh" "$B" "$section" > "$out/$section" 2>&1 & done; wait
   for section in $sections; do cat "$out/$section"; done; exit
 fi
@@ -163,6 +163,21 @@ key "/trig"; sleep .3; ok "with its command" "$(n 'List the triggers')" 0
 set_up 'extensions.monitor = false'; open; ok "the old name says the new one" "$(until_ 3 'monitor is now part of triggers')" 1
 set_up 'extensions.triggers = false'; open; ok "off without a word" "$(n 'extension')" 0
 set_up; "$B" 'lua:print("is", trigger)' > "$T/out" 2>&1; ok "not where nobody can be woken" "$(cat "$(ls -t "$T"/home/sessions/*/*.jsonl | head -1)" | grep -c 'is\\tnil')" 1
+}
+
+recap(){
+set_up 'extensions.recap = {after = 2}'; open
+key 'lua:print("hello recap")' Enter; until_ 5 LAST-LINE > /dev/null
+ok "a recap appears below the prompt by itself" "$(until_ 8 'Recap')" 1
+for _ in $(seq 50); do [ "$(n 'first item that is also long')" = 2 ] && break; sleep .1; done
+ok "with a summary in it" "$(n 'first item that is also long')" 2
+key /recap Enter; sleep 1
+ok "typed again it stays one panel" "$(n 'Recap')" 1
+key '/recap off' Enter
+ok "off takes it away" "$(gone 3 'Recap')" 0
+set_up 'extensions.recap = false'; open
+key /recap Enter
+ok "off means no command" "$(until_ 3 'There is no command or skill /recap.')" 1
 }
 
 "$1"

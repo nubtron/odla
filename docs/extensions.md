@@ -11,6 +11,7 @@ extensions.agents = {limit = 50}   -- messages; see below
 extensions["pr-guard"] = {allowed = {"me/my-project"}} -- off unless set; see below
 extensions["provider-colors"] = {openrouter = "#a277d6"} -- colour of a provider's models; see below
 extensions["pane-names"] = {every = 5}   -- seconds between looks at the terminal panes; see below
+extensions.recap = {after = 300, role = "flash"} -- seconds until a summary below the prompt; see below
 ```
 
 A mistake in one of these turns off only the extension it is about, and is shown at the start
@@ -151,6 +152,8 @@ with `host.spawn` is not held to this: a panic there ends only that work.
   `extensions.topic = {role = "flash"}`. The name or first prompt, bounded, is
   sent to that model. Turning it off may leave a stale label until the session
   is left. Set `extensions.topic = false` in `init.lua` to turn it off.
+
+- `recap` shows a summary of this session below the prompt: what was asked for, what is done or in progress, and what is left. It is made by the `flash` role's model (set `role` to another) when its timer runs out — five minutes (`after`, in seconds) after the session opens or a prompt is typed, and again after a later prompt once that timer has fired — or at once with `/recap`, for which `alt+r` is suggested as a key. The cost is the session's. The timer stops when the session sleeps and starts again when it wakes. `/recap off` takes the panel away, and a timer that finds the session unchanged since the panel was made makes nothing. The summary is made from the conversation on its current branch, with tool results cut down. `after = 0` means only `/recap` makes one, and `extensions.recap = false` turns the extension off.
 
 - `agents` lets open odlas send each other messages in any terminal. `agents` and
   `/agents` list them, and `agent_send` writes to one by its session ID, its pane if available, or
