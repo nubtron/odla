@@ -350,7 +350,7 @@ pub fn read(path: &Path, last: usize) -> anyhow::Result<(Vec<Record>, All)> {
 }
 
 fn lock(path: &Path) -> anyhow::Result<Option<File>> {
-    let file = crate::sys::private(OpenOptions::new().append(true).create(true)).open(path)
+    let file = crate::sys::private(OpenOptions::new().read(true).append(true).create(true)).open(path)
         .with_context(|| format!("opening {}", path.display()))?;
     for _ in 0..20 {
         match file.try_lock() {
@@ -366,7 +366,7 @@ fn lock(path: &Path) -> anyhow::Result<Option<File>> {
 /// [`lock`], once only, for whoever must not wait: `Ok(None)` when the file
 /// is held, which may only be a program that is just being started.
 fn lock_once(path: &Path) -> anyhow::Result<Option<File>> {
-    let file = crate::sys::private(OpenOptions::new().append(true).create(true)).open(path)
+    let file = crate::sys::private(OpenOptions::new().read(true).append(true).create(true)).open(path)
         .with_context(|| format!("opening {}", path.display()))?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),

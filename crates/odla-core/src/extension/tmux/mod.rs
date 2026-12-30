@@ -338,7 +338,7 @@ mod tests {
         let text = "it's $HOME `x` \"y\"\nz\\";
         let mut command = b"printf %s ".to_vec();
         command.extend(quote(OsStr::new(text)));
-        let output = std::process::Command::new("bash").arg("-c").arg(unsafe { OsStr::from_encoded_bytes_unchecked(&command) }).output().unwrap();
+        let output = std::process::Command::new(crate::sys::bash()).arg("-c").arg(unsafe { OsStr::from_encoded_bytes_unchecked(&command) }).output().unwrap();
         assert_eq!(String::from_utf8(output.stdout).unwrap(), text);
     }
 

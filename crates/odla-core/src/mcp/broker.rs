@@ -519,6 +519,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_frame_round_trips_and_a_large_one_is_refused() {
         let (mut client, mut broker) = crate::sys::ipc::Stream::pair().unwrap();

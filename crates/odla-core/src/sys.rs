@@ -330,6 +330,8 @@ pub mod ipc {
     use std::path::Path;
     use std::pin::Pin;
     use std::task::{Context, Poll};
+    #[cfg(windows)]
+    use std::time::Duration;
 
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -343,7 +345,7 @@ pub mod ipc {
         #[cfg(unix)]
         Unix(tokio::net::UnixListener),
         #[cfg(windows)]
-        Pipe(tokio::sync::Mutex<tokio::net::windows::named_pipe::NamedPipeServer>),
+        Pipe(tokio::sync::Mutex<Option<tokio::net::windows::named_pipe::NamedPipeServer>>),
         #[cfg(not(any(unix, windows)))]
         None,
     }
@@ -386,7 +388,7 @@ pub mod ipc {
                 use tokio::net::windows::named_pipe::ServerOptions;
                 let name = pipe_name(path);
                 let server = ServerOptions::new().create(&name)?;
-                Ok(Self { kind: ListenerKind::Pipe(tokio::sync::Mutex::new(server)), name })
+                Ok(Self { kind: ListenerKind::Pipe(tokio::sync::Mutex::new(Some(server))), name })
             }
             #[cfg(not(any(unix, windows)))]
             {
@@ -408,10 +410,12 @@ pub mod ipc {
             {
                 use tokio::net::windows::named_pipe::ServerOptions;
                 let ListenerKind::Pipe(pending) = &self.kind else { return unsupported() };
-                // The next instance is created before this one connects, so
-                // a client arriving meanwhile finds a pipe waiting.
-                let mut server = std::mem::replace(&mut *pending.lock().await, ServerOptions::new().create(&self.name)?);
+                // One instance at a time: take it, connect it, then put the
+                // next one waiting. (Creating the next early can hand the
+                // client to an instance nobody is connecting.)
+                let mut server = pending.lock().await.take().ok_or_else(|| io::Error::new(io::ErrorKind::Other, "the listener was drained"))?;
                 server.connect().await?;
+                *pending.lock().await = Some(ServerOptions::new().create(&self.name)?);
                 Ok((Stream { kind: StreamKind::Server(server) }, ()))
             }
             #[cfg(not(any(unix, windows)))]
@@ -447,7 +451,18 @@ pub mod ipc {
             #[cfg(windows)]
             {
                 use tokio::net::windows::named_pipe::ClientOptions;
-                Ok(Self { kind: StreamKind::Client(ClientOptions::new().open(&pipe_name(path.as_ref()))?) })
+                // No kernel backlog queue as with sockets: the listener may
+                // be between instances, so retry briefly before failing.
+                let name = pipe_name(path.as_ref());
+                let mut last = None;
+                for _ in 0..50 {
+                    match ClientOptions::new().open(&name) {
+                        Ok(client) => return Ok(Self { kind: StreamKind::Client(client) }),
+                        Err(error) => last = Some(error),
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(last.expect("a failed open sets it"))
             }
             #[cfg(not(any(unix, windows)))]
             {

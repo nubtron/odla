@@ -147,7 +147,7 @@ mod tests {
     #[test]
     fn a_command_runs_again_only_when_its_value_is_wrong() {
         let dir = tempfile::tempdir().unwrap();
-        let command = format!("echo x >> {0}/n; wc -l < {0}/n", dir.path().display());
+        let command = format!("echo x >> {0}/n; wc -l < {0}/n", dir.path().to_string_lossy().replace('\\', "/"));
         assert_eq!(get(&command, None).unwrap(), "1");
         // It has just been printed, so running it again would not help.
         assert!(!doubt(&command));
