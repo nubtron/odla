@@ -2157,6 +2157,35 @@ async fn a_script_can_be_an_interface() {
     assert_eq!(shown.unwrap(), "◆ Pick · from the agent's script\none\ntwo");
 }
 
+/// What the guide says to copy has to work.
+#[tokio::test]
+async fn the_drawing_in_the_guide_lines_up() {
+    let mut t = with_ui("ui = dialog() assert(load(read('odla://ui.md'):match('```lua\\n(local function canvas.-)```')))()");
+    t.agent.send(Command::Prompt("go".into()));
+    let id = t.dialog().await;
+    let mut frames = Vec::new();
+    while frames.len() < 4 {
+        if let Event::Dialog { step: DialogStep::Show(view), .. } = t.agent.next().await.unwrap() {
+            frames.push(view.plain());
+        }
+    }
+    t.press(id, Key::Char('q'));
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    for frame in &frames {
+        let rows: Vec<Vec<char>> = frame.lines().skip(1).take(8).map(|row| row.chars().collect()).collect();
+        assert!(rows.iter().all(|row| row.len() == 30 && "┌│└".contains(row[9]) && "┐│┘".contains(row[22])), "{frame}");
+    }
+    assert!(frames[0] != frames[1] && frames[3].contains("piston"));
+}
+
+#[tokio::test]
+async fn a_command_as_a_script_says_what_to_do() {
+    let mut t = with_ui("git status");
+    t.agent.send(Command::Prompt("go".into()));
+    t.until_idle().await;
+    assert!(result(&t.saved()[2]).0.contains("print(bash("));
+}
+
 #[tokio::test]
 async fn what_a_script_shows_goes_with_it() {
     let mut t = with_ui("panel('a', 'one') panel('b', 'two') panel('a') local ui = dialog() ui.show('x') error('oops')");
