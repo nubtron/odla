@@ -95,14 +95,6 @@ const VIEW_ROWS: usize = 16;
 const REPLAYED: usize = 40;
 /// Characters kept of a line that is shown in a few rows at most.
 const LINE_CHARS: usize = 4096;
-/// This comes after what the [`Keys`] do.
-const HELP: &str = "Esc stops the work.\n\
-!<command> runs a command and shows the model its output; !!<command> does not show it.\n\
-Esc Esc or /tree browses branches when idle; Alt+Enter there also sums up the one you leave.\n\
-/reply answers the last reply part by part, with each part quoted above its answer.\n\
-/new (or /clear)  /resume  /compact  /retry  /reload [all|force]  /reload-quick [all|force]  /model [provider/model or role]  /effort <level>  /unstash  /context  /skills  /mcp  /trust  /stats  /quit\n\
-/sleep takes less memory until the next key or message.\n\
-/<skill> <what to do> uses a skill. Tab completes a name after /.";
 
 const NO_EFFORT: &str = "Odla sends this model no effort.";
 
@@ -2052,8 +2044,42 @@ impl App {
         }
         match name {
             "help" => {
-                let commands: String = self.agent.commands().iter().map(|command| format!("\n/{} {}", command.name, command.about)).collect();
-                self.note(&format!("{}.\n{HELP}{commands}", self.keys.help()), dim());
+                // Headings in cyan, what is named in bold and what it does in the
+                // terminal's own foreground: in one grey the sections and the
+                // keys could not be told from the explanations.
+                let heading = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+                let named = Style::new().add_modifier(Modifier::BOLD);
+                let row = |name: &str, about: &str| {
+                    Line::from(vec![Span::raw("  "), Span::styled(name.to_owned(), named), Span::raw(format!("  {about}"))])
+                };
+                let mut lines = vec![Line::styled("Keys", heading)];
+                lines.extend(self.keys.bindings().iter().map(|(key, about)| row(key, about)));
+                lines.push(row("Esc", "stops the work"));
+                lines.push(row("Esc Esc or /tree", "browses branches when idle; Alt+Enter there also sums up the one you leave"));
+                lines.push(Line::default());
+                lines.push(Line::styled("Typing", heading));
+                lines.push(row("!<command>", "runs a command and shows the model its output; !!<command> does not show it"));
+                lines.push(row("/<skill> <what to do>", "uses a skill"));
+                lines.push(row("Tab", "completes a name after /"));
+                lines.push(Line::default());
+                lines.push(Line::styled("Commands", heading));
+                for (name, about) in menu::COMMANDS {
+                    let about = if *name == "reply" {
+                        "Answer the last reply part by part, with each part quoted above its answer"
+                    } else {
+                        about
+                    };
+                    lines.push(row(&format!("/{name}"), about));
+                }
+                let commands = self.agent.commands();
+                if !commands.is_empty() {
+                    lines.push(Line::default());
+                    lines.push(Line::styled("Commands from extensions", heading));
+                    for command in commands {
+                        lines.push(row(&format!("/{}", command.name), command.about));
+                    }
+                }
+                self.add(Item::List(lines));
             }
             "quit" | "exit" => self.quit = true,
             "new" => {

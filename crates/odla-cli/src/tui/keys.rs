@@ -149,14 +149,16 @@ impl Keys {
         (!keys.is_empty()).then(|| keys.join(" or "))
     }
 
-    pub fn help(&self) -> String {
-        let actions = ACTIONS.iter().filter_map(|(action, _, about)| Some(format!("{} {about}", self.of(*action)?)));
+    /// The keys and what each does, as the user reads them: what /help lists under Keys.
+    pub fn bindings(&self) -> Vec<(String, String)> {
+        let actions = ACTIONS.iter().filter_map(|(action, _, about)| Some((self.of(*action)?, (*about).to_owned())));
         let commands = self.0.iter().filter_map(|(press, binding)| match binding {
-            Some(Binding::Run(command)) => Some(format!("{} runs {command}", label(*press))),
+            Some(Binding::Run(command)) => Some((label(*press), format!("runs {command}"))),
             _ => None,
         });
-        actions.chain(commands).collect::<Vec<_>>().join("; ")
+        actions.chain(commands).collect()
     }
+
 }
 
 /// One form for what terminals report in several.
@@ -253,9 +255,12 @@ mod tests {
         assert_eq!(found(&keys, KeyCode::Char('l'), NONE), None);
         assert_eq!(found(&keys, KeyCode::Char('l'), CTRL | KeyModifiers::SUPER), None);
         assert_eq!(keys.of(Action::Submit).unwrap(), "Ctrl+Enter or Enter");
-        assert!(keys.help().starts_with("Ctrl+Enter or Enter sends or steers; Shift+Enter or Ctrl+J inserts a newline; "));
-        assert!(keys.help().contains("; Alt+Shift+G runs !git status"));
-        assert!(keys.help().contains("Ctrl+E shows the chat and the calls that are running"));
+        let bindings = keys.bindings();
+        assert_eq!(bindings[0], ("Ctrl+Enter or Enter".to_owned(), "sends or steers".to_owned()));
+        assert_eq!(bindings[1], ("Shift+Enter or Ctrl+J".to_owned(), "inserts a newline".to_owned()));
+        assert!(bindings.contains(&("Alt+Shift+G".to_owned(), "runs !git status".to_owned())));
+        assert!(bindings.contains(&("Ctrl+E".to_owned(), "shows the chat and the calls that are running".to_owned())));
+        assert!(keys.bindings().contains(&("Ctrl+L".to_owned(), "runs /tree".to_owned())));
     }
 
     #[test]
