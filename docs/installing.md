@@ -2,7 +2,7 @@
 
 ## Installing the current checkout
 
-In the directory of odla, the one with `crates`, run:
+In the directory of odla, the one with `crates`, run (it needs Rust 1.97.1 or newer):
 
 ```sh
 cargo publish-local
