@@ -5,7 +5,7 @@
 //! is no such thing to tell apart, so stopping a command stops its whole
 //! tree (`taskkill /T`) and nothing is left running by a timeout.
 
-#[cfg(unix)]
+#[cfg(not(target_os = "linux"))]
 use std::collections::HashMap;
 use std::io;
 use std::process::{ExitStatus, Stdio};
@@ -64,6 +64,37 @@ pub fn configure(command: &mut Command) {
     command.process_group(0);
     #[cfg(windows)]
     command.creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
+}
+
+/// Put a `std` command in a group of its own, as [`configure`] does for a tokio one.
+pub fn configure_std(command: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(0x0000_0200);
+    }
+}
+
+/// Stop the group a process leads, as [`Group`] does when dropped.
+pub fn terminate(pid: u32) {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        if let Some(pid) = Pid::from_raw(pid as i32) {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
+    }
+    #[cfg(windows)]
+    kill_tree(pid);
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+    }
 }
 
 fn kill(leader: Leader) {
@@ -211,11 +242,11 @@ pub fn exit_code(status: &ExitStatus) -> i32 {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt as _;
-        return status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or_default());
+        status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or_default())
     }
     #[cfg(not(unix))]
     {
-        return status.code().unwrap_or(1);
+        status.code().unwrap_or(1)
     }
 }
 

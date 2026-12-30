@@ -5,13 +5,11 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
-use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::runtime::Handle;
 
 use crate::extension::agents;
@@ -82,14 +80,10 @@ fn run(command: &str) -> anyhow::Result<String> {
 }
 
 fn run_within(command: &str, within: Duration) -> anyhow::Result<String> {
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()?;
+    let mut process = Command::new(crate::sys::sh());
+    process.arg("-c").arg(command).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    crate::sys::process::configure_std(&mut process);
+    let mut child = process.spawn()?;
     // Read on threads, so a command printing a lot cannot fill a pipe and stop.
     let stdout = reading(child.stdout.take().expect("piped"));
     let stderr = reading(child.stderr.take().expect("piped"));
@@ -133,9 +127,7 @@ fn read(rx: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Option<Vec<u8>> {
 
 fn kill(child: &std::process::Child) {
     // The command is its own group, so what it started goes with it.
-    if let Some(pid) = Pid::from_raw(child.id() as i32) {
-        let _ = kill_process_group(pid, Signal::KILL);
-    }
+    crate::sys::process::terminate(child.id());
 }
 
 #[cfg(test)]

@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 
 use super::{Extension, Host, Loader};
 use crate::mcp::auth::McpSignIn;
@@ -31,7 +30,7 @@ impl Extension for Answered {
         let page = sign_in.page().to_owned();
         let socket = self.0.clone();
         host.spawn(async move {
-            let Ok(mut stream) = UnixStream::connect(socket).await else { return };
+            let Ok(mut stream) = crate::sys::ipc::Stream::connect(socket).await else { return };
             if stream.write_all(format!("{page}\n").as_bytes()).await.is_err() {
                 return;
             }

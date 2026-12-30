@@ -249,8 +249,15 @@ pub mod ipc {
     }
     #[cfg(not(unix))]
     impl Stream {
-        pub async fn connect(_path: &Path) -> io::Result<Self> { unsupported() }
+        pub async fn connect(_path: impl AsRef<Path>) -> io::Result<Self> { unsupported() }
     }
+    #[cfg(not(unix))]
+    impl std::fmt::Debug for Stream {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Stream(unsupported on Windows)")
+        }
+    }
+
     #[cfg(not(unix))]
     impl AsyncRead for Stream {
         fn poll_read(self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>, _buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {

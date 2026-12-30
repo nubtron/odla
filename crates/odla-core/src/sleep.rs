@@ -26,6 +26,7 @@ use crate::session;
 const PIPE: usize = 4096;
 
 /// The read ends of pipes holding `data`, already written into them.
+#[cfg(unix)]
 fn piped(data: &[u8]) -> anyhow::Result<Vec<OwnedFd>> {
     let mut files = Vec::new();
     if data.is_empty() {
@@ -126,6 +127,11 @@ pub unsafe fn wake(_left: &Left, _caller: Option<RawFd>) -> anyhow::Result<Optio
     anyhow::bail!("sleep is not supported on Windows")
 }
 
+/// Take back what was `left`, and `caller`, whose request woke this odla. Keep the
+/// result until the session is open.
+///
+/// # Safety
+/// These have to be files that are open and that nothing else here has.
 #[cfg(unix)]
 pub unsafe fn wake(left: &Left, caller: Option<RawFd>) -> anyhow::Result<Option<Arc<File>>> {
     // Not for the commands that we run.

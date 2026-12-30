@@ -309,7 +309,10 @@ impl Agents {
 
 /// The socket while nobody answers there.
 pub(crate) struct Held {
+    #[cfg(unix)]
     pub socket: OwnedFd,
+    #[cfg(not(unix))]
+    pub socket: (),
     /// Lines: what others ask to know who is there, and the answer.
     pub question: String,
     pub answer: String,
@@ -669,7 +672,7 @@ impl State {
         let line = |value: serde_json::Result<String>| Some(value.ok()? + "\n");
         let question = line(serde_json::to_string(&Request::Who));
         let answer = line(serde_json::to_string(&self.peer(host)));
-        let (end, ended) = oneshot::channel();
+        let (end, ended) = oneshot::channel::<()>();
         #[cfg(unix)]
         if let (Ok(socket), Some(question), Some(answer)) = (socket.as_fd().try_clone_to_owned(), question, answer) {
             let _ = hold.send(Held { socket, question, answer, _end: end });

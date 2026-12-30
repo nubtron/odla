@@ -102,7 +102,10 @@ impl Key {
 /// Where broker sockets live: the temp directory, which stays short even
 /// when the odla home does not, in a folder only this user can enter.
 fn broker_dir() -> PathBuf {
-    let uid = unsafe { libc::getuid() };
+    #[cfg(unix)]
+    let uid = unsafe { libc::getuid() }.to_string();
+    #[cfg(not(unix))]
+    let uid = std::process::id().to_string();
     std::env::temp_dir().join(format!("odla-broker-{uid}"))
 }
 
