@@ -304,7 +304,7 @@ fn windows_lookup(service: &str, account: &str) -> anyhow::Result<Option<Vec<u8>
     let credential = unsafe { &*found };
     let blob = unsafe { std::slice::from_raw_parts(credential.CredentialBlob, credential.CredentialBlobSize as usize) }.to_vec();
     // SAFETY: `found` came from CredReadW and has not been freed.
-    unsafe { CredFree(found) };
+    unsafe { CredFree(found as *const std::ffi::c_void) };
     Ok(Some(blob))
 }
 
@@ -320,11 +320,11 @@ fn windows_store(service: &str, account: &str, password: &str) -> anyhow::Result
     let blob = password.as_bytes();
     let mut credential: CREDENTIALW = unsafe { std::mem::zeroed() };
     credential.Type = CRED_TYPE_GENERIC;
-    credential.TargetName = target.as_ptr();
+    credential.TargetName = target.as_ptr() as *mut u16;
     credential.CredentialBlobSize = blob.len() as u32;
     credential.CredentialBlob = blob.as_ptr() as *mut u8;
     credential.Persist = CRED_PERSIST_LOCAL_MACHINE;
-    credential.UserName = user.as_ptr();
+    credential.UserName = user.as_ptr() as *mut u16;
     // SAFETY: the strings and blob outlive the call, and CredWriteW copies them.
     let shown = unsafe { CredWriteW(&credential, 0) };
     if shown == 0 {
