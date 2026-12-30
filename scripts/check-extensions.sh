@@ -1,10 +1,10 @@
 #!/bin/bash
 # Checks extensions and their settings in the interface, against a mock server.
-# Usage: scripts/check-extensions.sh path/to/odla [section...]   (all: fire keep judge continuations lua settings guard recap ui leave)
+# Usage: scripts/check-extensions.sh path/to/odla [section...]   (all: fire keep judge panels continuations lua settings guard recap ui leave)
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); shift
 # Each section has a home of its own, as they count what is in the sessions there.
 if [ $# != 1 ]; then
-  out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; sections=${*:-fire keep judge continuations lua settings guard recap ui leave}
+  out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; sections=${*:-fire keep judge panels continuations lua settings guard recap ui leave}
   for section in $sections; do "$here/check-extensions.sh" "$B" "$section" > "$out/$section" 2>&1 & done; wait
   for section in $sections; do cat "$out/$section"; done; exit
 fi
@@ -71,7 +71,7 @@ ok "and the panel is gone" "$(gone 3 '• ci  waiting')" 0
 sleep .5; ok "the model answers" "$(n LAST-LINE)" 2
 ok "the session says who spoke" "$(cat "$T"/home/sessions/*/*.jsonl | grep -c '<from extension=')" 1
 key 'lua:print(trigger("broken", {wait_for = "test -e green2 && echo green || exit 1", fail_for = "test -e failed && echo it has failed || exit 1", prompt = "Look into it"}))' Enter; ok "a wait can have a failure check" "$(until_ 5 'The trigger `broken` is set.' > /dev/null; sleep .1; n 'The trigger `broken` is set.')" 2
-touch failed; ok "its failure wakes the agent" "$(until_ 5 'its failure check succeeded' > /dev/null; shot | grep -c '^it has failed')" 1; ok "and ends the wait" "$(gone 3 '• broken  waiting')" 0
+touch failed; ok "its failure wakes the agent" "$(until_ 5 'About the trigger `broken`' > /dev/null; sleep .3; shot | grep -c '^it has failed')" 1; ok "and ends the wait" "$(gone 3 '• broken  waiting')" 0
 key 'lua:print(trigger("bad", {wait_for = "echo oops; exit 3", fail_for = "never: the check itself fails loudly"}))' Enter; ok "a script that fails is refused" "$(until_ 5 'the script failed (exit code 3): oops' > /dev/null; sleep .3; n 'the script failed (exit code 3): oops')/$(n 'The trigger `bad`')" 2/0
 sleep .5; key 'lua:trigger("soon", {at = "+1s", prompt = "Stretch"})' Enter; ok "a time" "$(until_ 6 '^Stretch' > /dev/null; until_ 6 'The trigger `soon` fired: it is ')" 1
 sleep .5; key 'lua:trigger("copy", {at = "+1s", run = "touch ran"})' Enter; for _ in $(seq 50); do [ -e ran ] && break; sleep .1; done; ok "a command" "$(ls ran)/$(n 'he trigger `copy` fired')" ran/0
@@ -173,6 +173,26 @@ guarded "{alowed = {'me/mine'}}"; try_mine; ok "with settings that are wrong, al
 set_up "= = 1"; try_mine; ok "with a file that is wrong, odla does not even start" "$(asked me/mine)/$(grep -c "unexpected symbol" "$T/out")" 1/1
 guarded "{allowed = {}}"; try_mine; ok "with an empty list, all are asked about" "$(asked me/mine)/$(said 'allows no pull requests to me/mine')" 1/1
 set_up; "$B" 'lua:print("is", create_pull_request)' > /dev/null 2>&1; ok "without settings there is no guard" "$(said 'is\tnil')" 1
+}
+
+panels(){
+cat > ci.lua <<'LUA'
+trigger("ci", {wait_for = "cat checks; ! grep -qE 'pending|fail' checks", fail_for = "grep fail checks", prompt = "Say it", panel = [[
+  if phase == "there" then return {banner = "good", title = "CI passed", text = "all of them"} end
+  if phase == "failed" then return {banner = "bad", title = "CI failed", text = output} end
+  local parts = {}
+  for bucket, check in output:gmatch("(%S+) ([^\n]+)") do parts[#parts + 1] = {line = {{text = "● ", style = bucket == "pass" and "good" or "warn"}, check}} end
+  return parts
+]]})
+LUA
+printf 'pending lint\npending unit\n' > checks
+quick; open; key 'lua:dofile("ci.lua")' Enter; ok "a trigger has a panel" "$(until_ 5 '● unit')$(n '● lint')" 11
+until_ 5 LAST-LINE > /dev/null; printf 'pass lint\npending unit\npending slow\n' > checks; ok "that follows each look" "$(until_ 5 '● slow')" 1
+printf 'pass lint\nfail unit\n' > checks; ok "a failure is big" "$(until_ 5 '██     CI failed')$(n '     fail unit')" 11; until_ 5 'The trigger `ci` fired\|About the trigger' > /dev/null
+ok "and stays after the turn" "$(until_ 8 '• ci  ended')$(n 'CI failed')" 11
+key C-d; sleep .5; open --session "$(ls -t "$T"/home/sessions/*/*.jsonl | head -1)"; ok "also in the session opened again" "$(until_ 5 'CI failed')" 1
+printf 'pending lint\n' > checks; key 'lua:dofile("ci.lua")' Enter; ok "until the user goes on" "$(until_ 5 '● lint')$(n '██     CI failed')" 10
+until_ 5 LAST-LINE > /dev/null; printf 'pass lint\n' > checks; ok "all is well" "$(until_ 5 'CI passed')" 1
 }
 
 settings(){
