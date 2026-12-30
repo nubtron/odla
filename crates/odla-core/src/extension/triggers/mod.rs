@@ -375,10 +375,12 @@ impl State {
     fn apply_opened(self: &Arc<Self>, now: &mut Now, opened: Opened, host: &Host) -> anyhow::Result<()> {
         now.opening = false;
         match opened {
-            Opened::Elsewhere(all) => {
+            Opened::Elsewhere(all, readable) => {
                 now.elsewhere = true;
                 now.all = all;
-                if !now.all.is_empty() {
+                // An unreadable journal (locked on Windows) still says
+                // another odla has it, just not what is in it.
+                if !now.all.is_empty() || !readable {
                     host.note("Another odla has this session open, and runs its triggers.");
                 }
             }
@@ -611,7 +613,7 @@ impl State {
 
     fn list(&self) -> String {
         let now = self.now.lock().unwrap();
-        if now.all.is_empty() {
+        if now.all.is_empty() && !now.elsewhere {
             return "There are no triggers in this session.".into();
         }
         let line = |(name, trigger): (&String, &Trigger)| {
@@ -646,8 +648,17 @@ impl State {
     }
 
     fn log(&self) -> anyhow::Result<String> {
-        let path = self.now.lock().unwrap().path.clone();
-        let (records, _) = journal::read(&path, LOG)?;
+        let now = self.now.lock().unwrap();
+        // Our own journal's records are in memory; re-reading the locked
+        // file by path is refused on Windows.
+        let records = match &now.journal {
+            Some(journal) => journal.recent(),
+            None => match journal::read(&now.path, LOG) {
+                Ok((records, _)) => records,
+                Err(error) if journal::locked_by_other(&error) => Vec::new(),
+                Err(error) => return Err(error),
+            },
+        };
         if records.is_empty() {
             return Ok("Nothing has happened yet.".into());
         }

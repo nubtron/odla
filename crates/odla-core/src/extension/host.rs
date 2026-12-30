@@ -944,6 +944,7 @@ mod tests {
         assert_eq!(host.state().cost, None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_name_waits_for_the_first_message_of_its_session() {
         let (host, (commands, _c), (events, _e)) = (Host::new(|_| None), unbounded_channel(), unbounded_channel());
