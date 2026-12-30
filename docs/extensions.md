@@ -257,7 +257,9 @@ there. A report card is `View::card(title, back, rows)` of `Field::new(label, va
 rows: the interface sets each value beside its label, hanging under its start when
 it wraps, stacks the label above it in a narrow pane, fills `back` to the edge of
 the pane, and cuts whole rows when a panel has no room left, saying how many lines
-went. `host.panel(key, place, view)` keeps one above or below the prompt until
+went. `Chart::new(kind, series)` is a line, scatter, bar or spark chart: the interface
+fits it to the width, and draws one with axes lower where a panel has less room.
+`host.panel(key, place, view)` keeps one above or below the prompt until
 `close_panel(key)`, such as a summary or the state of a monitor. Spinners and the
 time since something started move by themselves.
 `provider_color(provider)` in the trait says the colour a provider's models are shown in, such as in the status bar and `/model`; the first extension to give one wins, and `host.provider_color(provider)` asks them all. `provider-colors` is one such extension, and `host.extension::<ProviderColors>()` gives it to another extension. `pane_name(pane)` in the trait says a human-readable name for a terminal pane, such as `%5`; the first extension to give one wins, and `host.pane_name(pane)` asks them all. The interface shows it beside the id in the agents tree, in what opening a pane shows, and in shown replies, where core puts it after the id, so that no extension has to rewrite a reply to name a pane. Answer from what is gathered in the background, as `pane-names` does from the workspace's panes: the interface asks while it draws, so it must be quick.

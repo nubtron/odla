@@ -3,6 +3,7 @@
 mod answers;
 pub mod approval;
 mod clipboard;
+mod chart;
 mod code;
 mod dialog;
 mod editor;

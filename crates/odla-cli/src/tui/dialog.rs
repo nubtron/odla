@@ -35,7 +35,18 @@ impl Open {
     }
 
     pub fn lines(&self) -> Vec<Line<'static>> {
-        view::limited(view::lines(&self.view, self.area.width), self.area.height, self.area.width)
+        let Area { width, height } = self.area;
+        // What one answers with is last, and has to be in view whatever is above it.
+        if let Some((last, above)) = self.view.0.split_last() {
+            let last = view::lines(&View(vec![last.clone()]), width);
+            if last.len() < height {
+                let room = height - last.len();
+                let mut lines = view::limited(view::lines_within(&View(above.to_vec()), width, room), room, width);
+                lines.extend(last);
+                return lines;
+            }
+        }
+        view::limited(view::lines(&self.view, width), height, width)
     }
 }
 
@@ -90,5 +101,13 @@ mod tests {
     fn a_dialog_stays_in_its_area() {
         let open = Open { view: "1\n2\n3\n4".into(), ..Open::new(1, area(20, 4)) };
         assert_eq!(open.lines().len(), 3);
+    }
+
+    #[test]
+    fn the_end_of_a_long_dialog_is_in_view() {
+        let view = View::from("1\n2\n3\n4").and("yes or no");
+        let shown = |height| Open { view: view.clone(), ..Open::new(1, area(20, height)) }.lines().iter().map(Line::to_string).collect::<Vec<_>>();
+        assert_eq!(shown(4), ["1", "… 3 more lines", "yes or no"]);
+        assert_eq!(shown(9), ["1", "2", "3", "4", "yes or no"]);
     }
 }
