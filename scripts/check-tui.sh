@@ -87,6 +87,7 @@ EOF
 
 basics(){
     ok "one status at start" 'n "glm-5.3-flash 1M "' 1
+    ok "a new session shows the peaks and the name" 'n "╱╲╱╲╱" "╭───╮ ╭───┤"' 1/1
     keys "hello" Enter; idle 1; keys "usetool" Enter; idle 2
     ok "the status has the context and the cost" 'all | grep -cE "^ +1% \\\$0.50 .*glm-5.3-flash 1M M ·"' 1
     keys "/stats" Enter; ok "/stats shows the speed, the tokens and the cache" 'n "20.1k tokens" "cache 75%" "tok/s"' 1/1/1
@@ -127,9 +128,13 @@ basics(){
     leave; ok "the prompt line is clean" 'n "glm-5.3-flash 1M "' 0
     keys "clear" Enter; sleep .3; $X clear-history; start "" -c
     ok "continue shows history once" 'n "› usetool"' 1; ok "and the skill as typed" 'n "› /try-me now" SKILL-BODY' 1/0
+    ok "without a logo" 'n "╭───╮ ╭───┤"' 0
     leave; ok "exiting says how to resume" 'n "To resume this session:"' 1
     local id=$(all | sed -n 's/^odla --session //p'); keys "clear" Enter; sleep .3; $X clear-history; start "" "--session $id"
     ok "and that does" 'n "› usetool"' 1
+    leave; keys "clear" Enter; sleep .3; $X clear-history; start
+    keys "/new" Enter; ok "the next start and /new show the same logo" 'n "╱╲╱╲╱" "╭───╮ ╭───┤"' 2/2
+    leave
 }
 
 jobs(){

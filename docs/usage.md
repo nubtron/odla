@@ -38,6 +38,10 @@ odla is waiting for an answer, an approval or a trust decision, even during star
 It does not show what the dialog says. Ordinary questions in the chat do not change
 this status.
 
+A new session starts with the Odles ("the needles" in Ladin) above the name `odla`.
+In a pane too narrow for the logo, only the name appears. Resumed sessions and those
+started by another agent skip the logo.
+
 At the start, after `/new` and after `/trust`, odla lists under bold headings the
 instruction files it uses (one indented line for each), how many skills it found, and
 its MCP servers.
