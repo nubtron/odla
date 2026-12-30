@@ -1,6 +1,8 @@
 //! Install from a trusted checkout and replace the interactive process.
 
 use std::ffi::OsString;
+use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -191,13 +193,13 @@ pub fn arguments(setup: &Setup, session: &Path) -> Vec<OsString> {
     setup.launch_arguments(Some(session))
 }
 
-/// Returns only if replacing the process fails.
-pub fn exec(binary: &Path, setup: &Setup, session: &Path, draft: &str) -> std::io::Error {
+/// Returns only if replacing the process fails. The draft, if any, is in a file
+/// with no name (`sleep::draft_file`), so its text is on no command line.
+pub fn exec(binary: &Path, setup: &Setup, session: &Path, draft: Option<&File>) -> std::io::Error {
     let mut command = std::process::Command::new(binary);
     command.current_dir(&setup.cwd).args(arguments(setup, session));
-    if !draft.is_empty() {
-        // In one argument, as a draft may start with a dash.
-        command.arg(format!("--draft={draft}"));
+    if let Some(draft) = draft {
+        command.arg(format!("--draft-fd={}", draft.as_raw_fd()));
     }
     command.arg("--reloaded");
     command.exec()

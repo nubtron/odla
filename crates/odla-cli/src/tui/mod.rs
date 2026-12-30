@@ -61,7 +61,7 @@ use picker::{Choice, Picker, ServerAction, ServerRow};
 use printed::{Item, Output, Printed, Row};
 pub use printed::Shows;
 use screen::Screen;
-pub use sleep::Woken;
+pub use sleep::{Woken, take_draft};
 use sleep::Seen;
 use status::Speed;
 use text::{clean, wrap};
@@ -464,13 +464,26 @@ async fn restart(raw: RawMode, app: &mut App, screen: &mut Screen<Stdout>, binar
     // Only what is in the editor goes along.
     app.keep_answers();
     app.unstash();
+    // Carried in a file with no name, made before anything is closed, so failing
+    // to carry it leaves this odla running instead of failing at the `exec`.
+    let draft = if app.editor.is_empty() {
+        None
+    } else {
+        match sleep::draft_file(&app.editor.text()) {
+            Ok(file) => Some(file),
+            Err(error) => {
+                app.note(&format!("Could not reload {}: {error}", binary.display()), dim());
+                return Ok(raw);
+            }
+        }
+    };
     screen.draw(terminal::size()?, &app.take_done(), &[])?;
     // The new process would take ours for the one from before.
     screen.title(None)?;
     drop(raw);
     app.setup.shared.host.close().await;
     app.setup.shared.mcp.close().await;
-    let error = reload::exec(binary, &app.setup, &app.session, &app.editor.text());
+    let error = reload::exec(binary, &app.setup, &app.session, draft.as_ref());
     let raw = RawMode::enter()?;
     app.note(&format!("Could not reload {}: {error}", binary.display()), Style::new().fg(Color::Red));
     Ok(raw)
@@ -573,6 +586,9 @@ struct App {
     reflow_at: Option<Instant>,
     /// The part of the reply that is not printed yet.
     reply: String,
+    /// `reply` rendered up to its last finished block, kept so that drawing
+    /// it again while it streams does not render the whole of it again.
+    reply_shown: markdown::Growing,
     /// The part of what the model thinks that is not printed yet.
     thought: String,
     /// What else it does, next to the spinner.
@@ -708,6 +724,7 @@ impl App {
             width: terminal::size()?.0,
             reflow_at: None,
             reply: String::new(),
+            reply_shown: markdown::Growing::default(),
             thought: String::new(),
             doing: None,
             tool_input: None,
@@ -743,6 +760,7 @@ impl App {
         self.model = None;
         self.setup.shared.host.stop();
         self.statuses.clear();
+        self.reply_shown.clear();
         self.title = None;
         self.panels.clear();
         self.dialog = None;
@@ -1185,7 +1203,7 @@ impl App {
             lines.push(Line::default());
         }
         if !self.reply.is_empty() {
-            lines.extend(markdown::render(&self.reply, width));
+            lines.extend(self.reply_shown.render(&self.reply, width, height));
             lines.push(Line::default());
         }
         let thinks = self.setup.shared.shows.thinking && !compact;
@@ -1434,6 +1452,7 @@ impl App {
                 self.speed.reply(&usage, time);
                 self.doing = None;
                 self.reply = String::new();
+                self.reply_shown.clear();
                 self.print_thought(true);
                 if let Message::Assistant(message) = message.as_ref() {
                     let text = reply_markdown(message);
@@ -1491,6 +1510,7 @@ impl App {
                 self.tool_input = None;
                 self.speed.drop_reply();
                 self.reply.clear();
+                self.reply_shown.clear();
                 self.thought.clear();
                 self.doing = None;
                 self.retry(wait, attempt, &error);
@@ -1547,6 +1567,7 @@ impl App {
                 self.speed.drop_reply();
                 self.print_thought(true);
                 let partial = std::mem::take(&mut self.reply);
+                self.reply_shown.clear();
                 self.tool_input = None;
                 self.add_reply(partial, None);
                 self.doing = None;

@@ -305,7 +305,7 @@ impl Extension for Panes {
         self.flush().await;
         let (session, _) = host.session().context("there is no session")?;
         ensure!(self.running(&session).await.is_empty(), "a command runs in another pane");
-        ensure!(!agents_work(&**self.workspace()).await, "another agent works for this one");
+        ensure!(!agents_work(&**self.workspace()).await?, "another agent works for this one");
         Ok(())
     }
 }
@@ -362,7 +362,7 @@ async fn updates(workspace: Arc<dyn TerminalWorkspace>, mut queue: mpsc::Unbound
             }
             Update::Finished { outcome, file, jobs } => {
                 let result = match outcome {
-                    Outcome::Done if jobs || (child && agents_work(workspace).await) => None,
+                    Outcome::Done if jobs || (child && agents_work(workspace).await.unwrap_or(false)) => None,
                     Outcome::Done => Some(PaneResult::Done(file)),
                     Outcome::Failed(error) => Some(PaneResult::Failed(error)),
                     Outcome::Aborted => None,
@@ -486,8 +486,10 @@ async fn working_agents(workspace: &dyn TerminalWorkspace) -> anyhow::Result<Vec
     Ok(if working { agents } else { Vec::new() })
 }
 
-async fn agents_work(workspace: &dyn TerminalWorkspace) -> bool {
-    workspace.panes().await.is_ok_and(|panes| tree(&panes, workspace.current_pane()).1)
+/// Whether [`working_agents`] would find any, and so fails rather than
+/// hangs or says no if the workspace does not answer.
+async fn agents_work(workspace: &dyn TerminalWorkspace) -> anyhow::Result<bool> {
+    Ok(!working_agents(workspace).await?.is_empty())
 }
 
 fn tree(panes: &[Pane], owner: &str) -> (Vec<AgentPane>, bool) {

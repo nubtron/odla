@@ -11,7 +11,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use tokio::process::Command;
@@ -31,6 +31,10 @@ const SEEN: &str = "@odla_seen";
 const STATUS: &str = "@pi_agent_status";
 const TOPIC: &str = "@odla_topic";
 const DIRECTION: &str = "#{?#{e|>:#{pane_width},#{e|*:#{pane_height},4}},-h,-v}";
+/// How long a tmux call may take. It only asks the server for metadata, which
+/// takes milliseconds; a server that does not answer is wedged, and waiting
+/// for it would only hang whoever called.
+const TIMEOUT: Duration = Duration::from_secs(2);
 
 struct Tmux {
     pane: String,
@@ -217,7 +221,10 @@ fn read_pane(line: &str) -> Option<Pane> {
 }
 
 async fn output(command: &mut Command) -> anyhow::Result<String> {
-    let output = command.output().await.context("running tmux")?;
+    let output = timeout(TIMEOUT, command.output())
+        .await
+        .map_err(|_| anyhow!("tmux took more than {} s", TIMEOUT.as_secs()))?
+        .context("running tmux")?;
     if !output.status.success() {
         bail!("tmux: {}", String::from_utf8_lossy(&output.stderr).trim());
     }

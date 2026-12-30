@@ -83,6 +83,10 @@ struct Cli {
     /// Start with this in the editor; how /reload keeps a draft
     #[arg(long, hide = true)]
     draft: Option<String>,
+    /// The draft above, in an open file with no name, as a sleeping or reloading
+    /// odla passes it on: its text is in no command line for others to read.
+    #[arg(long, hide = true, conflicts_with = "draft")]
+    draft_fd: Option<i32>,
     /// Say so when it starts; how /reload tells the new Odla it is one
     #[arg(long, hide = true)]
     reloaded: bool,
@@ -529,6 +533,16 @@ async fn odla() -> anyhow::Result<()> {
         None => {}
     }
 
+    // Read before anything else, so no file is left open for what this odla runs,
+    // and no early return leaves it unread: the draft is lost then either way,
+    // but here at least it is known.
+    let draft = match cli.draft_fd {
+        // SAFETY: only a sleeping or reloading odla of ours passes this, with a
+        // file open for this process alone.
+        Some(fd) => Some(unsafe { tui::take_draft(fd) }.context("reading the draft left for this odla")?),
+        None => cli.draft,
+    };
+
     // A woken odla starts in the terminal its sleeping self left (cursor hidden,
     // bracketed paste on); put it back if it ends before the interface starts.
     let mut wake_guard = cli.woken.is_some().then(tui::WakeGuard::new);
@@ -615,7 +629,7 @@ async fn odla() -> anyhow::Result<()> {
     if interactive && let Some(guard) = &mut wake_guard {
         guard.disarm();
     }
-    let result = start(setup, opened, cli.prompt, cli.draft, before, interactive, cli.resume.then_some(asked)).await;
+    let result = start(setup, opened, cli.prompt, draft, before, interactive, cli.resume.then_some(asked)).await;
     host.close().await;
     if let Some(panes) = panes {
         panes.shutdown().await;
