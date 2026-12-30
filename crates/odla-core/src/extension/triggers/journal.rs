@@ -364,11 +364,35 @@ fn lock(path: &Path) -> anyhow::Result<Option<File>> {
     Ok(None)
 }
 
+/// [`lock`], once only, for whoever must not wait: `Ok(None)` when the file
+/// is held, which may only be a program that is just being started.
+fn lock_once(path: &Path) -> anyhow::Result<Option<File>> {
+    let file = OpenOptions::new().append(true).create(true).mode(0o600).open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
 impl Journal {
     pub fn open(path: &Path) -> anyhow::Result<Opened> {
-        let Some(mut file) = lock(path)? else {
+        let Some(file) = lock(path)? else {
             return Ok(Opened::Elsewhere(read(path, 0)?.1));
         };
+        Self::open_locked(path, file)
+    }
+
+    /// [`Self::open`], without waiting for the lock: `Ok(None)` when held.
+    /// For the interface thread, which the retry in [`lock`] must not stall;
+    /// whoever calls this can finish the job on another thread.
+    pub fn open_try(path: &Path) -> anyhow::Result<Option<Opened>> {
+        let Some(file) = lock_once(path)? else { return Ok(None) };
+        Self::open_locked(path, file).map(Some)
+    }
+
+    fn open_locked(path: &Path, mut file: File) -> anyhow::Result<Opened> {
         let (records, all) = read(path, LONG + 1)?;
         if records.len() > LONG {
             // The lock is on the file, so the new one needs its own before it is there.
