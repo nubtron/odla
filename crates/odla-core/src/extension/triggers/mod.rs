@@ -6,9 +6,10 @@
 
 mod filter;
 mod journal;
+mod panel;
 mod when;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,17 +32,20 @@ use super::host::until;
 use super::{CommandSpec, Extension, Host, Loader, woken};
 use crate::agent::{Event, Outcome, PromptKind};
 use crate::decision::DecisionModel;
-use crate::tools::{Bash, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, lua, mcp};
+use crate::tools::{Bash, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, lua, mcp, ui};
 use crate::view::{Line, Place, Span, Style, View};
 pub use filter::OnlyIf;
 use filter::{Verdict, check_cutoff};
 use journal::{All, Journal, LOOK_MAX, Opened, Record, Trigger, What, YEAR, apply, check_budget, hash};
 pub use journal::{Due, Kind, Phase, Spec, When};
+use panel::{FAILED, Scene, THERE, WAITING};
 pub use when::Schedule;
 
 pub const NAME: &str = "triggers";
 /// How much of the end of a script's output the model gets.
 const TAIL: usize = 8 * 1024;
+/// The same for what draws a panel, which takes no context.
+const SEEN: usize = 32 * 1024;
 /// How many looks in a row may fail before the agent is told.
 const FAILURES: u32 = 3;
 /// The longest sleep: the clock of a timer stands still while the computer sleeps.
@@ -133,6 +137,12 @@ struct Now {
     tasks: BTreeMap<String, Task>,
     /// When each one last looked, and in a few words what it got if that was not it.
     looked: BTreeMap<String, (Timestamp, String)>,
+    /// Those whose last look went wrong.
+    failing: BTreeSet<String>,
+    /// What the user sees of each, as [`ui::read`] takes it.
+    views: BTreeMap<String, Value>,
+    /// Why the `panel` of one is not used any more.
+    broken: BTreeMap<String, String>,
     working: bool,
     told: Vec<Told>,
     /// When triggers told the agent something in the last hour.
@@ -147,6 +157,8 @@ struct State {
     changed: watch::Sender<()>,
     /// Kept, as the command that gets its key may ask the user.
     judge: OnceCell<DecisionModel>,
+    /// The panels there are, by key, so that each is only sent when it is another.
+    shown: Mutex<BTreeMap<String, View>>,
 }
 
 /// For other extensions, from [`Host::extension`].
@@ -281,6 +293,10 @@ impl Extension for Triggers {
             return;
         }
         let mut now = self.0.now.lock().unwrap();
+        if let Event::Prompt { kind, .. } = event && *kind != PromptKind::Wake {
+            // The user goes on, and has seen how those ended.
+            note(host, self.0.clear(&mut now, host));
+        }
         let mut failure = None;
         let (over, result): (Vec<Told>, _) = match event {
             Event::Prompt { kind, text } => {
@@ -330,7 +346,7 @@ fn note(host: &Host, result: anyhow::Result<()>) {
 
 impl State {
     fn new(settings: Settings) -> Arc<Self> {
-        Arc::new(Self { settings, now: Mutex::default(), ids: AtomicU64::new(0), changed: watch::channel(()).0, judge: OnceCell::new() })
+        Arc::new(Self { settings, now: Mutex::default(), ids: AtomicU64::new(0), changed: watch::channel(()).0, judge: OnceCell::new(), shown: Mutex::default() })
     }
 
     /// The model that answers `only_if`.
@@ -351,6 +367,8 @@ impl State {
         let path = journal::beside(&file);
         // This closes the journal there was, which may be the same.
         *now = Now { cwd: cwd.into(), path: path.clone(), ..Now::default() };
+        // The front end took them away with the session.
+        self.shown.lock().unwrap().clear();
         if now.path.exists() {
             // Opening can wait on a lock a just-started program still holds,
             // and that wait must not stall the interface, which this thread
@@ -505,14 +523,18 @@ impl State {
                 self.judge(host).await.context("`only_if` needs a decision model")?;
             }
         }
-        let (mut seen, mut found) = (None, String::new());
+        let (mut seen, mut found, mut printed) = (None, String::new(), String::new());
         // A mistake in the script shows at once, and what is there now is known.
         if !matches!(spec.when, When::At(_)) {
             let bash: Arc<dyn Tool> = Arc::new(Bash::default());
             let first = look(&spec.when, None, cwd, host, spec.look_timeout(self.settings.check_timeout), &bash);
             // A `WaitFor` can do without, and its script may itself wait.
             let limit = if matches!(spec.when, When::WaitFor { .. }) { FIRST } else { Duration::MAX };
-            match timeout(limit, first).await {
+            let first = timeout(limit, first).await.map(|(look, output)| {
+                printed = output;
+                look
+            });
+            match first {
                 Ok(Look::First(lines)) => seen = Some(lines),
                 Ok(Look::Failed { why, text } | Look::Over { why, text }) => bail!("{why}: {text}"),
                 Ok(Look::No(text)) if text.is_empty() => found = " It is not there yet.".into(),
@@ -522,6 +544,9 @@ impl State {
                 Ok(Look::Yes(..)) => found = " It is there already.".into(),
                 Err(_) => found = format!(" The first look takes longer than {} s, so its result is not known.", FIRST.as_secs()),
             }
+        }
+        if let Some(code) = &spec.panel {
+            panel::check(code, name, &printed).await?;
         }
         self.ensure_opened(host).await?;
         let mut now = self.now.lock().unwrap();
@@ -559,10 +584,25 @@ impl State {
         }
         let last = matches!(now.all[name].phase, Phase::Running { last: true });
         self.record(now, name, what)?;
-        if last {
-            self.record(now, name, What::Ended)?;
-            self.stop(now, name);
+        if last { self.end(now, name) } else { Ok(()) }
+    }
+
+    /// The trigger is over. What was seen of it stays until the user goes on.
+    fn end(&self, now: &mut Now, name: &str) -> anyhow::Result<()> {
+        let view = now.views.remove(name);
+        self.record(now, name, What::Ended)?;
+        self.stop(now, name);
+        view.map_or(Ok(()), |view| self.record(now, name, What::Left { view }))
+    }
+
+    fn clear(&self, now: &mut Now, host: &Host) -> anyhow::Result<()> {
+        if now.elsewhere || now.all.left.is_empty() {
+            return Ok(());
         }
+        for name in now.all.left.keys().cloned().collect::<Vec<_>>() {
+            self.record(now, &name, What::Cleared)?;
+        }
+        self.show(now, host);
         Ok(())
     }
 
@@ -590,7 +630,7 @@ impl State {
         self.stop(now, name);
         let (id, stop) = (self.ids.fetch_add(1, Ordering::Relaxed), CancellationToken::new());
         now.tasks.insert(name.into(), Task { id, stop: stop.clone() });
-        let tend = Tend { state: Arc::clone(self), host: host.clone(), name: name.into(), id, failing: false, there: None, unanswered: 0 };
+        let tend = Tend { state: Arc::clone(self), host: host.clone(), name: name.into(), id, failing: false, there: None, unanswered: 0, output: String::new(), panel: json!({}) };
         host.spawn_idle(until(stop, tend.run()));
     }
 
@@ -599,15 +639,44 @@ impl State {
             task.stop.cancel();
         }
         now.looked.remove(name);
+        now.failing.remove(name);
+        now.views.remove(name);
+        now.broken.remove(name);
     }
 
     /// Show the triggers above the prompt, unless another odla does.
     fn show(&self, now: &Now, host: &Host) {
-        if now.elsewhere || now.all.is_empty() {
-            return host.close_panel("");
+        let mut panels = BTreeMap::new();
+        if !now.elsewhere {
+            let mut lines = Vec::new();
+            // It was read before, so this is only in case.
+            let read = |view| ui::read(view).unwrap_or_default();
+            for (name, trigger) in now.all.iter() {
+                let got = now.looked.get(name).map_or("", |(_, got)| got);
+                match now.views.get(name).filter(|_| trigger.phase != Phase::Paused) {
+                    Some(view) => {
+                        let got = if now.failing.contains(name) { got } else { "" };
+                        panels.insert(name.clone(), View::drawing(vec![line(name, trigger, got, trigger.spec.panel.is_none())]).and(read(view)));
+                    }
+                    None => lines.push(line(name, trigger, now.broken.get(name).map_or(got, String::as_str), true)),
+                }
+            }
+            for (name, (at, view)) in &now.all.left {
+                let ended = Line(vec![Span::new("• ", Style::DIM), Span::new(name, Style::STRONG), Span::new(format!("  ended {}", local(*at)), Style::DIM)]);
+                panels.insert(name.clone(), View::drawing(vec![ended]).and(read(view)));
+            }
+            if !lines.is_empty() {
+                panels.insert(String::new(), View::drawing(lines));
+            }
         }
-        let got = |name| now.looked.get(name).map_or("", |(_, got)| got);
-        host.panel("", Place::Above, View::drawing(now.all.iter().map(|(name, trigger)| line(name, trigger, got(name))).collect()));
+        let mut shown = self.shown.lock().unwrap();
+        for key in shown.keys().filter(|key| !panels.contains_key(*key)) {
+            host.close_panel(key);
+        }
+        for (key, view) in panels.iter().filter(|(key, view)| shown.get(*key) != Some(view)) {
+            host.panel(key, Place::Above, view.clone());
+        }
+        *shown = panels;
     }
 
     fn list(&self) -> String {
@@ -634,6 +703,7 @@ impl State {
             parts.extend(now.looked.get(name).map(|(time, got)| {
                 format!("looked {}{}{got}", local(*time), if got.is_empty() { "" } else { ": " })
             }));
+            parts.extend(now.broken.get(name).cloned());
             if trigger.left_out > 0 {
                 parts.push(format!("{} left out", trigger.left_out));
             }
@@ -702,6 +772,7 @@ impl State {
         let mut now = self.now.lock().unwrap();
         self.known(&now, name)?;
         ensure!(!matches!(now.all[name].phase, Phase::Running { .. }), "`{name}` is worked on already.");
+        ensure!(!now.all[name].spec.quiet, "`{name}` only shows something, and has nothing to do.");
         self.record(&mut now, name, What::Due(Due::new(Kind::Plain, "the user started it")))?;
         self.start(&mut now, name, host);
         Ok(String::new())
@@ -709,6 +780,11 @@ impl State {
 
     fn delete(&self, name: &str, host: &Host) -> anyhow::Result<()> {
         let mut now = self.now.lock().unwrap();
+        if !now.elsewhere && now.all.left.contains_key(name) {
+            self.record(&mut now, name, What::Cleared)?;
+            self.show(&now, host);
+            return Ok(());
+        }
         self.known(&now, name)?;
         self.record(&mut now, name, What::Ended)?;
         self.stop(&mut now, name);
@@ -753,7 +829,7 @@ fn next(trigger: &Trigger) -> Option<Timestamp> {
 
 /// A trigger in the panel: how it is, what the last look `got`, and what it is for.
 /// When it looked is left out, as each look would then draw it again.
-fn line(name: &str, trigger: &Trigger, got: &str) -> Line {
+fn line(name: &str, trigger: &Trigger, got: &str, with_about: bool) -> Line {
     let (style, state) = match &trigger.phase {
         Phase::Waiting => (Style::ACCENT, match (&trigger.spec.when, coming(trigger)) {
             (_, Some(time)) => format!("next {time}"),
@@ -776,7 +852,7 @@ fn line(name: &str, trigger: &Trigger, got: &str) -> Line {
         When::WaitFor { script, .. } | When::Watch { script, .. } => Some(script),
         When::At(_) => None,
     });
-    if let Some(about) = about {
+    if let Some(about) = about.filter(|_| with_about) {
         // No terminal shows all of a long one in a line.
         let about: String = about.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
         spans.push(Span::new(format!(" · {about}"), Style::DIM));
@@ -821,6 +897,7 @@ fn describe(spec: &Spec, cutoff: Option<f64>) -> String {
     match (&spec.run, &spec.prompt) {
         (Some(run), _) => format!("{when} · runs `{run}`"),
         (_, Some(prompt)) => format!("{when} · {prompt}"),
+        _ if spec.quiet => format!("{when} · only shows it"),
         _ => when,
     }.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -849,7 +926,7 @@ fn said(what: &What) -> Option<String> {
                 Verdict::Lua { scores, .. } => format!("left out by Lua with {scores:?}: {text}"),
             }
         }
-        What::Judged { .. } | What::Kept { .. } | What::Seen { .. } | What::Armed => return None,
+        What::Judged { .. } | What::Kept { .. } | What::Seen { .. } | What::Armed | What::Left { .. } | What::Cleared => return None,
     })
 }
 
@@ -883,8 +960,12 @@ impl Look {
 
 /// The end of `text`, from the start of a line where that can be.
 fn tail(text: &str) -> &str {
+    last(text, TAIL)
+}
+
+fn last(text: &str, most: usize) -> &str {
     let text = text.trim();
-    let mut from = text.len().saturating_sub(TAIL);
+    let mut from = text.len().saturating_sub(most);
     while !text.is_char_boundary(from) {
         from += 1;
     }
@@ -899,10 +980,11 @@ fn new_lines(new: &[String]) -> Due {
     Due { text: tail(&new.join("\n")).into(), seen: new.iter().map(|line| hash(line)).collect(), ..Due::new(Kind::Look, why) }
 }
 
-/// Run the script of `when` once. `known` are the lines seen so far. The tool that runs
-/// a bash script is given, so a test can look without a shell; production passes `Bash`.
-async fn look(when: &When, known: Option<&[u64]>, cwd: &Path, host: &Host, seconds: u64, tool: &Arc<dyn Tool>) -> Look {
-    let (When::WaitFor { script, .. } | When::Watch { script, .. }) = when else { return Look::No(String::new()) };
+/// Run the script of `when` once, and give what it printed, too. `known` are the lines
+/// seen so far. The tool that runs a bash script is given, so a test can look without
+/// a shell; production passes `Bash`.
+async fn look(when: &When, known: Option<&[u64]>, cwd: &Path, host: &Host, seconds: u64, tool: &Arc<dyn Tool>) -> (Look, String) {
+    let (When::WaitFor { script, .. } | When::Watch { script, .. }) = when else { return (Look::No(String::new()), String::new()) };
     let ctx = ToolCtx { cwd: cwd.into(), env: host.env(), cancel: CancellationToken::new(), whole: true, printed: Default::default() };
     let output = if matches!(when, When::Watch { lua: true, .. }) {
         in_lua(script, &ctx, host, seconds, Arc::clone(tool)).await
@@ -910,7 +992,8 @@ async fn look(when: &When, known: Option<&[u64]>, cwd: &Path, host: &Host, secon
         run_bash(script, &ctx, seconds, &**tool).await
     };
     let text = tail(&output.text).to_owned();
-    match (when, output.exit_code) {
+    let mut printed = last(&output.text, SEEN).to_owned();
+    let look = match (when, output.exit_code) {
         (When::WaitFor { .. }, Some(0)) => {
             let due = Due { text: text.clone(), ..Due::new(Kind::Look, "it is there (exit code 0)") };
             Look::Yes(due, vec![text])
@@ -920,7 +1003,10 @@ async fn look(when: &When, known: Option<&[u64]>, cwd: &Path, host: &Host, secon
                 let failed = run_bash(fail_for, &ctx, seconds, &**tool).await;
                 let fail_text = tail(&failed.text).to_owned();
                 match failed.exit_code {
-                    Some(0) => Look::Failed { why: "its failure check succeeded".into(), text: fail_text },
+                    Some(0) => {
+                        printed = last(&failed.text, SEEN).to_owned();
+                        Look::Failed { why: "its failure check succeeded".into(), text: fail_text }
+                    }
                     Some(1) => Look::No(text),
                     Some(code) => Look::Failed { why: format!("its failure check failed (exit code {code})"), text: fail_text },
                     None => Look::Failed { why: "its failure check did not finish".into(), text: fail_text },
@@ -930,18 +1016,16 @@ async fn look(when: &When, known: Option<&[u64]>, cwd: &Path, host: &Host, secon
         },
         (When::Watch { .. }, Some(0)) => {
             let lines = output.text.lines().map(str::trim_end).filter(|line| !line.is_empty());
-            let Some(known) = known else { return Look::First(lines.map(hash).collect()) };
+            let Some(known) = known else { return (Look::First(lines.map(hash).collect()), printed) };
             let known: std::collections::HashSet<u64> = known.iter().copied().collect();
             let new: Vec<String> = lines.filter(|line| !known.contains(&hash(line))).map(str::to_owned).collect();
-            if new.is_empty() {
-                return Look::No(String::new());
-            }
-            Look::Yes(new_lines(&new), new)
+            if new.is_empty() { Look::No(String::new()) } else { Look::Yes(new_lines(&new), new) }
         }
         (When::Watch { .. }, Some(code)) if code > 1 => Look::Over { why: format!("the script ended (exit code {code})"), text },
         (_, Some(code)) => Look::Failed { why: format!("the script failed (exit code {code})"), text },
         (_, None) => Look::Failed { why: "the script did not finish".into(), text },
-    }
+    };
+    (look, printed)
 }
 
 /// Run a bash look: the waiting script, or its failure check.
@@ -1006,6 +1090,9 @@ struct Tend {
     there: Option<Timestamp>,
     /// How many times in a row there was no answer about something left out before.
     unanswered: u32,
+    /// What the last look printed, and what its `panel` keeps between looks.
+    output: String,
+    panel: Value,
 }
 
 impl Tend {
@@ -1031,6 +1118,7 @@ impl Tend {
                         Err(error) => Err(error),
                     }
                 }
+                Phase::Due(due) if trigger.spec.quiet => return note(&self.host, self.over(&due)),
                 Phase::Due(due) => self.deliver(&trigger, due, std::mem::take(&mut fresh)).await,
             };
             if result.is_err() {
@@ -1054,14 +1142,59 @@ impl Tend {
         Ok(())
     }
 
-    async fn look(&self, trigger: &Trigger) -> Look {
+    /// The end of one that is quiet.
+    fn over(&self, due: &Due) -> anyhow::Result<()> {
+        let mut now = self.state.now.lock().unwrap();
+        if self.state.is(&now, &self.name, self.id) {
+            self.host.note(format!("The trigger `{}` is over: {}.", self.name, due.why));
+            self.state.end(&mut now, &self.name)?;
+            self.state.show(&now, &self.host);
+        }
+        Ok(())
+    }
+
+    /// Show how it is, with what the last look printed. `ends` is whether that is the end.
+    async fn draw(&mut self, spec: &Spec, phase: &'static str, why: &str, ends: bool) {
+        let scene = || Scene { name: self.name.clone(), phase, why: why.into(), output: self.output.clone() };
+        let is_broken = self.state.now.lock().unwrap().broken.contains_key(&self.name);
+        let (mut view, mut broken) = (None, None);
+        if let Some(code) = spec.panel.as_ref().filter(|_| !is_broken) {
+            match panel::draw(code, scene(), self.panel.clone()).await {
+                Ok((drawn, state)) => (view, self.panel) = (drawn, state),
+                Err(error) => broken = Some(format!("its `panel` failed: {error:#}")),
+            }
+        }
+        if view.is_none() && ends {
+            view = Some(panel::ending(&scene(), matches!(spec.when, When::WaitFor { fail_for: Some(_), .. })));
+        }
+        let mut now = self.state.now.lock().unwrap();
+        if !self.state.is(&now, &self.name, self.id) {
+            return;
+        }
+        match view {
+            Some(view) => drop(now.views.insert(self.name.clone(), view)),
+            None => drop(now.views.remove(&self.name)),
+        }
+        if let Some(why) = broken {
+            now.broken.insert(self.name.clone(), why);
+        }
+        self.state.show(&now, &self.host);
+    }
+
+    async fn look(&mut self, trigger: &Trigger) -> Look {
         let cwd = self.state.now.lock().unwrap().cwd.clone();
         let known = self.trigger().and_then(|trigger| trigger.known);
         let bash: Arc<dyn Tool> = Arc::new(Bash::default());
-        let look = look(&trigger.spec.when, known.as_deref(), &cwd, &self.host, trigger.spec.look_timeout(self.state.settings.check_timeout), &bash).await;
+        let (look, output) = look(&trigger.spec.when, known.as_deref(), &cwd, &self.host, trigger.spec.look_timeout(self.state.settings.check_timeout), &bash).await;
+        self.output = output;
         let mut now = self.state.now.lock().unwrap();
         if self.state.is(&now, &self.name, self.id) {
             let got = look.got();
+            if matches!(look, Look::Failed { .. }) {
+                now.failing.insert(self.name.clone());
+            } else {
+                now.failing.remove(&self.name);
+            }
             let before = now.looked.insert(self.name.clone(), (Timestamp::now(), got.clone()));
             if before.map_or(String::new(), |(_, got)| got) != got {
                 self.state.show(&now, &self.host);
@@ -1169,10 +1302,19 @@ impl Tend {
         };
         let deadline = within.map(|within| trigger.since + SignedDuration::from_secs(within as i64));
         let (mut armed, mut failures) = (trigger.armed, 0);
+        let spec = &trigger.spec;
+        // What comes is of no interest beyond the panel, but that it is over is.
+        let goes_on = spec.quiet && !spec.is_once();
+        // New lines are nothing that lasts.
+        let there = if matches!(spec.when, When::WaitFor { .. }) { THERE } else { WAITING };
         loop {
             let left = deadline.map(|deadline| deadline.duration_since(Timestamp::now()));
             if let (Some(left), Some(within)) = (left, within) && left <= SignedDuration::ZERO {
-                return Ok(Due { last: true, ..Due::new(Kind::Report, format!("it gave up, as nothing came within {within} s")) });
+                let why = format!("it gave up, as nothing came within {within} s");
+                if !goes_on {
+                    self.draw(spec, FAILED, &why, true).await;
+                }
+                return Ok(Due { last: true, ..Due::new(Kind::Report, why) });
             }
             let look = self.look(trigger).await;
             match &look {
@@ -1181,13 +1323,18 @@ impl Tend {
                 Look::First(_) | Look::Failed { .. } | Look::Over { .. } => {}
             }
             match look {
-                Look::Yes(due, events) if armed => {
+                Look::Yes(due, events) if armed && !goes_on => {
                     (failures, self.failing) = (0, false);
-                    if let Some(due) = self.judge(trigger, due, events, None).await? {
+                    let due = self.judge(trigger, due, events, None).await?;
+                    self.draw(spec, if due.is_some() { there } else { WAITING }, "", due.is_some() && spec.is_once()).await;
+                    if let Some(due) = due {
                         return Ok(due);
                     }
                 }
-                Look::Yes(..) => (failures, self.failing) = (0, false),
+                Look::Yes(..) => {
+                    (failures, self.failing) = (0, false);
+                    self.draw(spec, there, "", false).await;
+                }
                 Look::No(_) => {
                     // What was left out may come again, and is asked about then.
                     let left_out = self.trigger().is_some_and(|trigger| trigger.known.is_some());
@@ -1196,20 +1343,25 @@ impl Tend {
                         armed = true;
                     }
                     (failures, self.failing) = (0, false);
+                    self.draw(spec, WAITING, "", false).await;
                 }
                 Look::First(lines) => {
                     self.record(What::Seen { lines })?;
+                    self.draw(spec, WAITING, "", false).await;
                 }
                 Look::Over { why, text } => {
+                    self.draw(spec, THERE, &why, true).await;
                     return Ok(Due { text, last: true, ..Due::new(Kind::Report, why) });
                 }
                 Look::Failed { why, text } if once => {
+                    self.draw(spec, FAILED, &why, true).await;
                     return Ok(Due { text, last: true, ..Due::new(Kind::Report, why) });
                 }
                 Look::Failed { why, text } => {
                     failures += 1;
-                    if failures == FAILURES && !self.failing {
+                    if failures == FAILURES && !self.failing && !goes_on {
                         self.failing = true;
+                        self.draw(spec, FAILED, &why, false).await;
                         let why = format!("{why}, {FAILURES} times in a row. It goes on looking");
                         return Ok(Due { text, ..Due::new(Kind::Report, why) });
                     }
@@ -1232,7 +1384,11 @@ impl Tend {
         if due.kind == Kind::Look && !fresh {
             match self.look(trigger).await {
                 Look::Yes(newer, events) => match self.judge(trigger, newer, events, Some(&due)).await? {
-                    Some(newer) => due = newer,
+                    Some(newer) => {
+                        due = newer;
+                        let is_wait = matches!(trigger.spec.when, When::WaitFor { .. });
+                        self.draw(&trigger.spec, if is_wait { THERE } else { WAITING }, "", trigger.spec.is_once()).await;
+                    }
                     None => return self.record(What::Gone),
                 },
                 Look::No(_) | Look::First(_) => return self.record(What::Gone),
@@ -1241,7 +1397,7 @@ impl Tend {
             }
         }
         if let Some(command) = trigger.spec.run.as_ref().filter(|_| due.kind != Kind::Report) {
-            return self.run_command(command, due).await;
+            return self.run_command(&trigger.spec, command, due).await;
         }
         self.tell(&trigger.spec, due)
     }
@@ -1267,7 +1423,10 @@ impl Tend {
             self.state.show(&now, &self.host);
             return Ok(());
         }
-        let text = message(&self.name, spec, &due, now.all[&self.name].left_out);
+        let mut text = message(&self.name, spec, &due, now.all[&self.name].left_out);
+        if let Some(why) = now.broken.get(&self.name) {
+            text += &format!("\n\n[The user sees less than you meant, as {why}]");
+        }
         // Before the agent is told, so that nothing is done twice.
         self.state.record(&mut now, &self.name, What::Started { seen: due.seen.clone() })?;
         now.turns.push_back(time);
@@ -1277,7 +1436,7 @@ impl Tend {
         Ok(())
     }
 
-    async fn run_command(&self, command: &str, due: Due) -> anyhow::Result<()> {
+    async fn run_command(&mut self, spec: &Spec, command: &str, due: Due) -> anyhow::Result<()> {
         let _busy = self.host.busy();
         let cwd = self.state.now.lock().unwrap().cwd.clone();
         let mut input = tempfile::NamedTempFile::new()?;
@@ -1286,6 +1445,10 @@ impl Tend {
         let ctx = ToolCtx { cwd, env: self.host.env(), cancel: CancellationToken::new(), whole: true, printed: Default::default() };
         let arguments = json!({"command": command, "timeout": self.state.settings.run_timeout, "stdin_from": input.path()});
         let output = Bash::default().run(arguments, &ctx).await;
+        if output.exit_code != Some(0) && !matches!(spec.when, When::At(_)) {
+            self.output = last(&output.text, SEEN).into();
+            self.draw(spec, FAILED, "its command failed", spec.is_once()).await;
+        }
         let mut now = self.state.now.lock().unwrap();
         if output.exit_code == Some(0) {
             self.state.finish(&mut now, &self.name, self.id, What::Done)?;
@@ -1322,6 +1485,9 @@ struct Args {
     judged: Option<usize>,
     prompt: Option<String>,
     run: Option<String>,
+    panel: Option<String>,
+    #[serde(default)]
+    quiet: bool,
 }
 
 impl Args {
@@ -1371,7 +1537,7 @@ impl Args {
         ensure!(self.at.is_some() || self.tz.is_none(), "`tz` is for `at`");
         ensure!(self.watch.is_some() || !self.lua, "`lua` is for `watch`");
         let only_if = self.only_if.clone().filter(|filter| !matches!(filter, OnlyIf::Plain(ask) if ask.trim() == ALWAYS));
-        let spec = Spec { when, only_if, judging: self.judging, judged: self.judged, prompt: self.prompt.clone(), run: self.run.clone() };
+        let spec = Spec { when, only_if, judging: self.judging, judged: self.judged, prompt: self.prompt.clone(), run: self.run.clone(), panel: self.panel.clone(), quiet: self.quiet };
         spec.check()?;
         Ok(spec)
     }
@@ -1382,7 +1548,7 @@ impl Create {
         let Self(state, host) = self;
         let name = one_word(&args.name)?;
         let spec = args.spec(&state.settings)?;
-        if args.only_if.is_none() && !matches!(spec.when, When::At(_)) && state.can_judge(host).await {
+        if args.only_if.is_none() && !spec.quiet && !matches!(spec.when, When::At(_)) && state.can_judge(host).await {
             bail!("add `only_if`, a question that tells what is worth a turn from what is not, as a script also fires for \
                    what you did not foresee. Or give `{ALWAYS}`, if each time is worth one whatever it printed");
         }
@@ -1403,9 +1569,13 @@ impl Create {
         let next = next.map(|time| format!(" It fires next on {}{tz}.", time.to_zoned_datetime(zone).strftime("%a %-d %b at %H:%M")));
         let known = known.map(|known| format!(" It prints {known} line{} now, which it knows from now on.", if known == 1 { "" } else { "s" }));
         Ok(format!(
-            "The trigger `{name}` is {}.{}{}{found} You will be told{}; end your turn when there is nothing else to do.",
+            "The trigger `{name}` is {}.{}{}{found} {}; end your turn when there is nothing else to do.",
             if replaced { "changed" } else { "set" }, next.unwrap_or_default(), known.unwrap_or_default(),
-            if spec.run.is_some() { " only if the command fails" } else { "" }
+            match &spec {
+                Spec { quiet: true, .. } => "Only the user sees what comes, you are not told",
+                Spec { run: Some(_), .. } => "You will be told only if the command fails",
+                _ => "You will be told",
+            }
         ))
     }
 }
@@ -1473,14 +1643,14 @@ impl Tool for Create {
                         "type": "string",
                         "description": "A bash script that exits with 0 when it is there, 1 to go on waiting, and another \
                                         code when it went wrong. Many commands exit with 1 on errors too, \
-                                        so tell these apart. Let it succeed as soon as you could do something, such as \
-                                        at the first failed check. It should only look, not change anything. Print what shows \
+                                        so tell these apart. It should only look, not change anything. Print what shows \
                                         how things are, such as the last lines of the log, not only that it happened: \
                                         `only_if` and you go by that"
                     },
                     "fail_for": {
                         "type": "string",
-                        "description": "With `wait_for`, required unless it cannot fail: a bash script looked at only while `wait_for` is not there. \
+                        "description": "With `wait_for`, required unless it cannot fail: a bash script looked at only while `wait_for` is not there, \
+                                        for all that is a problem, such as the first failed check. \
                                         When it exits with 0 the trigger ends and tells you it failed, with what it printed; 1 means not failed, and another \
                                         code means the check itself is broken. Or give `never: <why it cannot fail>`, which is shown with the trigger"
                     },
@@ -1509,6 +1679,18 @@ impl Tool for Create {
                         "type": "integer", "minimum": 1,
                         "description": format!("With `only_if`: at most this many events filtered per look (default {})", self.0.settings.judged)
                     },
+                    "panel": {
+                        "type": "string",
+                        "description": format!("Always give one with `wait_for` or `watch`: Lua run after each look that returns what the user \
+                                        sees above the prompt, at most 10 rows. Show how each thing is while `phase` is `waiting`, and the outcome \
+                                        big, as it stays until the user goes on: `{{banner=\"good\", title=\"CI passed\", text=\"5 checks\"}}` is green with a \
+                                        tick, `bad` is red with an exclamation mark, also `warn` and `accent`. Other parts are such as \
+                                        `{{line={{{{text=\"● \", style=\"good\"}}, \"lint\"}}}}` and `{{chart=\"spark\", series={{{{\"ms\", state.ms}}}}}}`; {} has all, under Views. \
+                                        It has `output` (all that the script printed, so print what it needs), `phase` (`waiting`; `there`, of a `watch` once \
+                                        its script ended it; `failed`), `why` it failed or ended, `now` in seconds, and `state`, a table kept between looks; no tools. \
+                                        It must take any output, also none", ui::GUIDE_PATH)
+                    },
+                    "quiet": {"type": "boolean", "description": "With `wait_for` or `watch`: only show the panel, and never tell you, for when the user just wants to see it"},
                     "prompt": {"type": "string", "description": "What to tell you to do then"},
                     "run": {
                         "type": "string",

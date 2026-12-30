@@ -136,6 +136,18 @@ pub enum Block {
     /// wrapped row stays inside whatever marks the block.
     Fields { title: Option<Line>, back: Color, rows: Vec<Field> },
     Chart(Chart),
+    /// How something ended, to be seen from afar.
+    Banner { mood: Mood, title: String, text: String },
+}
+
+/// Named as the styles that scripts use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mood {
+    Good,
+    Warn,
+    Bad,
+    Accent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -331,6 +343,7 @@ impl View {
                     }
                 }
                 Block::Chart(_) => {}
+                Block::Banner { title, text, .. } => [title, text].into_iter().for_each(&mut cut),
             }
         }
         self
@@ -345,6 +358,7 @@ impl View {
         let line = |line: &Line| size_of::<Line>() + line.0.iter().map(span).sum::<usize>();
         self.0.iter().map(|block| size_of::<Block>() + match block {
             Block::Code { text, .. } | Block::Markdown(text) => text.len(),
+            Block::Banner { title, text, .. } => title.len() + text.len(),
             Block::Lines { lines, .. } => lines.iter().map(line).sum(),
             Block::Fields { title, rows, .. } => title.iter().map(line).sum::<usize>() + rows.iter().map(|field| line(&field.label) + line(&field.value)).sum::<usize>(),
             Block::Chart(chart) => chart.x.len() + chart.y.len() + chart.series.iter().map(|series| size_of::<Series>() + series.name.len() + size_of_val(&series.points[..])).sum::<usize>(),
@@ -375,6 +389,7 @@ impl View {
                     lines.extend(rows.iter().flat_map(|field| [&field.label, &field.value]).map(text));
                 }
                 Block::Chart(chart) => lines.extend(chart.plain()),
+                Block::Banner { title, text, .. } => lines.extend(std::iter::once(title.as_str()).chain(text.lines()).map(str::to_owned)),
             }
         }
         lines.join("\n")

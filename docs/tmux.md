@@ -25,7 +25,9 @@ and your own [types of agents](agents.md).
   leaves little of use there.
 - Agents that reported stay in their panes until you close them, unless the
   odla that started them is gone. If you close one, it is opened again when
-  the model [asks it more](extensions.md).
+  the model [asks it more](extensions.md). `/close-agents` closes this odla's
+  reported agent panes that you are not looking at. `/focus-agent %7` focuses
+  one agent's pane, by the id its launch returned.
 - `agent` gives a task to another odla in a pane, where you can follow and steer it. Its
   last reply reaches its parent [by itself](extensions.md), once the agents that it started are done.
   If something else that it started still runs, the reply says so, and another follows.

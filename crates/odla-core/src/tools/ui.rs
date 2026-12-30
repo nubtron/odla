@@ -17,7 +17,7 @@ use tokio::time::timeout;
 use super::{Tool, ToolCtx, ToolOutput, ToolSpec, parse};
 use crate::dialog::{Choices, Dialog, Input, Key, Press, Shown, TextField};
 use crate::extension::{Host, parse_color};
-use crate::view::{Block, Chart, ChartKind, Color, Field, Line, Place, Series, Span, Style, View};
+use crate::view::{Mood, Block, Chart, ChartKind, Color, Field, Line, Place, Series, Span, Style, View};
 
 pub const NAME: &str = "ui";
 /// How to use it in full, for `read`: most sessions never need that.
@@ -37,10 +37,15 @@ impl Tool for Ui {
             name: NAME.into(),
             description: format!(
                 "- dialog(title): a full terminal UI that you build, in place of the user's prompt, with keys, lists, text fields and charts. \
-                 Use it when the user asks for one, has many things to go through or pick from, or wants to see something that moves or \
-                 can be explored; ask a single question and draw a still diagram in chat. \
+                 Use it when the user asks for one, or the work itself calls for it: several things to go through one by one \
+                 (findings, failures, hunks), a choice that needs a preview of each option, a form, or a confirmation before \
+                 a batch of changes, progress worth watching, or something that moves or can be explored. The loop runs in \
+                 the script, so keys and clicks cost no turns and only what it returns reaches you. Ask a single question \
+                 in chat, and draw a still diagram there instead of opening one for a snapshot of facts. \
                  Returns ui with ui.show(view), ui.next() for a key, ui.choose(view, options), ui.input(view), ui.snapshot() and ui.close().\n\
-                 - panel(key, view): show something near the prompt while the script runs, such as progress; without a view, close it.\n  \
+                 - panel(key, view): show something near the prompt while the script runs, such as progress (a bar of what is done, \
+                 a spark of a metric); without a view, close it. The user goes on typing while it is up, and it is gone when \
+                 the script ends, so say in your reply what it showed.\n  \
                  A view is text, or a list of parts such as {{markdown=}}, {{code=, language=}} or {{chart=\"line\", series=}}. \
                  Read {GUIDE_PATH} before you first use either: it also has how to draw and animate."
             ),
@@ -318,7 +323,7 @@ fn name(press: Press) -> String {
 }
 
 /// A view as scripts write it: a part or a list of parts, each a text or a table.
-fn read(value: &Value) -> Result<View, String> {
+pub(crate) fn read(value: &Value) -> Result<View, String> {
     let view = match value {
         Value::Array(parts) => View(parts.iter().map(part).collect::<Result<_, _>>()?),
         // An empty table.
@@ -387,6 +392,15 @@ struct Plot {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Notice {
+    banner: Mood,
+    title: String,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum Values {
     One(f64),
@@ -396,6 +410,11 @@ enum Values {
 
 fn part(value: &Value) -> Result<Block, String> {
     let has = |key| value.get(key).is_some();
+    // Before a text, as it has one, too.
+    if has("banner") {
+        let Notice { banner: mood, title, text } = take("banner", value)?;
+        return Ok(Block::Banner { mood, title, text });
+    }
     if value.is_string() || value.is_number() || has("text") {
         let text = text(value)?;
         let style = style(&text)?;
@@ -432,7 +451,7 @@ fn part(value: &Value) -> Result<Block, String> {
         let chart = Chart::new(chart, series.collect())?;
         return Ok(Block::Chart(Chart { x: x.unwrap_or_default(), y: y.unwrap_or_default(), height: height.unwrap_or(chart.height).clamp(4, 60), ..chart }));
     }
-    Err(format!("a part of a view is a text, or a table with text, line, markdown, code, fields or chart, not {value}. See {GUIDE_PATH}"))
+    Err(format!("a part of a view is a text, or a table with text, line, markdown, code, fields, chart or banner, not {value}. See {GUIDE_PATH}"))
 }
 
 fn take<T: DeserializeOwned>(what: &str, value: &Value) -> Result<T, String> {
@@ -522,9 +541,10 @@ mod tests {
     #[test]
     fn mistakes_say_what_is_wrong() {
         let error = |value| read(&value).unwrap_err();
-        assert!(error(json!({"txet": "a"})).contains("markdown, code, fields or chart"));
+        assert!(error(json!({"txet": "a"})).contains("markdown, code, fields, chart or banner"));
         assert!(error(json!({"code": "a", "lang": "sh"})).contains("lang"));
         assert!(error(json!({"text": "a", "style": "pink"})).contains("`pink`"));
+        assert!(error(json!({"banner": "great", "title": "x"})).contains("great"));
         assert!(error(json!({"chart": "pie", "series": []})).contains("pie"));
         assert!(error(json!({"chart": "line", "series": []})).contains("no values"));
         assert!(error(json!("x".repeat(MAX_VIEW))).contains("256 KB"));

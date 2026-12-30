@@ -21,7 +21,10 @@ In the chat it was started from, its call shows the task and the model it runs o
 what it opened when results are shown. When it reports, that comes back in the same
 chat as a report: the sentence it was told with, and its reply under it when results are
 shown, or always when it failed. While it works it is in the tree above the prompt
-(see [tmux](tmux.md)).
+(see [tmux](tmux.md)). `when_done(pane, prompt)` wakes the agent that started it
+with that prompt, then the report, when the pane reports, without blocking it
+meanwhile. `agent_stop(pane)` closes a pane it started, with no report; its
+session can be opened again with `agent_send`.
 
 With `cwd`, it works in another directory, such as a worktree, with the instructions and
 skills from there if you [trust](sessions.md#trusting-a-project) that project. Unlike
