@@ -9,7 +9,6 @@
 //! exits, as an odla closing them would. Any failure to reach or start it
 //! falls back to connecting directly, as before.
 
-use std::fs::DirBuilder;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -22,7 +21,6 @@ use rmcp::model::{CallToolResult, JsonObject, Tool};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
 use tokio::time::{Instant, timeout};
 
@@ -109,8 +107,7 @@ fn broker_dir() -> PathBuf {
 }
 
 fn create_dir(path: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    crate::sys::private_dir(path)?;
     Ok(())
 }
 
@@ -119,7 +116,7 @@ fn create_dir(path: &Path) -> anyhow::Result<()> {
 pub(crate) struct Lease {
     /// Held for its life: dropping the stream ends the lease.
     #[allow(dead_code)]
-    pub stream: UnixStream,
+    pub stream: crate::sys::ipc::Stream,
     pub from: FromServer,
 }
 
@@ -223,6 +220,7 @@ impl Shared {
 /// and found none; another starting at the same moment finds the socket (or
 /// the lock) taken and exits at once.
 pub async fn run(args: Args) -> anyhow::Result<()> {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     create_dir(&args.socket.parent().map_or_else(paths::run, Path::to_path_buf))?;
     let lock_path = args.socket.with_extension("lock");
@@ -235,7 +233,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         return Ok(());
     }
     let _ = std::fs::remove_file(&args.socket);
-    let listener = UnixListener::bind(&args.socket).with_context(|| format!("listening on {}", args.socket.display()))?;
+    let listener = crate::sys::ipc::Listener::bind(&args.socket).with_context(|| format!("listening on {}", args.socket.display()))?;
+    #[cfg(unix)]
     let _ = std::fs::set_permissions(&args.socket, std::fs::Permissions::from_mode(0o600));
     let shared = Arc::new(Shared {
         servers: Servers::load_for_broker(&args.cwd, args.idle_secs.map(Duration::from_secs)),
@@ -265,10 +264,10 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 }
 
 async fn connectable(socket: &Path) -> bool {
-    timeout(Duration::from_millis(250), UnixStream::connect(socket)).await.is_ok_and(|connected| connected.is_ok())
+    timeout(Duration::from_millis(250), crate::sys::ipc::Stream::connect(socket)).await.is_ok_and(|connected| connected.is_ok())
 }
 
-async fn handle(mut stream: UnixStream, shared: Arc<Shared>, args: &Args) {
+async fn handle(mut stream: crate::sys::ipc::Stream, shared: Arc<Shared>, args: &Args) {
     shared.active.fetch_add(1, Ordering::SeqCst);
     let outcome = serve(&mut stream, &shared, args).await;
     shared.active.fetch_sub(1, Ordering::SeqCst);
@@ -278,7 +277,7 @@ async fn handle(mut stream: UnixStream, shared: Arc<Shared>, args: &Args) {
     }
 }
 
-async fn serve(stream: &mut UnixStream, shared: &Arc<Shared>, args: &Args) -> anyhow::Result<()> {
+async fn serve(stream: &mut crate::sys::ipc::Stream, shared: &Arc<Shared>, args: &Args) -> anyhow::Result<()> {
     let bytes = read_frame(stream, LIMIT).await?;
     let message: MessageIn = serde_json::from_slice(&bytes)?;
     let MessageIn { hello, op } = message;
@@ -356,7 +355,7 @@ struct MessageOut {
     reply: Reply,
 }
 
-async fn write_frame(stream: &mut UnixStream, bytes: &[u8]) -> anyhow::Result<()> {
+async fn write_frame(stream: &mut crate::sys::ipc::Stream, bytes: &[u8]) -> anyhow::Result<()> {
     ensure!(bytes.len() <= LIMIT as usize, "message too large");
     stream.write_all(&(bytes.len() as u32).to_le_bytes()).await?;
     stream.write_all(bytes).await?;
@@ -364,7 +363,7 @@ async fn write_frame(stream: &mut UnixStream, bytes: &[u8]) -> anyhow::Result<()
     Ok(())
 }
 
-async fn read_frame(stream: &mut UnixStream, limit: u32) -> anyhow::Result<Vec<u8>> {
+async fn read_frame(stream: &mut crate::sys::ipc::Stream, limit: u32) -> anyhow::Result<Vec<u8>> {
     let mut head = [0_u8; 4];
     stream.read_exact(&mut head).await?;
     let len = u32::from_le_bytes(head);
@@ -374,7 +373,7 @@ async fn read_frame(stream: &mut UnixStream, limit: u32) -> anyhow::Result<Vec<u
     Ok(bytes)
 }
 
-async fn write_reply(stream: &mut UnixStream, reply: &Reply) -> anyhow::Result<()> {
+async fn write_reply(stream: &mut crate::sys::ipc::Stream, reply: &Reply) -> anyhow::Result<()> {
     let bytes = serde_json::to_vec(&MessageOut { reply: reply.clone() })?;
     write_frame(stream, &bytes).await
 }
@@ -450,7 +449,7 @@ async fn ping(from: &FromServer, within: Duration) -> anyhow::Result<String> {
 /// One request, on its own connection. The lease, held open separately, is
 /// what tells the broker this odla is still here.
 pub(crate) async fn request(from: &FromServer, op: Op, within: Duration) -> anyhow::Result<Reply> {
-    let mut stream = timeout(Duration::from_secs(5).min(within), UnixStream::connect(from.key.socket())).await
+    let mut stream = timeout(Duration::from_secs(5).min(within), crate::sys::ipc::Stream::connect(from.key.socket())).await
         .map_err(|_| anyhow::anyhow!("connecting to the MCP broker timed out"))?
         .context("connecting to the MCP broker")?;
     let bytes = serde_json::to_vec(&MessageIn { hello: from.hello.clone(), op })?;
@@ -463,8 +462,8 @@ pub(crate) async fn request(from: &FromServer, op: Op, within: Duration) -> anyh
 }
 
 /// A lease connection, held until dropped.
-pub(crate) async fn lease(from: &FromServer) -> anyhow::Result<UnixStream> {
-    let mut stream = UnixStream::connect(from.key.socket()).await.context("connecting to the MCP broker")?;
+pub(crate) async fn lease(from: &FromServer) -> anyhow::Result<crate::sys::ipc::Stream> {
+    let mut stream = crate::sys::ipc::Stream::connect(from.key.socket()).await.context("connecting to the MCP broker")?;
     let bytes = serde_json::to_vec(&MessageIn { hello: from.hello.clone(), op: Op::Lease })?;
     write_frame(&mut stream, &bytes).await?;
     Ok(stream)
@@ -519,7 +518,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_frame_round_trips_and_a_large_one_is_refused() {
-        let (mut client, mut broker) = UnixStream::pair().unwrap();
+        let (mut client, mut broker) = crate::sys::ipc::Stream::pair().unwrap();
         let reply = Reply::Listed { tools: vec![], instructions: Some("hi".into()) };
         let bytes = serde_json::to_vec(&MessageOut { reply: reply.clone() }).unwrap();
         write_frame(&mut client, &bytes).await.unwrap();

@@ -50,10 +50,10 @@ use odla_core::extension::{JOBS, ShownReply, restart_others, startup_wait, woken
 use odla_core::session::{InUse, Session, TreeNode, branch_message, branch_summary, is_summary, ran};
 use odla_core::settings::Settings;
 use odla_core::skills;
+use odla_core::sys::Signals;
 use odla_core::tools::ToolOutput;
 use odla_core::tools::tmux::{self, quote};
 use odla_core::view::{Place, View};
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
 use crate::{Asked, Setup, context_window, model_infos, not_restored, open_page};
@@ -221,8 +221,7 @@ fn read_inputs() -> Inputs {
 pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: Option<String>, before: Before) -> anyhow::Result<()> {
     let mut raw = RawMode::enter()?;
     let mut screen = Screen::new(stdout());
-    let mut hangup = signal(SignalKind::hangup())?;
-    let mut terminate = signal(SignalKind::terminate())?;
+    let mut signals = Signals::new()?;
     let asks = setup.unanswered() && !tmux::is_child();
     // Keys typed before the question can be seen are no answer to it.
     while asks && poll(Duration::ZERO)? {
@@ -236,8 +235,8 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
         let answered = startup_wait(&cwd, session, WaitReason::Trust, async {
             tokio::select! {
                 answered = ask(&mut setup, &mut screen, &mut inputs) => answered,
-                _ = hangup.recv() => Ok(false),
-                _ = terminate.recv() => Ok(false),
+                _ = &mut signals.hangup => Ok(false),
+                _ = &mut signals.terminate => Ok(false),
             }
         }).await;
         match answered {
@@ -348,8 +347,8 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                     raw = restart(raw, &mut app, &mut screen, &binary).await?;
                 }
             }
-            _ = hangup.recv() => return Ok(()),
-            _ = terminate.recv() => break,
+            _ = &mut signals.hangup => return Ok(()),
+            _ = &mut signals.terminate => break,
         }
         if let Some(Reload { build, quick, all, force, only_ghost, .. }) = app.build.take() {
             app.building = Some(Instant::now());
@@ -369,8 +368,8 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                     },
                     () = tokio::time::sleep(SPIN) => app.draw(&mut screen)?,
                     () = until(app.reflow_at) => app.draw(&mut screen)?,
-                    _ = hangup.recv() => return Ok(()),
-                    _ = terminate.recv() => return Ok(()),
+                    _ = &mut signals.hangup => return Ok(()),
+                    _ = &mut signals.terminate => return Ok(()),
                 }
             };
             app.building = None;
@@ -433,8 +432,8 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                     },
                     // It is drawn above.
                     () = until(app.reflow_at.into_iter().chain(app.recent_at).chain(app.jobs_at).chain(app.wake_at).min()) => {}
-                    _ = hangup.recv() => return Ok(()),
-                    _ = terminate.recv() => return Ok(()),
+                    _ = &mut signals.hangup => return Ok(()),
+                    _ = &mut signals.terminate => return Ok(()),
                 }
             };
             match result {

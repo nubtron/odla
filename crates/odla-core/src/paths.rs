@@ -6,20 +6,7 @@ use std::path::{Path, PathBuf};
 /// ends in ` (deleted)` and names no file there; the path without it names
 /// the replacement. Elsewhere it is the path as it is.
 pub fn executable() -> std::io::Result<PathBuf> {
-    std::env::current_exe().map(undeleted)
-}
-
-#[cfg(unix)]
-fn undeleted(path: PathBuf) -> PathBuf {
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    let bytes = path.as_os_str().as_bytes();
-    let Some(stripped) = bytes.strip_suffix(b" (deleted)") else { return path };
-    PathBuf::from(std::ffi::OsString::from_vec(stripped.to_vec()))
-}
-
-#[cfg(not(unix))]
-fn undeleted(path: PathBuf) -> PathBuf {
-    path
+    crate::sys::executable()
 }
 
 /// `$ODLA_HOME`, else `~/.odla`.
@@ -27,13 +14,13 @@ pub fn home() -> PathBuf {
     if let Some(dir) = std::env::var_os("ODLA_HOME").filter(|dir| !dir.is_empty()) {
         return dir.into();
     }
-    let user = std::env::var_os("HOME").unwrap_or_else(|| ".".into());
-    Path::new(&user).join(".odla")
+    let user = crate::sys::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    user.join(".odla")
 }
 
 /// Where the user's own instructions and skills are, first choice first.
 pub fn user() -> Vec<PathBuf> {
-    let shared = std::env::var_os("HOME").into_iter().flat_map(|user| shared(&PathBuf::from(user)));
+    let shared = crate::sys::home_dir().into_iter().flat_map(|user| shared(&user));
     [home()].into_iter().chain(shared).collect()
 }
 
@@ -91,6 +78,7 @@ pub fn mcp_auth() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use crate::sys::undeleted;
     use super::*;
 
     #[cfg(unix)]

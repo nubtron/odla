@@ -2,15 +2,13 @@
 //! the pane and the odla that opened it write. It is named after the session of that
 //! odla, the tmux server and the pane, so all of them can find it.
 
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, File};
 use std::io::Read;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::bash::Output;
 use super::{MAX_PRINTED, MAX_WHOLE};
-use crate::extension::agents::is_alive;
 use crate::paths;
 
 /// How long those of a tmux server that is gone are kept, for their session to be
@@ -62,7 +60,7 @@ fn read() -> impl Iterator<Item = (String, Record)> {
 /// Make the place for them, and remove those that nobody came back for.
 pub fn prepare() -> std::io::Result<()> {
     // Only the user can read what is in it.
-    DirBuilder::new().recursive(true).mode(0o700).create(paths::jobs())?;
+    crate::sys::private_dir(&paths::jobs())?;
     let is_old = |dir: &Path| {
         let changed = fs::metadata(dir).and_then(|meta| meta.modified());
         changed.is_ok_and(|changed| changed.elapsed().is_ok_and(|age| age > OLD))
@@ -82,13 +80,13 @@ impl Record {
     }
 
     pub fn has_server(&self) -> bool {
-        is_alive(self.server)
+        crate::sys::is_alive(self.server)
     }
 
     /// Say what runs in the pane. Until then, nothing is told about it.
     pub fn describe(&self, about: &str) -> std::io::Result<()> {
         // The script makes it too, and may be later.
-        DirBuilder::new().recursive(true).mode(0o700).create(&self.dir)?;
+        crate::sys::private_dir(&self.dir)?;
         fs::write(self.dir.join("about"), about)
     }
 

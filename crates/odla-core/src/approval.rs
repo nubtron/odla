@@ -7,7 +7,6 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, Metadata};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -16,7 +15,7 @@ use serde_json::Value;
 
 use crate::config::SCOUT;
 use crate::extension::STRICT;
-use crate::{init, paths};
+use crate::{init, paths, sys};
 
 /// By name, such as `init.lua: reload.command`. What is not set is not there.
 type Values = BTreeMap<String, Value>;
@@ -59,12 +58,10 @@ pub(crate) fn read(path: &Path) -> io::Result<String> {
 
 fn ours(about: &Metadata, path: &Path) -> io::Result<()> {
     let refuse = |why: String| Err(io::Error::new(ErrorKind::PermissionDenied, why));
-    if about.uid() != 0 && about.uid() != rustix::process::getuid().as_raw() {
+    if !sys::owned_by_current_user(about) {
         return refuse(format!("{} belongs to another user, who could change what odla runs", path.display()));
     }
-    // In a directory such as /tmp, only the owner can replace a file.
-    let sticky = about.is_dir() && about.mode() & 0o1000 != 0;
-    if about.mode() & 0o022 != 0 && !sticky {
+    if sys::others_can_write(about) {
         return refuse(format!("other users can write to {}, and so change what odla runs: `chmod go-w` it", path.display()));
     }
     Ok(())

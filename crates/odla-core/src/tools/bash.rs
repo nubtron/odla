@@ -1,22 +1,16 @@
-use std::fs::{DirBuilder, File};
-use std::io::Write as _;
-use std::os::fd::OwnedFd;
-use std::os::unix::process::ExitStatusExt;
-use std::os::unix::fs::DirBuilderExt as _;
+use std::fs::File;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use rustix::process::{Pid, Signal, kill_process_group};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio::io::AsyncReadExt;
-use tokio::net::unix::pipe;
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 
-use super::background::{keep_reading, stop_foreground};
+use crate::sys::process::{Group, keep_reading};
 use super::{MAX_LINES, MAX_PRINTED, MAX_WHOLE, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, in_cwd};
 use crate::extension::go_to_background;
 use crate::view::View;
@@ -120,17 +114,6 @@ impl Tool for Bash {
     }
 }
 
-/// Stops the shell and everything it started, unless told it ended by itself.
-struct Group(Option<Pid>);
-
-impl Drop for Group {
-    fn drop(&mut self) {
-        if let Some(pid) = self.0 {
-            let _ = kill_process_group(pid, Signal::KILL);
-        }
-    }
-}
-
 enum End {
     Exited(std::process::ExitStatus),
     TimedOut,
@@ -147,15 +130,15 @@ async fn run(args: &BashArgs, ctx: &ToolCtx) -> std::io::Result<ToolOutput> {
         Some(path) => File::options().append(true).open(path)?.into(),
         None => Stdio::from(writer.try_clone()?),
     };
-    let mut command = Command::new("bash");
+    let mut command = Command::new(crate::sys::bash());
     command
         .arg("-c")
         .arg(&args.command)
         .current_dir(ctx.resolve(args.cwd.as_deref().unwrap_or(".")))
         .stdin(stdin)
         .stdout(writer)
-        .stderr(stderr)
-        .process_group(0);
+        .stderr(stderr);
+    crate::sys::process::configure(&mut command);
     for (name, value) in &ctx.env {
         match value {
             Some(value) => command.env(name, value),
@@ -165,8 +148,26 @@ async fn run(args: &BashArgs, ctx: &ToolCtx) -> std::io::Result<ToolOutput> {
     let mut child = command.spawn()?;
     // The command holds the write end too; without this the pipe never closes.
     drop(command);
-    let mut group = Group(child.id().and_then(|id| Pid::from_raw(id as i32)));
-    let mut pipe = pipe::Receiver::from_owned_fd(OwnedFd::from(reader))?;
+    let mut group = Group::new(&child);
+    // A thread reads the pipe, as a process in the background may hold it
+    // open past the command, and what it forwards is read here. When this
+    // side goes away it reads on discarding, until `keep_reading` below.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let mut thread_reader = reader.try_clone()?;
+    std::thread::spawn(move || {
+        let mut buffer = vec![0; 16 * 1024];
+        loop {
+            match thread_reader.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    if tx.send(buffer[..read].to_vec()).is_err() {
+                        while matches!(thread_reader.read(&mut buffer), Ok(read) if read > 0) {}
+                        break;
+                    }
+                }
+            }
+        }
+    });
 
     let seconds = args.timeout.map(|seconds| seconds.max(1));
     let deadline = async {
@@ -177,7 +178,6 @@ async fn run(args: &BashArgs, ctx: &ToolCtx) -> std::io::Result<ToolOutput> {
     };
     tokio::pin!(deadline);
     let mut output = Output::new(if ctx.whole { MAX_WHOLE } else { MAX_PRINTED });
-    let mut buffer = vec![0; 16 * 1024];
     let mut open = true;
     ctx.printed.push(&[]);
     let end = loop {
@@ -185,29 +185,29 @@ async fn run(args: &BashArgs, ctx: &ToolCtx) -> std::io::Result<ToolOutput> {
             biased;
             () = ctx.cancel.cancelled() => break End::Cancelled,
             () = &mut deadline => break End::TimedOut,
-            read = pipe.read(&mut buffer), if open => match read? {
-                0 => open = false,
-                read => {
-                    output.push(&buffer[..read])?;
-                    ctx.printed.push(&buffer[..read]);
+            chunk = rx.recv(), if open => match chunk {
+                Some(bytes) => {
+                    output.push(&bytes)?;
+                    ctx.printed.push(&bytes);
                 }
+                None => open = false,
             },
             status = child.wait() => break End::Exited(status?),
         }
     };
-    let background = match (&end, group.0) {
-        (End::TimedOut, Some(pid)) => stop_foreground(pid),
+    let background = match &end {
+        End::TimedOut => group.stop_foreground(),
         _ => Vec::new(),
     };
     if matches!(end, End::Exited(_)) || !background.is_empty() {
         // Leave background processes alone: the command meant to start them.
-        group.0 = None;
+        group.detach();
         let _ = child.wait().await;
         timeout(DRAIN_ALL, async {
             while open {
-                match timeout(DRAIN, pipe.read(&mut buffer)).await {
-                    Ok(Ok(read)) if read > 0 => output.push(&buffer[..read])?,
-                    Ok(_) => open = false,
+                match timeout(DRAIN, rx.recv()).await {
+                    Ok(Some(bytes)) => output.push(&bytes)?,
+                    Ok(None) => open = false,
                     Err(_) => break,
                 }
             }
@@ -216,7 +216,7 @@ async fn run(args: &BashArgs, ctx: &ToolCtx) -> std::io::Result<ToolOutput> {
         .await
         .unwrap_or(Ok(()))?;
         if open {
-            keep_reading(pipe)?;
+            keep_reading(reader)?;
         }
     } else {
         drop(group);
@@ -236,7 +236,7 @@ async fn run(args: &BashArgs, ctx: &ToolCtx) -> std::io::Result<ToolOutput> {
     Ok(match end {
         End::Exited(status) if ctx.whole => {
             // As shells do for a command ended by a signal.
-            let code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or_default());
+            let code = crate::sys::process::exit_code(&status);
             if args.check && code != 0 {
                 return Ok(ToolOutput::error(format!("exit code {code}\n{text}")));
             }
@@ -256,8 +256,8 @@ async fn run(args: &BashArgs, ctx: &ToolCtx) -> std::io::Result<ToolOutput> {
 }
 
 /// For the note about a command that was stopped.
-fn still_running(background: &[Pid]) -> String {
-    let pids: Vec<String> = background.iter().map(|pid| pid.as_raw_nonzero().to_string()).collect();
+fn still_running(background: &[u32]) -> String {
+    let pids: Vec<String> = background.iter().map(|pid| pid.to_string()).collect();
     if pids.is_empty() { String::new() } else { format!(", but these processes go on in the background: {}", pids.join(", ")) }
 }
 
@@ -284,7 +284,7 @@ pub(super) fn spill_file(prefix: &str, suffix: &str) -> std::io::Result<tempfile
 /// The place for spilled files: only the user can read what is in it.
 fn spill_dir() -> std::io::Result<PathBuf> {
     let dir = crate::paths::output();
-    DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    crate::sys::private_dir(&dir)?;
     let now = SystemTime::now();
     prune(&dir, now - SPILL_OLD, now - SPILL_RECENT, SPILL_TOTAL);
     Ok(dir)
@@ -516,7 +516,7 @@ mod tests {
         let out = bash(&format!("{} echo $!", server(&file))).await;
         let pid: i32 = out.text.lines().next().unwrap().parse().unwrap();
         assert!(!out.is_error && grows(&file).await, "{}", out.text);
-        rustix::process::kill_process(Pid::from_raw(pid).unwrap(), Signal::KILL).unwrap();
+        rustix::process::kill_process(rustix::process::Pid::from_raw(pid).unwrap(), rustix::process::Signal::KILL).unwrap();
         assert!(!grows(&file).await);
     }
 
@@ -526,7 +526,7 @@ mod tests {
         let out = bash("(while :; do echo tick; done) & echo $!").await;
         assert!(start.elapsed() < Duration::from_secs(4) && !out.is_error);
         let pid = out.text.lines().find_map(|line| line.parse().ok()).unwrap();
-        rustix::process::kill_process(Pid::from_raw(pid).unwrap(), Signal::KILL).unwrap();
+        rustix::process::kill_process(rustix::process::Pid::from_raw(pid).unwrap(), rustix::process::Signal::KILL).unwrap();
         if let Some(path) = out.text.lines().find_map(|line| line.split_once("All of it is in ")) {
             std::fs::remove_file(path.1.trim_end_matches(']')).unwrap();
         }
@@ -546,7 +546,7 @@ mod tests {
         assert!(out.is_error && grows(&server_file).await, "{}", out.text);
         for pid in pids.trim_end_matches(']').split(", ") {
             // Its `sleep` may have ended by itself.
-            let _ = rustix::process::kill_process(Pid::from_raw(pid.parse().unwrap()).unwrap(), Signal::KILL);
+            let _ = rustix::process::kill_process(rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap(), rustix::process::Signal::KILL);
         }
         sleep(Duration::from_millis(1000)).await;
         assert!(!late.exists() && !grows(&server_file).await);

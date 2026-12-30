@@ -2,6 +2,7 @@
 //! session again when there is something to do.
 
 use std::io::{Stdout, Write, stdout};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::time::Duration;
@@ -36,10 +37,19 @@ impl App {
     /// What this process alone knows would be lost. A draft is not: it goes along
     /// as --draft, as /reload keeps it.
     pub fn can_sleep(&self) -> bool {
+        if cfg!(not(unix)) {
+            return false;
+        }
         self.is_idle() && self.stash.is_none() && self.reload.is_none() && self.restart.is_none() && self.session.exists()
     }
 
     /// Returns only if there is something to do instead, or with why it cannot be.
+    #[cfg(not(unix))]
+    pub async fn sleep(&mut self, _raw: &RawMode, _screen: &mut Screen<Stdout>, _inputs: &mut Inputs) -> anyhow::Result<()> {
+        anyhow::bail!("sleep is not supported on Windows")
+    }
+
+    #[cfg(unix)]
     pub async fn sleep(&mut self, raw: &RawMode, screen: &mut Screen<Stdout>, inputs: &mut Inputs) -> anyhow::Result<()> {
         ensure!(self.can_sleep(), "there is something open, or nothing in this session yet");
         let odla = paths::executable()?;

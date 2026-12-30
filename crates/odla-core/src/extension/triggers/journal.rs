@@ -8,7 +8,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -351,7 +350,7 @@ pub fn read(path: &Path, last: usize) -> anyhow::Result<(Vec<Record>, All)> {
 }
 
 fn lock(path: &Path) -> anyhow::Result<Option<File>> {
-    let file = OpenOptions::new().append(true).create(true).mode(0o600).open(path)
+    let file = crate::sys::private(OpenOptions::new().append(true).create(true)).open(path)
         .with_context(|| format!("opening {}", path.display()))?;
     for _ in 0..20 {
         match file.try_lock() {

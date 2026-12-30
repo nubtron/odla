@@ -343,7 +343,7 @@ impl ModelConfig {
     }
 
     fn key_from_command(&self, command: &str) -> anyhow::Result<String> {
-        let output = Command::new("sh").arg("-c").arg(command).stdin(Stdio::null()).output()
+        let output = Command::new(crate::sys::sh()).arg("-c").arg(command).stdin(Stdio::null()).output()
             .with_context(|| format!("running the api_key_command of {}", self.provider))?;
         let key = String::from_utf8(output.stdout).unwrap_or_default().trim().to_owned();
         // Its output is left out: it may have a key in it.

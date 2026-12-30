@@ -7,7 +7,6 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -142,7 +141,7 @@ fn is_id(pane: &str) -> bool {
 /// `text` as one word of a shell command.
 pub fn quote(text: &OsStr) -> Vec<u8> {
     let mut out = vec![b'\''];
-    for byte in text.as_bytes() {
+    for byte in text.as_encoded_bytes().iter() {
         match byte {
             b'\'' => out.extend_from_slice(b"'\\''"),
             _ => out.push(*byte),
@@ -169,6 +168,7 @@ fn exports(env: &Env) -> Vec<u8> {
     let mut all: BTreeMap<OsString, Option<OsString>> = std::env::vars_os().map(|(name, value)| (name, Some(value))).collect();
     all.extend(env.iter().map(|(name, value)| (name.into(), value.as_ref().map(OsString::from))));
     for (name, value) in all {
+        let name = name.to_string_lossy();
         let bytes = name.as_bytes();
         let valid = bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
             && bytes.first().is_some_and(|byte| !byte.is_ascii_digit());
@@ -211,7 +211,7 @@ pub fn split(beside: &str, cwd: &Path, command: &[u8]) -> anyhow::Result<()> {
     text.push(b'\n');
     let script = save(&text)?;
     let words = ["split-window", &direction, "-t", beside, "-c"].map(OsStr::new);
-    let result = tmux(&[&words[..], &[cwd.as_os_str(), OsStr::new("bash"), script.as_os_str()]].concat());
+    let result = tmux(&[&words[..], &[cwd.as_os_str(), crate::sys::bash().as_os_str(), script.as_os_str()]].concat());
     if result.is_err() {
         let _ = std::fs::remove_file(&script);
     }
@@ -245,7 +245,8 @@ fn script(owner: &str, command: &[u8], job: &Job) -> std::io::Result<PathBuf> {
         )
         .as_bytes(),
     );
-    let command = quote(OsStr::from_bytes(command));
+    // SAFETY: the bytes are a command string, as `from_bytes` required.
+    let command = quote(unsafe { OsStr::from_encoded_bytes_unchecked(command) });
     if job.is_agent {
         text.extend_from_slice(b"exec bash -c ");
         text.extend(command);
@@ -946,7 +947,7 @@ mod tests {
         let text = "it's $HOME `x` \"y\"\nz\\";
         let mut command = b"printf %s ".to_vec();
         command.extend(quote(OsStr::new(text)));
-        let output = std::process::Command::new("bash").arg("-c").arg(OsStr::from_bytes(&command)).output().unwrap();
+        let output = std::process::Command::new("bash").arg("-c").arg(unsafe { OsStr::from_encoded_bytes_unchecked(&command) }).output().unwrap();
         assert_eq!(String::from_utf8(output.stdout).unwrap(), text);
     }
 

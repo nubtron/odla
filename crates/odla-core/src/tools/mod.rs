@@ -2,7 +2,6 @@
 
 mod ask;
 mod ask_user;
-mod background;
 mod bash;
 mod decide;
 mod files;
