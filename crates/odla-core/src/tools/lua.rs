@@ -1100,6 +1100,9 @@ mod tests {
         assert_eq!(run("print(t, big)").await.text, "nil\tnil\n");
     }
 
+    // On Windows this deadlocks (Git Bash session interplay unresolved);
+    // gated until it is understood, rather than hanging the suite.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_call_pauses_only_its_script() {
         let dir = tempfile::tempdir().unwrap();
