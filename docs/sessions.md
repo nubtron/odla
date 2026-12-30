@@ -171,3 +171,7 @@ that only you can read:
 ```lua
 secrets = "plain" -- the default is `keychain`
 ```
+
+Sessions themselves are not encrypted. The [`redact`](extensions.md) extension,
+when set, keeps secrets out of a session by hiding them in tool results before
+they are saved; without it, a token a command prints is part of the session.

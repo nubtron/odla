@@ -83,6 +83,12 @@ impl Settings {
         (strict || self.broken.is_none()) && self.extensions.get(extension) != Some(&Value::Bool(false))
     }
 
+    /// Whether the extension is set at all, as opposed to left at its default.
+    /// For one that is off until asked for, like `pr-guard`.
+    pub fn extension_set(&self, extension: &str) -> bool {
+        self.extensions.contains_key(extension)
+    }
+
     pub fn of<T: DeserializeOwned + Default>(&self, extension: &str) -> anyhow::Result<T> {
         anyhow::ensure!(self.broken.is_none(), "it cannot be read");
         match self.extensions.get(extension) {
@@ -172,7 +178,7 @@ mod tests {
     fn the_example_is_valid() {
         let [unchanged, used] = init::example();
         assert_eq!(loaded(&unchanged), (vec!["agents", "triggers", "continuations", "topic", "provider-colors"], vec![]));
-        assert_eq!(loaded(&used), (vec!["agents", "triggers", "topic", "pr-guard", "provider-colors"], vec![]));
+        assert_eq!(loaded(&used), (vec!["agents", "triggers", "topic", "pr-guard", "provider-colors", "redact"], vec![]));
     }
 
     #[tokio::test]
@@ -201,6 +207,15 @@ mod tests {
             };
             assert!(error.to_string().contains(wanted), "{error}");
             assert!(settings.enabled("agents", false));
+        }
+    }
+
+    #[test]
+    fn an_extension_can_be_asked_whether_it_is_set() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for (text, set) in [("", false), ("extensions.redact = false", true), ("extensions.redact = {values = {'x'}}", true), ("extensions.triggers = {} ", false)] {
+            std::fs::write(file.path(), text).unwrap();
+            assert_eq!(Settings::load_from(file.path()).extension_set("redact"), set, "{text}");
         }
     }
 

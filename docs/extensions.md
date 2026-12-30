@@ -170,6 +170,18 @@ A mistake in one of these turns off only the extension it is about, and is shown
   `extensions["provider-colors"] = false` for the plain blue every model had.
   A colour that is not like that turns only this extension off.
 
+- `redact` hides secrets in tool results before the model sees them, so they
+  reach neither the provider nor the session file. It is off unless set:
+  `extensions.redact = true`, or a table with `values`, literal strings that
+  are never shown. The values of secret-looking environment variables the
+  session started with are hidden too, as are known token shapes (such as
+  `sk-...` and `ghp_...`), the value of a keyword assignment such as
+  `api_key = ...`, a `Bearer` token, a password in a URL, and a private key
+  block. What a Lua script gets from its own calls is not changed, so a
+  script can use a secret without printing it. It is not a sandbox: a
+  script can encode a secret to get it past the scan. `extensions.redact = false`
+  turns it off.
+
 To add one, implement `Extension` in a module of `crates/odla-core/src/extension`
 and add it to the list there. In a fork, use the directory `local` there, which odla
 itself never changes, so that merges have no conflicts. It is made by a function that gets a

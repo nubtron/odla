@@ -1019,7 +1019,7 @@ mod tests {
             }
         }
 
-        async fn tool_result(&self, _: &ToolCall, output: &mut ToolOutput) {
+        async fn tool_result(&self, _: &ToolCall, output: &mut ToolOutput, _: &Host) {
             output.text += "!";
         }
     }

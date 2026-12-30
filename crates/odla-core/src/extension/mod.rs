@@ -14,6 +14,7 @@ mod local;
 pub mod panes;
 mod pr_guard;
 mod provider_colors;
+mod redact;
 pub mod terminal;
 mod tmux;
 mod topic;
@@ -185,7 +186,7 @@ pub trait Extension: Any + Send + Sync {
         Decision::Allow
     }
 
-    async fn tool_result(&self, _call: &ToolCall, _output: &mut ToolOutput) {}
+    async fn tool_result(&self, _call: &ToolCall, _output: &mut ToolOutput, _host: &Host) {}
 
     /// Suggest one more step before going idle. The first suggestion wins. A new
     /// prompt or cancellation cuts this short, and the suggestion is not judged again.
@@ -218,6 +219,7 @@ const BUILT_IN: &[(&str, Load)] = &[
     (topic::NAME, topic::load),
     (pr_guard::NAME, pr_guard::load),
     (provider_colors::NAME, provider_colors::load),
+    (redact::NAME, redact::load),
 ];
 /// A stand-in that answers sign-ins from a socket, for `scripts/check-mcp.sh`.
 #[cfg(debug_assertions)]
@@ -247,6 +249,11 @@ impl Loader<'_> {
     /// The extension's own settings. Those not in the file have their defaults.
     pub fn settings<T: serde::de::DeserializeOwned + Default>(&self) -> anyhow::Result<T> {
         self.settings.of(self.name)
+    }
+
+    /// Whether this extension is set at all, as opposed to left at its default.
+    pub fn is_set(&self) -> bool {
+        self.settings.extension_set(self.name)
     }
 }
 
@@ -322,8 +329,8 @@ async fn tool_call(all: &Loaded, call: &ToolCall, tool: Option<&dyn Tool>) -> Re
 }
 
 async fn tool_result(all: &Loaded, call: &ToolCall, output: &mut ToolOutput) {
-    for (extension, _) in all {
-        LOOKING.scope((), extension.tool_result(call, output)).await;
+    for (extension, host) in all {
+        LOOKING.scope((), extension.tool_result(call, output, host)).await;
     }
 }
 
