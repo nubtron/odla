@@ -25,9 +25,6 @@ in `~/.odla/init.lua`. See [What is shown](#what-is-shown).
 - **Esc** stops the work, but not [jobs](#long-calls); `/help` lists the commands.
 - **Esc Esc** with an empty editor or **`/tree`** opens the current session's tree when idle.
 
-After five minutes idle with an empty prompt, odla shows a random grey 💡 tip in the
-input bar. It disappears when you press a key or paste; shortcut tips use your key bindings.
-
 The agent you are talking to asks in the chat, and goes on when you reply. An agent
 that another one started can instead open an `ask_user` dialog in its own pane:
 nobody may be looking at it, and there its last reply would go only to the agent

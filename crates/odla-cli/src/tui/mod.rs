@@ -20,7 +20,6 @@ mod shell;
 mod sleep;
 mod status;
 mod text;
-mod tip;
 mod trust;
 mod view;
 
@@ -68,7 +67,6 @@ pub use sleep::{Woken, take_draft};
 use sleep::Seen;
 use status::Speed;
 use text::{clean, wrap};
-use tip::Tip;
 use approval::Approval;
 use trust::{Answer, Question};
 use view::Panels;
@@ -309,8 +307,6 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     let mut drawn = Instant::now();
     let mut dirty = false;
     while !app.quit {
-        let idle = app.is_free() && app.leaving.is_none();
-        app.tip.wait(idle, Instant::now());
         let wait = if dirty { Some(FRAME) } else { app.working.map(|_| SPIN).or_else(|| app.moves()) };
         let next = wait.map(|wait| drawn + wait).into_iter().chain(app.reflow_at).chain(app.recent_at).chain(app.jobs_at).min();
         // All that happens is drawn.
@@ -329,12 +325,6 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                 app.draw(&mut screen)?;
                 drawn = Instant::now();
                 dirty = false;
-                continue;
-            }
-            () = until(app.tip.at()), if !dirty => {
-                app.tip.show(&app.keys);
-                // Showing a tip is not activity for the sleep timer.
-                app.draw(&mut screen)?;
                 continue;
             }
             () = until(sleep) => app.sleepy = Some(false),
@@ -564,7 +554,6 @@ struct App {
     sleepy: Option<bool>,
     asleep: bool,
     editor: Editor,
-    tip: Tip,
     /// A few session titles, dropped at the first key.
     welcome: Option<OnceLock<Vec<(String, String)>>>,
     /// A prompt put aside while something else is sent first.
@@ -711,7 +700,6 @@ impl App {
             sleepy: None,
             asleep: false,
             editor: Editor::new(),
-            tip: Tip::default(),
             welcome: None,
             stash: None,
             picker: None,
@@ -1410,15 +1398,11 @@ impl App {
             let mut spans = vec![Span::styled(if at == 0 { "› " } else { "  " }, Color::Cyan)];
             spans.extend(line.spans);
             if at == 0 && self.editor.is_empty() {
-                if let Some(tip) = self.tip.span() {
-                    spans.push(tip);
-                } else {
-                    let hint = if self.working.is_some() { "Steer odla…" } else { "Ask odla…" };
-                    spans.push(Span::styled(hint, dim()));
-                    let used: usize = spans.iter().map(Span::width).sum();
-                    if width >= used + 8 {
-                        spans.push(Span::styled(format!("{:>space$}", "/help", space = width - used), dim()));
-                    }
+                let hint = if self.working.is_some() { "Steer odla…" } else { "Ask odla…" };
+                spans.push(Span::styled(hint, dim()));
+                let used: usize = spans.iter().map(Span::width).sum();
+                if width >= used + 8 {
+                    spans.push(Span::styled(format!("{:>space$}", "/help", space = width - used), dim()));
                 }
             }
             lines.push(cut(Line::from(spans), width));
@@ -1698,7 +1682,6 @@ impl App {
         }
         match input {
             Input::Key(key) if key.kind != KeyEventKind::Release => {
-                self.tip = Tip::default();
                 let previous_escape = self.last_escape.take();
                 let last_key = self.last_key.replace(Instant::now());
                 let control = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -1786,7 +1769,6 @@ impl App {
                 self.update_menu();
             }
             Input::Paste(text) => {
-                self.tip = Tip::default();
                 self.last_escape = None;
                 if let Some(open) = &self.dialog {
                     self.agent.send(Command::Dialog { id: open.id, input: DialogInput::Paste(text) });
