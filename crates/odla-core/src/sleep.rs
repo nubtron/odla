@@ -9,7 +9,7 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 
 use rustix::io::{FdFlags, fcntl_setfd};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::extension::{Agents, Host, agents};
 use crate::mcp::keys;
@@ -37,12 +37,31 @@ fn piped(data: &[u8]) -> anyhow::Result<Vec<OwnedFd>> {
     Ok(files)
 }
 
-/// The numbers of the open files.
+/// The numbers of the open files. Before keys went over several pipes, `keys`
+/// was the one fd; a ghost put to sleep by that odla still carries the single
+/// number in its `--woken`, and wakes whatever binary now sits at its path.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Left {
     lock: Option<RawFd>,
     pub socket: Option<RawFd>,
+    #[serde(deserialize_with = "one_or_many")]
     keys: Vec<RawFd>,
+}
+
+fn one_or_many<'de, D>(deserializer: D) -> Result<Vec<RawFd>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(RawFd),
+        Many(Vec<RawFd>),
+    }
+    Ok(match OneOrMany::deserialize(deserializer)? {
+        OneOrMany::One(fd) => vec![fd],
+        OneOrMany::Many(fds) => fds,
+    })
 }
 
 /// Dropped if odla does not sleep in the end, and goes on as before.

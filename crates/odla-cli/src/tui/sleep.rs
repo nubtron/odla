@@ -160,6 +160,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_woken_from_before_keys_were_a_list_still_parses() {
+        // A ghost put to sleep by an odla whose `keys` was one fd carries that
+        // shape still, and wakes whatever binary now sits at its path.
+        let woken: Woken = serde_json::from_str(r#"{"left":{"lock":35,"socket":32,"keys":36},"seen":{"width":46,"live":[34,40]}}"#).unwrap();
+        assert_eq!(woken.left.socket, Some(32));
+        assert_eq!(woken.seen.width, 46);
+    }
+
+    #[test]
     fn a_draft_comes_back_from_its_file() {
         // Larger than any pipe, and starting with a dash, as a draft may.
         let text = format!("- {}", "one two\n".repeat(20_000));
