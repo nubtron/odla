@@ -839,7 +839,7 @@ mod tests {
              agents.reviewer = {about = 'Reviews.', exclude_tools = {'bash', 'scout'}}",
         )
         .unwrap().agents().unwrap();
-        let expected = AgentType { model: Some("a/b".into()), by_user: true, ..built_in.clone() };
+        let expected = AgentType { model: Some("a/b".into()), model_name: Some("a/b".into()), by_user: true, ..built_in.clone() };
         assert_eq!(types["scout"], expected);
         assert_eq!((types["reviewer"].by_user, &types["reviewer"].model), (true, &None));
         for (text, said) in [
