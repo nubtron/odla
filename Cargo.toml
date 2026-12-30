@@ -2,6 +2,12 @@
 resolver = "3"
 members = ["crates/*"]
 
+# The oldest toolchain this checkout is built and tested with; older ones fail
+# on edition 2024 / let-chains and on rig-core's own floor. Bump only with a
+# dependency that requires it.
+[workspace.package]
+rust-version = "1.97.1"
+
 # Debug information is most of a build, and many worktrees have one. A panic still
 # says where in our code it was.
 [profile.dev]
