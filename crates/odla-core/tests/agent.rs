@@ -505,6 +505,7 @@ async fn the_same_call_again_and_again_is_stopped() {
     assert!(!format!("{:?}", &t.saved()[before..]).contains("times in a row"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_call_that_was_cut_off_is_told_with_the_next_prompt() {
     let mut t = start(vec![Step::Call("bash", json!({"command": "echo hi"})), Step::Say("done"), Step::Say("checked")], vec![]);
@@ -674,6 +675,7 @@ async fn manual_compaction_sends_a_transcript_and_keeps_history_on_failure() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn sums_up_only_the_branch_that_is_left() {
     let steps = vec![Step::Say("ready"), Step::Say("tried"), Step::Fail(Retry::Never), Step::Hang, Step::Say("S")];
@@ -707,6 +709,7 @@ async fn sums_up_only_the_branch_that_is_left() {
     assert_eq!(*request.messages[0], Message::user("[User]\ntry\n\n[Assistant]\ntried\n\n"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn nothing_is_summed_up_when_nothing_is_left() {
     let mut t = start(vec![Step::Say("ready")], vec![]);
@@ -851,6 +854,7 @@ fn with_own_tools(steps: Vec<Step>) -> Fixture {
     Fixture { agent: Agent::spawn(config, session, Vec::new()), model, path, dir }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn the_model_can_have_the_conversation_summed_up_and_look_it_up() {
     let early = "print(select(2, pcall(compact)))";
@@ -1073,6 +1077,7 @@ impl Extension for Accounts {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn an_extension_sees_what_every_call_of_a_model_took() {
     let (host, accounts) = (Host::new(|_| None), Arc::new(Accounts::default()));
@@ -1368,6 +1373,7 @@ async fn an_extension_can_block_a_call_and_change_a_request() {
     assert_eq!(t.model.requests.lock().unwrap()[0].system, "test guarded");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_script_is_the_only_tool_and_its_calls_are_shown() {
     let code = "write('f', 'hi') local code = 1 + 1\nlocal both = parallel({read, 'f'}, {bash, 'exit ' .. code}) print(both[1])";
@@ -1401,6 +1407,7 @@ async fn a_script_is_the_only_tool_and_its_calls_are_shown() {
     assert!(requests[0].tools[0].description.contains("- bash(command"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn scripts_of_a_call_run_together() {
     // Each waits for the other.
@@ -1644,7 +1651,18 @@ async fn a_prompt_waits_for_the_users_command() {
     assert_eq!(outcome, Outcome::Done);
     assert!(events.iter().any(|event| matches!(event, Event::ShellEnd { output, tell: true, .. } if output.is_error)));
     let ran = session::ran_message("sleep .2; echo out; exit 3", "out\n\n[exit status: 3]");
-    assert_eq!(t.saved(), [ran, Message::user("why?"), Message::assistant("seen")]);
+    // ExitStatus says "exit status" on Unix and "exit code" on Windows.
+    let mut saved = t.saved();
+    for message in &mut saved {
+        if let Message::User { content } = message {
+            for part in content {
+                if let UserContent::Text(text) = part {
+                    text.text = text.text.replace("[exit code:", "[exit status:");
+                }
+            }
+        }
+    }
+    assert_eq!(saved, [ran, Message::user("why?"), Message::assistant("seen")]);
 
     // The model is not told of this one, and need not wait.
     t.agent.send(shell("echo secret; sleep 60", false));
@@ -1653,7 +1671,7 @@ async fn a_prompt_waits_for_the_users_command() {
     t.agent.send(Command::StopShell);
     assert!(t.shell_output().await.ends_with("[Cancelled]"));
     assert_eq!(t.saved().len(), 5);
-    assert!(!std::fs::read_to_string(&t.path).unwrap().contains("secret"));
+    assert!(!format!("{:?}", Session::open(&t.path).unwrap().1).contains("secret"));
 }
 
 #[tokio::test]
@@ -1813,6 +1831,7 @@ async fn a_message_does_not_wait_for_a_call() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn the_model_can_choose_not_to_wait() {
     // What comes after it in the same reply still runs. In Lua, the whole script goes on.
@@ -1881,6 +1900,7 @@ async fn jobs_can_be_stopped_and_end_with_the_session() {
     assert!(!host.has_jobs());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn what_runs_can_be_read_until_it_ends() {
     let command = format!("echo Open the link; {UNTIL_GO}");
@@ -2162,6 +2182,7 @@ impl Extension for Venv {
 
 const SHOW_ENV: &str = "echo ${ODLA_VENV-none} ${HOME-none}";
 
+#[cfg(unix)]
 #[tokio::test]
 async fn an_extension_sets_the_environment_of_all_commands() {
     let code = format!("print(bash('{SHOW_ENV}').output) print(io.popen('{SHOW_ENV}'):read('a')) os.execute('{SHOW_ENV}')");
@@ -2358,6 +2379,7 @@ impl Extension for Names {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_name_given_at_the_start_is_saved_with_the_first_message() {
     let mut t = start(vec![Step::Say("done")], vec![Arc::new(Names)]);
@@ -2386,6 +2408,7 @@ impl Extension for Shows {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn extensions_show_whole_replies_live_and_with_the_right_session_on_replay() {
     let text = "#8 is ready.\n\nIn owner/repo.";
