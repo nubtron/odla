@@ -197,7 +197,7 @@ pub fn expand(text: &str) -> anyhow::Result<String> {
     while let Some((before, after)) = rest.split_once("${") {
         let (name, after) = after.split_once('}').context("a `${` has no `}`")?;
         out += before;
-        let home = (name == "HOME").then(|| crate::sys::home_dir()).flatten();
+        let home = (name == "HOME").then(crate::sys::home_dir).flatten();
         out += &std::env::var(name).ok().or_else(|| home.map(|dir| dir.to_string_lossy().into_owned())).with_context(|| format!("the environment variable {name} is not set"))?;
         rest = after;
     }

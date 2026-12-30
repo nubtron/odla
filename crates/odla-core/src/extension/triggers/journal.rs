@@ -357,6 +357,9 @@ fn lock(path: &Path) -> anyhow::Result<Option<File>> {
             Ok(()) => return Ok(Some(file)),
             // A script that is just being started has all files open for a moment.
             Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+            // Windows reports a held lock as ERROR_LOCK_VIOLATION here,
+            // where Unix says it would block: same meaning, keep waiting.
+            Err(TryLockError::Error(error)) if error.raw_os_error() == Some(33) => std::thread::sleep(Duration::from_millis(10)),
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
     }
@@ -371,6 +374,7 @@ fn lock_once(path: &Path) -> anyhow::Result<Option<File>> {
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) if error.raw_os_error() == Some(33) => Ok(None),
         Err(TryLockError::Error(error)) => Err(error.into()),
     }
 }
