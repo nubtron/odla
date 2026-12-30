@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -19,7 +20,7 @@ use crate::config::SCOUT;
 use crate::extension::{from, woken};
 use crate::message::{Message, UserContent};
 use crate::model::{Cost, Effort, Pricing, Usage};
-use crate::{paths, skills};
+use crate::{paths, skills, sys};
 
 pub const VERSION: u32 = 1;
 
@@ -277,8 +278,7 @@ impl SavedTitle {
     }
 
     fn write(&self, session: &Path) -> anyhow::Result<()> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(Self::path(session))?;
+        let mut file = sys::private(OpenOptions::new().write(true).create(true).truncate(true)).open(Self::path(session))?;
         Ok(file.write_all(&serde_json::to_vec(self)?)?)
     }
 
@@ -517,11 +517,6 @@ pub(crate) fn time(entry: Uuid) -> Option<SystemTime> {
     Some(SystemTime::UNIX_EPOCH + Duration::new(seconds, nanos))
 }
 
-fn private(options: &mut OpenOptions) -> &mut OpenOptions {
-    use std::os::unix::fs::OpenOptionsExt;
-    options.mode(0o600)
-}
-
 /// The entries of a session file, not decoded: where each line is, not its text,
 /// so opening a session holds its links, not the file.
 struct Index {
@@ -651,12 +646,10 @@ fn try_lock(file: &File) -> Result<(), TryLockError> {
 /// that ends. Here, a session is opened again before the agent that had it is gone,
 /// as for another model, so all in this process share one lock.
 fn lock(file: File) -> anyhow::Result<Arc<File>> {
-    use std::os::unix::fs::MetadataExt;
-    let id = |file: &File| file.metadata().map(|data| (data.dev(), data.ino()));
-    let own = id(&file)?;
+    let own = sys::identity_of(&file);
     let mut open = OPEN.lock().unwrap();
     open.retain(|file| file.strong_count() > 0);
-    if let Some(file) = open.iter().filter_map(Weak::upgrade).find(|file| id(file).is_ok_and(|id| id == own)) {
+    if let Some(file) = open.iter().filter_map(Weak::upgrade).find(|file| sys::identity_of(file) == own) {
         return Ok(file);
     }
     match try_lock(&file) {
@@ -670,17 +663,16 @@ fn lock(file: File) -> anyhow::Result<Arc<File>> {
 }
 
 /// The session in the file at `path` as it is open here, with its lock.
+#[cfg(unix)]
 pub(crate) fn locked(path: &Path) -> Option<OwnedFd> {
-    use std::os::unix::fs::MetadataExt;
-    let own = path.metadata().ok()?;
+    let own = sys::identity_at(path)?;
     let open = OPEN.lock().unwrap();
-    let file = open.iter().filter_map(Weak::upgrade).find(|file| {
-        file.metadata().is_ok_and(|data| (data.dev(), data.ino()) == (own.dev(), own.ino()))
-    })?;
+    let file = open.iter().filter_map(Weak::upgrade).find(|file| sys::identity_of(file) == Some(own))?;
     Some(file.try_clone().ok()?.into())
 }
 
 /// Use this one, which is locked, when its session is opened while the result is there.
+#[cfg(unix)]
 pub(crate) fn take_back(file: OwnedFd) -> Arc<File> {
     let file = Arc::new(File::from(file));
     OPEN.lock().unwrap().push(Arc::downgrade(&file));
@@ -1020,7 +1012,7 @@ impl Session {
         if let Some(directory) = new.path.parent() {
             fs::create_dir_all(directory).with_context(|| format!("creating {}", directory.display()))?;
         }
-        let file = private(OpenOptions::new().append(true).create_new(true)).open(&new.path)
+        let file = sys::private(OpenOptions::new().append(true).create_new(true)).open(&new.path)
             .with_context(|| format!("creating {}", new.path.display()))?;
         let mut file = std::io::BufWriter::new(file);
         let written = (|| -> anyhow::Result<()> {
@@ -1164,10 +1156,10 @@ impl Session {
         // Not created here only if an earlier attempt, or a crash in one, left
         // the file before its header was written whole. [`write`](Session::write)
         // retries from `file: None`, so that alone must not block every later try.
-        let (file, created) = match private(OpenOptions::new().read(true).append(true).create_new(true)).open(&self.path) {
+        let (file, created) = match sys::private(OpenOptions::new().read(true).append(true).create_new(true)).open(&self.path) {
             Ok(file) => (file, true),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let file = private(OpenOptions::new().read(true).append(true)).open(&self.path)
+                let file = sys::private(OpenOptions::new().read(true).append(true)).open(&self.path)
                     .with_context(|| format!("creating {}", self.path.display()))?;
                 (file, false)
             }

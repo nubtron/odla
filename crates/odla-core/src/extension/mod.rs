@@ -25,7 +25,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use rustix::process::{Pid, test_kill_process};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -265,8 +264,7 @@ fn terminal_workspaces() -> impl Iterator<Item = (&'static str, terminal::Detect
 }
 
 fn process_running(pid: u32) -> bool {
-    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else { return false };
-    !matches!(test_kill_process(pid), Err(rustix::io::Errno::SRCH))
+    crate::sys::is_alive(pid)
 }
 
 /// Use the selected workspace adapter, or detect the first enabled one.

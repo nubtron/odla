@@ -4,10 +4,11 @@
 //! but the id of a pane is an address.
 
 use std::collections::BTreeMap;
-use std::fs::{self, DirBuilder};
+use std::fs;
 use std::io::{self, ErrorKind};
+#[cfg(unix)]
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::DirBuilderExt;
+#[cfg(unix)]
 use std::os::unix::net;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -19,7 +20,6 @@ use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
@@ -309,7 +309,10 @@ impl Agents {
 
 /// The socket while nobody answers there.
 pub(crate) struct Held {
+    #[cfg(unix)]
     pub socket: OwnedFd,
+    #[cfg(not(unix))]
+    pub socket: (),
     /// Lines: what others ask to know who is there, and the answer.
     pub question: String,
     pub answer: String,
@@ -318,8 +321,10 @@ pub(crate) struct Held {
 
 /// What an odla that slept has for the first to listen: its socket, and who is
 /// connected already.
+#[cfg(unix)]
 static BACK: Mutex<Option<(net::UnixListener, Option<net::UnixStream>)>> = Mutex::new(None);
 
+#[cfg(unix)]
 pub(crate) fn take_back(socket: OwnedFd, caller: Option<OwnedFd>) {
     *BACK.lock().unwrap() = Some((socket.into(), caller.map(Into::into)));
 }
@@ -441,10 +446,10 @@ fn socket(dir: &Path, pid: u32) -> PathBuf {
 }
 
 struct Listening {
-    socket: UnixListener,
+    socket: crate::sys::ipc::Listener,
     path: Option<PathBuf>,
     /// Who was connected before.
-    caller: Option<UnixStream>,
+    caller: Option<crate::sys::ipc::Stream>,
 }
 
 impl Drop for Listening {
@@ -457,19 +462,20 @@ impl Drop for Listening {
 
 fn listen(dir: &Path, pid: u32) -> anyhow::Result<Listening> {
     // Whoever can connect can tell the model what to do.
-    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    crate::sys::private_dir(dir)?;
     let path = socket(dir, pid);
+    #[cfg(unix)]
     if let Some((socket, caller)) = BACK.lock().unwrap().take() {
         socket.set_nonblocking(true)?;
-        let caller = caller.map(|caller| caller.set_nonblocking(true).and_then(|()| UnixStream::from_std(caller))).transpose()?;
-        return Ok(Listening { socket: UnixListener::from_std(socket)?, path: Some(path), caller });
+        let caller = caller.map(|caller| caller.set_nonblocking(true).and_then(|()| crate::sys::ipc::Stream::from_std(caller))).transpose()?;
+        return Ok(Listening { socket: crate::sys::ipc::Listener::from_std(socket)?, path: Some(path), caller });
     }
     // Left by this process before `/reload`, or by an earlier one.
     match fs::remove_file(&path) {
         Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
         _ => {}
     }
-    let socket = UnixListener::bind(&path).with_context(|| format!("listening on {}", path.display()))?;
+    let socket = crate::sys::ipc::Listener::bind(&path).with_context(|| format!("listening on {}", path.display()))?;
     Ok(Listening { socket, path: Some(path), caller: None })
 }
 
@@ -492,10 +498,13 @@ pub async fn startup_wait<T>(cwd: &Path, session: Option<&str>, pane: Option<&st
 
 fn listen_startup() -> anyhow::Result<Listening> {
     // If woken, leave the original socket and caller for the session to take back.
-    let back = BACK.lock().unwrap().as_ref().map(|(socket, _)| socket.try_clone()).transpose()?;
-    if let Some(socket) = back {
-        socket.set_nonblocking(true)?;
-        return Ok(Listening { socket: UnixListener::from_std(socket)?, path: None, caller: None });
+    #[cfg(unix)]
+    {
+        let back = BACK.lock().unwrap().as_ref().map(|(socket, _)| socket.try_clone()).transpose()?;
+        if let Some(socket) = back {
+            socket.set_nonblocking(true)?;
+            return Ok(Listening { socket: crate::sys::ipc::Listener::from_std(socket)?, path: None, caller: None });
+        }
     }
     listen(&paths::run(), std::process::id())
 }
@@ -554,7 +563,7 @@ async fn serve(mut listening: Listening, mut holds: mpsc::Receiver<oneshot::Send
     }
 }
 
-async fn write_line(stream: &mut UnixStream, value: &impl Serialize) -> io::Result<()> {
+async fn write_line(stream: &mut crate::sys::ipc::Stream, value: &impl Serialize) -> io::Result<()> {
     let mut line = serde_json::to_vec(value)?;
     line.push(b'\n');
     stream.write_all(&line).await
@@ -566,7 +575,7 @@ async fn ask(path: &Path, request: &Request) -> io::Result<Reply> {
 
 async fn ask_within(patience: Duration, path: &Path, request: &Request) -> io::Result<Reply> {
     timeout(patience, async {
-        let mut stream = UnixStream::connect(path).await?;
+        let mut stream = crate::sys::ipc::Stream::connect(path).await?;
         write_line(&mut stream, request).await?;
         let mut line = String::new();
         BufReader::new(stream).take(MAX_LINE).read_line(&mut line).await?;
@@ -659,11 +668,12 @@ async fn tell_parent(state: Arc<State>, parent: String, outcome: Outcome, sessio
 
 impl State {
     /// Give `socket` away through `hold`, and wait until that is over.
-    async fn held(&self, socket: &UnixListener, hold: oneshot::Sender<Held>, host: &Host) {
+    async fn held(&self, socket: &crate::sys::ipc::Listener, hold: oneshot::Sender<Held>, host: &Host) {
         let line = |value: serde_json::Result<String>| Some(value.ok()? + "\n");
         let question = line(serde_json::to_string(&Request::Who));
         let answer = line(serde_json::to_string(&self.peer(host)));
-        let (end, ended) = oneshot::channel();
+        let (end, ended) = oneshot::channel::<()>();
+        #[cfg(unix)]
         if let (Ok(socket), Some(question), Some(answer)) = (socket.as_fd().try_clone_to_owned(), question, answer) {
             let _ = hold.send(Held { socket, question, answer, _end: end });
             let _ = ended.await;
@@ -1311,6 +1321,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn the_socket_of_a_process_that_is_gone_is_removed() {
         let dir = tempfile::tempdir().unwrap();
         let a = one(dir.path(), pids().0, "a", None);
