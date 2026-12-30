@@ -60,6 +60,12 @@ pub fn draft_file(text: &str) -> std::io::Result<File> {
 ///
 /// # Safety
 /// `fd` must be open, and nothing else here must have it.
+#[cfg(not(unix))]
+pub unsafe fn take_draft(_fd: i32) -> anyhow::Result<String> {
+    anyhow::bail!("--draft-fd is not supported on Windows")
+}
+
+#[cfg(unix)]
 pub unsafe fn take_draft(fd: i32) -> anyhow::Result<String> {
     // SAFETY: as above.
     let mut file = unsafe { File::from_raw_fd(fd) };
@@ -71,6 +77,12 @@ pub unsafe fn take_draft(fd: i32) -> anyhow::Result<String> {
     Ok(text)
 }
 
+#[cfg(not(unix))]
+fn set_cloexec(_file: &File, _on: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
 fn set_cloexec(file: &File, on: bool) -> std::io::Result<()> {
     // SAFETY: `file` is open.
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, i32::from(on) * libc::FD_CLOEXEC) } < 0 {
