@@ -217,7 +217,7 @@ recap(){
 set_up 'extensions.recap = {after = 2}'; open
 key 'lua:print("hello recap")' Enter; until_ 5 LAST-LINE > /dev/null
 ok "a compact recap appears below the prompt by itself" "$(until_ 8 '▸  Recap')" 1
-ok "with two bullets" "$(n '· first item that is also long')/$(n '· second')" 1/1
+ok "with its bullets" "$(n '· first item that is also long')/$(n '· second')" 1/1
 key '/recap toggle' Enter
 ok "toggle expands the same panel" "$(until_ 3 'Alt+u  collapse')/$(n 'Recap')" 1/1
 key M-u
