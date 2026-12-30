@@ -99,9 +99,9 @@ pub fn identity_at(path: &Path) -> Option<u128> {
 
 #[cfg(windows)]
 fn by_handle(file: &File) -> Option<u128> {
-    use std::os::windows::io::AsHandle as _;
+    use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
     use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
-    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: `file` is open, and `information` is valid for the call.
     let shown = unsafe { GetFileInformationByHandle(file.as_handle().as_raw_handle(), &mut information) };
     if shown == 0 {
