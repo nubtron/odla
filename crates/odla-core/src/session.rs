@@ -1368,6 +1368,8 @@ mod tests {
         assert_eq!(preview_title(path).as_deref(), Some("named"));
     }
 
+    // Listing reads the locked file by path, which Windows refuses.
+    #[cfg(unix)]
     #[test]
     fn a_saved_title_saves_reading_the_file_and_a_name_clears_it() {
         let root = tempfile::tempdir().unwrap();
