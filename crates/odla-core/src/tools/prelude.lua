@@ -171,8 +171,9 @@ if name_of[ui] then
       show = function(view) step({ step = "show", view = view }) end,
       next = function(timeout)
         local got = step({ step = "next", timeout = timeout })
-        return got.key, got.text, got.x, got.y
+        return got.key, got.text, got.x, got.y, got.shown
       end,
+      snapshot = function() return step({ step = "snapshot" }).shown end,
       choose = function(view, options, more) return step({ step = "choose", view = view, options = options }, more).chosen end,
       input = function(view, more) return step({ step = "input", view = view }, more).text end,
       close = function() step({ step = "close" }) end,
