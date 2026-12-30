@@ -1,3 +1,5 @@
+mod acp;
+
 #[cfg(target_os = "macos")]
 mod memory;
 mod tui;
@@ -132,6 +134,8 @@ enum Action {
     /// Print the conversation in a session's file.
     #[command(name = "__log", hide = true)]
     Log { session: PathBuf },
+    /// Serve sessions over the Agent Client Protocol on stdio, for clients such as Zed and bb
+    Acp,
     /// Serve the local MCP servers for the odlas of this build that ask.
     #[command(name = "__mcp-broker", hide = true)]
     McpBroker {
@@ -526,6 +530,7 @@ async fn odla() -> anyhow::Result<()> {
             return Ok(());
         }
         Some(Action::Mcp { action }) => return mcp(action).await,
+        Some(Action::Acp) => return acp::run(Asked { model: cli.model, effort: cli.effort, type_model: None }, cli.exclude_tools).await,
         Some(Action::Log { session }) => return log(&session),
         Some(Action::McpBroker { socket, exe, config, cwd, idle_secs }) => {
             return odla_core::mcp::broker::run(odla_core::mcp::broker::Args { socket, exe, config, cwd, idle_secs }).await;
