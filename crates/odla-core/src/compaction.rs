@@ -54,17 +54,16 @@ pub(crate) const WORTH_IT: u64 = 60_000;
 /// How long a prompt waits to hear whether it starts something new.
 const PATIENCE: Duration = Duration::from_millis(1500);
 
-// From which probability on it is a yes. They come from what jev-1.16 said to 28
-// made-up conversations with 72 prompts, until there is enough in the log. A summary
-// for nothing costs little, so an even chance is enough.
+// From which probability on it is a yes. A summary for nothing costs little,
+// so an even chance is enough until the log says otherwise.
 // These belong to the build they were probed on: a probability does not carry
 // to another decision model or build. The log (~/.odla/compactions.jsonl;
 // `scripts/decide-log.py` summarises it) records the configured model and the
 // build it reported beside each judgment, so a change of decision model is
 // visible there and its judgments can be re-probed before these are trusted on it.
 const FINISHED: f64 = 0.5;
-// These would lose details that the model needs. A question asked in between, before
-// going on, got 0.79, and most prompts that do start a new task over 0.9.
+// These would lose details that the model needs, so the bar is high: a prompt
+// that merely asks in between must stay below it.
 const NEW_TASK: f64 = 0.85;
 const NEEDS_DETAILS: f64 = 0.5;
 
