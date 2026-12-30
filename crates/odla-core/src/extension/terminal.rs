@@ -34,6 +34,8 @@ pub struct Pane {
     /// The pane that opened this one, when it supplied an owner.
     pub owner: Option<String>,
     pub label: Option<String>,
+    /// What the session in this pane is about, in a line, when it supplied one.
+    pub topic: Option<String>,
     /// The Odla process ID, when the adapter can identify it.
     pub pid: Option<u32>,
     pub running: bool,
@@ -57,6 +59,10 @@ pub enum PaneChange<'a> {
     Idle,
     Result(&'a PaneResult),
     Seen(u128),
+    /// What the session is about, in a line; `None` takes it away.
+    Topic(Option<&'a str>),
+    /// The session has left this pane. Its topic goes with it; its result
+    /// stays unless `clear_result` says otherwise.
     Clear { clear_result: bool },
 }
 
@@ -115,6 +121,7 @@ pub trait TerminalWorkspace: Send + Sync {
     async fn close(&self, pane: &str) -> anyhow::Result<()>;
     /// Record changes so `panes` can see them from other Odla processes. Starting
     /// work clears the last result and acknowledgment. A new result is unseen.
+    /// Clearing a pane also takes away its topic.
     async fn update(&self, pane: &str, change: PaneChange<'_>) -> anyhow::Result<()>;
 
     async fn screen(&self, _pane: &str) -> anyhow::Result<String> {

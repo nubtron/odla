@@ -69,4 +69,6 @@ For status bars, sidebars and tmux-resurrect, odla sets options on its pane:
 - `@pi_agent_status`: `ready`, `working`, or `done-unseen` when it finished out of
   view. The name is that of pi's extension, so that the same tools show both.
 - `@odla_result`: `done <session file>` or `failed <error>` after each turn
+- `@odla_topic`: what the session is about, in a line, when the `topic`
+  extension supplied one (off with `extensions.topic = false`)
 - `@odla_session_resurrect_v1`: the session to reopen, in base64url of JSON

@@ -129,6 +129,16 @@ A mistake in one of these turns off only the extension it is about, and is shown
 - [`tmux`](tmux.md) is the built-in terminal adapter. In a usable tmux pane it
   enables Odla's shared pane jobs, agent launches, popups, and session restoration.
 
+- `topic` says what this session is about on its terminal pane, in a line, so
+  that a sidebar or status bar can tell one session from another by more than
+  its command. It is the name the session was given, or else its first prompt
+  shortened, and it goes away when the session is left. A terminal adapter
+  records it — in tmux as `@odla_topic` (see [tmux](tmux.md)). Set a model
+  role to have the label reworded by a model instead, at the session's cost:
+  `extensions.topic = {role = "flash"}`. The name or first prompt, bounded, is
+  sent to that model. Turning it off may leave a stale label until the session
+  is left. Set `extensions.topic = false` in `init.lua` to turn it off.
+
 - `agents` lets open odlas send each other messages in any terminal. `agents` and
   `/agents` list them, and `agent_send` writes to one by its session ID, its pane if available, or
   as `parent`. With a [terminal adapter](#terminal-adapters), a message to a closed
@@ -312,7 +322,8 @@ disables tmux specifically.
 when Odla has no workspace. The `extension::terminal::TerminalWorkspace` trait
 lets it open, inspect, and close panes. An adapter may map a pane to a tab or
 another terminal surface. Check `can_capture()` for command output and
-`can_show_popup()` for popups.
+`can_show_popup()` for popups. Record what a session is about with
+`PaneChange::Topic`; clearing its pane takes the topic away.
 
 For a terminal such as Warp or cmux, implement `TerminalWorkspace` in a module under
 `crates/odla-core/src/extension/local/` and register its detector in

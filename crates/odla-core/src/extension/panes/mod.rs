@@ -1012,6 +1012,7 @@ mod tests {
                         tab.result = Some(result.clone());
                     }
                     PaneChange::Seen(when) => tab.seen = Some(when),
+                    PaneChange::Topic(topic) => tab.topic = topic.map(str::to_owned),
                     _ => {}
                 }
             }

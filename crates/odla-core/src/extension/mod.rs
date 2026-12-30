@@ -16,6 +16,7 @@ mod pr_guard;
 mod provider_colors;
 pub mod terminal;
 mod tmux;
+mod topic;
 pub mod triggers;
 
 use std::any::Any;
@@ -214,6 +215,7 @@ const BUILT_IN: &[(&str, Load)] = &[
     (agents::NAME, agents::load),
     (triggers::NAME, triggers::load),
     (continuations::NAME, continuations::load),
+    (topic::NAME, topic::load),
     (pr_guard::NAME, pr_guard::load),
     (provider_colors::NAME, provider_colors::load),
 ];

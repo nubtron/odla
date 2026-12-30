@@ -29,6 +29,7 @@ const LABEL: &str = "@odla_agent";
 const RESULT: &str = "@odla_result";
 const SEEN: &str = "@odla_seen";
 const STATUS: &str = "@pi_agent_status";
+const TOPIC: &str = "@odla_topic";
 const DIRECTION: &str = "#{?#{e|>:#{pane_width},#{e|*:#{pane_height},4}},-h,-v}";
 
 struct Tmux {
@@ -114,7 +115,7 @@ impl TerminalWorkspace for Tmux {
     }
 
     async fn panes(&self) -> anyhow::Result<Vec<Pane>> {
-        let format = format!("#{{pane_id}}\x1f#{{session_id}}\x1f#{{{OWNER}}}\x1f#{{{SEEN}}}\x1f#{{&&:#{{window_active}},#{{session_attached}}}}\x1f#{{pane_dead}}\x1f#{{pane_pid}}\x1f#{{{STATUS}}}\x1f#{{{RESULT}}}\x1f#{{{LABEL}}}");
+        let format = format!("#{{pane_id}}\x1f#{{session_id}}\x1f#{{{OWNER}}}\x1f#{{{SEEN}}}\x1f#{{&&:#{{window_active}},#{{session_attached}}}}\x1f#{{pane_dead}}\x1f#{{pane_pid}}\x1f#{{{STATUS}}}\x1f#{{{RESULT}}}\x1f#{{{LABEL}}}\x1f#{{{TOPIC}}}");
         let panes = tmux(&["list-panes", "-a", "-F", &format]).await?;
         let mut panes: Vec<_> = panes.lines().filter_map(read_pane).collect();
         panes.sort_by_key(|pane| pane.id.trim_start_matches('%').parse::<u64>().unwrap_or_default());
@@ -129,6 +130,7 @@ impl TerminalWorkspace for Tmux {
         let pane = target(pane)?;
         let result;
         let seen;
+        let topic;
         let mut args = match change {
             PaneChange::Ready { .. } => vec!["set", "-p", "-t", pane, STATUS, "ready"],
             PaneChange::Working => vec!["set", "-p", "-t", pane, STATUS, "working", ";", "set", "-pu", "-t", pane, SEEN],
@@ -148,7 +150,16 @@ impl TerminalWorkspace for Tmux {
                 seen = timestamp.to_string();
                 vec!["set", "-p", "-t", pane, SEEN, &seen]
             }
-            PaneChange::Clear { .. } => vec!["set", "-pu", "-t", pane, STATUS],
+            PaneChange::Topic(Some(text)) => {
+                topic = text.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches(';').to_owned();
+                if topic.is_empty() {
+                    vec!["set", "-pu", "-t", pane, TOPIC]
+                } else {
+                    vec!["set", "-p", "-t", pane, TOPIC, &topic]
+                }
+            }
+            PaneChange::Topic(None) => vec!["set", "-pu", "-t", pane, TOPIC],
+            PaneChange::Clear { .. } => vec!["set", "-pu", "-t", pane, STATUS, ";", "set", "-pu", "-t", pane, TOPIC],
         };
         if matches!(change, PaneChange::Working | PaneChange::Ready { clear_result: true } | PaneChange::Clear { clear_result: true }) {
             args.extend([";", "set", "-pu", "-t", pane, RESULT]);
@@ -189,8 +200,8 @@ fn is_id(pane: &str) -> bool {
 }
 
 fn read_pane(line: &str) -> Option<Pane> {
-    let fields: Vec<_> = line.splitn(10, '\x1f').collect();
-    let [id, group, owner, seen, visible, dead, pid, status, result, label] = fields[..] else { return None };
+    let fields: Vec<_> = line.splitn(11, '\x1f').collect();
+    let [id, group, owner, seen, visible, dead, pid, status, result, label, topic] = fields[..] else { return None };
     let result = match result.split_once(' ') {
         Some(("done", path)) => Some(PaneResult::Done(path.into())),
         Some(("failed", error)) => Some(PaneResult::Failed(error.into())),
@@ -199,6 +210,7 @@ fn read_pane(line: &str) -> Option<Pane> {
     Some(Pane {
         id: id.into(), group: group.into(), pid: pid.parse().ok(), running: dead == "0", visible: visible == "1",
         owner: (!owner.is_empty()).then(|| owner.into()), label: (!label.is_empty()).then(|| label.into()),
+        topic: (!topic.is_empty()).then(|| topic.into()),
         status: match status { "working" => Status::Working, "" => Status::Starting, _ => Status::Ready },
         seen: seen.parse().ok(), result,
     })
