@@ -44,6 +44,7 @@ start with. MCP servers are in `~/.odla/mcp.json`. Sessions and sign-ins are kep
 - [Types of agents](docs/agents.md): scouts, your own, leaving out tools
 - [Extensions](docs/extensions.md): triggers, messages between agents, `pr-guard`, your own
 - [MCP servers and scouts](docs/mcp.md): setting them up, signing in, looking things up
+- [ACP clients](docs/acp.md): odla driven by Zed, bb and other ACP clients
 - [Layout of the code](docs/layout.md)
 
 ## License
