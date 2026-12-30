@@ -11,6 +11,11 @@
 //! from its own calls stays whole, so a script can use a secret (pass it to
 //! a command, say) without printing it.
 //!
+//! Another extension can add patterns of its own, through
+//! [`Host::extension`](super::Host::extension) and [`Redact::add_literals`] /
+//! [`Redact::add_prefixes`], usually at `session_start`. The patterns are
+//! process-wide, like this extension itself.
+//!
 //! Speed matters: this runs on the agent thread, for every result. So there
 //! are no regular expressions. Two Aho-Corasick automata -- one pass over
 //! the text for every literal anchor and known secret at once -- find
@@ -20,7 +25,7 @@
 //! nothing, and costs one SIMD scan.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use anyhow::{ensure, Result};
@@ -115,14 +120,46 @@ struct Span {
     replace: String,
 }
 
-pub struct Redact {
-    /// Literal secrets: the user's `values` and secret-looking environment
-    /// variables. `None` when there are none.
+/// The automata everything is judged with. Built from a set of literal
+/// secrets and token prefixes; rebuilt only when that set grows.
+struct Scrubber {
+    /// Literal secrets: the user's `values`, secret-looking environment
+    /// variables, and what other extensions added. `None` when there are none.
     exact: Option<AhoCorasick>,
     sensitive: AhoCorasick,
     anchors: Vec<Anchor>,
     words: AhoCorasick,
     word_kinds: Vec<Anchor>,
+}
+
+/// What is hidden, and the [`Scrubber`] built from it. Other extensions add
+/// to this through [`Redact::add_literals`] and [`Redact::add_prefixes`];
+/// the scrubber is rebuilt lazily, once, when they have.
+struct Registry {
+    literals: BTreeSet<String>,
+    prefixes: BTreeSet<(String, usize)>,
+    scrubber: Scrubber,
+    dirty: bool,
+}
+
+impl Registry {
+    fn current(&mut self) -> &Scrubber {
+        if self.dirty {
+            // Building can only fail on a pattern the checks above let
+            // through, which there are none of; keep the old scrubber then.
+            if let Ok(scrubber) = Scrubber::new(self.literals.iter().cloned().collect(), self.prefixes.iter().cloned().collect()) {
+                self.scrubber = scrubber;
+            }
+            self.dirty = false;
+        }
+        &self.scrubber
+    }
+}
+
+/// The extension. One per process, so patterns another extension adds
+/// apply to every session it serves.
+pub struct Redact {
+    registry: Mutex<Registry>,
 }
 
 fn automaton(patterns: Vec<String>, insensitive: bool) -> Result<AhoCorasick> {
@@ -264,14 +301,14 @@ fn auth_scheme(text: &str, mut at: usize) -> Option<(usize, usize)> {
     (value.len() >= 8 && !placeholder(value)).then_some((start, end))
 }
 
-impl Redact {
-    fn new(values: Vec<String>) -> Result<Self> {
-        let exact = if values.is_empty() { None } else { Some(automaton(values, false)?) };
+impl Scrubber {
+    fn new(literals: Vec<String>, prefixes: Vec<(String, usize)>) -> Result<Self> {
+        let exact = if literals.is_empty() { None } else { Some(automaton(literals, false)?) };
         let mut patterns = Vec::new();
         let mut anchors = Vec::new();
-        for (text, min) in PREFIXES {
-            patterns.push((*text).to_string());
-            anchors.push(Anchor::Prefix { min: *min });
+        for (text, min) in prefixes {
+            patterns.push(text);
+            anchors.push(Anchor::Prefix { min });
         }
         for (text, anchor) in [
             ("AKIA", Anchor::Aws),
@@ -447,6 +484,53 @@ impl Redact {
     }
 }
 
+impl Redact {
+    fn new(values: Vec<String>) -> Result<Self> {
+        let literals: BTreeSet<String> = values.into_iter().filter(|value| !value.is_empty()).collect();
+        let prefixes: BTreeSet<(String, usize)> = PREFIXES.iter().map(|(text, min)| ((*text).to_string(), *min)).collect();
+        let scrubber = Scrubber::new(literals.iter().cloned().collect(), prefixes.iter().cloned().collect())?;
+        Ok(Self { registry: Mutex::new(Registry { literals, prefixes, scrubber, dirty: false }) })
+    }
+
+    /// Hide these literal strings wherever they appear. Adding one that is
+    /// already hidden, or an empty string, changes nothing.
+    pub fn add_literals<'a>(&self, literals: impl IntoIterator<Item = &'a str>) {
+        let mut registry = self.registry.lock().unwrap();
+        for literal in literals {
+            if !literal.is_empty() && registry.literals.insert(literal.to_string()) {
+                registry.dirty = true;
+            }
+        }
+    }
+
+    /// Hide tokens that start with these prefixes and are at least `min`
+    /// bytes long, prefix included, as [`PREFIXES`] judges its own.
+    pub fn add_prefixes(&self, prefixes: &[(&str, usize)]) {
+        let mut registry = self.registry.lock().unwrap();
+        for (prefix, min) in prefixes {
+            if !prefix.is_empty() && registry.prefixes.insert((prefix.to_string(), *min)) {
+                registry.dirty = true;
+            }
+        }
+    }
+
+    /// Run the current scrubber over a result, as this extension does in
+    /// `tool_result`. For another extension that builds a result of its own
+    /// and wants the same hiding, without patterns of its own to add.
+    pub fn scrub(&self, output: &mut ToolOutput, host: &super::Host) {
+        self.output(output, host.in_script());
+    }
+
+    #[cfg(test)]
+    fn text(&self, text: &str) -> Option<String> {
+        self.registry.lock().unwrap().current().text(text)
+    }
+
+    fn output(&self, output: &mut ToolOutput, in_script: bool) {
+        self.registry.lock().unwrap().current().output(output, in_script);
+    }
+}
+
 pub fn load(loader: &Loader) -> Result<Option<Arc<dyn Extension>>> {
     if !loader.is_set() {
         // There is a guard only where the user asked for one.
@@ -468,7 +552,7 @@ impl Extension for Redact {
     }
 
     async fn tool_result(&self, _call: &crate::message::ToolCall, output: &mut ToolOutput, host: &super::Host) {
-        self.output(output, host.in_script());
+        self.scrub(output, host);
     }
 }
 
@@ -555,6 +639,28 @@ mod tests {
         let mut output = ToolOutput::ok("API_KEY=supersecretvalue");
         redactor().tool_result(&call, &mut output, &host).await;
         assert_eq!(output.text, "API_KEY=[REDACTED]");
+    }
+
+    #[test]
+    fn patterns_added_later_are_hidden_and_adding_twice_is_fine() {
+        let redact = Redact::new(vec![]).unwrap();
+        assert!(redact.text("printed contributed-secret").is_none());
+        redact.add_literals(["contributed-secret", ""]);
+        redact.add_literals(["contributed-secret"]);
+        redact.add_prefixes(&[("tok_live_", 24)]);
+        assert_eq!(redact.text("printed contributed-secret").unwrap(), "printed [REDACTED]");
+        assert_eq!(redact.text(&format!("tok_live_{}", "x".repeat(20))).unwrap(), "tok_live_[REDACTED]");
+        assert!(redact.text("tok_short").is_none());
+    }
+
+    #[test]
+    fn another_extension_can_reach_redact_through_the_host() {
+        let host = crate::extension::Host::new(|_| None);
+        let redact: Arc<dyn Extension> = Arc::new(Redact::new(vec![]).unwrap());
+        let _hooks = super::super::Hooks::new(&[redact], &host, tokio::sync::mpsc::unbounded_channel().0);
+        let redact = host.extension::<Redact>().expect("redact is loaded");
+        redact.add_literals(["contributed-secret"]);
+        assert_eq!(redact.text("a contributed-secret").unwrap(), "a [REDACTED]");
     }
 
     #[test]

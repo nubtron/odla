@@ -180,7 +180,13 @@ A mistake in one of these turns off only the extension it is about, and is shown
   block. What a Lua script gets from its own calls is not changed, so a
   script can use a secret without printing it. It is not a sandbox: a
   script can encode a secret to get it past the scan. `extensions.redact = false`
-  turns it off.
+  turns it off. Another extension can add patterns of its own at
+  `session_start`, through `host.extension::<Redact>()` (see
+  `crates/odla-core/src/extension/redact.rs`): `add_literals` for strings that
+  are never shown and `add_prefixes` for token prefixes with a shortest
+  length. The patterns then apply process-wide, and are a no-op while
+  `redact` itself is not set. An extension that builds a result of its own
+  can run the same hiding over it with `redact.scrub(output, host)`.
 
 To add one, implement `Extension` in a module of `crates/odla-core/src/extension`
 and add it to the list there. In a fork, use the directory `local` there, which odla
