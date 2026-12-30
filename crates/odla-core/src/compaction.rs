@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::agent::{CallKind, Why};
-use crate::decision::{Answer, Answers, DecisionModel, Full, Question, Questions};
+use crate::decision::{Answer, Answers, DecisionModel, Full, Question, Questions, Reply};
 use crate::extension::{Host, woken};
 use crate::message::{AssistantContent, Message, ToolResultContent, UserContent};
 use crate::model::{Delta, ModelClient, ModelError, Request, Retry, Turn, Usage, compaction_limit};
@@ -57,6 +57,11 @@ const PATIENCE: Duration = Duration::from_millis(1500);
 // From which probability on it is a yes. They come from what jev-1.16 said to 28
 // made-up conversations with 72 prompts, until there is enough in the log. A summary
 // for nothing costs little, so an even chance is enough.
+// These belong to the build they were probed on: a probability does not carry
+// to another decision model or build. The log (~/.odla/compactions.jsonl;
+// `scripts/decide-log.py` summarises it) records the configured model and the
+// build it reported beside each judgment, so a change of decision model is
+// visible there and its judgments can be re-probed before these are trusted on it.
 const FINISHED: f64 = 0.5;
 // These would lose details that the model needs. A question asked in between, before
 // going on, got 0.79, and most prompts that do start a new task over 0.9.
@@ -565,8 +570,8 @@ impl Judge {
             "`last_reply` answers the question or reports the work as done, even if it notes a limitation or offers something extra",
             "Part of what was asked is not done, or `last_reply` asks the user whether or how to go on with it",
         )]);
-        let answers = self.ask("reply", &state, &questions, last, Duration::from_secs(30)).await?;
-        Ok(yes(&answers, "finished") >= FINISHED)
+        let reply = self.ask("reply", &state, &questions, last, Duration::from_secs(30)).await?;
+        Ok(yes(&reply.answers, "finished") >= FINISHED)
     }
 
     /// Whether `prompt` can be worked on with only a summary of what was before.
@@ -586,18 +591,18 @@ impl Judge {
                 "A summary that names the files, decisions and results is enough, or nothing from before is needed",
             ),
         ]);
-        let answers = self.ask("prompt", &state, &questions, last, PATIENCE).await?;
-        Ok(yes(&answers, "new_task") >= NEW_TASK && yes(&answers, "needs_details") < NEEDS_DETAILS)
+        let reply = self.ask("prompt", &state, &questions, last, PATIENCE).await?;
+        Ok(yes(&reply.answers, "new_task") >= NEW_TASK && yes(&reply.answers, "needs_details") < NEEDS_DETAILS)
     }
 
-    async fn ask(&self, on: &str, state: &Value, questions: &Questions, last: Option<Uuid>, patience: Duration) -> anyhow::Result<Answers> {
+    async fn ask(&self, on: &str, state: &Value, questions: &Questions, last: Option<Uuid>, patience: Duration) -> anyhow::Result<Reply> {
         let started = SystemTime::now();
         let asked = tokio::time::timeout(patience, self.model.ask(state, questions)).await;
         let answers = asked.unwrap_or_else(|_| Err(TooSlow.into()));
         let ms = since(started).as_millis() as u64;
         let (model, message) = (self.model.name(), last);
         self.log.write("judged", match &answers {
-            Ok(answers) => json!({"on": on, "after": message, "model": model, "ms": ms, "answers": answers}),
+            Ok(reply) => json!({"on": on, "after": message, "model": model, "built": reply.model, "ms": ms, "answers": reply.answers}),
             Err(error) => json!({"on": on, "after": message, "model": model, "ms": ms, "error": format!("{error:#}")}),
         });
         answers

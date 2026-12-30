@@ -104,7 +104,11 @@ a summary at hand, also your next prompt, which waits up to 1.5 seconds for it.
 
 `~/.odla/compactions.jsonl` notes each judgment with its probabilities, what was
 done, and how much the provider still knew after a break. It names messages of the
-session files and does not repeat them, and is there to tune this by.
+session files and does not repeat them, and is there to tune this by. Each
+judgment also names the configured decision model and the build it reported
+(`built`), since a cutoff probed on one build is not evidence about another;
+`scripts/decide-log.py` summarises the log by model, build and question for
+recalibrating them.
 
 There is no approval prompt for what the model does, and no sandbox: it runs commands as you.
 

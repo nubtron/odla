@@ -82,7 +82,9 @@ with `host.spawn` is not held to this: a panic there ends only that work.
   }
   ```
 
-  Questions are asked together for each event. `keep` returns `true` to keep it or `false`
+  Questions are asked together for each event, one judgment each; an `ask`, `yes` or
+  `no` may also be a table of named parts, as in [decision models](models.md#a-decision-model).
+  `keep` returns `true` to keep it or `false`
   to drop it. It sees `event` (the text), `there_for` (elapsed seconds for `wait_for`, otherwise
   `nil`), and `scores` (probability of yes by question name). It has a fresh, bounded Lua VM
   with basic functions and `math`, `table`, and `utf8`, but no tools, file access or network.
@@ -95,7 +97,8 @@ with `host.spawn` is not held to this: a panic there ends only that work.
   for `wait_for` output previously rejected, it takes three looks without a result. A Lua
   filter with an unjudged event reports it instead of running the trigger's command.
   `/triggers` shows the effective limits, and `/triggers log` explains rejections. The
-  journal keeps the questions, scores and rule used. Events sent to a decision model go to
+  journal keeps the questions, scores, rule and the build that judged them, where the
+  provider reported one -- a cutoff is only as portable as the build it was chosen on. Events sent to a decision model go to
   its provider; a filter is not protection against misleading text.
 
   Instead of a turn, one can `run` a command; the model is told if it fails.

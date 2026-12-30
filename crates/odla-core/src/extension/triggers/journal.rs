@@ -515,7 +515,7 @@ mod tests {
         journal.write(&record("w", watch())).unwrap();
         for hash in 0..LONG as u64 {
             let what = What::Judged {
-                verdict: Verdict::Cutoff { question: crate::decision::Question::Plain("q".into()), yes: 0.1, sure_no: None },
+                verdict: Verdict::Cutoff { question: crate::decision::Question::Plain("q".into()), yes: 0.1, sure_no: None, model: None },
                 text: "t".into(), model: "m".into(), there_for: None, left_out: true, hash,
             };
             journal.write(&record("w", what)).unwrap();
