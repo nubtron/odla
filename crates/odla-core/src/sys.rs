@@ -159,7 +159,7 @@ pub fn others_can_write(data: &Metadata) -> bool {
 pub fn parent_pid(pid: u32) -> Option<u32> {
     #[cfg(unix)]
     {
-        return parent_pid_unix(pid);
+        parent_pid_unix(pid)
     }
     #[cfg(windows)]
     {

@@ -220,6 +220,7 @@ mod tests {
         assert_eq!((get("nested"), get("empty"), get("nam")), (None, None, None));
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_closest_skill_wins_and_bad_ones_are_reported() {
         let temp = tempfile::tempdir().unwrap();
