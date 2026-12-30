@@ -231,8 +231,8 @@ fn describe(tool: &ToolSpec) -> String {
             "- decide(state, questions, {{each=}}): {} state is a text, a table, or a list of parts, with image parts in it as the description says. questions has, by names of your \
              choice, any of\n    \"a yes or no question\", answered with the probability of yes, from 0 to 1\n    \
              {{ask=, yes=, no=}}, the same, saying what each answer means\n    {{ask=, options={{name=meaning, ...}}}}, \
-             answered with {{choice=, probabilities=}}; an option such as none helps when nothing may fit\n    {{ask=, \
-             levels={{lowest, ..., highest}}}}, answered with {{score=}}, where 0 is the first level\n  Returns a table \
+             answered with {{choice=, probabilities=, confidence=}}; an option such as none helps when nothing may fit\n    {{ask=, \
+             levels={{lowest, ..., highest}}}}, answered with {{score=, probabilities=, confidence=}}, where 0 is the first level and probabilities has one per level, in order; confidence and a score's probabilities are there only where the provider returns them. `ask=`, `yes=`, `no=`, a meaning and a level may each be text or a table: for instructions, named parts such as {{question=, focus=, inspect=}}; for criteria, such as {{what=, not_for=, examples=}}, the same field names for every option\n  Returns a table \
              with the answers by the same names. With each=true, state is a list, and so is the result, with the \
              answers for each item: decide(lines, {{auth=\"Is this code about signing in?\"}}, {{each=true}})[1].auth",
             tool.description

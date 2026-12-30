@@ -97,7 +97,7 @@ impl OnlyIf {
         match self {
             Self::Plain(ask) => single(Question::Plain(ask.clone()), default),
             Self::Question { ask, yes, no, sure_no } => single(
-                Question::Full(Full { ask: ask.clone(), yes: yes.clone(), no: no.clone(), ..Full::default() }),
+                Question::Full(Full { ask: ask.clone().into(), yes: yes.clone().map(Into::into), no: no.clone().map(Into::into), ..Full::default() }),
                 sure_no.unwrap_or(default),
             ),
             Self::Lua { questions, keep } => Prepared { questions: questions.clone(), rule: Rule::Lua(keep) },
@@ -131,18 +131,31 @@ pub enum Verdict {
         // Older records do not have the cutoff.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sure_no: Option<f64>,
+        // The build that judged, where it named itself: a cutoff probed on one
+        // build is not evidence about another.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
-    Lua { questions: Questions, scores: Scores, keep: String },
+    Lua {
+        questions: Questions,
+        scores: Scores,
+        keep: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
 }
 
 impl Prepared<'_> {
     pub(super) async fn judge(&self, model: Option<&DecisionModel>, event: &str, there_for: Option<i64>) -> Result<(Verdict, bool)> {
+        let mut built = None;
         let scores = if let Some(model) = model {
             let mut state = json!({"event": event});
             if let Some(there_for) = there_for {
                 state["there_for"] = crate::duration::human(Duration::from_secs(there_for.max(0) as u64)).into();
             }
-            let answers = model.ask(&state, &self.questions).await?;
+            let reply = model.ask(&state, &self.questions).await?;
+            built = reply.model;
+            let answers = reply.answers;
             self.questions.keys().map(|key| match answers.get(key) {
                 Some(Answer::YesNo(yes)) if (0.0..=1.0).contains(yes) => Ok((key.clone(), *yes)),
                 _ => bail!("no yes/no score for `{key}`"),
@@ -153,12 +166,12 @@ impl Prepared<'_> {
         match self.rule {
             Rule::Cutoff(cutoff) => {
                 let yes = *scores.get("yes").context("no yes/no score")?;
-                Ok((Verdict::Cutoff { question: self.questions["yes"].clone(), yes, sure_no: Some(cutoff) }, yes < cutoff))
+                Ok((Verdict::Cutoff { question: self.questions["yes"].clone(), yes, sure_no: Some(cutoff), model: built }, yes < cutoff))
             }
             Rule::Lua(keep) => {
                 let (code, event, inputs) = (keep.to_owned(), event.to_owned(), scores.clone());
                 let kept = tokio::task::spawn_blocking(move || evaluate(&code, &event, there_for, inputs)).await??;
-                Ok((Verdict::Lua { questions: self.questions.clone(), scores, keep: keep.into() }, !kept))
+                Ok((Verdict::Lua { questions: self.questions.clone(), scores, keep: keep.into(), model: built }, !kept))
             }
         }
     }

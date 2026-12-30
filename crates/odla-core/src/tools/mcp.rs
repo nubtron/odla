@@ -169,11 +169,20 @@ impl Mcp {
 /// lowest probability: tools of general use get a high one for most tasks, and
 /// some that are needed only a middling one.
 async fn decide<'a>(model: &DecisionModel, tools: &'a [ServerTool], task: &str) -> anyhow::Result<Vec<&'a ServerTool>> {
+    // Each tool's description is a named field of the state the questions read,
+    // not spliced into the question: a name that reads as a path is pointed at,
+    // and one that does not keeps its description in its question.
+    let about = |tool: &ServerTool| -> String {
+        tool.description.as_deref().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ").chars().take(ABOUT).collect()
+    };
     let question = |tool: &ServerTool| {
-        let about = tool.description.as_deref().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
-        let about: String = about.chars().take(ABOUT).collect();
+        let ask = if path(&tool.name) {
+            format!("Would `tools.{}` be used to do `task`?", tool.name)
+        } else {
+            format!("Would this tool be used to do `task`?\nTool {}: {}", tool.name, about(tool))
+        };
         Question::Full(Full {
-            ask: format!("Would this tool be used to do `task`?\nTool {}: {about}", tool.name),
+            ask: ask.into(),
             yes: Some("The task needs this tool, as its main step or as a step before or after it".into()),
             no: Some("The task can be done without this tool".into()),
             ..Full::default()
@@ -181,11 +190,20 @@ async fn decide<'a>(model: &DecisionModel, tools: &'a [ServerTool], task: &str) 
     };
     // In one request: one for each tool finds no more, and takes longer.
     let questions: Questions = tools.iter().map(|tool| (tool.name.to_string(), question(tool))).collect();
-    let answers = model.ask(&json!({"task": task}), &questions).await?;
+    let mut described = Map::new();
+    for tool in tools {
+        described.insert(tool.name.to_string(), about(tool).into());
+    }
+    let answers = model.ask(&json!({"task": task, "tools": described}), &questions).await?.answers;
     Ok(best(tools, |tool| match answers.get(tool.name.as_ref()) {
         Some(Answer::YesNo(yes)) => *yes,
         _ => 0.0,
     }))
+}
+
+/// Whether `name` can be pointed at as `tools.<name>` in a question.
+fn path(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '-')
 }
 
 /// Those with the most of the words in `about`, where rare words count more, and

@@ -35,7 +35,15 @@ impl Tool for Decide {
                           dates, or exact matches in code. An image may be part of the state: an image part, \
                           {type=\"image_url\", image_url={url=...}}, whose URL is a path to an image file, a data: or \
                           https:// URL, or odla:<name> as read(path).image gives in Lua. Give it only what the \
-                          questions need, and ask one thing per question. It is less able than you: check what \
+                          questions need, and ask one thing per question. Ask about the fact, not what the text \
+                          mentions or says (\"Is this broken?\", not \"Does it mention breaking?\" or \"Does it say so?\"), \
+                          and point at a named field with a backticked path such as `ticket.message`, putting \
+                          records to compare against in `state` under names rather than spliced into the question. \
+                          Ask the independent questions together in one request, and combine their answers in code \
+                          with thresholds or sums, rather than asking for the final action as one choice. A `choice` \
+                          answer carries its `confidence` where the provider gives one, and a `score` answer its \
+                          `confidence` and per-level `probabilities`: a low-confidence score is a split answer to \
+                          check yourself, not a settled place between levels. It is less able than you: check what \
                           matters. The state goes to another company, so leave out keys, passwords and personal data."
                 .into(),
             parameters: json!({
@@ -47,9 +55,14 @@ impl Tool for Decide {
                         "description": "By a name of your choice, one of: \"a yes or no question\", answered with the \
                                         probability of yes, from 0 to 1; {ask, yes, no}, the same, saying what each \
                                         answer means; {ask, options: {name: meaning}}, answered with {choice, \
-                                        probabilities}, where an option such as `none` helps when nothing may fit; \
-                                        {ask, levels: [lowest, ..., highest]}, answered with {score}, where 0 is the \
-                                        first level. The result has the answers by the same names"
+                                        probabilities, confidence}, where an option such as `none` helps when nothing may fit; \
+                                        {ask, levels: [lowest, ..., highest]}, answered with {score, probabilities, \
+                                        confidence}, where 0 is the first level and probabilities has one per level. \
+                                        `confidence` and a score's `probabilities` are there only where the provider \
+                                        returns them. `ask`, `yes`, `no`, a meaning and a level may each be text or a \
+                                        table: for instructions, named parts such as {question, focus, inspect} or \
+                                        {question, compare}; for criteria, such as {what, not_for, examples}, the same \
+                                        field names for every option. The result has the answers by the same names"
                     },
                     "each": {
                         "type": "boolean",
@@ -91,11 +104,12 @@ impl Tool for Decide {
 impl Decide {
     async fn ask(&self, args: &Args, whole: bool) -> anyhow::Result<ToolOutput> {
         if !args.each {
-            return ToolOutput::json(&self.0.ask(&args.state, &args.questions).await?, whole);
+            return ToolOutput::json(&self.0.ask(&args.state, &args.questions).await?.answers, whole);
         }
         let Value::Array(items) = &args.state else { anyhow::bail!("with `each`, `state` has to be a list") };
         let asked: Vec<_> = items.iter().map(|item| self.0.ask(item, &args.questions).boxed()).collect();
-        let answers: Vec<_> = stream::iter(asked).buffered(AT_ONCE).try_collect().await?;
+        let replies: Vec<_> = stream::iter(asked).buffered(AT_ONCE).try_collect().await?;
+        let answers: Vec<_> = replies.iter().map(|reply| &reply.answers).collect();
         ToolOutput::json(&answers, whole)
     }
 }

@@ -53,35 +53,39 @@ pub enum Question {
 }
 
 /// With `options`, one of them is chosen; with `levels`, a place among them is
-/// found; with neither, the answer is yes or no.
+/// found; with neither, the answer is yes or no. `ask`, `yes`, `no`, an
+/// option's meaning and a level may each be text or a table with named parts
+/// (such as `{question, focus, inspect}` or `{what, not_for, examples}`):
+/// the System One format sends a table as it is, and the OpenAI format reads
+/// it as text.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Full {
-    pub ask: String,
+    pub ask: Value,
     /// What the answer means. Both or none.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub yes: Option<String>,
+    pub yes: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no: Option<String>,
+    pub no: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<Options>,
     /// Lowest first.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub levels: Option<Vec<String>>,
+    pub levels: Option<Vec<Value>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Options {
     Names(Vec<String>),
-    /// What each one means.
-    Described(BTreeMap<String, String>),
+    /// What each one means: text, or a table such as `{what, not_for, examples}`.
+    Described(BTreeMap<String, Value>),
 }
 
 impl Options {
-    fn described(&self) -> BTreeMap<String, String> {
+    fn described(&self) -> BTreeMap<String, Value> {
         match self {
-            Self::Names(names) => names.iter().map(|name| (name.clone(), name.clone())).collect(),
+            Self::Names(names) => names.iter().map(|name| (name.clone(), name.clone().into())).collect(),
             Self::Described(options) => options.clone(),
         }
     }
@@ -94,31 +98,54 @@ pub type Questions = BTreeMap<String, Question>;
 pub enum Answer {
     /// The probability of yes.
     YesNo(f64),
-    Choice { choice: String, probabilities: BTreeMap<String, f64> },
-    /// From 0, the first level, to the last one; between two when unsure.
-    Score { score: f64 },
+    Choice {
+        choice: String,
+        probabilities: BTreeMap<String, f64>,
+        /// How concentrated the probabilities are, where the provider gives one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        confidence: Option<f64>,
+    },
+    /// From 0, the first level, to the last one; between two when unsure. Where
+    /// the provider gives them, `probabilities` has one per level, in order,
+    /// and `confidence` says how spread they are: a low one is a split answer,
+    /// not a place between levels to act on as if it were settled.
+    Score {
+        score: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        probabilities: Option<Vec<f64>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        confidence: Option<f64>,
+    },
 }
 
 pub type Answers = BTreeMap<String, Answer>;
 
+/// What a decision model answered, and the build it said it was: thresholds
+/// are probed per build, so a caller that logs judgments logs both.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reply {
+    pub answers: Answers,
+    /// The `model` of the provider's reply, when it names one.
+    pub model: Option<String>,
+}
+
 /// The kinds a [`Question`] comes down to.
 enum Kind {
-    YesNo(Option<(String, String)>),
-    Choice(BTreeMap<String, String>),
-    Score(Vec<String>),
+    YesNo(Option<(Value, Value)>),
+    Choice(BTreeMap<String, Value>),
+    Score(Vec<Value>),
 }
 
 impl Question {
     pub(crate) fn check_yes_no(&self) -> anyhow::Result<()> {
-        let (ask, kind) = self.parts()?;
-        ensure!(!ask.trim().is_empty(), "the question is empty");
+        let (_, kind) = self.parts()?;
         ensure!(matches!(kind, Kind::YesNo(_)), "ask a yes/no question");
         Ok(())
     }
 
-    fn parts(&self) -> anyhow::Result<(&str, Kind)> {
+    fn parts(&self) -> anyhow::Result<(Value, Kind)> {
         let full = match self {
-            Self::Plain(ask) => return Ok((ask, Kind::YesNo(None))),
+            Self::Plain(ask) => { ensure!(!ask.trim().is_empty(), "the question is empty"); return Ok((ask.clone().into(), Kind::YesNo(None))); }
             Self::Full(full) => full,
         };
         let kind = match (&full.options, &full.levels, &full.yes, &full.no) {
@@ -129,12 +156,18 @@ impl Question {
             (None, Some(levels), None, None) => Kind::Score(levels.clone()),
             _ => bail!("give only one of `options`, `levels`, or `yes` and `no`"),
         };
+        match &full.ask {
+            Value::String(ask) => ensure!(!ask.trim().is_empty(), "the question is empty"),
+            Value::Object(parts) => ensure!(!parts.is_empty(), "the question is empty"),
+            Value::Array(parts) => ensure!(!parts.is_empty(), "the question is empty"),
+            _ => bail!("the question has to be text or a table"),
+        }
         match &kind {
             Kind::Choice(options) => ensure!(options.len() > 1, "`options` needs two or more"),
             Kind::Score(levels) => ensure!(levels.len() > 1, "`levels` needs two or more"),
             Kind::YesNo(_) => {}
         }
-        Ok((&full.ask, kind))
+        Ok((full.ask.clone(), kind))
     }
 }
 
@@ -161,7 +194,7 @@ impl DecisionModel {
     }
 
     /// Answer all `questions` about `state`.
-    pub async fn ask(&self, state: &Value, questions: &Questions) -> anyhow::Result<Answers> {
+    pub async fn ask(&self, state: &Value, questions: &Questions) -> anyhow::Result<Reply> {
         ensure!(!questions.is_empty(), "there are no questions");
         let state = resolve_images(state, self.config.limits.images != Some(false)).await?;
         let mut body = match self.endpoint.format {
@@ -172,11 +205,13 @@ impl DecisionModel {
         body.extend(self.config.limits.request.clone().unwrap_or_default());
         let reply = self.send(&serde_json::to_vec(&body)?).await.with_context(|| format!("asking {}", self.name()))?;
         self.host.used(CallKind::Decision, self.name(), &usage(&reply["usage"], self.config.limits.price.map(Into::into)));
+        let model = reported_model(&reply);
         let answers = match self.endpoint.format {
             Format::SystemOne => system_one::answers(&reply, questions),
             Format::Openai => openai::answers(&reply, questions),
         };
-        answers.with_context(|| format!("in the reply of {}", self.name()))
+        let answers = answers.with_context(|| format!("in the reply of {}", self.name()))?;
+        Ok(Reply { answers, model })
     }
 
     async fn send(&self, body: &[u8]) -> anyhow::Result<Value> {
@@ -333,6 +368,62 @@ fn reason(error: &http_client::Error) -> anyhow::Error {
     anyhow!("{error}")
 }
 
+/// The build a reply says it came from, when it names one. An alias in the
+/// settings can move to a new build under the thresholds probed on the old
+/// one, so this is what a log of judgments records beside the configured name.
+fn reported_model(reply: &Value) -> Option<String> {
+    reply["model"].as_str().filter(|model| !model.is_empty()).map(ToOwned::to_owned)
+}
+
+/// The `confidence` of an answer, where the provider gives a usable one.
+fn confidence(answer: &Value) -> Option<f64> {
+    answer["confidence"].as_f64().filter(|confidence| (0.0..=1.0).contains(confidence))
+}
+
+/// The probability of each level of a score, in level order, where the provider
+/// gives them: System One keys them by level number, the OpenAI format lists
+/// them, each on its own or as `{level, probability}`. Anything else is none
+/// of this, rather than an error: the score itself was readable.
+fn score_probabilities(answer: &Value) -> Option<Vec<f64>> {
+    // The levels in order, if `by_level` numbers 0, 1, 2, ... with no gaps.
+    let in_order = |mut by_level: Vec<(usize, f64)>| -> Option<Vec<f64>> {
+        by_level.sort_by_key(|(level, _)| *level);
+        (by_level.iter().enumerate().all(|(index, (level, _))| *level == index) && !by_level.is_empty())
+            .then(|| by_level.into_iter().map(|(_, probability)| probability).collect())
+    };
+    let usable = |probabilities: &[f64]| probabilities.iter().all(|probability| (0.0..=1.0).contains(probability));
+    match &answer["probabilities"] {
+        Value::Array(items) if !items.is_empty() => {
+            // Numbered entries sort into level order; unnumbered ones are listed in it.
+            let numbered: Option<Vec<(usize, f64)>> = items
+                .iter()
+                .map(|item| Some((item["level"].as_u64()?.try_into().ok()?, item["probability"].as_f64()?)))
+                .collect();
+            if let Some(probabilities) = numbered.and_then(in_order) {
+                return Some(probabilities);
+            }
+            let probabilities: Option<Vec<f64>> =
+                items.iter().map(|item| item.as_f64().or_else(|| item["probability"].as_f64())).collect();
+            probabilities.filter(|probabilities| usable(probabilities))
+        }
+        Value::Object(map) if !map.is_empty() => {
+            let by_level: Option<Vec<(usize, f64)>> =
+                map.iter().map(|(level, probability)| Some((level.parse().ok()?, probability.as_f64()?))).collect();
+            by_level.and_then(in_order).filter(|probabilities| usable(probabilities))
+        }
+        _ => None,
+    }
+}
+
+/// A question part as text, for a format with nowhere to put a table: its
+/// JSON, so named parts stay readable instead of vanishing.
+fn words(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
 fn number(value: &Value) -> anyhow::Result<f64> {
     value.as_f64().with_context(|| format!("expected a number, got {value}"))
 }
@@ -415,12 +506,13 @@ mod system_one {
         read_all(questions, |name| &reply["answers"][name], |answer, kind| {
             Ok(match kind {
                 Kind::YesNo(_) => Answer::YesNo(number(&answer["noul"])?),
-                Kind::Score(_) => Answer::Score { score: number(&answer["score"])? },
+                Kind::Score(_) => Answer::Score { score: number(&answer["score"])?, probabilities: score_probabilities(answer), confidence: confidence(answer) },
                 Kind::Choice(_) => Answer::Choice {
                     choice: answer["choice"].as_str().context("nothing was chosen")?.into(),
                     probabilities: answer["probabilities"].as_object().into_iter().flatten()
                         .map(|(name, value)| Ok((name.clone(), number(value)?)))
                         .collect::<anyhow::Result<_>>()?,
+                    confidence: confidence(answer),
                 },
             })
         })
@@ -435,19 +527,19 @@ mod openai {
         for (name, question) in questions {
             let (ask, kind) = question.parts().with_context(|| format!("the question `{name}`"))?;
             wire.push(match kind {
-                Kind::YesNo(None) => json!({"type": "predicate", "name": name, "instructions": ask}),
+                Kind::YesNo(None) => json!({"type": "predicate", "name": name, "instructions": words(&ask)}),
                 // There is no field for these.
                 Kind::YesNo(Some((yes, no))) => json!({
                     "type": "predicate", "name": name,
-                    "instructions": format!("{ask}\n\nTrue means: {yes}\nFalse means: {no}")
+                    "instructions": format!("{}\n\nTrue means: {}\nFalse means: {}", words(&ask), words(&yes), words(&no))
                 }),
                 Kind::Choice(options) => json!({
-                    "type": "choice", "name": name, "instructions": ask,
-                    "choices": options.iter().map(|(value, about)| json!({"value": value, "description": about})).collect::<Vec<_>>()
+                    "type": "choice", "name": name, "instructions": words(&ask),
+                    "choices": options.iter().map(|(value, about)| json!({"value": value, "description": words(about)})).collect::<Vec<_>>()
                 }),
                 Kind::Score(levels) => json!({
-                    "type": "score", "name": name, "instructions": ask,
-                    "levels": levels.iter().map(|label| json!({"label": label})).collect::<Vec<_>>()
+                    "type": "score", "name": name, "instructions": words(&ask),
+                    "levels": levels.iter().map(|label| json!({"label": words(label)})).collect::<Vec<_>>()
                 }),
             });
         }
@@ -493,9 +585,10 @@ mod openai {
             ensure!(answer["type"] != "refusal", "the model refused");
             Ok(match kind {
                 Kind::YesNo(_) => Answer::YesNo(number(&answer["probability"])?),
-                Kind::Score(_) => Answer::Score { score: number(&answer["score"])? },
+                Kind::Score(_) => Answer::Score { score: number(&answer["score"])?, probabilities: score_probabilities(answer), confidence: confidence(answer) },
                 Kind::Choice(_) => Answer::Choice {
                     choice: answer["choice"].as_str().context("nothing was chosen")?.into(),
+                    confidence: confidence(answer),
                     probabilities: answer["probabilities"].as_array().into_iter().flatten()
                         .map(|entry| Ok((entry["value"].as_str().context("a choice has no name")?.into(), number(&entry["probability"])?)))
                         .collect::<anyhow::Result<_>>()?,
@@ -533,9 +626,9 @@ mod tests {
         let one = system_one::answers(
             &json!({"answers": {
                 "bug": {"type": "noul", "noul": 0.9}, "done": {"type": "noul", "noul": 0},
-                "team": {"choice": "web", "probabilities": {"web": 0.75, "none": 0.25}},
+                "team": {"choice": "web", "probabilities": {"web": 0.75, "none": 0.25}, "confidence": 0.5},
                 "size": {"choice": "big", "probabilities": {"big": 1, "small": 0}},
-                "haste": {"score": 0.5, "confidence": 0.1}
+                "haste": {"score": 0.5, "confidence": 0.1, "probabilities": {"0": 0.5, "1": 0.5}}
             }}),
             &questions(),
         )
@@ -547,9 +640,11 @@ mod tests {
         assert_eq!(sent["questions"][4]["choices"][0], json!({"value": "none", "description": "Nobody's"}));
         let other = openai::answers(
             &json!({"answers": [
-                {"name": "haste", "type": "score", "score": 0.5}, {"name": "bug", "type": "predicate", "probability": 0.9},
+                {"name": "haste", "type": "score", "score": 0.5, "confidence": 0.1,
+                 "probabilities": [{"level": 0, "probability": 0.5}, {"level": 1, "probability": 0.5}]},
+                {"name": "bug", "type": "predicate", "probability": 0.9},
                 {"name": "done", "type": "predicate", "probability": 0.0},
-                {"name": "team", "type": "choice", "choice": "web",
+                {"name": "team", "type": "choice", "choice": "web", "confidence": 0.5,
                  "probabilities": [{"value": "web", "probability": 0.75}, {"value": "none", "probability": 0.25}]},
                 {"name": "size", "type": "choice", "choice": "big",
                  "probabilities": [{"value": "big", "probability": 1}, {"value": "small", "probability": 0}]}
@@ -559,7 +654,49 @@ mod tests {
         .unwrap();
         assert_eq!(one, other);
         assert_eq!(json!(one)["bug"], 0.9);
-        assert_eq!(json!(one)["haste"], json!({"score": 0.5}));
+        assert_eq!(json!(one)["team"]["confidence"], 0.5);
+        // A score keeps its spread and confidence, not only its place: a split
+        // answer is not a settled one between levels.
+        assert_eq!(json!(one)["haste"], json!({"score": 0.5, "probabilities": [0.5, 0.5], "confidence": 0.1}));
+        // Unusable or absent confidence and probabilities stay out, not zero.
+        assert!(json!(one)["size"].get("confidence").is_none());
+    }
+
+    #[test]
+    fn a_table_question_is_sent_as_it_is_or_flattened() {
+        let questions: Questions = serde_json::from_value(json!({
+            "team": {
+                "ask": {"question": "Whose is `ticket.owner`?", "focus": "The owner, not the reporter", "examples": ["the billing team"]},
+                "options": {
+                    "web": {"what": "The site", "not_for": "Apps", "examples": ["the web shop"]},
+                    "none": "Nobody's"
+                }
+            },
+            "haste": {"ask": "How urgent?", "levels": [{"what": "can wait", "examples": ["someday"]}, "now"]},
+            "done": {"ask": "Is it done?", "yes": {"what": "It works"}, "no": "It fails"}
+        }))
+        .unwrap();
+        let state = json!({"ticket": {"owner": "web"}});
+        let sent = system_one::request(&state, &questions).unwrap();
+        assert_eq!(sent["questions"]["team"]["instructions"]["question"], "Whose is `ticket.owner`?");
+        assert_eq!(sent["questions"]["team"]["criteria"]["web"], json!({"what": "The site", "not_for": "Apps", "examples": ["the web shop"]}));
+        assert_eq!(sent["questions"]["haste"]["criteria"][0]["what"], "can wait");
+        assert_eq!(sent["questions"]["done"]["criteria"]["true"], json!({"what": "It works"}));
+        // The OpenAI format has nowhere to put a table, so it reads its JSON.
+        let sent = openai::request(&state, &questions).unwrap();
+        // BTreeMap order: done, haste, team; options in map order: none, web.
+        let team = &sent["questions"][2];
+        let flattened = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        assert!(flattened(&team["instructions"]).contains("\"focus\""), "{team}");
+        assert!(flattened(&team["choices"][1]["description"]).contains("\"not_for\""), "{team}");
+        assert!(flattened(&sent["questions"][0]["instructions"]).contains("True means: {\"what\""), "{}", sent["questions"][0]);
+    }
+
+    #[test]
+    fn the_reported_build_is_read_off_the_reply() {
+        assert_eq!(reported_model(&json!({"model": "jev-1.16.0"})).as_deref(), Some("jev-1.16.0"));
+        assert_eq!(reported_model(&json!({"model": ""})), None);
+        assert_eq!(reported_model(&json!({})), None);
     }
 
     #[test]
