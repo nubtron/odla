@@ -96,7 +96,7 @@ until_is 10 1 shown 'glm-5.3-flash 1M ' >/dev/null
 say 'lua:print((not pane_run and not pane_wait and not agent and agents) and bash("echo plain-tools-work").output)'
 plain_result(){ X capture-pane -p -J -t %0 -S - | grep -c '^│  plain-tools-work *$'; }
 ok "inside tmux without panes, Lua, bash and agent messaging are available" "$(until_is 5 2 plain_result)" 2
-say /help; until_is 5 1 shown 'Tab completes a name' >/dev/null
+say /help; until_is 5 1 shown 'completes a name after /' >/dev/null
 ok "pane commands are absent from help" "$(shown '/fork-pane')" 0
 X send-keys -t %0 C-d; until_is 5 1 shown 'odla --session' >/dev/null
 ok "the extension does not run tmux or alter a pane marker" "$([ ! -e "$T/tmux-called" ] && opt %0 @odla_session_resurrect_v1)" previous

@@ -99,6 +99,7 @@ local setup = status({about = "setup"}) -- config files, roles, MCP servers' sta
 local notes = ask("List the errors, a line for each.", read("build.log"))
 local each = ask("Sum this up in a line.", {read("a.md"), read("b.md")}, {each = true})
 compact()
+exit()                       -- only when asked to exit when done; see the exit extension (extensions.md)
 ```
 
 - `history` searches what was said and done, also what was [summed up](sessions.md#summing-up), but
@@ -117,6 +118,10 @@ compact()
 - `compact` has older messages summed up before the next request, as the model may know
   best when it is done with a part of the work. It is refused while the conversation is
   too small for that to help: under 60,000 tokens, or a quarter of the limit.
+
+- `exit` closes this odla after the calls of that reply, as `/quit` does, for when the model
+  was asked to exit when done; see the `exit` extension in [extensions](extensions.md).
+  `extensions.exit = false` turns it off.
 
 A [scout](mcp.md#scouts) has only `history`.
 

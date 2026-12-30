@@ -119,7 +119,9 @@ impl Item {
             }
             Self::Prompt(text, clock) => {
                 let mut lines = vec![heading("◆  You", Color::Yellow, clock.as_deref(), width)];
-                let body = prompt_lines(text, body_width(width), Style::new().add_modifier(Modifier::BOLD));
+                // No hanging indent of its own: the rail timeline() puts in front
+                // of every row already aligns the wrapped ones under the first.
+                let body = prompt_lines(text, body_width(width), Style::new().add_modifier(Modifier::BOLD), &[]);
                 lines.extend(timeline(body, width, true));
                 lines.push(heading("●  Odla", Color::Cyan, clock.as_deref(), width));
                 lines
@@ -389,6 +391,12 @@ mod tests {
         let lines = text(&printed.lines(20, HIDDEN));
         assert_eq!(lines, ["◆  You         10:24", "│  hi", "●  Odla        10:24", "├  bash  ls", "├  bash  ls", "╰─ done"]);
         assert_eq!(text(&printed.lines(9, HIDDEN))[0], "◆  You");
+    }
+
+    #[test]
+    fn a_prompt_wraps_under_the_rail() {
+        let item = Item::Prompt("one two three four five\n> quoted words here now".into(), None);
+        assert_eq!(text(&item.lines(20, SHOWN)), ["◆  You", "│  one two three", "│  four five", "│  > quoted words", "│  here now", "●  Odla"]);
     }
 
     #[test]

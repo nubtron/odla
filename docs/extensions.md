@@ -149,6 +149,14 @@ with `host.spawn` is not held to this: a panic there ends only that work.
   why. It goes by the text of the scripts, without another model: only those that print or
   return nothing but constants count. `extensions["loop-guard"] = false` turns it off.
 
+- `exit` gives the model an `exit` tool that closes this odla, as `/quit` does, once the calls
+  of that reply have their results and the session has them: the resume command is printed,
+  and no further reply is made. Its description tells the model to use it only when the work
+  is done and it was asked to exit when done, with its final answer in the same reply; prompts
+  queued meanwhile are lost and background jobs end with odla. A scout does not get it, and
+  there is no such tool in `odla "..."` or over ACP, where closing down is the client's to ask
+  for. `extensions.exit = false` turns it off.
+
 - [`tmux`](tmux.md) is the built-in terminal adapter. In a usable tmux pane it
   enables Odla's shared pane jobs, agent launches, popups, and session restoration.
 

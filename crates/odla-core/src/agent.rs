@@ -146,6 +146,9 @@ pub enum Event {
     /// another. There is no summary if nothing is left behind. `waiting` came for
     /// this agent meanwhile, each for a [`Command::Wake`].
     Left { summary: Option<String>, waiting: Vec<String> },
+    /// The model asked, with the `exit` extension's tool, for the front end to
+    /// exit once this turn's calls have their results. The work is done.
+    Exit,
     /// Nothing left to do until the next prompt.
     Idle(Outcome),
 }
@@ -1212,6 +1215,12 @@ impl Worker {
             // After the results, as in pi: not every provider takes them within.
             content.extend(shown.iter().map(|name| images::part(name)));
             self.push_with(Message::User { content }, made)?;
+            if self.config.host.take_exit() && !self.cancel.is_cancelled() {
+                // An ending already asked for adds nothing to an exit.
+                self.config.host.take_end();
+                self.emit(Event::Exit);
+                return Ok(Outcome::Done);
+            }
             if let Some(reason) = self.config.host.take_end().filter(|_| !self.cancel.is_cancelled()) {
                 anyhow::bail!(reason);
             }
