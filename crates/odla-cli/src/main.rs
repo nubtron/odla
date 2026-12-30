@@ -438,7 +438,7 @@ impl Setup {
         if self.shared.interactive && started_by_another() {
             tools.push(Arc::new(tools::AskUser(host())));
         }
-        tools.push(Arc::new(tools::Status(host())));
+        tools.push(Arc::new(tools::Status { host: host(), mcp: Some(Arc::clone(&self.shared.mcp)) }));
         tools.push(Arc::new(tools::Ask(host())));
         tools.push(Arc::new(tools::Compact(host())));
         if let Some(model) = &self.decisions {

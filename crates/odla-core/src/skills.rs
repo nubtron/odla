@@ -19,6 +19,17 @@ const MAX_BYTES: usize = 64 * 1024;
 /// Between a prompt as it was typed and the skill added to it.
 const ADDED: &str = "\n\n<skill name=\"";
 
+/// Where odla's own skill is found: not a file, so `read` and [`expand`] serve
+/// it from the binary, as its path says.
+pub const BUILTIN_PATH: &str = "odla://skills/odla-config/SKILL.md";
+
+const BUILTIN: &str = include_str!("skills/builtin/odla-config/SKILL.md");
+
+/// The text of a built-in skill file, if `path` names one.
+pub fn embedded(path: &str) -> Option<&'static str> {
+    (path == BUILTIN_PATH).then_some(BUILTIN)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Skill {
     pub name: String,
@@ -70,12 +81,19 @@ fn load_from(user: &[PathBuf], cwd: &Path, trusted: bool) -> Skills {
             }
         }
     }
+    // Ours comes last: a skill of the same name from a project or the user wins.
+    if let Ok(skill) = parse(BUILTIN, Path::new(BUILTIN_PATH)) {
+        found.entry(skill.name.clone()).or_insert(skill);
+    }
     Skills { found: found.into_values().collect(), problems }
 }
 
 fn read(path: &Path) -> anyhow::Result<Skill> {
-    let text = String::from_utf8_lossy(&fs::read(path)?).into_owned();
-    let (header, _) = split(&text);
+    parse(&String::from_utf8_lossy(&fs::read(path)?), path)
+}
+
+fn parse(text: &str, path: &Path) -> anyhow::Result<Skill> {
+    let (header, _) = split(text);
     let header = header.context("it does not start with a `---` header")?;
     let directory = path.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy();
     let name = field(header, "name").unwrap_or_else(|| directory.into_owned());
@@ -168,8 +186,10 @@ pub fn is_call(cwd: &Path, trusted: bool, prompt: &str) -> bool {
 pub fn expand(cwd: &Path, trusted: bool, prompt: &str) -> anyhow::Result<Option<String>> {
     let Some(name) = named(prompt) else { return Ok(None) };
     let Some(skill) = load(cwd, trusted).found.into_iter().find(|skill| skill.name == name) else { return Ok(None) };
-    let text = fs::read(&skill.path).with_context(|| format!("reading {}", skill.path.display()))?;
-    let text = String::from_utf8_lossy(&text);
+    let text = match embedded(skill.path.to_str().unwrap_or_default()) {
+        Some(text) => text.to_owned(),
+        None => String::from_utf8_lossy(&fs::read(&skill.path).with_context(|| format!("reading {}", skill.path.display()))?).into_owned(),
+    };
     let mut body = split(&text).1.trim();
     let mut note = String::new();
     if body.len() > MAX_BYTES {
@@ -240,12 +260,13 @@ mod tests {
 
         let skills = load_from(&[root.join("user")], &root.join("repo/sub"), true);
         let found: Vec<_> = skills.found.iter().map(|s| (s.name.as_str(), s.description.as_str())).collect();
-        assert_eq!(found, [("a", "sub"), ("b", "root"), ("c", "user"), ("mine", "d")]);
+        let own = parse(BUILTIN, Path::new(BUILTIN_PATH)).unwrap();
+        assert_eq!(found, [("a", "sub"), ("b", "root"), ("c", "user"), ("mine", "d"), ("odla-config", own.description.as_str())]);
         let untrusted = load_from(&[root.join("user")], &root.join("repo/sub"), false).found;
-        assert!(untrusted.iter().all(|skill| skill.path.starts_with(root.join("user"))) && !untrusted.is_empty());
+        assert!(untrusted.iter().all(|skill| skill.path.starts_with(root.join("user")) || skill.path == Path::new(BUILTIN_PATH)) && !untrusted.is_empty());
         assert_eq!(skills.problems.len(), 2);
         let text = describe(&skills.found);
-        assert!(text.contains("- a (") && !text.contains("mine"));
+        assert!(text.contains("- a (") && text.contains("- odla-config (odla://skills/odla-config/SKILL.md)") && !text.contains("mine"));
         assert_eq!(describe(&[]), "");
     }
 
@@ -263,5 +284,23 @@ mod tests {
             assert_eq!(expand(prompt), None);
             assert_eq!(typed(prompt), prompt);
         }
+    }
+
+    #[test]
+    fn the_built_in_skill_is_last_and_reads_without_a_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let bare = || load_from(&[root.join("user")], root, false).found;
+        let own = bare().into_iter().find(|skill| skill.path == Path::new(BUILTIN_PATH)).expect("the built-in skill");
+        assert_eq!(own.name, "odla-config");
+        // One of the user's with the same name replaces it.
+        write(root, "user/skills/odla-config", "---\ndescription: mine\n---\nbody");
+        let replaced = bare().into_iter().find(|skill| skill.name == "odla-config").unwrap();
+        assert_eq!(replaced.description, "mine");
+        // And `/odla-config` expands from the binary: no file is read for it.
+        assert!(embedded(BUILTIN_PATH).is_some_and(|text| text.contains("# Configuring odla")));
+        assert_eq!(embedded("odla://skills/nope/SKILL.md"), None);
+        let text = expand(root, false, "/odla-config now").unwrap().expect("the built-in skill expands");
+        assert!(text.contains("# Configuring odla") && typed(&text) == "/odla-config now", "{text}");
     }
 }

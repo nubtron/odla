@@ -846,7 +846,7 @@ fn with_own_tools(steps: Vec<Step>) -> Fixture {
     let (path, model) = (session.path.clone(), Script::new(1000, steps));
     let mut config = Config { tool_mode: ToolMode::Lua, ..config(model.clone(), dir.path()) };
     config.tools.push(Arc::new(tools::History(config.host.clone())));
-    config.tools.push(Arc::new(tools::Status(config.host.clone())));
+    config.tools.push(Arc::new(tools::Status { host: config.host.clone(), mcp: None }));
     config.tools.push(Arc::new(tools::Compact(config.host.clone())));
     Fixture { agent: Agent::spawn(config, session, Vec::new()), model, path, dir }
 }
