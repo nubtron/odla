@@ -104,6 +104,8 @@ struct Link {
     front_end_wait: Option<WaitReason>,
     /// The model wants older messages summed up.
     compact: bool,
+    /// Why the turn is to end; see [`Host::end_turn`].
+    end: Option<String>,
     /// Whether the front end shows compact view, for the panes it starts.
     compact_view: bool,
     /// How many replies it asked other models for since the user's last prompt.
@@ -230,7 +232,7 @@ impl Host {
         link.unsaved_name.take_if(|_| !same);
         link.session = Some((session_id.into(), file.into()));
         link.cwd = Some(cwd.into());
-        (link.state, link.compact) = (State { cost, ..State::default() }, false);
+        (link.state, link.compact, link.end) = (State { cost, ..State::default() }, false, None);
         link.front_end_wait = None;
     }
 
@@ -343,6 +345,17 @@ impl Host {
     /// Whether the model asked for that since the last time.
     pub(crate) fn take_compact(&self) -> bool {
         std::mem::take(&mut self.shared.link.lock().unwrap().compact)
+    }
+
+    /// End the turn as failed for this reason, once the calls that run now have their
+    /// results. For [`Extension::tool_call`] and [`Extension::tool_result`]: at other
+    /// times there may be no turn, and the next one with calls would end.
+    pub fn end_turn(&self, reason: String) {
+        self.shared.link.lock().unwrap().end = Some(reason);
+    }
+
+    pub(crate) fn take_end(&self) -> Option<String> {
+        self.shared.link.lock().unwrap().end.take()
     }
 
     /// The user said something.

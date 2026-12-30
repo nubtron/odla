@@ -10,7 +10,7 @@ In the interactive prompt, where you can [change the keys](#keys):
 - **`/m` then Tab or Enter**, **Ctrl+L** or **`/model`** opens the model picker when idle. ✓ marks the current model, and each has the size of its context window behind it, as in the status bar. Use ↑/↓ right away or type to fuzzy-search the provider and model ID (`gptsol` matches `codex/gpt-6.2-sol`). Enter switches, Esc cancels. `/model sol` opens it with that search, unless it names a [role](models.md#roles).
 - **Ctrl+V** pastes an image from the clipboard, as the path of a file. You can also drag one into the terminal, or name it. See [Images](scripts.md#images).
 - **Ctrl+S** stashes what you typed, so you can send something else first, such as `/model`. It comes back after that, or with **Ctrl+S** in the empty editor or **`/unstash`**.
-- **Ctrl+O** hides what tools gave and shows only the calls, or shows it again. The dot of a call that failed is red. What your own `!` commands print stays. Results start hidden, unless `show_results = true`
+- **Ctrl+O** hides what tools gave and shows only the calls, or shows it again. The mark of a call that failed is red. What your own `!` commands print stays. Results start hidden, unless `show_results = true`
 in `~/.odla/init.lua`. See [What is shown](#what-is-shown).
 - **Ctrl+T** shows what the model thinks, dim and in italics, or hides it again, as at the start. See [What is shown](#what-is-shown).
 - **Ctrl+E** toggles compact view, the default: it shows the chat with only the tool calls that are running — Lua, bash and the like — and no finished calls or what they gave and no thinking, as a view kept to the conversation and the current call while a long one runs. A call that just finished stays, grey, for ten seconds after it ends, until another runs; work that was not a call of this one coming back — an agent or a command in a pane, or a call that went on in the background — stays as a report, with its head and, when it failed or results are shown, what it gave; one that failed stays, with what it gave. Notes and lists stay shown, in any colour, as they are often the only answer a command gave, as do the notes that older messages were summed up and that a big cache miss reread its tokens at full price, and settings that wait to be approved, whole, as the choices under them name their diff. It is not `/compact`, which sums up the conversation. See [What is shown](#what-is-shown).
@@ -38,11 +38,20 @@ odla is waiting for an answer, an approval or a trust decision, even during star
 It does not show what the dialog says. Ordinary questions in the chat do not change
 this status.
 
-At the start, after `/new` and after `/trust`, odla lists under bold headings the
-instruction files it uses (one indented line for each), how many skills it found, and
-its MCP servers.
+A new session starts with the Odles ("the needles" in Ladin) above the name `odla`.
+With `logo = "big"` (the default in `~/.odla/init.lua`), it sits in an 11-row
+sunset. `logo = "small"` uses the same mark on the terminal background in seven
+rows. Below 46 columns odla uses Small either way; below 21 only the name fits.
+Resumed sessions and those started by another agent skip the logo.
 
-The bar at the bottom shows how full the context is and, inside it, what the models
+At the start, after `/new` and after `/trust`, the workspace line shows the
+folder, branch and counts of instruction files, skills and MCP servers in use.
+`/context` lists the files and servers by name. When there is room, a fresh
+prompt also shows shortcuts and up to three recent sessions from this directory
+until you start typing. `/resume` opens the full list.
+
+On the right of the bottom line are how full the context is, as a short line
+filled to the share used beside the percentage, and what the models
 cost in this session, at list prices, also with a ChatGPT plan. Both are there again
 after `/reload` and `/resume`. The cost is that of all branches, but a fork starts
 without what the session it is from had cost. That has
@@ -50,9 +59,9 @@ the replies the model [asked for](scripts.md#the-session-itself), the
 [summaries](sessions.md#summing-up) and the
 [decision model](models.md#a-decision-model), too, where the price is known; for a model
 without one, [set it](models.md#prices). A reply that you stop, as with Esc, is not
-counted, though its provider may charge for it: what it took is only known at its end. Next to
-it are the model with the size of its context window, the effort (`min`, `L`, `M`, `H`,
-`XH` or `Max`, in a hotter color the higher it is), and the directory with its Git
+counted, though its provider may charge for it: what it took is only known at its end. On the
+left are the model with the size of its context window, the effort (`min`, `L`, `M`, `H`,
+`XH` or `Max`), and the directory with its Git
 branch, shortened when there is little room. Then come what extensions show.
 `/stats` shows the tokens in use, how much of the last request came from the
 provider's cache, and the output speed of the last reply. While the agent works,
@@ -85,8 +94,9 @@ how to read branch markers.
 Shift+Enter needs a terminal that reports modified Enter keys. In tmux, use
 `set -s extended-keys on` and `set -s extended-keys-format csi-u`.
 
-Prompts have a dark background, to find them when scrolling back. The other colors are those
-of the terminal's theme, but for the bar at the bottom. Code blocks have
+The conversation uses the terminal's theme. **◆ You** and **● Odla** mark the
+start of a turn, with its local time. `├` marks a tool call, `╰─` the answer.
+The editor sits between two rules when there is room. Code blocks have
 colors in Lua, shell, Rust, Python, SQL, JSON, YAML, TOML, diffs, and languages like
 JavaScript, Go, C and Java.
 
@@ -121,7 +131,8 @@ A failure that keeps coming back is shown once — `↻ Trying again in 2 s (1):
 
 A model that makes the same call again and again is told so from the third on, and
 the 20th ends the turn. Calls that take ten seconds or more do not count, as they
-probably wait for something.
+probably wait for something. Scripts that only print fixed text do nothing, whatever they
+print: the extension [`loop-guard`](extensions.md) ends the turn at the fifth reply with these.
 
 If odla is killed or crashes during a call, opening the session says so, and the
 model is told that the call may have done its work or not, and to check first.

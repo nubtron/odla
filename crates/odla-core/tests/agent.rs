@@ -486,6 +486,28 @@ async fn a_busy_provider_that_asks_for_no_wait_gets_longer_pauses() {
 }
 
 #[tokio::test]
+async fn scripts_that_do_nothing_are_stopped() {
+    let run = |script: &str| Step::Call("run_parallel", json!({"scripts": [script]}));
+    let mut steps: Vec<Step> = ["print('go')", "print('x')", "return 1", "print('starting')", "print('try')"].map(run).into();
+    // The next turn starts to count anew, and a script that does something does too.
+    steps.extend(["print('a')", "print(bash('echo work').output)", "print('b')", "print('c')"].map(run));
+    steps.push(Step::Say("done"));
+    let (extensions, problems) = odla_core::extension::load(&Default::default(), false, None, &["main"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let mut t = early(ToolMode::Lua, Script::new(100_000, steps), extensions, None, None);
+    let told = |messages: &[Message]| -> Vec<bool> {
+        messages.iter().filter(|message| format!("{message:?}").contains("ToolResult")).map(|message| result(message).0.contains("This did nothing")).collect()
+    };
+    let Outcome::Failed(error) = t.turn("go").await.0 else { panic!("it was not stopped") };
+    assert!(error.contains("in 5 replies in a row"), "{error}");
+    assert_eq!(told(&t.saved()), [false, true, true, true, true]);
+
+    let before = t.saved().len();
+    assert_eq!(t.turn("go on").await.0, Outcome::Done);
+    assert_eq!(told(&t.saved()[before..]), [false, false, false, true]);
+}
+
+#[tokio::test]
 async fn the_same_call_again_and_again_is_stopped() {
     let same = || Step::Call("bash", json!({"command": "echo same"}));
     let mut steps: Vec<Step> = (0..20).map(|_| same()).collect();
@@ -2111,6 +2133,116 @@ impl Extension for Sees {
             _ => return,
         });
     }
+}
+
+/// A session with `ui`, for a script and then a reply.
+fn with_ui(script: &str) -> Fixture {
+    let steps = vec![Step::Call("run_parallel", json!({"scripts": [script]})), Step::Say("ok")];
+    impatient_with(vec![Arc::new(Offers)], ToolMode::Lua, SHORT, steps).0
+}
+
+struct Offers;
+
+impl Extension for Offers {
+    fn name(&self) -> &'static str {
+        "offers"
+    }
+
+    fn tools(&self, _: &Host) -> Vec<Arc<dyn tools::Tool>> {
+        vec![Arc::new(tools::Ui)]
+    }
+}
+
+#[tokio::test]
+async fn a_script_can_be_an_interface() {
+    let mut t = with_ui("local ui = dialog('Pick') ui.show{'one', {text = 'two', style = 'dim'}} local key = ui:next()\n\
+        local n = ui.choose('which', {'a', 'b', 'c'}, {at = 2}) local text = ui.input('why', {text = 'x'})\n\
+        print(key, n, text, ui.width, ui.height, ui.next(0)) ui.close() print(pcall(ui.next))");
+    t.agent.send(Command::Prompt("go".into()));
+    let id = t.dialog().await;
+    // Longer than a call may take before it becomes a job.
+    tokio::time::sleep(3 * SHORT).await;
+    for key in [Key::Char(' '), Key::Down, Key::Enter, Key::Char('y'), Key::Enter] {
+        t.press(id, key);
+    }
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Done);
+    let text = result(&t.saved()[2]).0;
+    assert!(text.contains("space\t3\txy\t80\t19\ttimeout") && text.contains("false") && text.contains("the dialog is closed"), "{text}");
+    assert!(!text.contains("one after another"), "{text}");
+    // Its steps are no calls: the script itself started before the dialog.
+    assert!(!events.iter().any(|event| matches!(event, Event::ToolStart(_))));
+    let shown = events.iter().find_map(|event| match event {
+        Event::Dialog { step: DialogStep::Show(view), .. } => Some(view.plain()),
+        _ => None,
+    });
+    assert_eq!(shown.unwrap(), "◆ Pick · from the agent's script\none\ntwo");
+}
+
+/// What the guide says to copy has to work.
+#[tokio::test]
+async fn the_drawing_in_the_guide_lines_up() {
+    let mut t = with_ui("ui = dialog() assert(load(read('odla://ui.md'):match('```lua\\n(local function canvas.-)```')))()");
+    t.agent.send(Command::Prompt("go".into()));
+    let id = t.dialog().await;
+    let mut frames = Vec::new();
+    while frames.len() < 4 {
+        if let Event::Dialog { step: DialogStep::Show(view), .. } = t.agent.next().await.unwrap() {
+            frames.push(view.plain());
+        }
+    }
+    t.press(id, Key::Char('q'));
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    for frame in &frames {
+        let rows: Vec<Vec<char>> = frame.lines().skip(1).take(8).map(|row| row.chars().collect()).collect();
+        assert!(rows.iter().all(|row| row.len() == 30 && "┌│└".contains(row[9]) && "┐│┘".contains(row[22])), "{frame}");
+    }
+    assert!(frames[0] != frames[1] && frames[3].contains("piston"));
+}
+
+#[tokio::test]
+async fn a_command_as_a_script_says_what_to_do() {
+    let mut t = with_ui("git status");
+    t.agent.send(Command::Prompt("go".into()));
+    t.until_idle().await;
+    assert!(result(&t.saved()[2]).0.contains("print(bash("));
+}
+
+#[tokio::test]
+async fn what_a_script_shows_goes_with_it() {
+    let mut t = with_ui("panel('a', 'one') panel('b', 'two') panel('a') local ui = dialog() ui.show('x') error('oops')");
+    t.agent.send(Command::Prompt("go".into()));
+    let id = t.dialog().await;
+    let (events, _) = t.until_idle().await;
+    assert!(events.iter().any(|event| matches!(event, Event::Dialog { id: of, step: DialogStep::Close } if *of == id)));
+    let left: Vec<_> = events.iter().filter_map(|event| match event {
+        Event::Panel { key, panel: None, .. } => Some(key.rsplit('/').next().unwrap()),
+        _ => None,
+    }).collect();
+    // `a` may have been closed before the dialog came.
+    assert_eq!(left.last(), Some(&"b"));
+}
+
+#[tokio::test]
+async fn a_user_who_closes_a_dialog_gets_no_other() {
+    let mut t = with_ui("local ui = dialog() ui.show('x') print(ui.next()) print(pcall(ui.show, 'y')) ui.close() print(pcall(dialog))");
+    t.agent.send(Command::Prompt("go".into()));
+    let id = t.dialog().await;
+    t.agent.send(Command::Dialog { id, input: Input::Closed });
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    let text = result(&t.saved()[2]).0;
+    assert!(text.starts_with("nil") && text.matches("the user closed the dialog").count() == 2, "{text}");
+}
+
+#[tokio::test]
+async fn a_dialog_ends_with_the_turn() {
+    let mut t = with_ui("local ui = dialog() ui.show('x') ui.next()");
+    t.agent.send(Command::Prompt("go".into()));
+    t.dialog().await;
+    t.agent.send(Command::Abort);
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Aborted);
+    assert!(events.iter().any(|event| matches!(event, Event::Dialog { step: DialogStep::Close, .. })));
 }
 
 #[tokio::test]

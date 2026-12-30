@@ -59,9 +59,16 @@ impl Drop for Group {
 }
 
 /// Put the command in a group of its own, so stopping it stops only its own.
+///
+/// On Unix that is a session of its own, without a terminal. In a mere group, an
+/// interactive shell that the command starts, as `zsh -ic` does, takes the terminal
+/// from odla and does not give it back: the user's shell then suspends odla.
 pub fn configure(command: &mut Command) {
     #[cfg(unix)]
-    command.process_group(0);
+    // SAFETY: `setsid` is a system call and allocates nothing, so it may run after a fork.
+    unsafe {
+        command.pre_exec(|| Ok(rustix::process::setsid().map(drop)?));
+    }
     #[cfg(windows)]
     command.creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
 }
@@ -271,4 +278,21 @@ pub fn keep_reading(pipe: std::io::PipeReader) -> io::Result<()> {
         command.spawn()?;
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_command_cannot_take_the_terminal() {
+        use rustix::process::{Pid, getpgid, getsid};
+        let mut command = Command::new("sleep");
+        command.arg("30").kill_on_drop(true);
+        configure(&mut command);
+        let child = command.spawn().unwrap();
+        let pid = Pid::from_raw(child.id().unwrap() as i32).unwrap();
+        // A session of its own has no terminal, and its group can still be stopped.
+        assert_eq!((getsid(Some(pid)).unwrap(), getpgid(Some(pid)).unwrap()), (pid, pid));
+    }
 }

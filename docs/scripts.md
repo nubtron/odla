@@ -64,6 +64,9 @@ process ids of the rest. A program started directly with `&` that resets its sig
 as Node.js does, may not be recognized as a background job. Once a job is recognized,
 its child processes in the same process group go on too. Stopping a call stops everything.
 
+A command has no terminal, so none can take it from odla: `ssh` and `sudo` cannot ask for a
+password, and an interactive shell such as `zsh -ic` runs without job control.
+
 Lua globals, including functions and tables, last between scripts in the live
 session. The next script can use `sources` above, but not the local `repo`.
 Use `local` for temporary data and `sources = nil` to release a saved value.
@@ -116,6 +119,36 @@ compact()
   too small for that to help: under 60,000 tokens, or a quarter of the limit.
 
 A [scout](mcp.md#scouts) has only `history`.
+
+## Dialogs, panels and charts
+
+A script can be a small interface. `dialog(title)` takes the place of the prompt and gives
+the script all keys, so the model can build what a task needs: a queue of findings to
+accept or skip, a form, or a picker that shows what each choice looks like. Ask for it
+in plain words: "let me go through these one by one".
+
+```lua
+local ui = dialog("Test times")
+ui.show{
+  {chart = "line", series = {{"unit", unit}, {"all", all}}, x = "commit", y = "seconds"},
+  {text = "enter goes on", style = "dim"},
+}
+ui.next()
+local chosen = ui.choose("Which should I look into?", names)
+```
+
+`panel(key, view)` shows something above the prompt while the script runs and you go on typing,
+such as the progress of a long job. Views have styled text, Markdown, code, labelled
+fields, and charts: `line`, `scatter`, `bar` and `spark`. The model reads all about
+them in `odla://ui.md` ([here](../crates/odla-core/src/tools/ui.md)) when it needs that.
+
+The keys you press cost no turns, and the model sees only what the script returns. While a
+dialog is open, the script does not become a [job](usage.md#long-calls). Its first line says that
+it is from the agent's script, unlike the questions of odla itself. Ctrl+C closes it, and that
+script cannot open another. What a script opened goes when it ends or is stopped.
+
+There are none in `odla "..."`, over [ACP](acp.md), for scouts, or with `tools: separate`. To
+have none at all, exclude the tool `ui`.
 
 ## Images
 

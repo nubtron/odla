@@ -16,7 +16,7 @@
   - `trust`: which projects may bring instructions and skills
   - `images`: those that the model is shown
   - `duration`: how long something took, written as the two largest units
-  - `tools`: read, write, edit, glob, bash, `decide`, `ask`, `mcp`,
+  - `tools`: read, write, edit, glob, bash, `decide`, `ask`, `mcp`, dialogs of scripts (`ui`),
     those about the session, and `run_parallel` to call them from scripts
   - `extension`: compiled-in extensions, shared pane workflows, and the terminal adapter interface
   - `settings`: the rest of `init.lua`
@@ -30,6 +30,7 @@
   - `memory`: on macOS, map large buffers directly so freeing them returns the
     pages to the system between turns, and start odla again at once with
     `MallocSpaceEfficient` set, which does the same for small ones
+  - `tui/logo`: the logo at the start of a new session
   - `acp`: the Agent Client Protocol front end (`odla acp`), for clients such as Zed and bb
   - `bin/odla-ghost`: a program of its own that waits in the place of an idle odla, and
     becomes odla again. It uses only the standard library and libc, to stay at 1 MB

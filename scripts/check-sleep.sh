@@ -36,7 +36,7 @@ ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', wan
 # until_is <seconds> <want> <command...>: what the command prints, once it is that or time is up.
 until_is(){ local end=$((SECONDS+$1)) want=$2 got; shift 2; while got=$("$@"); [ "$got" != "$want" ] && [ $SECONDS -lt $end ]; do sleep .05; done; echo "$got"; }
 shown(){ X capture-pane -p -J -t "$1" -S - | grep -cF -- "$2"; }
-wrapped(){ X capture-pane -p -t %0 -S - | grep -c '^narrow, with code in it\.'; }
+wrapped(){ X capture-pane -p -t %0 -S - | grep -c '^   narrow, with code in it\.'; }
 status(){ X show-options -pqv -t "$1" @pi_agent_status | sed 's/done-unseen/ready/'; }
 # Of the odla or the ghost that a shell in the pane started.
 pid(){ pgrep -P "$(X display -p -t "$1" '#{pane_pid}')"; }
@@ -54,7 +54,7 @@ key)
 command_files(){
     say %0 '!!echo files-$(ls /dev/fd | wc -l | tr -d " ") sparing-$(env | grep -c MallocSpace)'
     until_is 5 "$1" shown %0 '  files-' >/dev/null
-    X capture-pane -p -J -t %0 -S - | grep -o '^  files-.*' | tail -1
+    X capture-pane -p -J -t %0 -S - | grep -o 'files-.*' | tail -1
 }
 say %0 /sleep; ok "not without a session" "$(until_is 5 1 shown %0 'Not now: ')/$(runs %0)" 1/odla
 hello %0; before=$(pid %0); original=$(command_files 1); asleep %0
@@ -62,15 +62,15 @@ ok "in the same process" "$(pid %0)" "$before"
 X send-keys -t %0 x; ok "a key wakes it" "$(until_is 5 odla runs %0)" odla
 ok "and is not lost" "$(until_is 5 1 shown %0 '› x')" 1
 ok "in the same process again" "$(pid %0)" "$before"
-ok "nothing is shown twice" "$(shown %0 '› hello')/$(shown %0 LAST-LINE)/$(shown %0 asleep)/$(shown %0 'glm-5.3-flash 1M')" 1/1/0/1
+ok "nothing is shown twice" "$(shown %0 '│  hello')/$(shown %0 LAST-LINE)/$(shown %0 asleep)/$(shown %0 'glm-5.3-flash 1M')" 1/1/0/1
 X send-keys -t %0 BSpace; say %0 again; ok "it goes on" "$(until_is 5 2 shown %0 LAST-LINE)" 2; until_is 5 ready status %0 > /dev/null
 new=$(command_files 2)
 ok "commands get nothing of it" "$([[ "$new" == "$original" && "$new" == *' sparing-0' ]] && echo yes)" yes
 X send-keys -t %0 C-o; asleep %0; X send-keys -t %0 x; until_is 5 1 shown %0 '› x' > /dev/null
 X send-keys -t %0 BSpace; before=$(shown %0 LAST-LINE); say %0 usetool; until_is 5 $((before + 1)) shown %0 LAST-LINE > /dev/null; until_is 5 ready status %0 > /dev/null
-ok "results stay hidden" "$(X capture-pane -p -J -t %0 -S - | grep -cE '^  [89] *$')" 0
+ok "results stay hidden" "$(X capture-pane -p -J -t %0 -S - | grep -cE '^│  [89] *$')" 0
 X send-keys -t %0 C-o; before=$(shown %0 LAST-LINE); say %0 usetool; until_is 5 $((before + 1)) shown %0 LAST-LINE > /dev/null; until_is 5 ready status %0 > /dev/null
-ok "and show again" "$([ $(X capture-pane -p -J -t %0 -S - | grep -cE '^  [89] *$') -ge 1 ] && echo yes)" yes
+ok "and show again" "$([ $(X capture-pane -p -J -t %0 -S - | grep -cE '^│  [89] *$') -ge 1 ] && echo yes)" yes
 asleep %0; X send-keys -t %0 C-d; until_is 5 "" pid %0 > /dev/null; say %0 "clear; stty -a | grep -oE -- '-?(icanon|echo) ' | xargs"
 ok "the terminal is as before after an exit" "$(until_is 5 1 shown %0 'icanon echo')/$(shown %0 '-icanon')/$(X display -p -t %0 '#{cursor_flag}')" 1/0/1
 ;;
@@ -83,7 +83,7 @@ resize)
 hello %0; asleep %0; X resize-window -x 70 -y 40
 ok "it wraps again for a new size without a key" "$(until_is 8 1 wrapped)" 1
 ok "and sleeps again" "$(until_is 8 odla-ghost runs %0)" odla-ghost
-ok "nothing is shown twice" "$(shown %0 '› hello')/$(shown %0 LAST-LINE)/$(shown %0 asleep)" 1/1/1
+ok "nothing is shown twice" "$(shown %0 '│  hello')/$(shown %0 LAST-LINE)/$(shown %0 asleep)" 1/1/1
 X send-keys -t %0 x; until_is 5 1 shown %0 '› x' > /dev/null; sleep .5
 ok "a key still wakes it" "$(shown %0 '› x')/$(shown %0 asleep)" 1/0
 ;;
@@ -147,7 +147,7 @@ hello %0; asleep %0
 printf 'x = = 1\\n' > "$T/home/init.lua"
 X send-keys -t %0 x; ok "a mistake in init.lua does not end it" "$(until_is 5 odla runs %0)" odla
 ok "and it says so" "$(until_is 5 1 shown %0 'built-in settings instead')" 1
-ok "and the history is still there" "$(shown %0 '› hello')/$(shown %0 LAST-LINE)" 1/1
+ok "and the history is still there" "$(shown %0 '│  hello')/$(shown %0 LAST-LINE)" 1/1
 X send-keys -t %0 BSpace; say %0 again; ok "and it goes on" "$(until_is 5 2 shown %0 LAST-LINE)" 2
 ;;
 keys)

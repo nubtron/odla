@@ -143,6 +143,12 @@ with `host.spawn` is not held to this: a panic there ends only that work.
   to set a trigger; the extension does not set one or run commands. Set
   `extensions.continuations = false` in `init.lua` to stop these automatic checks.
 
+- `loop-guard` stops a model that runs scripts that do nothing, such as `print('starting')`,
+  instead of what it says it does. From the second such reply in a row on, the model is told
+  that nothing happened and how to call what it has. The fifth ends the turn, and you are told
+  why. It goes by the text of the scripts, without another model: only those that print or
+  return nothing but constants count. `extensions["loop-guard"] = false` turns it off.
+
 - [`tmux`](tmux.md) is the built-in terminal adapter. In a usable tmux pane it
   enables Odla's shared pane jobs, agent launches, popups, and session restoration.
 
@@ -156,7 +162,7 @@ with `host.spawn` is not held to this: a panic there ends only that work.
   sent to that model. Turning it off may leave a stale label until the session
   is left. Set `extensions.topic = false` in `init.lua` to turn it off.
 
-- `recap` shows a summary of this session below the prompt: what was asked for, what is done or in progress, and what is left. It is made by the `flash` role's model (set `role` to another) when its timer runs out — five minutes (`after`, in seconds) after the session opens or a prompt is typed, and again after a later prompt once that timer has fired — or at once with `/recap`, for which `alt+r` is suggested as a key. The cost is the session's. The timer stops when the session sleeps and starts again when it wakes. `/recap off` takes the panel away, and a timer that finds the session unchanged since the panel was made makes nothing. The summary is made from the conversation on its current branch, with tool results cut down. `after = 0` means only `/recap` makes one, and `extensions.recap = false` turns the extension off.
+- `recap` shows a summary of this session below the prompt: what was asked for, what is done or in progress, and what is left. It is made by the `flash` role's model (set `role` to another) when its timer runs out — five minutes (`after`, in seconds) after the session opens or a prompt is typed, and again after a later prompt once that timer has fired — or at once with `/recap`, for which `alt+r` is suggested as a key. The cost is the session's. The timer stops when the session sleeps and starts again when it wakes. By default the panel shows its age and up to two preview lines. **Alt+U** or `/recap toggle` expands or folds the existing summary without calling the model. If the panel still cuts off lines, `/recap full` prints the cached text in the scrollback. `/recap off` takes the panel away, and a timer that finds the session unchanged since the panel was made makes nothing. The summary is made from the conversation on its current branch, with tool results cut down. `after = 0` means only `/recap` makes one, and `extensions.recap = false` turns the extension off.
 
 - `agents` lets open odlas send each other messages in any terminal. `agents` and
   `/agents` list them, and `agent_send` writes to one by its session ID, its pane if available, or
@@ -251,7 +257,9 @@ there. A report card is `View::card(title, back, rows)` of `Field::new(label, va
 rows: the interface sets each value beside its label, hanging under its start when
 it wraps, stacks the label above it in a narrow pane, fills `back` to the edge of
 the pane, and cuts whole rows when a panel has no room left, saying how many lines
-went. `host.panel(key, place, view)` keeps one above or below the prompt until
+went. `Chart::new(kind, series)` is a line, scatter, bar or spark chart: the interface
+fits it to the width, and draws one with axes lower where a panel has less room.
+`host.panel(key, place, view)` keeps one above or below the prompt until
 `close_panel(key)`, such as a summary or the state of a monitor. Spinners and the
 time since something started move by themselves.
 `provider_color(provider)` in the trait says the colour a provider's models are shown in, such as in the status bar and `/model`; the first extension to give one wins, and `host.provider_color(provider)` asks them all. `provider-colors` is one such extension, and `host.extension::<ProviderColors>()` gives it to another extension. `pane_name(pane)` in the trait says a human-readable name for a terminal pane, such as `%5`; the first extension to give one wins, and `host.pane_name(pane)` asks them all. The interface shows it beside the id in the agents tree, in what opening a pane shows, and in shown replies, where core puts it after the id, so that no extension has to rewrite a reply to name a pane. Answer from what is gathered in the background, as `pane-names` does from the workspace's panes: the interface asks while it draws, so it must be quick.
@@ -267,6 +275,8 @@ directory. `host.set_model(name)` changes the model like `/model`, to a `provide
 [role](models.md#roles), once the work in progress is done. Wait for it with `.await` in a
 command or in `host.spawn`, not in a tool, which is part of that work. Then `host.wake`
 reaches the new model, and an error says why there is none, as always in `odla "..."`.
+`host.end_turn(reason)`, in `tool_call` or `tool_result`, ends the turn as failed once the
+running calls have their results, which the model sees with the next prompt.
 In `tool_call`, `host.in_script()` says whether a Lua script made the call, not
 the model itself.
 

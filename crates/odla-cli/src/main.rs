@@ -291,6 +291,7 @@ struct Setup {
     summarize_after: Option<Duration>,
     /// How long it is idle before it sleeps.
     sleep_after: Option<Duration>,
+    logo: config::Logo,
     shared: Shared,
     info: Option<ModelInfo>,
     effort: Effort,
@@ -339,7 +340,7 @@ impl Setup {
         let efforts = provider::efforts(&model, info.as_ref());
         let effort = effort.within(&efforts).unwrap_or(effort);
         let summarize_after = config.summarize_after(&model);
-        Ok(Self { summarize_after, info, model, shared, compaction_model, decisions, checkpoints: config.compact_at_checkpoints(), sleep_after: config.sleep_after(), effort, efforts, cwd, trust })
+        Ok(Self { summarize_after, info, model, shared, compaction_model, decisions, checkpoints: config.compact_at_checkpoints(), sleep_after: config.sleep_after(), logo: config.logo(), effort, efforts, cwd, trust })
     }
 
     fn trusted(&self) -> bool {
@@ -442,6 +443,9 @@ impl Setup {
         // nobody may be looking at, and peers can see that it is waiting for an answer.
         if self.shared.interactive && started_by_another() {
             tools.push(Arc::new(tools::AskUser(host())));
+        }
+        if self.shared.interactive {
+            tools.push(Arc::new(tools::Ui));
         }
         tools.push(Arc::new(tools::Status { host: host(), mcp: Some(Arc::clone(&self.shared.mcp)) }));
         tools.push(Arc::new(tools::Ask(host())));

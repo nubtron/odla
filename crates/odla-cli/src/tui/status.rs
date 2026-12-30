@@ -12,7 +12,6 @@ use odla_core::model::{Effort, ReplyTime, Usage};
 
 use super::dim;
 
-const BAR: usize = 16;
 /// Minutes after which a cache may be gone, as in pi.
 const FORGOTTEN: u64 = 5;
 const LIVE_AFTER: Duration = Duration::from_millis(500);
@@ -99,38 +98,42 @@ fn guess(characters: usize) -> f64 {
     characters as f64 / 4.0
 }
 
-/// A bar that fills up with the context, with its label inside.
-pub fn bar(context: Option<(u64, Option<u64>)>, cost: Option<f64>) -> Vec<Span<'static>> {
-    let percent = context.and_then(|(used, window)| Some((used * 100 / window.filter(|window| *window > 0)?).min(100)));
+/// The context at the right edge: how full it is as a line of seven cells, then the share and the cost.
+/// The line is filled from the left to the share used, with a head at the fill, as in the Ridge concept.
+pub fn usage(context: Option<(u64, Option<u64>)>, cost: Option<f64>) -> Vec<Span<'static>> {
+    let percent = context.and_then(|(used, window)| Some((used.saturating_mul(100) / window.filter(|w| *w > 0)?).min(100)));
     let mut label = percent.map_or("–".into(), |percent| format!("{percent}%"));
     if let Some(cost) = cost {
         label += &format!(" ${cost:.2}");
     }
-    let width = BAR.max(label.chars().count() + 2);
-    let text: Vec<char> = format!("{label:^width$}").chars().collect();
-    let percent = percent.unwrap_or_default() as usize;
-    let (full, empty) = text.split_at((percent * width + 50) / 100);
-    // The colors of the bars in pi and Claude Code. Fixed ones, because the
-    // text on them has to be readable in any theme.
-    let fill = match percent {
-        95.. => Color::Rgb(255, 50, 50),
-        90.. => Color::Rgb(220, 60, 60),
-        70.. => Color::Rgb(255, 140, 0),
-        50.. => Color::Rgb(255, 191, 0),
-        30.. => Color::Rgb(200, 200, 0),
-        _ => Color::Rgb(80, 200, 80),
+    let style = match percent {
+        Some(90..) => Style::new().fg(Color::Red),
+        Some(70..) => Style::new().fg(Color::Yellow),
+        _ => dim(),
     };
-    let part = |text: &[char], fg, bg| Span::styled(text.iter().collect::<String>(), Style::new().fg(fg).bg(bg));
-    vec![part(full, Color::Rgb(0, 0, 0), fill), part(empty, Color::Rgb(235, 235, 235), Color::Rgb(55, 55, 55))]
+    let mut spans = Vec::new();
+    if let Some(percent) = percent {
+        let covered = (percent * 7).div_ceil(100).min(7) as usize;
+        let bar = if covered == 0 {
+            "┄".repeat(7)
+        } else {
+            format!("{}╸{}", "━".repeat(covered - 1), "┄".repeat(7 - covered))
+        };
+        let fill = match percent {
+            90.. => Color::Red,
+            70.. => Color::Yellow,
+            _ => Color::Green,
+        };
+        spans.push(Span::styled(bar, Style::new().fg(fill)));
+        spans.push(Span::raw("  "));
+    }
+    spans.push(Span::styled(label, style));
+    spans
 }
 
-/// Such as `Sol-6.2 500k XH`. The colors here and of the directory are muted, and
-/// of a middle brightness, to be readable on a dark and on a light background.
-/// `color` is the provider's, when an extension gives one; without it, the
-/// blue every model had.
 pub fn model(name: &str, window: Option<u64>, effort: Option<Effort>, color: Option<Color>) -> Vec<Span<'static>> {
-    let color = color.unwrap_or(Color::Rgb(97, 145, 214));
-    let mut spans = vec![Span::styled(name.to_owned(), Style::new().fg(color).add_modifier(Modifier::BOLD))];
+    let style = color.map_or_else(Style::new, |color| Style::new().fg(color));
+    let mut spans = vec![Span::styled(name.to_owned(), style)];
     spans.extend(window.map(self::window));
     if let Some(effort) = effort {
         let (label, style) = level(effort);
@@ -139,16 +142,15 @@ pub fn model(name: &str, window: Option<u64>, effort: Option<Effort>, color: Opt
     spans
 }
 
-/// A short name for the effort, in a color that is hotter the more it is.
 fn level(effort: Effort) -> (&'static str, Style) {
     let (label, color) = match effort {
         Effort::Off => return ("off", dim()),
-        Effort::Minimal => ("min", Color::Rgb(120, 140, 160)),
-        Effort::Low => ("L", Color::Rgb(110, 160, 100)),
-        Effort::Medium => ("M", Color::Rgb(196, 160, 60)),
-        Effort::High => ("H", Color::Rgb(222, 125, 50)),
-        Effort::XHigh => ("XH", Color::Rgb(220, 70, 70)),
-        Effort::Max => ("Max", Color::Rgb(165, 100, 220)),
+        Effort::Minimal => return ("min", dim()),
+        Effort::Low => ("L", Color::Green),
+        Effort::Medium => ("M", Color::Cyan),
+        Effort::High => ("H", Color::Yellow),
+        Effort::XHigh => ("XH", Color::Red),
+        Effort::Max => ("Max", Color::Magenta),
     };
     (label, Style::new().fg(color).add_modifier(Modifier::BOLD))
 }
@@ -165,7 +167,7 @@ pub fn place(path: &str, branch: Option<&str>, room: usize) -> Vec<Span<'static>
         rest = end;
         shown = format!("…/{rest}");
     }
-    let path = Span::styled(shown, Style::new().fg(Color::Rgb(70, 155, 145)));
+    let path = Span::styled(shown, Style::new().fg(Color::Cyan));
     [path].into_iter().chain(branch).collect()
 }
 
@@ -227,16 +229,16 @@ pub fn branch(directory: &Path) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn parts(context: Option<(u64, Option<u64>)>, cost: Option<f64>) -> Vec<String> {
-        bar(context, cost).into_iter().map(|span| span.content.into_owned()).collect()
-    }
-
     #[test]
-    fn the_bar_fills_up() {
-        assert_eq!(parts(Some((100, Some(200))), Some(0.374)), ["   50% $", "0.37    "].map(|part| part.to_owned()));
-        assert_eq!(parts(Some((300, Some(200))), None), ["      100%      ", ""]);
-        assert_eq!(parts(None, None), ["", "       –        "]);
-        assert_eq!(parts(Some((5, None)), None), ["", "       –        "]);
+    fn usage_is_a_line_then_a_label() {
+        let text = |spans: &[Span<'static>]| spans.iter().map(|span| span.content.as_ref()).collect::<String>();
+        let half = usage(Some((100, Some(200))), Some(0.374));
+        assert_eq!(text(&half), "━━━╸┄┄┄  50% $0.37");
+        assert!(half.iter().all(|span| span.style.bg.is_none()));
+        assert_eq!(text(&usage(Some((18, Some(100))), None)), "━╸┄┄┄┄┄  18%");
+        assert_eq!(text(&usage(Some((300, Some(200))), None)), "━━━━━━╸  100%");
+        assert_eq!(text(&usage(None, None)), "–");
+        assert_eq!(text(&usage(Some((5, None)), None)), "–");
     }
 
     #[test]
@@ -250,7 +252,7 @@ mod tests {
         let text = |window, effort| model("Sol", window, effort, None).iter().map(|span| span.content.as_ref()).collect::<String>();
         let coloured = model("Ember-1.1", None, None, Some(Color::Rgb(170, 110, 210)));
         assert_eq!(coloured[0].style.fg, Some(Color::Rgb(170, 110, 210)));
-        assert_eq!(model("Sol", None, None, None)[0].style.fg, Some(Color::Rgb(97, 145, 214)));
+        assert_eq!(model("Sol", None, None, None)[0].style.fg, None);
         assert_eq!(text(Some(500_000), Some(Effort::XHigh)), "Sol 500k XH");
         assert_eq!(text(Some(1_048_576), Some(Effort::High)), "Sol 1M H");
         assert_eq!(text(Some(262_144), None), "Sol 262k");

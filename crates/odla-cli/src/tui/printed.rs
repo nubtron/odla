@@ -8,7 +8,7 @@ use odla_core::view::View;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::{VIEW_ROWS, BAND, about_lines, approval, cut, dim, markdown, prompt_lines, thought_lines, text::{clean, wrap}, view};
+use super::{VIEW_ROWS, about_lines, approval, cut, dim, logo, markdown, prompt_lines, thought_lines, text::{clean, wrap}, view};
 
 /// Bytes to keep, as many sessions are open at once.
 const KEPT: usize = 256 * 1024;
@@ -49,9 +49,12 @@ impl Default for Shows {
 
 
 pub enum Item {
-    Prompt(String),
+    /// Drawn again each time, as it takes no room that way.
+    Logo { big: bool },
+    Workspace { path: String, branch: Option<String>, counts: String },
+    Prompt(String, Option<String>),
     /// Markdown, and what an extension shows instead.
-    Reply { text: String, shown: Option<String> },
+    Reply { text: String, shown: Option<String>, more: bool },
     /// Markdown that the model thought.
     Thought(String),
     /// A note of the interface.
@@ -96,12 +99,35 @@ impl Item {
 
     fn lines(&self, width: usize, shows: Shows) -> Vec<Line<'static>> {
         match self {
-            // As it was in the editor, so that it is easy to find when scrolling back.
-            Self::Prompt(text) => {
-                let lines = prompt_lines(text, width, Style::new().add_modifier(Modifier::BOLD));
-                lines.into_iter().map(|line| line.style(BAND)).collect()
+            Self::Logo { big } => logo::lines(width, *big),
+            Self::Workspace { path, branch, counts } => {
+                let mut place = Line::from(Span::styled(path.clone(), Style::new().add_modifier(Modifier::BOLD)));
+                if let Some(branch) = branch {
+                    place.spans.push(Span::styled(format!("  {branch}"), Color::Cyan));
+                }
+                if counts.is_empty() {
+                    return vec![cut(place, width)];
+                }
+                if place.width() + 2 + counts.chars().count() <= width {
+                    place.spans.push(Span::styled(format!("{counts:>room$}", room = width - place.width()), dim()));
+                    vec![place]
+                } else {
+                    let mut lines = vec![cut(place, width)];
+                    lines.extend(wrap(&Line::styled(counts.clone(), dim()), width, &[]));
+                    lines
+                }
             }
-            Self::Reply { text, shown } => markdown::render(shown.as_ref().unwrap_or(text), width),
+            Self::Prompt(text, clock) => {
+                let mut lines = vec![heading("◆  You", Color::Yellow, clock.as_deref(), width)];
+                let body = prompt_lines(text, body_width(width), Style::new().add_modifier(Modifier::BOLD));
+                lines.extend(timeline(body, width, true));
+                lines.push(heading("●  Odla", Color::Cyan, clock.as_deref(), width));
+                lines
+            }
+            Self::Reply { text, shown, more } => {
+                let body = markdown::render(shown.as_ref().unwrap_or(text), body_width(width));
+                timeline(body, width, *more)
+            }
             Self::Thought(text) => thought_lines(text, width),
             Self::Note(text, style) => {
                 clean(text).lines().flat_map(|line| wrap(&Line::styled(line.to_owned(), *style), width, &[])).collect()
@@ -163,18 +189,22 @@ impl Item {
                 if !shows.results && !by_user && !(*error && shows.compact) {
                     return lines;
                 }
+                // A call's result stays under the rail its row started with, as its about text does.
+                let rail = Span::styled("│", dim());
                 match output {
                     Output::Rows(rows) => for row in rows {
+                        let mut line = row.line.clone();
+                        line.spans.insert(0, rail.clone());
                         if row.wraps {
-                            lines.extend(wrap(&row.line, width, &[Span::raw("  ")]).into_iter().take(2));
+                            lines.extend(wrap(&line, width, &[Span::styled("│  ", dim())]).into_iter().take(2));
                         } else {
-                            lines.push(cut(row.line.clone(), width));
+                            lines.push(cut(line, width));
                         }
                     },
                     Output::View(shown) => {
-                        let room = width.saturating_sub(2).max(1);
+                        let room = width.saturating_sub(3).max(1);
                         for mut line in view::limited(view::lines(shown, room), VIEW_ROWS, room) {
-                            line.spans.insert(0, Span::raw("  "));
+                            line.spans.insert(0, Span::styled("│  ", dim()));
                             lines.push(cut(line, width));
                         }
                     }
@@ -189,9 +219,12 @@ impl Item {
         let line = |line: &Line| size_of::<Row>() + line.spans.iter().map(|span| size_of::<Span>() + span.content.len()).sum::<usize>();
         size_of::<Self>()
             + match self {
-                Self::Prompt(text) | Self::Thought(text) | Self::Note(text, ..) | Self::Separator(text) => text.len(),
+                Self::Logo { .. } => 0,
+                Self::Workspace { path, branch, counts } => path.len() + branch.as_ref().map_or(0, String::len) + counts.len(),
+                Self::Prompt(text, clock) => text.len() + clock.as_ref().map_or(0, String::len),
+                Self::Thought(text) | Self::Note(text, ..) | Self::Separator(text) => text.len(),
                 Self::Retry { text, error, .. } => text.len() + error.len(),
-                Self::Reply { text, shown } => text.len() + shown.as_ref().map_or(0, String::len),
+                Self::Reply { text, shown, .. } => text.len() + shown.as_ref().map_or(0, String::len),
                 Self::List(lines) | Self::Changes(lines) => lines.iter().map(line).sum(),
                 Self::Report { head, text, .. } => head.len() + text.len(),
                 Self::Tool { name, about, output, .. } => {
@@ -287,11 +320,38 @@ fn more_line(more: u32) -> Line<'static> {
     Line::styled(format!("  (and {more} more)"), dim())
 }
 
-/// The lines of `item`, after an empty one unless it is a tool that follows another.
+fn heading(label: &'static str, color: Color, clock: Option<&str>, width: usize) -> Line<'static> {
+    let mut line = Line::styled(label, color);
+    if let Some(time) = clock.filter(|time| width > line.width() + time.len()) {
+        line.spans.push(Span::styled(format!("{time:>room$}", room = width - line.width()), dim()));
+    }
+    cut(line, width)
+}
+
+/// Don't give up three columns in a sliver of a pane.
+pub fn body_width(width: usize) -> usize {
+    if width >= 20 { width - 3 } else { width }
+}
+
+pub fn timeline(mut lines: Vec<Line<'static>>, width: usize, more: bool) -> Vec<Line<'static>> {
+    if body_width(width) < width {
+        for (i, line) in lines.iter_mut().enumerate() {
+            let rail = if more { Span::styled("│  ", dim()) }
+                else if i == 0 { Span::styled("╰─ ", Color::Cyan) }
+                else { Span::raw("   ") };
+            line.spans.insert(0, rail);
+        }
+    }
+    lines
+}
+
+/// Leave a line between turns, not between steps of one turn.
 fn spaced(before: Option<&Item>, item: &Item, width: usize, shows: Shows) -> Vec<Line<'static>> {
     let mut lines = item.lines(width, shows);
-    let tools = matches!((before, item), (Some(Item::Tool { .. }), Item::Tool { .. }));
-    if before.is_some() && !tools {
+    let step = |item: &Item| matches!(item, Item::Prompt(..) | Item::Tool { .. } | Item::Thought(_) | Item::Reply { .. });
+    if let Some(prev) = before && !matches!(prev, Item::Logo { .. })
+        && (matches!(item, Item::Prompt(..)) || !step(prev) || !step(item))
+    {
         lines.insert(0, Line::default());
     }
     lines
@@ -311,12 +371,24 @@ mod tests {
     }
 
     fn reply(text: &str) -> Item {
-        Item::Reply { text: text.into(), shown: None }
+        Item::Reply { text: text.into(), shown: None, more: false }
     }
 
     fn tool(output: &str) -> Item {
         let row = |wraps| Row { line: Line::from(format!("  {output}")), wraps };
         Item::Tool { name: "bash".into(), about: "ls".into(), dot: Style::new(), output: Output::Rows(vec![row(true), row(false)]), by_user: false, error: false }
+    }
+
+    #[test]
+    fn turn_times_stay_at_the_edge_and_steps_stay_together() {
+        let mut printed = Printed::default();
+        printed.add(Item::Prompt("hi".into(), Some("10:24".into())), 20, SHOWN);
+        printed.add(tool("x"), 20, HIDDEN);
+        printed.add(tool("y"), 20, HIDDEN);
+        printed.add(reply("done"), 20, HIDDEN);
+        let lines = text(&printed.lines(20, HIDDEN));
+        assert_eq!(lines, ["◆  You         10:24", "│  hi", "●  Odla        10:24", "├  bash  ls", "├  bash  ls", "╰─ done"]);
+        assert_eq!(text(&printed.lines(9, HIDDEN))[0], "◆  You");
     }
 
     #[test]
@@ -328,7 +400,7 @@ mod tests {
         assert_eq!(text(&printed.lines(40, SHOWN)), text(&wide));
         assert_eq!(
             text(&printed.lines(9, SHOWN)),
-            ["• one two", "  three", "", "● bash ls", "  aaa bbb", "  ccc ddd", "  aaa bb…", "● bash ls", "  x", "  x"]
+            ["• one two", "  three", "├  bash ", "│  ls", "│  aaa", "│  bbb", "│  aaa b…", "├  bash ", "│  ls", "│  x", "│  x"]
         );
         assert_eq!(text(&printed.lines(40, SHOWN)), text(&wide));
     }
@@ -349,11 +421,11 @@ mod tests {
         let item = |about: View, output| Item::Tool { name: "deploy".into(), about, dot: Style::new(), output, by_user: false, error: false };
         let drawing = || View::drawing(vec!["┌─────────┐".into(), "└─────────┘".into()]);
         let shown = item(View::from("to production"), Output::View(View::text("done\nin 3 s", Look::GOOD)));
-        assert_eq!(text(&shown.lines(14, SHOWN)), ["● deploy to", "  production", "  done", "  in 3 s"]);
-        assert_eq!(text(&item(drawing(), Output::View(View::default())).lines(10, SHOWN)), ["● deploy", "  ┌──────…", "  └──────…"]);
-        assert_eq!(text(&item(View::default(), Output::View(drawing())).lines(20, SHOWN)), ["● deploy", "  ┌─────────┐", "  └─────────┘"]);
+        assert_eq!(text(&shown.lines(14, SHOWN)), ["├  deploy to", "│  production", "│  done", "│  in 3 s"]);
+        assert_eq!(text(&item(drawing(), Output::View(View::default())).lines(10, SHOWN)), ["├  deploy", "│  ┌─────…", "│  └─────…"]);
+        assert_eq!(text(&item(View::default(), Output::View(drawing())).lines(20, SHOWN)), ["├  deploy", "│  ┌─────────┐", "│  └─────────┘"]);
         let long = Output::View(View::from("x\n".repeat(50)));
-        assert_eq!(text(&item(View::default(), long).lines(20, SHOWN)).last().unwrap(), "  … 35 more lines");
+        assert_eq!(text(&item(View::default(), long).lines(20, SHOWN)).last().unwrap(), "│  … 35 more lines");
     }
 
     #[test]
@@ -369,17 +441,17 @@ mod tests {
         };
         let mut hidden = printed.add(item("bash", false), 40, HIDDEN);
         hidden.extend(printed.add(item("!", true), 40, HIDDEN));
-        assert_eq!(text(&hidden), ["● bash ls", "● ! ls", "  out"]);
+        assert_eq!(text(&hidden), ["├  bash  ls", "●  ! ls", "│  out"]);
         assert_eq!(text(&printed.lines(40, HIDDEN)), text(&hidden));
         // They are still there.
-        assert_eq!(text(&printed.lines(40, SHOWN)), ["● bash ls", "  out", "● ! ls", "  out"]);
+        assert_eq!(text(&printed.lines(40, SHOWN)), ["├  bash  ls", "│  out", "●  ! ls", "│  out"]);
     }
 
     #[test]
     fn a_hidden_result_hides_even_the_ellipsis_of_a_long_call() {
         let item = Item::Tool { name: "bash".into(), about: View::from("x\n".repeat(50)), dot: Style::new(), output: Output::Rows(vec![]), by_user: false, error: false };
-        assert_eq!(text(&item.lines(20, SHOWN)).last().unwrap(), "  …");
-        assert_ne!(text(&item.lines(20, HIDDEN)).last().unwrap(), "  …");
+        assert_eq!(text(&item.lines(20, SHOWN)).last().unwrap(), "│  …");
+        assert_ne!(text(&item.lines(20, HIDDEN)).last().unwrap(), "│  …");
     }
 
     #[test]
@@ -387,19 +459,19 @@ mod tests {
         let compact = Shows { compact: true, ..SHOWN };
         let mut printed = Printed::default();
         // The chat is shown, as it streams and finished.
-        assert_eq!(text(&printed.add(reply("done"), 40, compact)), ["done"]);
-        assert_eq!(text(&printed.add(Item::Prompt("hi".into()), 40, compact)), ["", "› hi"]);
+        assert_eq!(text(&printed.add(reply("done"), 40, compact)), ["╰─ done"]);
+        assert_eq!(text(&printed.add(Item::Prompt("hi".into(), None), 40, compact)), ["", "◆  You", "│  hi", "●  Odla"]);
         assert!(printed.add(tool("x"), 40, compact).is_empty());
         assert!(printed.add(Item::Thought("soon".into()), 40, compact).is_empty());
         // A note stays, in any colour: it may be the only answer a command gave.
         assert_eq!(text(&printed.add(Item::Note("noted".into(), Style::new()), 40, compact)), ["", "noted"]);
         // Not even the note that earlier output is gone.
         printed.dropped = true;
-        assert_eq!(text(&printed.lines(40, compact)), ["done", "", "› hi", "", "noted"]);
+        assert_eq!(text(&printed.lines(40, compact)), ["╰─ done", "", "◆  You", "│  hi", "●  Odla", "", "noted"]);
         // The rest is still there, once compact is off.
         let lines = text(&printed.lines(40, SHOWN));
         assert!(lines[0].starts_with("Earlier output"));
-        assert_eq!(lines[2..], ["done", "", "› hi", "", "● bash ls", "  x", "  x", "", "noted"]);
+        assert_eq!(lines[2..], ["╰─ done", "", "◆  You", "│  hi", "●  Odla", "├  bash  ls", "│  x", "│  x", "", "noted"]);
     }
 
     #[test]
@@ -416,7 +488,7 @@ mod tests {
         };
         let mut printed = Printed::default();
         // What a failed call gave is the error, so it is shown there too.
-        assert_eq!(text(&printed.add(failed("exit status: 1"), 40, compact)), ["● bash false", "  exit status: 1"]);
+        assert_eq!(text(&printed.add(failed("exit status: 1"), 40, compact)), ["├  bash  false", "│  exit status: 1"]);
         // Notes stay whatever their colour: colour is not importance, and a
         // dim or plain one may be the only sign-in page or answer shown.
         assert_eq!(text(&printed.add(Item::Note("could not sum up".into(), Style::new().fg(Color::Red)), 40, compact)), ["", "could not sum up"]);
@@ -431,7 +503,7 @@ mod tests {
         // A call that did not fail stays hidden, with what it gave.
         assert!(printed.add(tool("x"), 40, compact).is_empty());
         let lines = text(&printed.lines(40, compact));
-        assert!(lines.contains(&"● bash false".to_string()) && lines.contains(&"  exit status: 1".to_string()));
+        assert!(lines.contains(&"├  bash  false".to_string()) && lines.contains(&"│  exit status: 1".to_string()));
         assert!(lines.contains(&"could not sum up".to_string()) && lines.contains(&"summed up".to_string()) && lines.contains(&"/try-me".to_string()) && lines.contains(&"  + new".to_string()));
     }
 
@@ -450,8 +522,8 @@ mod tests {
         assert_eq!(text(&printed.add(retry(1, busy), 80, compact)), [first]);
         assert!(printed.add(retry(2, busy), 80, compact).is_empty());
         assert!(printed.add(retry(3, busy), 80, compact).is_empty());
-        assert_eq!(text(&printed.add(reply("back"), 80, compact)), ["  (and 2 more)", "", "back"]);
-        assert_eq!(text(&printed.lines(80, compact)), [first, "  (and 2 more)", "", "back"]);
+        assert_eq!(text(&printed.add(reply("back"), 80, compact)), ["  (and 2 more)", "", "╰─ back"]);
+        assert_eq!(text(&printed.lines(80, compact)), [first, "  (and 2 more)", "", "╰─ back"]);
         let mut printed = Printed::default();
         printed.add(retry(1, busy), 80, compact);
         printed.add(retry(2, busy), 80, compact);
@@ -467,7 +539,7 @@ mod tests {
         printed.add(reply("before"), 40, compact);
         // Shown in compact view, across the width there is.
         assert_eq!(text(&printed.add(Item::Separator("New session.".into()), 24, compact)), ["", "───── New session. ─────"]);
-        assert_eq!(text(&printed.lines(20, compact)), ["before", "", "─── New session. ───"]);
+        assert_eq!(text(&printed.lines(20, compact)), ["╰─ before", "", "─── New session. ───"]);
         // Too narrow for the rule: the words alone, cut off.
         assert_eq!(text(&printed.lines(10, compact)).last().unwrap(), "New sessi…");
         // The reply before it is not the last reply of the new session.
@@ -482,15 +554,15 @@ mod tests {
         printed.add(tool("x"), 40, SHOWN);
         assert!(printed.add(thought("so **then**"), 40, SHOWN).is_empty());
         // Calls stay together, as if there was nothing between them.
-        assert_eq!(text(&printed.add(tool("y"), 40, SHOWN))[0], "● bash ls");
+        assert_eq!(text(&printed.add(tool("y"), 40, SHOWN))[0], "├  bash  ls");
         assert_eq!(text(&printed.lines(40, SHOWN)).len(), 6);
         let lines = text(&printed.lines(40, all));
-        assert_eq!(lines[2..6], ["  x", "", "so then", ""]);
+        assert_eq!(lines[2..5], ["│  x", "│  so then", "├  bash  ls"]);
         // It goes before anything that can be seen.
         printed.add(thought(&"x".repeat(KEPT)), 40, SHOWN);
         printed.add(reply("end"), 40, SHOWN);
         assert!(!printed.dropped && printed.size < KEPT);
-        assert_eq!(text(&printed.lines(40, all)).len(), 8);
+        assert_eq!(text(&printed.lines(40, all)).len(), 7);
     }
 
     #[test]
@@ -500,23 +572,23 @@ mod tests {
         for item in [
             reply("old"),
             tool("x"),
-            Item::Reply { text: "one".into(), shown: Some("ONE".into()) },
+            Item::Reply { text: "one".into(), shown: Some("ONE".into()), more: true },
             Item::Note("note".into(), Style::new()),
             reply("two"),
             tool("x"),
-            Item::Prompt("next".into()),
+            Item::Prompt("next".into(), None),
         ] {
             printed.add(item, 40, SHOWN);
         }
         assert_eq!(printed.last_reply(), ["one", "two"]);
         let lines = text(&printed.lines(40, SHOWN));
-        assert!(lines.contains(&"ONE".into()) && !lines.contains(&"one".into()));
+        assert!(lines.contains(&"│  ONE".into()) && !lines.contains(&"one".into()));
     }
 
     #[test]
     fn a_hidden_reply_can_still_be_quoted() {
         let mut printed = Printed::default();
-        let item = Item::Reply { text: "original".into(), shown: Some(String::new()) };
+        let item = Item::Reply { text: "original".into(), shown: Some(String::new()), more: false };
         assert!(printed.add(item, 40, SHOWN).is_empty());
         assert!(printed.lines(40, SHOWN).is_empty());
         assert_eq!(printed.last_reply(), ["original"]);
@@ -554,7 +626,7 @@ mod tests {
         assert!(lines[0].starts_with("Earlier output"));
         assert!(lines.last().is_some_and(|line| line.starts_with("99 ")));
         // One that is larger than that is still kept.
-        printed.add(Item::Prompt("x".repeat(2 * KEPT)), 80, SHOWN);
+        printed.add(Item::Prompt("x".repeat(2 * KEPT), None), 80, SHOWN);
         assert_eq!(printed.items.len(), 1);
     }
 }
