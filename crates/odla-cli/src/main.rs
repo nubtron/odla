@@ -195,7 +195,8 @@ impl Shared {
         let names: Vec<&str> = [MAIN].into_iter().chain(types.keys().map(String::as_str)).collect();
         let other_mcp = Arc::new(mcp.split(agent.as_deref().unwrap_or(MAIN), &names));
         let (extensions, more) = extension::load(&Settings::load(), interactive, agent.as_deref(), &names);
-        let problems = mcp.problems.iter().cloned().chain(more).chain(approval::problem()).collect();
+        // What is waiting for approval is shown as a diff by each front end, not here.
+        let problems = mcp.problems.iter().cloned().chain(more).collect();
         let (mcp, types) = (Arc::new(mcp), Arc::new(types));
         let host = Host::with_mcp(model_info, Arc::clone(&mcp));
         let shared = Self { mcp, other_mcp, interactive, types, agent, exclude_tools, extensions, panes, host, problems, shows: tui::Shows::default() };
@@ -662,7 +663,8 @@ async fn start(
     }
     anyhow::ensure!(resume.is_none(), "--resume needs a terminal; use --continue or --session");
     let (session, history) = opened.unwrap_or_else(|| (setup.new_session(), Vec::new()));
-    for problem in &setup.shared.problems {
+    let waiting = approval::problem();
+    for problem in setup.shared.problems.iter().chain(waiting.iter()) {
         eprintln!("warning: {problem}");
     }
     if setup.unanswered() {

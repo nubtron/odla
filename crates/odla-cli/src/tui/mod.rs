@@ -273,6 +273,9 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                 let problems = app.setup.shared.problems.join("\n");
                 app.note(&problems, Style::new().fg(Color::Yellow));
             }
+            if let Some(waiting) = approval::waiting() {
+                app.add(Item::Changes(waiting));
+            }
         }
     }
     if let Some(prompt) = prompt {
@@ -844,6 +847,9 @@ impl App {
         }
         if problems && !self.setup.shared.problems.is_empty() {
             self.note(&self.setup.shared.problems.join("\n"), Style::new().fg(Color::Yellow));
+        }
+        if problems && let Some(waiting) = approval::waiting() {
+            self.add(Item::Changes(waiting));
         }
     }
 
