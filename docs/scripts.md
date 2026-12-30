@@ -91,7 +91,8 @@ The model also has tools about its own session:
 ```lua
 for _, found in ipairs(history("cargo error")) do print(found.entry, found.who, found.text) end
 print(history(12))                       -- all of an entry
-local s = status()                       -- model, effort, context, limit, cost, session
+local s = status()                       -- model, effort, trusted, cwd, context, limit, cost, session
+local setup = status({about = "setup"}) -- config files, roles, MCP servers' state, skill problems
 local notes = ask("List the errors, a line for each.", read("build.log"))
 local each = ask("Sum this up in a line.", {read("a.md"), read("b.md")}, {each = true})
 compact()
@@ -104,6 +105,7 @@ compact()
   `line 2: bash("curl -H " .. token) [exit code 22]`, after `script 2, ` if the call had several, so what is in a variable does not get into
   the session's file by that. The model gets those lines only by `history`, which reads that file
   each time and holds nothing.
+- `status` also gives `trusted` — whether this project's instructions and skills are used at all — and the working directory. With `{about = "setup"}` it reports odla's own setup: the config files and whether they exist, each role's model and effort, each MCP server's state in this session, and problems with skill files. No secret is in it. Configuring odla itself is the built-in `odla-config` skill's subject (`/odla-config`, or `read("odla://skills/odla-config/SKILL.md")`).
 - `ask` gets one reply from the model with the [role](models.md#roles) `flash`, or with
   `{model = "worker"}` from that one, which sees only the instruction and the text, and
   has no tools. With `each`, 16 run at the same time, and one that failed is

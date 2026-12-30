@@ -41,7 +41,10 @@ Links and identical instructions count once. A line like `@AGENTS.md` or
 Skills are directories with a `SKILL.md`. Odla looks in `.agents/skills` then
 `.claude/skills` from the current directory up to the trusted repository's root,
 then in `~/.odla/skills`, `~/.agents/skills` and `~/.claude/skills`. The first
-skill with a given name wins, and links to the same file count once. The model sees their names and descriptions
+skill with a given name wins, and links to the same file count once. Odla's own
+`odla-config` skill, about configuring odla, is built in after all of those, so
+one of yours with that name replaces it; it is read at
+`odla://skills/odla-config/SKILL.md`, which is not a file path. The model sees their names and descriptions
 and reads one when a task calls for it. `/<skill> <what to do>` uses one directly;
 Tab completes its name, and `/skills` lists them. One with
 `disable-model-invocation: true` is only for you.

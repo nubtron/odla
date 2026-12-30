@@ -10,6 +10,7 @@ use tokio::sync::OwnedMutexGuard;
 
 use crate::extension::hold;
 use crate::images;
+use crate::skills;
 
 use super::{MAX_BYTES, MAX_LINES, MAX_WHOLE, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, in_cwd};
 use crate::view::{Line, Style, View};
@@ -133,7 +134,19 @@ impl Tool for Read {
             Ok(args) => args,
             Err(output) => return output,
         };
-        let (path, first) = (existing(ctx.resolve(&args.path)), args.offset.unwrap_or(1).max(1));
+        let first = args.offset.unwrap_or(1).max(1);
+        // Odla's own skill is in the binary, at a path that is not a file.
+        if args.path.starts_with("odla://") {
+            return match skills::embedded(&args.path) {
+                Some(text) => {
+                    let limit = if ctx.whole { args.limit.unwrap_or(usize::MAX) } else { args.limit.unwrap_or(MAX_LINES).clamp(1, MAX_LINES) };
+                    let text: String = text.split_inclusive('\n').skip(first - 1).take(limit.max(1)).collect();
+                    ToolOutput::ok(text).shown(View::default())
+                }
+                None => ToolOutput::error(format!("{}: there is no such built-in file; odla's own skill is {}", args.path, skills::BUILTIN_PATH)),
+            };
+        }
+        let path = existing(ctx.resolve(&args.path));
         // What is wrong with a file that cannot be opened is said below.
         if images::is_image(&path).await.unwrap_or_default() {
             return match images::keep(&path).await {
@@ -485,6 +498,15 @@ mod tests {
         assert_eq!(out, ToolOutput::ok("2\n3\n\n[More lines follow. Continue with offset=4.]").shown(View::default()));
         let out = Read.run(json!({"path": "f", "offset": 9}), &ctx(dir.path())).await;
         assert!(out.is_error);
+    }
+
+    #[tokio::test]
+    async fn reads_odlas_own_skill_from_the_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = Read.run(json!({"path": skills::BUILTIN_PATH}), &ctx(dir.path())).await;
+        assert!(!out.is_error && out.text.contains("# Configuring odla"), "{}", out.text);
+        let out = Read.run(json!({"path": "odla://skills/nope/SKILL.md"}), &ctx(dir.path())).await;
+        assert!(out.is_error && out.text.contains(skills::BUILTIN_PATH), "{}", out.text);
     }
 
     #[tokio::test]
