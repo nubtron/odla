@@ -55,12 +55,8 @@ jobs:
       - name: Check
         run: cargo check --locked --workspace --lib --bins
   windows-tests:
-    name: Windows tests (informational)
-    # The suite is still Unix-shaped in places; run it on PRs to see the
-    # damage without blocking the check job above.
-    if: github.event_name == 'pull_request'
+    name: Windows tests
     runs-on: windows-2022
-    continue-on-error: true
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
