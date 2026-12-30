@@ -50,7 +50,8 @@ folder, branch and counts of instruction files, skills and MCP servers in use.
 prompt also shows shortcuts and up to three recent sessions from this directory
 until you start typing. `/resume` opens the full list.
 
-On the right of the bottom line are how full the context is and what the models
+On the right of the bottom line are how full the context is, as a short line
+filled to the share used beside the percentage, and what the models
 cost in this session, at list prices, also with a ChatGPT plan. Both are there again
 after `/reload` and `/resume`. The cost is that of all branches, but a fork starts
 without what the session it is from had cost. That has

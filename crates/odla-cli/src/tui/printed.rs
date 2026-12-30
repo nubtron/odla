@@ -189,18 +189,22 @@ impl Item {
                 if !shows.results && !by_user && !(*error && shows.compact) {
                     return lines;
                 }
+                // A call's result stays under the rail its row started with, as its about text does.
+                let rail = Span::styled("│", dim());
                 match output {
                     Output::Rows(rows) => for row in rows {
+                        let mut line = row.line.clone();
+                        line.spans.insert(0, rail.clone());
                         if row.wraps {
-                            lines.extend(wrap(&row.line, width, &[Span::raw("  ")]).into_iter().take(2));
+                            lines.extend(wrap(&line, width, &[Span::styled("│  ", dim())]).into_iter().take(2));
                         } else {
-                            lines.push(cut(row.line.clone(), width));
+                            lines.push(cut(line, width));
                         }
                     },
                     Output::View(shown) => {
-                        let room = width.saturating_sub(2).max(1);
+                        let room = width.saturating_sub(3).max(1);
                         for mut line in view::limited(view::lines(shown, room), VIEW_ROWS, room) {
-                            line.spans.insert(0, Span::raw("  "));
+                            line.spans.insert(0, Span::styled("│  ", dim()));
                             lines.push(cut(line, width));
                         }
                     }
@@ -383,7 +387,7 @@ mod tests {
         printed.add(tool("y"), 20, HIDDEN);
         printed.add(reply("done"), 20, HIDDEN);
         let lines = text(&printed.lines(20, HIDDEN));
-        assert_eq!(lines, ["◆  You         10:24", "│  › hi", "●  Odla        10:24", "├ bash ls", "├ bash ls", "╰─ done"]);
+        assert_eq!(lines, ["◆  You         10:24", "│  hi", "●  Odla        10:24", "├  bash  ls", "├  bash  ls", "╰─ done"]);
         assert_eq!(text(&printed.lines(9, HIDDEN))[0], "◆  You");
     }
 
@@ -396,7 +400,7 @@ mod tests {
         assert_eq!(text(&printed.lines(40, SHOWN)), text(&wide));
         assert_eq!(
             text(&printed.lines(9, SHOWN)),
-            ["• one two", "  three", "├ bash ls", "  aaa bbb", "  ccc ddd", "  aaa bb…", "├ bash ls", "  x", "  x"]
+            ["• one two", "  three", "├  bash ", "│  ls", "│  aaa", "│  bbb", "│  aaa b…", "├  bash ", "│  ls", "│  x", "│  x"]
         );
         assert_eq!(text(&printed.lines(40, SHOWN)), text(&wide));
     }
@@ -417,11 +421,11 @@ mod tests {
         let item = |about: View, output| Item::Tool { name: "deploy".into(), about, dot: Style::new(), output, by_user: false, error: false };
         let drawing = || View::drawing(vec!["┌─────────┐".into(), "└─────────┘".into()]);
         let shown = item(View::from("to production"), Output::View(View::text("done\nin 3 s", Look::GOOD)));
-        assert_eq!(text(&shown.lines(14, SHOWN)), ["├ deploy to", "  production", "  done", "  in 3 s"]);
-        assert_eq!(text(&item(drawing(), Output::View(View::default())).lines(10, SHOWN)), ["├ deploy", "  ┌──────…", "  └──────…"]);
-        assert_eq!(text(&item(View::default(), Output::View(drawing())).lines(20, SHOWN)), ["├ deploy", "  ┌─────────┐", "  └─────────┘"]);
+        assert_eq!(text(&shown.lines(14, SHOWN)), ["├  deploy to", "│  production", "│  done", "│  in 3 s"]);
+        assert_eq!(text(&item(drawing(), Output::View(View::default())).lines(10, SHOWN)), ["├  deploy", "│  ┌─────…", "│  └─────…"]);
+        assert_eq!(text(&item(View::default(), Output::View(drawing())).lines(20, SHOWN)), ["├  deploy", "│  ┌─────────┐", "│  └─────────┘"]);
         let long = Output::View(View::from("x\n".repeat(50)));
-        assert_eq!(text(&item(View::default(), long).lines(20, SHOWN)).last().unwrap(), "  … 35 more lines");
+        assert_eq!(text(&item(View::default(), long).lines(20, SHOWN)).last().unwrap(), "│  … 35 more lines");
     }
 
     #[test]
@@ -437,17 +441,17 @@ mod tests {
         };
         let mut hidden = printed.add(item("bash", false), 40, HIDDEN);
         hidden.extend(printed.add(item("!", true), 40, HIDDEN));
-        assert_eq!(text(&hidden), ["├ bash ls", "● ! ls", "  out"]);
+        assert_eq!(text(&hidden), ["├  bash  ls", "●  ! ls", "│  out"]);
         assert_eq!(text(&printed.lines(40, HIDDEN)), text(&hidden));
         // They are still there.
-        assert_eq!(text(&printed.lines(40, SHOWN)), ["├ bash ls", "  out", "● ! ls", "  out"]);
+        assert_eq!(text(&printed.lines(40, SHOWN)), ["├  bash  ls", "│  out", "●  ! ls", "│  out"]);
     }
 
     #[test]
     fn a_hidden_result_hides_even_the_ellipsis_of_a_long_call() {
         let item = Item::Tool { name: "bash".into(), about: View::from("x\n".repeat(50)), dot: Style::new(), output: Output::Rows(vec![]), by_user: false, error: false };
-        assert_eq!(text(&item.lines(20, SHOWN)).last().unwrap(), "  …");
-        assert_ne!(text(&item.lines(20, HIDDEN)).last().unwrap(), "  …");
+        assert_eq!(text(&item.lines(20, SHOWN)).last().unwrap(), "│  …");
+        assert_ne!(text(&item.lines(20, HIDDEN)).last().unwrap(), "│  …");
     }
 
     #[test]
@@ -456,18 +460,18 @@ mod tests {
         let mut printed = Printed::default();
         // The chat is shown, as it streams and finished.
         assert_eq!(text(&printed.add(reply("done"), 40, compact)), ["╰─ done"]);
-        assert_eq!(text(&printed.add(Item::Prompt("hi".into(), None), 40, compact)), ["", "◆  You", "│  › hi", "●  Odla"]);
+        assert_eq!(text(&printed.add(Item::Prompt("hi".into(), None), 40, compact)), ["", "◆  You", "│  hi", "●  Odla"]);
         assert!(printed.add(tool("x"), 40, compact).is_empty());
         assert!(printed.add(Item::Thought("soon".into()), 40, compact).is_empty());
         // A note stays, in any colour: it may be the only answer a command gave.
         assert_eq!(text(&printed.add(Item::Note("noted".into(), Style::new()), 40, compact)), ["", "noted"]);
         // Not even the note that earlier output is gone.
         printed.dropped = true;
-        assert_eq!(text(&printed.lines(40, compact)), ["╰─ done", "", "◆  You", "│  › hi", "●  Odla", "", "noted"]);
+        assert_eq!(text(&printed.lines(40, compact)), ["╰─ done", "", "◆  You", "│  hi", "●  Odla", "", "noted"]);
         // The rest is still there, once compact is off.
         let lines = text(&printed.lines(40, SHOWN));
         assert!(lines[0].starts_with("Earlier output"));
-        assert_eq!(lines[2..], ["╰─ done", "", "◆  You", "│  › hi", "●  Odla", "├ bash ls", "  x", "  x", "", "noted"]);
+        assert_eq!(lines[2..], ["╰─ done", "", "◆  You", "│  hi", "●  Odla", "├  bash  ls", "│  x", "│  x", "", "noted"]);
     }
 
     #[test]
@@ -484,7 +488,7 @@ mod tests {
         };
         let mut printed = Printed::default();
         // What a failed call gave is the error, so it is shown there too.
-        assert_eq!(text(&printed.add(failed("exit status: 1"), 40, compact)), ["├ bash false", "  exit status: 1"]);
+        assert_eq!(text(&printed.add(failed("exit status: 1"), 40, compact)), ["├  bash  false", "│  exit status: 1"]);
         // Notes stay whatever their colour: colour is not importance, and a
         // dim or plain one may be the only sign-in page or answer shown.
         assert_eq!(text(&printed.add(Item::Note("could not sum up".into(), Style::new().fg(Color::Red)), 40, compact)), ["", "could not sum up"]);
@@ -499,7 +503,7 @@ mod tests {
         // A call that did not fail stays hidden, with what it gave.
         assert!(printed.add(tool("x"), 40, compact).is_empty());
         let lines = text(&printed.lines(40, compact));
-        assert!(lines.contains(&"├ bash false".to_string()) && lines.contains(&"  exit status: 1".to_string()));
+        assert!(lines.contains(&"├  bash  false".to_string()) && lines.contains(&"│  exit status: 1".to_string()));
         assert!(lines.contains(&"could not sum up".to_string()) && lines.contains(&"summed up".to_string()) && lines.contains(&"/try-me".to_string()) && lines.contains(&"  + new".to_string()));
     }
 
@@ -550,10 +554,10 @@ mod tests {
         printed.add(tool("x"), 40, SHOWN);
         assert!(printed.add(thought("so **then**"), 40, SHOWN).is_empty());
         // Calls stay together, as if there was nothing between them.
-        assert_eq!(text(&printed.add(tool("y"), 40, SHOWN))[0], "├ bash ls");
+        assert_eq!(text(&printed.add(tool("y"), 40, SHOWN))[0], "├  bash  ls");
         assert_eq!(text(&printed.lines(40, SHOWN)).len(), 6);
         let lines = text(&printed.lines(40, all));
-        assert_eq!(lines[2..5], ["  x", "so then", "├ bash ls"]);
+        assert_eq!(lines[2..5], ["│  x", "│  so then", "├  bash  ls"]);
         // It goes before anything that can be seen.
         printed.add(thought(&"x".repeat(KEPT)), 40, SHOWN);
         printed.add(reply("end"), 40, SHOWN);

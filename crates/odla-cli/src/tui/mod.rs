@@ -1246,9 +1246,14 @@ impl App {
         }
         for (call, about, since) in &self.running {
             let mut call_lines = about_lines(odla_core::tools::lua::shown(call.function.name.as_str()), about, width, Style::new().fg(Color::Yellow), self.setup.shared.shows.results);
-            // How long this call has run, at the end of its line: several at once, as parallel calls and calls in a script are, each get theirs.
-            if let Some(last) = call_lines.last_mut() {
-                last.spans.push(Span::styled(format!(" {}", odla_core::duration::human(since.elapsed())), dim()));
+            // How long this call has run, at the end of its last line when it fits there: several at once, as parallel calls and calls in a script are, each get theirs. On a full line it goes on its own row under the rail, not past the edge.
+            let ran = odla_core::duration::human(since.elapsed());
+            if let Some(last) = call_lines.last_mut()
+                && last.width() + 1 + ran.len() <= width
+            {
+                last.spans.push(Span::styled(format!(" {ran}"), dim()));
+            } else {
+                call_lines.push(Line::styled(format!("│  {ran}"), dim()));
             }
             lines.extend(call_lines);
         }
@@ -1395,8 +1400,9 @@ impl App {
         let usage = status::usage(self.context, self.setup.shared.host.state().cost);
         let color = self.setup.shared.host.provider_color(&self.setup.model.provider).and_then(view::color);
         let mut spans = status::model(self.setup.model.short_name(), self.setup.context_window(), effort, color);
-        let room_for_label = usage.width() + 2 < width;
-        let width = if room_for_label { width - usage.width() - 2 } else { width };
+        let usage_width: usize = usage.iter().map(Span::width).sum();
+        let room_for_label = usage_width + 2 < width;
+        let width = if room_for_label { width - usage_width - 2 } else { width };
 
         let mut parts = Vec::new();
         if self.asleep {
@@ -1430,7 +1436,7 @@ impl App {
         let mut line = cut(Line::from(spans), width);
         if room_for_label {
             line.spans.push(Span::raw(" ".repeat(width + 2 - line.width())));
-            line.spans.push(usage);
+            line.spans.extend(usage);
         }
         line
     }
@@ -2301,11 +2307,10 @@ fn cut(line: Line<'static>, width: usize) -> Line<'static> {
 fn prompt_lines(prompt: &str, width: usize, style: Style) -> Vec<Line<'static>> {
     let hang = [Span::raw("  ")];
     let mut lines = Vec::new();
-    for (at, line) in clean(prompt).lines().enumerate() {
-        let mark = Span::styled(if at == 0 { "› " } else { "  " }, Style::new().fg(Color::Cyan));
+    for line in clean(prompt).lines() {
         // Quotes, as from /reply, stand back behind what the user says.
         let style = if line.starts_with('>') { dim() } else { style };
-        lines.extend(wrap(&Line::from(vec![mark, Span::styled(line.to_owned(), style)]), width, &hang));
+        lines.extend(wrap(&Line::styled(line.to_owned(), style), width, &hang));
     }
     lines
 }
@@ -2326,7 +2331,7 @@ fn reply_markdown(message: &AssistantMessage) -> String {
 
 /// What the model thinks, to tell apart from what it says.
 fn thought_lines(text: &str, width: usize) -> Vec<Line<'static>> {
-    let mut lines = markdown::render(text, width);
+    let mut lines = printed::timeline(markdown::render(text, printed::body_width(width)), width, true);
     for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
         span.style = span.style.patch(dim().add_modifier(Modifier::ITALIC));
     }
@@ -2340,10 +2345,11 @@ fn mark(tell: bool) -> &'static str {
 
 /// A call: its name, and what the tool shows of it.
 fn about_lines(name: &str, about: &View, width: usize, dot: Style, results: bool) -> Vec<Line<'static>> {
-    let hang = [Span::raw("  ")];
+    // What follows a tool row goes on under the rail, as the reply above it does, aligned with the name.
+    let hang = [Span::styled("│  ", dim())];
     let mut lines = Vec::new();
-    let mut parts = view::parts(about, width.saturating_sub(2).max(1));
-    let mark = Span::styled(if name.starts_with('!') { "● " } else { "├ " }, dot);
+    let mut parts = view::parts(about, width.saturating_sub(3).max(1));
+    let mark = Span::styled(if name.starts_with('!') { "●  " } else { "├  " }, dot);
     // A drawing has to stay in one piece, so it goes below the name.
     let drawn = parts.iter().any(|(_, wraps)| !wraps);
     if parts.is_empty() || drawn {
@@ -2352,10 +2358,12 @@ fn about_lines(name: &str, about: &View, width: usize, dot: Style, results: bool
     let most = if drawn { VIEW_ROWS } else { OUTPUT_ROWS };
     for (at, (mut line, wraps)) in parts.into_iter().enumerate() {
         if at == 0 {
-            let name = Span::styled(if line.spans.is_empty() { name.to_owned() } else { format!("{name} ") }, dim());
+            // Names stand in a column, as in the concept: padded to six, with a space after a longer one. A user's own command ("!" or "!!") is not padded.
+            let field = if name.starts_with('!') || name.len() >= 6 { format!("{name} ") } else { format!("{name:<6}") };
+            let name = Span::styled(if line.spans.is_empty() { name.to_owned() } else { field }, dim());
             line.spans.splice(0..0, [mark.clone(), name]);
         } else {
-            line.spans.insert(0, Span::raw("  "));
+            line.spans.insert(0, hang[0].clone());
         }
         if wraps {
             lines.extend(wrap(&line, width, &hang));
@@ -2366,7 +2374,7 @@ fn about_lines(name: &str, about: &View, width: usize, dot: Style, results: bool
             lines.truncate(most);
             // Hidden results hide even the …: nothing stands in for what is not there.
             if results {
-                lines.push(Line::styled("  …", dim()));
+                lines.push(Line::styled("│  …", dim()));
             }
             break;
         }

@@ -98,8 +98,9 @@ fn guess(characters: usize) -> f64 {
     characters as f64 / 4.0
 }
 
-/// A compact label at the right edge, using the terminal's own warning colours.
-pub fn usage(context: Option<(u64, Option<u64>)>, cost: Option<f64>) -> Span<'static> {
+/// The context at the right edge: how full it is as a line of seven cells, then the share and the cost.
+/// The line is filled from the left to the share used, with a head at the fill, as in the Ridge concept.
+pub fn usage(context: Option<(u64, Option<u64>)>, cost: Option<f64>) -> Vec<Span<'static>> {
     let percent = context.and_then(|(used, window)| Some((used.saturating_mul(100) / window.filter(|w| *w > 0)?).min(100)));
     let mut label = percent.map_or("–".into(), |percent| format!("{percent}%"));
     if let Some(cost) = cost {
@@ -110,7 +111,24 @@ pub fn usage(context: Option<(u64, Option<u64>)>, cost: Option<f64>) -> Span<'st
         Some(70..) => Style::new().fg(Color::Yellow),
         _ => dim(),
     };
-    Span::styled(label, style)
+    let mut spans = Vec::new();
+    if let Some(percent) = percent {
+        let covered = (percent * 7).div_ceil(100).min(7) as usize;
+        let bar = if covered == 0 {
+            "┄".repeat(7)
+        } else {
+            format!("{}╸{}", "━".repeat(covered - 1), "┄".repeat(7 - covered))
+        };
+        let fill = match percent {
+            90.. => Color::Red,
+            70.. => Color::Yellow,
+            _ => Color::Green,
+        };
+        spans.push(Span::styled(bar, Style::new().fg(fill)));
+        spans.push(Span::raw("  "));
+    }
+    spans.push(Span::styled(label, style));
+    spans
 }
 
 pub fn model(name: &str, window: Option<u64>, effort: Option<Effort>, color: Option<Color>) -> Vec<Span<'static>> {
@@ -212,13 +230,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn usage_is_one_label_without_a_background() {
+    fn usage_is_a_line_then_a_label() {
+        let text = |spans: &[Span<'static>]| spans.iter().map(|span| span.content.as_ref()).collect::<String>();
         let half = usage(Some((100, Some(200))), Some(0.374));
-        assert_eq!(half.content, "50% $0.37");
-        assert_eq!(half.style.bg, None);
-        assert_eq!(usage(Some((300, Some(200))), None).content, "100%");
-        assert_eq!(usage(None, None).content, "–");
-        assert_eq!(usage(Some((5, None)), None).content, "–");
+        assert_eq!(text(&half), "━━━╸┄┄┄  50% $0.37");
+        assert!(half.iter().all(|span| span.style.bg.is_none()));
+        assert_eq!(text(&usage(Some((18, Some(100))), None)), "━╸┄┄┄┄┄  18%");
+        assert_eq!(text(&usage(Some((300, Some(200))), None)), "━━━━━━╸  100%");
+        assert_eq!(text(&usage(None, None)), "–");
+        assert_eq!(text(&usage(Some((5, None)), None)), "–");
     }
 
     #[test]
