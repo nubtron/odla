@@ -102,7 +102,7 @@ read all of it. In a session that was opened again, a script counts as `lua` rat
 the tools it used.
 The conversation has the colors of the logo; the status line, notes and what extensions
 draw use the terminal's theme.
-The editor is marked by `›`, with the status line under it; on a short screen that line sheds the window size, directory and cost, keeping the model, effort and context share. Code blocks have
+The editor is marked by `›`, with the status line under it; on a short screen that line sheds the window size, directory and cost, keeping the model, effort and context share; its bar and share turn yellow at the lower of 70% of the window and 272k tokens, and red at the lower of 90% and 500k. Code blocks have
 colors in Lua, shell, Rust, Python, SQL, JSON, YAML, TOML, diffs, and languages like
 JavaScript, Go, C and Java.
 

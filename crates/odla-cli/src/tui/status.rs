@@ -16,6 +16,10 @@ use super::dim;
 const FORGOTTEN: u64 = 5;
 const LIVE_AFTER: Duration = Duration::from_millis(500);
 const LIVE_GAP: Duration = Duration::from_secs(1);
+/// Tokens in the context at which it turns yellow, and red, however large the window:
+/// whichever of that and 70% / 90% of the window comes first.
+const YELLOW_AT: u64 = 272_000;
+const RED_AT: u64 = 500_000;
 
 struct Sample {
     first: Instant,
@@ -102,14 +106,19 @@ fn guess(characters: usize) -> f64 {
 /// The line is filled from the left to the share used, with a head at the fill, as in the Ridge concept.
 pub fn usage(context: Option<(u64, Option<u64>)>, cost: Option<f64>) -> Vec<Span<'static>> {
     let percent = context.and_then(|(used, window)| Some((used.saturating_mul(100) / window.filter(|w| *w > 0)?).min(100)));
+    let used = context.map(|(used, _)| used);
     let mut label = percent.map_or("–".into(), |percent| format!("{percent}%"));
     if let Some(cost) = cost {
         label += &format!(" ${cost:.2}");
     }
-    let style = match percent {
-        Some(90..) => Style::new().fg(Color::Red),
-        Some(70..) => Style::new().fg(Color::Yellow),
-        _ => dim(),
+    // The lower of the share of the window and an absolute count: a large window
+    // would otherwise stay green until 70% of it, hundreds of thousands of tokens on.
+    let (fill, style) = if matches!(percent, Some(90..)) || used.is_some_and(|used| used >= RED_AT) {
+        (Color::Red, Style::new().fg(Color::Red))
+    } else if matches!(percent, Some(70..)) || used.is_some_and(|used| used >= YELLOW_AT) {
+        (Color::Yellow, Style::new().fg(Color::Yellow))
+    } else {
+        (Color::Green, dim())
     };
     let mut spans = Vec::new();
     if let Some(percent) = percent {
@@ -118,11 +127,6 @@ pub fn usage(context: Option<(u64, Option<u64>)>, cost: Option<f64>) -> Vec<Span
             "┄".repeat(7)
         } else {
             format!("{}╸{}", "━".repeat(covered - 1), "┄".repeat(7 - covered))
-        };
-        let fill = match percent {
-            90.. => Color::Red,
-            70.. => Color::Yellow,
-            _ => Color::Green,
         };
         spans.push(Span::styled(bar, Style::new().fg(fill)));
         spans.push(Span::raw("  "));
@@ -239,6 +243,18 @@ mod tests {
         assert_eq!(text(&usage(Some((300, Some(200))), None)), "━━━━━━╸  100%");
         assert_eq!(text(&usage(None, None)), "–");
         assert_eq!(text(&usage(Some((5, None)), None)), "–");
+        // Yellow and red at the lower of the share and an absolute count.
+        let fill = |used, window| usage(Some((used, Some(window))), None)[0].style.fg;
+        assert_eq!(fill(271_999, 1_000_000), Some(Color::Green));
+        assert_eq!(fill(272_000, 1_000_000), Some(Color::Yellow));
+        assert_eq!(fill(499_999, 1_000_000), Some(Color::Yellow));
+        assert_eq!(fill(500_000, 1_000_000), Some(Color::Red));
+        assert_eq!(fill(69_999, 100_000), Some(Color::Green));
+        assert_eq!(fill(70_000, 100_000), Some(Color::Yellow));
+        assert_eq!(fill(89_999, 100_000), Some(Color::Yellow));
+        assert_eq!(fill(90_000, 100_000), Some(Color::Red));
+        // With no window known, the count alone colours the label.
+        assert_eq!(usage(Some((500_000, None)), None).last().unwrap().style.fg, Some(Color::Red));
     }
 
     #[test]
