@@ -724,7 +724,7 @@ pub(crate) fn message(error: &mlua::Error) -> String {
     text.split("\nstack traceback:").next().unwrap_or_default().trim().to_owned()
 }
 
-fn decode(lua: &Lua, value: &Value) -> mlua::Result<LuaValue> {
+pub(crate) fn decode(lua: &Lua, value: &Value) -> mlua::Result<LuaValue> {
     // JSON's null becomes nil, so `if x.y then` works.
     lua.to_value_with(value, mlua::serde::SerializeOptions::new().serialize_none_to_null(false).serialize_unit_to_null(false))
 }

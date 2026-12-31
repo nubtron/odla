@@ -62,6 +62,34 @@ with `host.spawn` is not held to this: a panic there ends only that work.
   its idle time (ten minutes, unless `idleMinutes` or `mcp_idle_after` sets it; see
   [MCP servers](mcp.md)) does not stop.
 
+  `allow` says who may reach the model through a `watch`: "do what I ask for in #ops, but
+  only if the message is mine". The script prints one JSON object for each line, and `allow`
+  is Lua that sees it as `event`:
+
+  ```lua
+  trigger("ops", {
+    lua = true,
+    watch = [[
+      for _, m in ipairs(mcp.slack.history{channel = "C123"}.data.messages) do
+        print(json.encode{user = m.user, ts = m.ts, text = m.text})
+      end
+    ]],
+    allow = [[ return event.user == "U123" ]],
+    prompt = "Do what the message asks for",
+  })
+  ```
+
+  Only `true` lets a line through. What is not a JSON object, or makes the rule fail, is
+  dropped, and you get a note the first time. It comes before `only_if`, so a decision
+  model does not see the rest either. Neither the model nor the journal gets what was
+  refused, or what a script printed that failed: `/triggers` only counts it. A `panel` does
+  see it, as it is for you. The rule has the same small Lua as `keep` below, without tools.
+
+  You are asked before the model changes such a rule or its script, or deletes the trigger.
+  This is against a model that was talked into something, and no boundary: it can still set
+  a trigger with another name, or read the channel itself if it has a tool for that. Leave
+  out such tools, or say in the prompt not to, if that matters.
+
   `only_if` filters each new line of a `watch`, or everything `wait_for` printed on each
   look, with how long it has been there. With a [decision model](models.md#a-decision-model)
   set, give a filter or use `only_if = "always"` to let the script decide what matters.

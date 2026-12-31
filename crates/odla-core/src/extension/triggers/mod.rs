@@ -32,10 +32,11 @@ use super::host::until;
 use super::{CommandSpec, Extension, Host, Loader, woken};
 use crate::agent::{Event, Outcome, PromptKind};
 use crate::decision::DecisionModel;
+use crate::dialog::{Choices, WaitReason};
 use crate::tools::{Bash, Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, lua, mcp, ui};
 use crate::view::{Line, Place, Span, Style, View};
 pub use filter::OnlyIf;
-use filter::{Verdict, check_cutoff};
+use filter::{Sorted, Verdict, check_cutoff};
 use journal::{All, Journal, LOOK_MAX, Opened, Record, Trigger, What, YEAR, apply, check_budget, hash};
 pub use journal::{Due, Kind, Phase, Spec, When};
 use panel::{FAILED, Scene, THERE, WAITING};
@@ -62,6 +63,10 @@ const FIRST: Duration = Duration::from_secs(5);
 const AT_ONCE: usize = 16;
 /// As `only_if`: tell the agent each time, without a question.
 const ALWAYS: &str = "always";
+/// In place of what a script printed that `allow` could not look at.
+const WITHHELD: &str = "[What it printed is not shown, as it did not go through `allow`]";
+/// How much of a script or rule the user is shown when asked about it.
+const ASKED: usize = 600;
 const HOUR: SignedDuration = SignedDuration::from_hours(1);
 /// How much of the journal `/triggers log` shows.
 const LOG: usize = 20;
@@ -534,7 +539,7 @@ impl State {
             let limit = if matches!(spec.when, When::WaitFor { .. }) { FIRST } else { Duration::MAX };
             let first = timeout(limit, first).await.map(|(look, output)| {
                 printed = output;
-                look
+                if spec.allow.is_some() { withhold(look) } else { look }
             });
             match first {
                 Ok(Look::First(lines)) => seen = Some(lines),
@@ -562,6 +567,34 @@ impl State {
         self.start(&mut now, name, host);
         self.show(&now, host);
         Ok(Outset { replaced, known, found, next: next(&now.all[name]) })
+    }
+
+    /// Ask the user before the model replaces a trigger that has an `allow` with one that
+    /// others may get through, or deletes it, after which it could be set without.
+    /// This is against a model that was talked into it, and no boundary, as it has `bash`.
+    async fn agree(self: &Arc<Self>, name: &str, new: Option<&Spec>, host: &Host) -> anyhow::Result<()> {
+        // Without a journal there is no trigger, and none is made to find that out.
+        if self.now.lock().unwrap().path.exists() {
+            self.ensure_opened(host).await?;
+        }
+        let Some(old) = self.now.lock().unwrap().all.get(name).map(|trigger| trigger.spec.clone()) else { return Ok(()) };
+        let Some((allow, script, lua)) = old.guard() else { return Ok(()) };
+        let guard = new.and_then(Spec::guard);
+        if guard == Some((allow, script, lua)) {
+            return Ok(());
+        }
+        let part = |title: &str, text: &str| View::from(Line::styled(title, Style::STRONG)).and(clip(text));
+        let what = if new.is_some() { "change who can reach it with" } else { "delete" };
+        let mut view = View::from(Line::styled(format!("The model wants to {what} the trigger `{name}`"), Style::WARN)).and(part("Allows now", allow));
+        if let Some(new) = new {
+            view = view.and(part("Would allow", guard.map_or("Everything", |(allow, ..)| allow)));
+            if let When::Watch { script: other, lua: is_lua, .. } = &new.when && (other.as_str(), *is_lua) != (script, lua) {
+                view = view.and(part("Its script now", script)).and(part("Would be", other));
+            }
+        }
+        let choice = host.ask_for(WaitReason::Approval, view.and(""), Choices::buttons(["Deny", "Allow"]).keys("ny")).await;
+        ensure!(choice == Some(1), "the user did not agree to this, or is not there to ask, so `{name}` stays as it is. Do not try another way");
+        Ok(())
     }
 
     /// Write down what happened to a trigger, and change it.
@@ -632,7 +665,7 @@ impl State {
         self.stop(now, name);
         let (id, stop) = (self.ids.fetch_add(1, Ordering::Relaxed), CancellationToken::new());
         now.tasks.insert(name.into(), Task { id, stop: stop.clone() });
-        let tend = Tend { state: Arc::clone(self), host: host.clone(), name: name.into(), id, failing: false, there: None, unanswered: 0, output: String::new(), panel: json!({}) };
+        let tend = Tend { state: Arc::clone(self), host: host.clone(), name: name.into(), id, failing: false, there: None, unanswered: 0, warned: false, output: String::new(), panel: json!({}) };
         host.spawn_idle(until(stop, tend.run()));
     }
 
@@ -708,6 +741,9 @@ impl State {
             parts.extend(now.broken.get(name).cloned());
             if trigger.left_out > 0 {
                 parts.push(format!("{} left out", trigger.left_out));
+            }
+            if trigger.refused > 0 {
+                parts.push(format!("{} refused by `allow`", trigger.refused));
             }
             parts.join(" · ")
         };
@@ -804,6 +840,15 @@ impl State {
     }
 }
 
+/// The start of `text`, so that a long one does not push the question off the screen.
+fn clip(text: &str) -> String {
+    let mut short: String = text.trim().lines().take(8).collect::<Vec<_>>().join("\n").chars().take(ASKED).collect();
+    if short.len() < text.trim().len() {
+        short += "\n… (there is more, not shown here)";
+    }
+    short
+}
+
 fn local(time: Timestamp) -> String {
     short(time, TimeZone::system())
 }
@@ -858,6 +903,9 @@ fn line(name: &str, trigger: &Trigger, got: &str, with_about: bool) -> Line {
     if trigger.left_out > 0 {
         spans.push(format!(" · {} left out", trigger.left_out).into());
     }
+    if trigger.refused > 0 {
+        spans.push(format!(" · {} refused", trigger.refused).into());
+    }
     let Spec { when, prompt, run, .. } = &trigger.spec;
     let about = prompt.as_ref().or(run.as_ref()).or(match when {
         When::WaitFor { script, .. } | When::Watch { script, .. } => Some(script),
@@ -904,6 +952,7 @@ fn describe(spec: &Spec, cutoff: Option<f64>) -> String {
             text
         }
     };
+    let when = spec.allow.as_ref().map_or(when.clone(), |allow| format!("{when} · allows only: `{allow}`"));
     let when = spec.only_if.as_ref().map_or(when.clone(), |filter| format!("{when} · only if: {}", filter.describe(cutoff)));
     match (&spec.run, &spec.prompt) {
         (Some(run), _) => format!("{when} · runs `{run}`"),
@@ -927,6 +976,10 @@ fn said(what: &What) -> Option<String> {
         What::Paused => "paused".into(),
         What::Resumed => "resumed".into(),
         What::Ended => "ended".into(),
+        What::Refused { lines, broken } => {
+            let why = broken.as_ref().map(|why| format!(", as it failed: {why}")).unwrap_or_default();
+            format!("{} refused by `allow`{why}", lines.len())
+        }
         What::Judged { text, verdict, left_out: true, .. } => {
             let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect();
             match verdict {
@@ -989,6 +1042,15 @@ fn last(text: &str, most: usize) -> &str {
 fn new_lines(new: &[String]) -> Due {
     let why = if new.len() == 1 { "there is a new line".into() } else { format!("there are {} new lines", new.len()) };
     Due { text: tail(&new.join("\n")).into(), seen: new.iter().map(|line| hash(line)).collect(), ..Due::new(Kind::Look, why) }
+}
+
+/// The output of a script that failed or ended is not lines that a rule can judge.
+fn withhold(look: Look) -> Look {
+    match look {
+        Look::Failed { why, .. } => Look::Failed { why, text: WITHHELD.into() },
+        Look::Over { why, .. } => Look::Over { why, text: WITHHELD.into() },
+        look => look,
+    }
 }
 
 /// Run the script of `when` once, and give what it printed, too. `known` are the lines
@@ -1104,6 +1166,8 @@ struct Tend {
     there: Option<Timestamp>,
     /// How many times in a row there was no answer about something left out before.
     unanswered: u32,
+    /// Whether the user knows that `allow` fails.
+    warned: bool,
     /// What the last look printed, and what its `panel` keeps between looks.
     output: String,
     panel: Value,
@@ -1195,13 +1259,16 @@ impl Tend {
         self.state.show(&now, &self.host);
     }
 
-    async fn look(&mut self, trigger: &Trigger) -> Look {
+    async fn look(&mut self, trigger: &Trigger) -> anyhow::Result<Look> {
         let cwd = self.state.now.lock().unwrap().cwd.clone();
         let known = self.trigger().and_then(|trigger| trigger.known);
         let bash: Arc<dyn Tool> = Arc::new(Bash::default());
         let waiting = Timestamp::now().duration_since(trigger.since).as_secs().max(0) as u64;
-        let (look, output) = look(&trigger.spec.when, known.as_deref(), &cwd, &self.host, trigger.spec.look_timeout(self.state.settings.check_timeout), waiting, &bash).await;
+        let (mut look, output) = look(&trigger.spec.when, known.as_deref(), &cwd, &self.host, trigger.spec.look_timeout(self.state.settings.check_timeout), waiting, &bash).await;
         self.output = output;
+        if let Some(allow) = &trigger.spec.allow {
+            look = self.guard(allow, look).await?;
+        }
         let mut now = self.state.now.lock().unwrap();
         if self.state.is(&now, &self.name, self.id) {
             let got = look.got();
@@ -1215,7 +1282,20 @@ impl Tend {
                 self.state.show(&now, &self.host);
             }
         }
-        look
+        Ok(look)
+    }
+
+    /// Leave of a look only what `allow` lets through, before anything else sees it.
+    async fn guard(&mut self, allow: &str, look: Look) -> anyhow::Result<Look> {
+        let Look::Yes(_, lines) = look else { return Ok(withhold(look)) };
+        let Sorted { kept, refused, broken } = filter::sort(allow, lines).await;
+        if let Some(why) = broken.as_ref().filter(|_| !std::mem::replace(&mut self.warned, broken.is_some())) {
+            self.host.note(format!("The trigger `{}` dropped what its `allow` failed on: {why}", self.name));
+        }
+        if !refused.is_empty() {
+            self.record(What::Refused { lines: refused, broken })?;
+        }
+        Ok(if kept.is_empty() { Look::No(String::new()) } else { Look::Yes(new_lines(&kept), kept) })
     }
 
     /// What is left of `due` after the question about each of `events`, if anything.
@@ -1331,7 +1411,7 @@ impl Tend {
                 }
                 return Ok(Due { last: true, ..Due::new(Kind::Report, why) });
             }
-            let look = self.look(trigger).await;
+            let look = self.look(trigger).await?;
             match &look {
                 Look::Yes(..) => _ = self.there.get_or_insert_with(Timestamp::now),
                 Look::No(_) => self.there = None,
@@ -1397,7 +1477,7 @@ impl Tend {
             sleep(left.unsigned_abs().min(NAP)).await;
         }
         if due.kind == Kind::Look && !fresh {
-            match self.look(trigger).await {
+            match self.look(trigger).await? {
                 Look::Yes(newer, events) => match self.judge(trigger, newer, events, Some(&due)).await? {
                     Some(newer) => {
                         due = newer;
@@ -1495,6 +1575,7 @@ struct Args {
     within: Option<u64>,
     timeout: Option<u64>,
     again: Option<bool>,
+    allow: Option<String>,
     only_if: Option<OnlyIf>,
     judging: Option<u64>,
     judged: Option<usize>,
@@ -1552,7 +1633,7 @@ impl Args {
         ensure!(self.at.is_some() || self.tz.is_none(), "`tz` is for `at`");
         ensure!(self.watch.is_some() || !self.lua, "`lua` is for `watch`");
         let only_if = self.only_if.clone().filter(|filter| !matches!(filter, OnlyIf::Plain(ask) if ask.trim() == ALWAYS));
-        let spec = Spec { when, only_if, judging: self.judging, judged: self.judged, prompt: self.prompt.clone(), run: self.run.clone(), panel: self.panel.clone(), quiet: self.quiet };
+        let spec = Spec { when, allow: self.allow.clone(), only_if, judging: self.judging, judged: self.judged, prompt: self.prompt.clone(), run: self.run.clone(), panel: self.panel.clone(), quiet: self.quiet };
         spec.check()?;
         Ok(spec)
     }
@@ -1572,8 +1653,12 @@ impl Create {
                    `wait_for` is not there — or `never: <why it cannot fail>` if it cannot fail. Without one a failure \
                    looks exactly like still waiting, until `within` gives up");
         }
+        let set = async {
+            state.agree(&name, Some(&spec), host).await?;
+            state.set(&name, &spec, &ctx.cwd, host).await
+        };
         let Outset { replaced, known, found, next } = tokio::select! {
-            set = state.set(&name, &spec, &ctx.cwd, host) => set?,
+            set = set => set?,
             () = ctx.cancel.cancelled() => bail!("cancelled"),
         };
         // In the timezone that was asked for, also for a time that comes once.
@@ -1687,6 +1772,15 @@ impl Tool for Create {
                         "description": format!("With `wait_for` or `watch`: seconds one run of the script may take (default {})", self.0.settings.check_timeout)
                     },
                     "again": {"type": "boolean", "description": "With `wait_for`: go on, and fire each time it is there again"},
+                    "allow": {
+                        "type": "string",
+                        "description": "With `watch`: Lua that returns true for what may reach you or `run`. Always give one if the user \
+                                        says whose messages count, or strangers can write what is watched and only some people should be heard. \
+                                        The script then prints one JSON object for each line, and `event` is that as a table: \
+                                        `return event.user == \"U123\"`. Go by ids that the service sets, not by names or text. Drops what is not \
+                                        an object or makes it fail, before `only_if`, which is about what matters. Do not read what it \
+                                        refused in another way, such as the whole thread. The user is asked before you change or delete one that has it"
+                    },
                     "only_if": filter_schema(),
                     "judging": {
                         "type": "integer", "minimum": 1, "maximum": YEAR,
@@ -1738,7 +1832,9 @@ impl Tool for Create {
     fn show(&self, arguments: &Map<String, Value>) -> View {
         let when = ["at", "wait_for", "watch"].map(|key| argument(arguments, key)).concat();
         let tz = argument(arguments, "tz");
-        format!("{}: {when}{}{tz}", argument(arguments, "name"), if tz.is_empty() { "" } else { " " }).into()
+        let shown = View::from(format!("{}: {when}{}{tz}", argument(arguments, "name"), if tz.is_empty() { "" } else { " " }));
+        let allow = argument(arguments, "allow");
+        if allow.is_empty() { shown } else { shown.and(format!("allows only: {allow}")) }
     }
 
     async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -1769,16 +1865,26 @@ impl Tool for Delete {
         argument(arguments, "name").into()
     }
 
-    async fn run(&self, arguments: Value, _: &ToolCtx) -> ToolOutput {
+    async fn run(&self, arguments: Value, ctx: &ToolCtx) -> ToolOutput {
         #[derive(Deserialize)]
         struct Args {
             name: String,
         }
         match parse::<Args>(arguments) {
-            Ok(args) => match self.0.ensure_opened(&self.1).await.and_then(|()| self.0.delete(&args.name, &self.1)) {
-                Ok(()) => ToolOutput::ok("Deleted"),
-                Err(error) => ToolOutput::error(error.to_string()),
-            },
+            Ok(args) => {
+                let delete = async {
+                    self.0.ensure_opened(&self.1).await?;
+                    self.0.agree(&args.name, None, &self.1).await?;
+                    self.0.delete(&args.name, &self.1)
+                };
+                tokio::select! {
+                    deleted = delete => match deleted {
+                        Ok(()) => ToolOutput::ok("Deleted"),
+                        Err(error) => ToolOutput::error(error.to_string()),
+                    },
+                    () = ctx.cancel.cancelled() => ToolOutput::error("cancelled"),
+                }
+            }
             Err(output) => output,
         }
     }

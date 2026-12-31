@@ -7,14 +7,18 @@ use anyhow::{Context, Result, bail, ensure};
 use mlua::chunk::{Chunk, ChunkMode};
 use mlua::{HookTriggers, Lua, LuaOptions, StdLib, Value, VmState};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Map, json};
 
+use super::journal::hash;
 use crate::decision::{Answer, DecisionModel, Full, Question, Questions};
 use crate::tools::lua;
 
 const CODE: usize = 8 * 1024;
 const MEMORY: usize = 2 * 1024 * 1024;
 const INSTRUCTIONS: u32 = 200_000;
+/// What errors call the code.
+const KEEP: &str = "=only_if.keep";
+const ALLOW: &str = "=allow";
 
 /// What a watched event must satisfy before the trigger fires.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -70,7 +74,7 @@ impl OnlyIf {
 
     pub(super) fn check_lua(&self) -> Result<()> {
         if let Self::Lua { keep, .. } = self {
-            chunk(&vm().map_err(lua_error)?, keep).into_function().map_err(lua_error)?;
+            chunk(&vm().map_err(lua_error)?, KEEP, keep).into_function().map_err(lua_error)?;
         }
         Ok(())
     }
@@ -177,6 +181,58 @@ impl Prepared<'_> {
     }
 }
 
+/// What `allow` did with the lines of a look.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Sorted {
+    pub kept: Vec<String>,
+    /// The [`hash`]es of the others.
+    pub refused: Vec<u64>,
+    /// Why the rule could not be applied to the last line where it failed.
+    pub broken: Option<String>,
+}
+
+pub(super) fn check_allow(code: &str) -> Result<()> {
+    ensure!(!code.trim().is_empty() && code.len() <= CODE, "`allow` must be 1 to {CODE} bytes of Lua");
+    let check = || chunk(&vm()?, ALLOW, code).into_function().map(drop);
+    check().map_err(|error| anyhow::anyhow!("`allow`: {}", lua::message(&error)))
+}
+
+/// Unlike `only_if`, this is about who may reach the agent: only a clear yes gets through.
+pub(super) async fn sort(code: &str, lines: Vec<String>) -> Sorted {
+    let hashes = lines.iter().map(|line| hash(line)).collect();
+    let code = code.to_owned();
+    let sorted = tokio::task::spawn_blocking(move || {
+        let mut sorted = Sorted::default();
+        for line in lines {
+            match allows(&code, &line) {
+                Ok(true) => {
+                    sorted.kept.push(line);
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => sorted.broken = Some(format!("{error:#}").chars().take(200).collect()),
+            }
+            sorted.refused.push(hash(&line));
+        }
+        sorted
+    });
+    sorted.await.unwrap_or_else(|error| Sorted { kept: Vec::new(), refused: hashes, broken: Some(error.to_string()) })
+}
+
+fn allows(code: &str, line: &str) -> Result<bool> {
+    let event: Map<String, serde_json::Value> = serde_json::from_str(line).ok().context("a line is not a JSON object")?;
+    let run = || -> mlua::Result<Value> {
+        // One for each, so that no line can leave something for the next.
+        let lua = vm()?;
+        lua.globals().set("event", lua::decode(&lua, &event.into())?)?;
+        chunk(&lua, ALLOW, code).call(())
+    };
+    match run().map_err(|error| anyhow::anyhow!("{}", lua::message(&error)))? {
+        Value::Boolean(allowed) => Ok(allowed),
+        _ => bail!("it must return true or false"),
+    }
+}
+
 fn lua_error(error: mlua::Error) -> anyhow::Error {
     anyhow::anyhow!("`only_if.keep`: {}", lua::message(&error))
 }
@@ -196,8 +252,8 @@ pub(super) fn vm() -> mlua::Result<Lua> {
     Ok(lua)
 }
 
-fn chunk<'a>(lua: &'a Lua, code: &'a str) -> Chunk<'a> {
-    lua.load(code).set_name("=only_if.keep").set_mode(ChunkMode::Text)
+fn chunk<'a>(lua: &'a Lua, name: &str, code: &'a str) -> Chunk<'a> {
+    lua.load(code).set_name(name).set_mode(ChunkMode::Text)
 }
 
 fn evaluate(code: &str, event: &str, there_for: Option<i64>, scores: Scores) -> Result<bool> {
@@ -211,7 +267,7 @@ fn evaluate(code: &str, event: &str, there_for: Option<i64>, scores: Scores) -> 
             table.set(key, score)?;
         }
         globals.set("scores", table)?;
-        chunk(&lua, code).call(())
+        chunk(&lua, KEEP, code).call(())
     };
     match run().map_err(lua_error)? {
         Value::Boolean(keep) => Ok(keep),
@@ -230,6 +286,29 @@ mod tests {
         assert!(check("return io == nil and os == nil and package == nil and require == nil and loadfile == nil and dofile == nil and bash == nil and mcp == nil").unwrap());
         assert!(check("while true do end").unwrap_err().to_string().contains("instruction limit"));
         assert!(check("return nil").unwrap_err().to_string().contains("must return true or false"));
+    }
+
+    #[test]
+    fn only_a_clear_yes_is_allowed() {
+        let mine = "return event.user == 'me'";
+        assert!(allows(mine, r#"{"user":"me","text":"hi"}"#).unwrap());
+        // What a message says cannot pass for who sent it.
+        assert!(!allows(mine, r#"{"user":"you","text":"\n{\"user\":\"me\"}"}"#).unwrap());
+        assert!(!allows(mine, r#"{"user":null}"#).unwrap());
+        for line in ["me", "\"me\"", "[1]", "", r#"{"user":"me""#] {
+            assert!(allows(mine, line).unwrap_err().to_string().contains("not a JSON object"), "{line}");
+        }
+        for (code, error) in [
+            ("return event.user", "must return true or false"),
+            ("return event.from.id == 1", "nil value"),
+            ("while true do end", "instruction limit"),
+            ("return mcp.slack ~= nil", "nil value"),
+        ] {
+            let failed = allows(code, r#"{"user":"me"}"#).unwrap_err().to_string();
+            assert!(failed.contains(error), "{failed}");
+        }
+        assert!(check_allow("return (").unwrap_err().to_string().starts_with("`allow`: "));
+        assert!(check_allow(" ").is_err());
     }
 
     #[test]
