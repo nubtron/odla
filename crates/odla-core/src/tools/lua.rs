@@ -62,6 +62,12 @@ pub struct Call {
 #[derive(Deserialize)]
 struct Args {
     code: String,
+    /// Globals to set before it runs, for a script that needs a scene of its own.
+    #[serde(default)]
+    globals: Map<String, Value>,
+    /// Give the first value it returns as `data`, instead of printing it.
+    #[serde(default)]
+    capture: bool,
 }
 
 /// Whether a tool of this name runs scripts.
@@ -347,6 +353,8 @@ enum Message {
 struct Job {
     id: u64,
     code: String,
+    globals: Map<String, Value>,
+    capture: bool,
     output: PathBuf,
     images: Images,
     /// Calls to run together. Closed when the script ends.
@@ -369,8 +377,8 @@ fn add_image(images: &Images, name: String, text: String) -> bool {
     fits
 }
 
-/// How a script ended, whether its globals are gone, and its `os.exit` code if any.
-type End = (Result<(), String>, bool, Option<i32>);
+/// How a script ended, whether its globals are gone, its `os.exit` code if any, and what it returned.
+type End = (Result<(), String>, bool, Option<i32>, Option<Value>);
 
 impl Runtime {
     /// For an agent that goes on with these messages.
@@ -438,7 +446,7 @@ fn start(tools: Vec<ToolSpec>, cwd: PathBuf) -> std::io::Result<Engine> {
                 Ok(state) if state.serve() => {}
                 Ok(_) => break,
                 Err(error) => match scripts.next() {
-                    Some(Message::Start(job)) => drop(job.end.send((Err(message(&error)), true, None))),
+                    Some(Message::Start(job)) => drop(job.end.send((Err(message(&error)), true, None, None))),
                     Some(_) => {}
                     None => break,
                 },
@@ -483,7 +491,7 @@ where
     let (calls_tx, mut batches) = mpsc::unbounded_channel();
     let (end_tx, mut end) = oneshot::channel();
     let images = Images::default();
-    let job = Job { id, code: args.code, output: output.path().to_owned(), images: Arc::clone(&images), calls: calls_tx, stop: stop.token.clone(), end: end_tx };
+    let job = Job { id, code: args.code, globals: args.globals, capture: args.capture, output: output.path().to_owned(), images: Arc::clone(&images), calls: calls_tx, stop: stop.token.clone(), end: end_tx };
     if engine.messages.send(Message::Start(job)).is_err() {
         runtime.forget(&engine);
         return ToolOutput::error("Lua thread stopped; globals reset");
@@ -497,6 +505,7 @@ where
     let mut got = 0;
     let mut reset = runtime.lost.swap(false, Ordering::Relaxed).then_some("[Lua started anew: globals of scripts before this one are gone]\n");
     let mut exit_code = None;
+    let mut returned = None;
     let failure = loop {
         tokio::select! {
             biased;
@@ -504,8 +513,9 @@ where
             calls = batches.recv() => {
                 let Some(calls) = calls else {
                     break match (&mut end).await {
-                        Ok((result, full, code)) => {
+                        Ok((result, full, code, value)) => {
                             exit_code = code;
+                            returned = value;
                             reset = full.then_some("[Lua globals reset: retained memory exceeded 8 MiB]\n").or(reset);
                             result.err()
                         }
@@ -582,7 +592,7 @@ where
     // In the order of the images, whatever the script printed.
     text += &shown.join("\n");
     let Some(failure) = failure else {
-        return ToolOutput { images, ..ToolOutput::ok(text) };
+        return ToolOutput { images, data: returned.map(Arc::new), ..ToolOutput::ok(text) };
     };
     if !shown.is_empty() {
         text.push('\n');
@@ -599,7 +609,7 @@ where
         text = capped(text, max);
     }
     // As a bash command: `os.exit(2)` is exit code 2, not only a failure.
-    ToolOutput { images, exit_code, ..ToolOutput::error(text) }
+    ToolOutput { images, data: returned.map(Arc::new), exit_code, ..ToolOutput::error(text) }
 }
 
 /// `text` cut to `max` like the output of a command, as [`printed`] cuts a file.
@@ -692,12 +702,22 @@ pub(crate) fn syntax(codes: &[&str]) -> Result<(), String> {
     let lua = Lua::new_with(StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8, LuaOptions::default()).map_err(|error| message(&error))?;
     lua.set_memory_limit(MAX_MEMORY).map_err(|error| message(&error))?;
     for (code, number) in codes.iter().zip(1..) {
-        let loaded = lua.load(*code).set_name("=script").set_mode(mlua::chunk::ChunkMode::Text).into_function();
-        if let Err(error) = loaded {
-            return Err(format!("[Script {number}, which failed]\n[{}]\nNo script of this call ran.", syntax_text(&error, code)));
+        if let Err(error) = compile_in(&lua, code) {
+            return Err(format!("[Script {number}, which failed]\n[{error}]\nNo script of this call ran."));
         }
     }
     Ok(())
+}
+
+/// Whether `code` compiles, without running it. `Err` is what Lua says.
+pub(crate) fn compile(code: &str) -> Result<(), String> {
+    let lua = Lua::new_with(StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8, LuaOptions::default()).map_err(|error| message(&error))?;
+    lua.set_memory_limit(MAX_MEMORY).map_err(|error| message(&error))?;
+    compile_in(&lua, code)
+}
+
+fn compile_in(lua: &Lua, code: &str) -> Result<(), String> {
+    lua.load(code).set_name("=script").set_mode(mlua::chunk::ChunkMode::Text).into_function().map(drop).map_err(|error| syntax_text(&error, code))
 }
 
 /// A failed load, with what is easily missed in quoted code, such as `a[b[0]]`.
@@ -750,6 +770,9 @@ struct Running {
     images: Images,
     /// Set by os.exit.
     exit: Cell<Option<i32>>,
+    /// Keep what the script returns as JSON, rather than print it.
+    capture: bool,
+    returned: RefCell<Option<Value>>,
 }
 
 struct Script {
@@ -824,7 +847,7 @@ impl Scripts {
                 Ok(Message::Stop(of)) if self.waiting.borrow().contains_key(&of) => {
                     let script = self.waiting.borrow_mut().remove(&of);
                     if let Some(script) = script {
-                        let _ = script.end.send((Err("stopped".into()), false, None));
+                        let _ = script.end.send((Err("stopped".into()), false, None, None));
                     }
                 }
                 Ok(message) => self.later.borrow_mut().push_back(message),
@@ -942,18 +965,27 @@ impl State {
     fn start(&self, job: Job) -> bool {
         let load = || {
             let main = self.lua.load(&job.code).set_name("=script").set_mode(mlua::chunk::ChunkMode::Text).into_function()?;
+            if !job.globals.is_empty() {
+                let globals = self.lua.globals();
+                for (key, value) in &job.globals {
+                    globals.set(key.as_str(), decode(&self.lua, value)?)?;
+                }
+            }
             let place = self.lua.create_table()?;
             place.set("path", job.output.as_path())?;
             Ok((self.lua.create_thread(main)?, place))
         };
         match load() {
             Ok((coroutine, place)) => {
-                let running = Rc::new(Running { id: job.id, code: job.code, calls: job.calls, stop: job.stop, images: job.images, exit: Cell::new(None) });
+                let running = Rc::new(Running {
+                    id: job.id, code: job.code, calls: job.calls, stop: job.stop, images: job.images,
+                    exit: Cell::new(None), capture: job.capture, returned: RefCell::default(),
+                });
                 self.go_on(Script { running, coroutine, place, end: job.end }, None)
             }
             Err(error) => {
                 let text = syntax_text(&error, &job.code);
-                let _ = job.end.send((Err(text), false, None));
+                let _ = job.end.send((Err(text), false, None, None));
                 false
             }
         }
@@ -989,7 +1021,14 @@ impl State {
             };
         }
         if returned.iter().any(|value| !value.is_nil()) {
-            self.lua.globals().get::<mlua::Function>("print")?.call::<()>(returned)?;
+            if script.running.capture {
+                if let Some(value) = returned.iter().find(|value| !value.is_nil()) {
+                    let value = to_json(&self.lua, value.clone())?;
+                    *script.running.returned.borrow_mut() = Some(value);
+                }
+            } else {
+                self.lua.globals().get::<mlua::Function>("print")?.call::<()>(returned)?;
+            }
         }
         Ok(false)
     }
@@ -1000,10 +1039,11 @@ impl State {
             let _ = stdout.call_method::<()>("close", ());
         }
         let code = running.exit.get();
+        let returned = running.returned.borrow_mut().take();
         drop((running, coroutine, place));
         // Others that are paused would lose more than their globals.
         let full = (self.lua.gc_collect().is_err() || self.lua.used_memory() > MAX_KEPT) && self.scripts.waiting.borrow().is_empty();
-        let _ = end.send((result, full, code));
+        let _ = end.send((result, full, code, returned));
         full
     }
 }
@@ -1078,6 +1118,27 @@ mod tests {
         let output = script(dir, code, &CancellationToken::new()).await;
         assert!(output.is_error, "{}", output.text);
         output.text
+    }
+
+    #[tokio::test]
+    async fn a_script_can_get_globals_and_give_back_what_it_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = builtin(false);
+        let runtime = Runtime::default();
+        let cancel = CancellationToken::new();
+        let output = run(
+            json!({"code": "count = count + 1 return {seen = count, list = {1, 2}}", "globals": {"count": 4}, "capture": true}),
+            &tools,
+            dir.path(),
+            &runtime,
+            &cancel,
+            true,
+            |_| async { vec![] },
+        )
+        .await;
+        assert!(!output.is_error, "{}", output.text);
+        assert_eq!(output.text, "");
+        assert_eq!(output.data.as_deref(), Some(&json!({"seen": 5, "list": [1, 2]})));
     }
 
     #[tokio::test]

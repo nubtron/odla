@@ -90,8 +90,8 @@ fn what_is_shown_stays_so_after_a_reload() {
     }
     let reload = |times: usize| {
         term.keys("/reload-quick\r");
-        eventually("another odla goes on", || std::fs::read_to_string(home.path("builds")).is_ok_and(|builds| builds.lines().count() == times));
-        term.until("it is ready", |grid| !grid.screen().contains("Reloading Odla") && grid.all().contains("glm-5.3-flash 1M ") && grid.all().contains("LAST-LINE"));
+        // Said by the new one: a key for the one before would be lost.
+        term.shows(&[(RELOADED, times)]);
         term.listens();
     };
     // Without results, and with thinking.

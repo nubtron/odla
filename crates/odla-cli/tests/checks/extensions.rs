@@ -337,6 +337,20 @@ fn a_trigger_has_a_panel() {
 }
 
 #[test]
+fn a_panel_has_the_tools_of_the_session() {
+    let home = Home::new(QUICK);
+    file(&home, "note", "look");
+    file(&home, "tools.lua", r#"
+        trigger("tools", {wait_for = "exit 1", fail_for = "never: a test", prompt = "Say it", panel = [[
+            local text = read("note"):gsub("\n", "")
+            return {fields = {{"note", text .. bash("printf hi").output}}}
+        ]]})"#);
+    let term = open(&home, &[]);
+    term.keys("lua:dofile(\"tools.lua\")\r");
+    term.shows(&[("• tools  waiting", 1), ("note lookhi", 1)]);
+}
+
+#[test]
 fn the_list_of_triggers_says_what_was_found() {
     let home = Home::new(QUICK);
     file(&home, "status", "waiting for checks\n");

@@ -106,7 +106,8 @@ pub enum Start {
 /// What this process was until now.
 pub enum Before {
     Nothing,
-    Reload,
+    /// Reloaded, and whether another odla asked for it: such a reload says nothing.
+    Reload(bool),
     /// Asleep, and whether woken only for a new size: wrap again, then sleep again.
     Asleep(Seen, bool),
 }
@@ -246,7 +247,8 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     if matches!((&start, &before), (Start::New, Before::Nothing)) && !is_child() {
         app.logo(prompt.is_none() && draft.is_none());
     }
-    app.show_context(!matches!(before, Before::Asleep(..)));
+    let by_other = matches!(before, Before::Reload(true));
+    app.show_context(!matches!(before, Before::Asleep(..)), !by_other);
     // What is noted above is not the replay's. A process that replaces this one
     // in the same terminal, as a reload does, drops the replay and keeps these:
     // the terminal still has the history, printed by the process before it.
@@ -269,9 +271,11 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     let resized = matches!(before, Before::Asleep(_, true));
     match before {
         Before::Nothing => {}
-        Before::Reload => {
+        Before::Reload(by_other) => {
             app.done.drain(noted..);
-            app.note("Reloaded Odla.", dim());
+            if !by_other {
+                app.note("Reloaded Odla.", dim());
+            }
             if let Some((build, quick)) = reload::without_ghost(&app.setup.cwd) {
                 app.reload = Some(Reload { build, quick, all: false, force: false, by_model: false, only_ghost: true });
             }
@@ -354,8 +358,8 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                 } else if !app.can_restart() {
                     continue;
                 }
-                if app.reload.is_none() && let Some((binary, _)) = app.restart.take() {
-                    raw = restart(raw, &mut app, &mut screen, &binary).await?;
+                if app.reload.is_none() && let Some((binary, asked)) = app.restart.take() {
+                    raw = restart(raw, &mut app, &mut screen, &binary, asked).await?;
                 }
             }
             _ = &mut signals.hangup => return Ok(()),
@@ -379,7 +383,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                         }
                     }
                     if force {
-                        raw = restart(raw, &mut app, &mut screen, &binary).await?;
+                        raw = restart(raw, &mut app, &mut screen, &binary, true).await?;
                     } else {
                         // What came in during the build, such as a trigger,
                         // may have started a turn.
@@ -498,8 +502,10 @@ async fn sign_in(
 }
 
 /// Go on with this session in `binary`. Returns only if that fails.
-async fn restart(raw: RawMode, app: &mut App, screen: &mut Screen<Stdout>, binary: &Path) -> anyhow::Result<RawMode> {
-    app.note("Odla installed. Reloading this session…", dim());
+async fn restart(raw: RawMode, app: &mut App, screen: &mut Screen<Stdout>, binary: &Path, announce: bool) -> anyhow::Result<RawMode> {
+    if announce {
+        app.note("Odla installed. Reloading this session…", dim());
+    }
     // Only what is in the editor goes along.
     app.keep_answers();
     app.unstash();
@@ -522,7 +528,7 @@ async fn restart(raw: RawMode, app: &mut App, screen: &mut Screen<Stdout>, binar
     drop(raw);
     app.setup.shared.host.close().await;
     app.setup.shared.mcp.close().await;
-    let error = reload::exec(binary, &app.setup, &app.session, draft.as_ref());
+    let error = reload::exec(binary, &app.setup, &app.session, draft.as_ref(), !announce);
     let raw = RawMode::enter()?;
     app.note(&format!("Could not reload {}: {error}", binary.display()), Style::new().fg(Color::Red));
     Ok(raw)
@@ -905,15 +911,17 @@ impl App {
     }
 
     /// Show counts at startup; /context names the files and servers behind them.
-    fn show_context(&mut self, problems: bool) {
+    fn show_context(&mut self, problems: bool, workspace: bool) {
         let files = context::load(&self.setup.cwd, self.setup.trusted());
         let skills = skills::load(&self.setup.cwd, self.setup.trusted());
         let counts = [("Instructions", files.len()), ("Skills", skills.found.len()), ("MCP", self.setup.shared.mcp.iter().count())];
         let counts = counts.into_iter().filter(|(_, n)| *n > 0).map(|(name, n)| format!("{name}: {n}")).collect::<Vec<_>>().join(" · ");
-        self.add(Item::Workspace {
-            path: clean(&home_relative(&self.setup.cwd)).replace('\n', " "),
-            branch: self.branch.as_deref().map(clean), counts,
-        });
+        if workspace {
+            self.add(Item::Workspace {
+                path: clean(&home_relative(&self.setup.cwd)).replace('\n', " "),
+                branch: self.branch.as_deref().map(clean), counts,
+            });
+        }
         self.show_problems(&skills.problems);
         let left_out = trust::files(&self.setup);
         if !self.setup.trusted() && !left_out.is_empty() {
@@ -1719,7 +1727,7 @@ impl App {
             Event::Warning(text) => self.note(&text, Style::new().fg(Color::Yellow)),
             Event::Note(text) => self.note(&text, dim()),
             Event::Restart(binary) => {
-                if !self.is_free() {
+                if self.restart.is_none() && !self.is_free() {
                     self.note("Another session installed a new Odla. This one reloads once it is free.", dim());
                 }
                 self.restart = Some((binary, false));
@@ -2294,7 +2302,7 @@ impl App {
                 self.open(Self::agent_config(&self.setup)?, self.setup.new_session(), Vec::new());
                 self.separator("New session.");
                 self.logo(true);
-                self.show_context(true);
+                self.show_context(true, true);
             }
             "context" => self.list_context(),
             "skills" => self.list_skills(),
@@ -2410,7 +2418,7 @@ impl App {
             return self.note(&format!("{error:#}"), Style::new().fg(Color::Red));
         }
         self.note(if self.setup.trusted() { "This project is trusted." } else { "This project is not trusted." }, dim());
-        self.show_context(true);
+        self.show_context(true, true);
     }
 
     fn answers_key(&mut self, key: KeyEvent) {

@@ -186,18 +186,21 @@ pub fn arguments(setup: &Setup, session: &Path) -> Vec<OsString> {
 /// Returns only if replacing the process fails. The draft, if any, is in a file
 /// with no name (`sleep::draft_file`), so its text is on no command line.
 #[cfg(not(unix))]
-pub fn exec(_binary: &Path, _setup: &Setup, _session: &Path, _draft: Option<&File>) -> std::io::Error {
+pub fn exec(_binary: &Path, _setup: &Setup, _session: &Path, _draft: Option<&File>, _by_other: bool) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Unsupported, "replacing the process is not supported on Windows")
 }
 
 #[cfg(unix)]
-pub fn exec(binary: &Path, setup: &Setup, session: &Path, draft: Option<&File>) -> std::io::Error {
+pub fn exec(binary: &Path, setup: &Setup, session: &Path, draft: Option<&File>, by_other: bool) -> std::io::Error {
     let mut command = std::process::Command::new(binary);
     command.current_dir(&setup.cwd).args(arguments(setup, session));
     if let Some(draft) = draft {
         command.arg(format!("--draft-fd={}", draft.as_raw_fd()));
     }
     command.arg("--reloaded");
+    if by_other {
+        command.arg("--by-other");
+    }
     command.exec()
 }
 
@@ -272,6 +275,7 @@ mod tests {
                     let mut args = arguments(&setup, session);
                     args.push("--draft-fd=7".into());
                     args.push("--reloaded".into());
+                    args.push("--by-other".into());
                     let cli = parse(&args);
                     assert_eq!(cli.model.as_deref(), Some(setup.model.name.as_str()), "{args:?}");
                     assert_eq!(cli.effort, Some(Effort::High), "{args:?}");
@@ -287,7 +291,7 @@ mod tests {
                     assert_eq!(cli.show_thinking, shows.thinking, "{args:?}");
                     assert_eq!((cli.compact, cli.hide_compact), (shows.compact, !shows.compact), "{args:?}");
                     assert_eq!(cli.draft_fd, Some(7), "{args:?}");
-                    assert!(cli.reloaded, "{args:?}");
+                    assert!(cli.reloaded && cli.by_other, "{args:?}");
                     assert!(cli.action.is_none() && cli.prompt.is_none(), "{args:?}");
                 }
             }
