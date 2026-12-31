@@ -20,6 +20,7 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("resume", "Choose a session to continue"),
     ("reload", "Rebuild and install Odla, then reopen this session once free (all, force)"),
     ("reload-quick", "The same with a less optimised build, in seconds (all, force)"),
+    #[cfg(unix)]
     ("sleep", "Take less memory until the next key or message"),
     ("jobs", "List what runs in the background, or stop one: stop <number>"),
     ("stats", "Show the token count, the cache and the speed of the last reply"),

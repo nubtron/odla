@@ -9,6 +9,8 @@ mod code;
 mod console;
 mod dialog;
 mod editor;
+#[cfg(windows)]
+pub mod handover;
 mod keys;
 mod logo;
 mod lua;
@@ -77,6 +79,9 @@ const FRAME: Duration = Duration::from_millis(33);
 /// How long the width must stay the same before everything is printed again, so
 /// that dragging the border of a pane does it once.
 const SETTLE: Duration = Duration::from_millis(100);
+/// How often to look whether keys are still listened for.
+#[cfg(windows)]
+const LISTEN: Duration = Duration::from_millis(250);
 const SPIN: Duration = Duration::from_millis(120);
 /// How long nothing has to happen before a restart that another odla asked for.
 const QUIET: Duration = Duration::from_secs(1);
@@ -193,12 +198,20 @@ type Inputs = mpsc::UnboundedReceiver<std::io::Result<Input>>;
 /// Read what is typed on a thread of its own. Once the terminal is gone, crossterm
 /// never returns from reading it, and here that must not keep a signal from ending
 /// odla. Its `EventStream` reads on the thread that polls it.
-fn read_inputs() -> Inputs {
+fn read_inputs() -> (Inputs, std::thread::JoinHandle<()>) {
     let (tx, inputs) = mpsc::unbounded_channel();
-    std::thread::spawn(move || {
+    let reader = std::thread::spawn(move || {
         #[cfg(windows)]
         let mut console = console::Console::default();
         loop {
+            // Ends once nobody listens: an odla that waits for the next one must not
+            // take its keys.
+            #[cfg(windows)]
+            while matches!(poll(LISTEN), Ok(false)) {
+                if tx.is_closed() {
+                    return;
+                }
+            }
             #[cfg(windows)]
             let input = console.next();
             #[cfg(unix)]
@@ -212,7 +225,7 @@ fn read_inputs() -> Inputs {
             }
         }
     });
-    inputs
+    (inputs, reader)
 }
 
 pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: Option<String>, before: Before) -> anyhow::Result<()> {
@@ -230,7 +243,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     while asks && poll(Duration::ZERO)? {
         read()?;
     }
-    let mut inputs = read_inputs();
+    let (mut inputs, reader) = read_inputs();
     let mut problem = None;
     if asks {
         let cwd = setup.cwd.clone();
@@ -287,6 +300,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
             if !by_other {
                 app.note("Reloaded Odla.", dim());
             }
+            #[cfg(unix)]
             if let Some((build, quick)) = reload::without_ghost(&app.setup.cwd) {
                 app.reload = Some(Reload { build, quick, all: false, force: false, by_model: false, only_ghost: true });
             }
@@ -370,7 +384,10 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                     continue;
                 }
                 if app.reload.is_none() && let Some((binary, asked)) = app.restart.take() {
-                    raw = restart(raw, &mut app, &mut screen, &binary, asked).await?;
+                    match restart(raw, &mut app, &mut screen, &binary, asked).await? {
+                        Some(still) => raw = still,
+                        None => return handed_over(inputs, reader),
+                    }
                 }
             }
             _ = &mut signals.hangup => return Ok(()),
@@ -394,7 +411,10 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                         }
                     }
                     if force {
-                        raw = restart(raw, &mut app, &mut screen, &binary, true).await?;
+                        match restart(raw, &mut app, &mut screen, &binary, true).await? {
+                            Some(still) => raw = still,
+                            None => return handed_over(inputs, reader),
+                        }
                     } else {
                         // What came in during the build, such as a trigger,
                         // may have started a turn.
@@ -512,14 +532,43 @@ async fn sign_in(
     })
 }
 
-/// Go on with this session in `binary`. Returns only if that fails.
-async fn restart(raw: RawMode, app: &mut App, screen: &mut Screen<Stdout>, binary: &Path, announce: bool) -> anyhow::Result<RawMode> {
+/// Once this is over, `main` starts the next odla. It is the one to get the keys.
+fn handed_over(inputs: Inputs, reader: std::thread::JoinHandle<()>) -> anyhow::Result<()> {
+    drop(inputs);
+    let _ = reader.join();
+    Ok(())
+}
+
+/// Go on with this session in `binary`. Returns if that fails, and on Windows with `None`
+/// when all here has to end first.
+async fn restart(raw: RawMode, app: &mut App, screen: &mut Screen<Stdout>, binary: &Path, announce: bool) -> anyhow::Result<Option<RawMode>> {
     if announce {
         app.note("Odla installed. Reloading this session…", dim());
     }
     // Only what is in the editor goes along.
     app.keep_answers();
     app.unstash();
+    #[cfg(windows)]
+    {
+        // Nothing is closed yet, so this odla can still go on.
+        if !binary.is_file() {
+            app.note(&format!("Could not reload {}: it is not there", binary.display()), Style::new().fg(Color::Red));
+            return Ok(Some(raw));
+        }
+        let mut arguments = reload::arguments(&app.setup, &app.session);
+        arguments.extend(reload::reloaded(!announce).map(Into::into));
+        let draft = (!app.editor.is_empty()).then(|| app.editor.text());
+        handover::set(handover::Next { binary: binary.into(), cwd: app.setup.cwd.clone(), arguments, draft });
+        screen.draw(terminal::size()?, &app.take_done(), &[])?;
+        screen.title(None)?;
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    exec(raw, app, screen, binary, announce).await
+}
+
+#[cfg(unix)]
+async fn exec(raw: RawMode, app: &mut App, screen: &mut Screen<Stdout>, binary: &Path, announce: bool) -> anyhow::Result<Option<RawMode>> {
     // Carried in a file with no name, made before anything is closed, so failing
     // to carry it leaves this odla running instead of failing at the `exec`.
     let draft = if app.editor.is_empty() {
@@ -529,7 +578,7 @@ async fn restart(raw: RawMode, app: &mut App, screen: &mut Screen<Stdout>, binar
             Ok(file) => Some(file),
             Err(error) => {
                 app.note(&format!("Could not reload {}: {error}", binary.display()), dim());
-                return Ok(raw);
+                return Ok(Some(raw));
             }
         }
     };
@@ -542,7 +591,7 @@ async fn restart(raw: RawMode, app: &mut App, screen: &mut Screen<Stdout>, binar
     let error = reload::exec(binary, &app.setup, &app.session, draft.as_ref(), !announce);
     let raw = RawMode::enter()?;
     app.note(&format!("Could not reload {}: {error}", binary.display()), Style::new().fg(Color::Red));
-    Ok(raw)
+    Ok(Some(raw))
 }
 
 /// Ask whether to trust the project. `false` is to exit instead.

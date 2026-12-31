@@ -89,6 +89,10 @@ struct Cli {
     /// odla passes it on: its text is in no command line for others to read.
     #[arg(long, hide = true, conflicts_with = "draft")]
     draft_fd: Option<i32>,
+    /// The file of the odla that waits for this one, with the draft; see `tui::handover`
+    #[cfg(windows)]
+    #[arg(long, hide = true, conflicts_with = "draft")]
+    handed: Option<std::path::PathBuf>,
     /// Say so when it starts; how /reload tells the new Odla it is one
     #[arg(long, hide = true)]
     reloaded: bool,
@@ -527,7 +531,11 @@ impl Setup {
 fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     memory::spare();
-    odla()
+    odla()?;
+    // Only now is all of this odla gone, such as the lock on the session.
+    #[cfg(windows)]
+    tui::handover::go_on()?;
+    Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -563,6 +571,11 @@ async fn odla() -> anyhow::Result<()> {
         // file open for this process alone.
         Some(fd) => Some(unsafe { tui::take_draft(fd) }.context("reading the draft left for this odla")?),
         None => cli.draft,
+    };
+    #[cfg(windows)]
+    let draft = match cli.handed {
+        Some(file) => tui::handover::take_draft(file).context("reading what the odla before left")?,
+        None => draft,
     };
 
     // A woken odla starts in the terminal its sleeping self left (cursor hidden,

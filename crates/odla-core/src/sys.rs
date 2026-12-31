@@ -4,7 +4,7 @@
 //! `cfg` arm here instead of spreading them through the agent. What is not
 //! here yet, and still Unix-only in place: process groups and the pipe in
 //! the bash tool, the sockets of `extension::agents` and the MCP broker,
-//! tmux panes, and sleep/reload across a process replacement.
+//! tmux panes, and sleep. `/reload` on Windows is in `handover` of the interface.
 
 use std::fs::{File, Metadata, OpenOptions};
 use std::future::Future;

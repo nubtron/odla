@@ -1,6 +1,7 @@
 //! Install from a trusted checkout and replace the interactive process.
 
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::fs::File;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -82,20 +83,15 @@ fn source(cwd: &Path, set: Option<PathBuf>) -> anyhow::Result<PathBuf> {
 }
 
 /// What waits in the place of `odla` when it sleeps.
+#[cfg(unix)]
 pub fn ghost(binary: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        return binary.with_file_name("odla-ghost.exe");
-    }
-    #[cfg(not(windows))]
-    {
-        binary.with_file_name("odla-ghost")
-    }
+    binary.with_file_name("odla-ghost")
 }
 
 /// What to install `odla-ghost` with, and whether with the quick build, if it is
 /// missing after a reload: an odla from before it installs only the new odla.
 /// A command of the user has just run, and would do no more the next time.
+#[cfg(unix)]
 pub fn without_ghost(cwd: &Path) -> Option<(Build, bool)> {
     let odla = paths::executable().ok()?;
     let build = build(cwd).ok().filter(|build| build.command.is_none())?;
@@ -106,14 +102,30 @@ pub fn without_ghost(cwd: &Path) -> Option<(Build, bool)> {
 /// `quick` builds with the `quick` profile of the checkout instead of `release`.
 pub async fn install(build: &Build, quick: bool) -> anyhow::Result<PathBuf> {
     let source = &build.source;
+    #[cfg(windows)]
+    if build.command.is_some() {
+        super::handover::make_room(&paths::executable()?)?;
+    }
     if let Some(command) = &build.command {
         return run(command, source, quick).await;
     }
-    let output = tokio::process::Command::new("cargo")
-        .args([
-            "install", "--path", "crates/odla-cli", "--bins", "--locked", "--force",
-            "--message-format=json-render-diagnostics", "--profile", if quick { "quick" } else { "release" },
-        ])
+    let mut cargo = tokio::process::Command::new("cargo");
+    cargo.args([
+        "install", "--path", "crates/odla-cli", "--locked", "--force",
+        "--message-format=json-render-diagnostics", "--profile", if quick { "quick" } else { "release" },
+    ]);
+    #[cfg(unix)]
+    cargo.arg("--bins");
+    // Not the one in the target directory, which the next build could not write while it runs.
+    #[cfg(windows)]
+    let installed = {
+        let root = super::handover::root()?;
+        let installed = root.join("bin").join("odla.exe");
+        super::handover::make_room(&installed)?;
+        cargo.args(["--bin", "odla", "--root"]).arg(root);
+        installed
+    };
+    let output = cargo
         .current_dir(source)
         .stdin(Stdio::null())
         .kill_on_drop(true)
@@ -124,8 +136,11 @@ pub async fn install(build: &Build, quick: bool) -> anyhow::Result<PathBuf> {
         let diagnostics = String::from_utf8_lossy(&output.stderr);
         anyhow::bail!("Cargo install failed ({}).\n{}", output.status, diagnostics.trim_end());
     }
+    #[cfg(windows)]
+    return Ok(installed);
     // Resume with the artifact Cargo just installed, without guessing its
     // target directory or looking up a potentially different binary on PATH.
+    #[cfg(unix)]
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
@@ -185,23 +200,19 @@ pub fn arguments(setup: &Setup, session: &Path) -> Vec<OsString> {
 
 /// Returns only if replacing the process fails. The draft, if any, is in a file
 /// with no name (`sleep::draft_file`), so its text is on no command line.
-#[cfg(not(unix))]
-pub fn exec(_binary: &Path, _setup: &Setup, _session: &Path, _draft: Option<&File>, _by_other: bool) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::Unsupported, "replacing the process is not supported on Windows")
-}
-
 #[cfg(unix)]
 pub fn exec(binary: &Path, setup: &Setup, session: &Path, draft: Option<&File>, by_other: bool) -> std::io::Error {
     let mut command = std::process::Command::new(binary);
-    command.current_dir(&setup.cwd).args(arguments(setup, session));
+    command.current_dir(&setup.cwd).args(arguments(setup, session)).args(reloaded(by_other));
     if let Some(draft) = draft {
         command.arg(format!("--draft-fd={}", draft.as_raw_fd()));
     }
-    command.arg("--reloaded");
-    if by_other {
-        command.arg("--by-other");
-    }
     command.exec()
+}
+
+/// What tells the next odla that it is one.
+pub fn reloaded(by_other: bool) -> impl Iterator<Item = &'static str> {
+    ["--reloaded"].into_iter().chain(by_other.then_some("--by-other"))
 }
 
 #[cfg(test)]
