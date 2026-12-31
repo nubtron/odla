@@ -2277,6 +2277,37 @@ async fn what_a_script_shows_goes_with_it() {
 }
 
 #[tokio::test]
+async fn a_parked_dialog_lets_the_model_and_others_go_on() {
+    let script = "local ui = dialog('Pick') ui.show('one') print('got ' .. ui.next()) ui.close()";
+    let steps = vec![
+        Step::Call("run_parallel", json!({"scripts": [script]})),
+        Step::Call("run_parallel", json!({"scripts": ["print(pcall(read, 'a'))"]})),
+        Step::Say("answered"),
+        Step::Say("ok"),
+    ];
+    let (mut t, host) = impatient_with(vec![Arc::new(Offers), Arc::new(Asks)], ToolMode::Lua, LONG, steps);
+    t.agent.send(Command::Prompt("go".into()));
+    let first = t.dialog().await;
+    while !matches!(t.agent.next().await.unwrap(), Event::Dialog { step: DialogStep::Parkable, .. }) {}
+    assert!(host.dialog_in_turn(first));
+    t.agent.send(Command::ParkDialog { id: first, parked: true });
+    t.agent.send(Command::Prompt("what is one?".into()));
+    // The model goes on, and what it does can ask while the first one is aside.
+    let second = t.dialog().await;
+    assert!(host.has_jobs() && !host.dialog_in_turn(first));
+    // It cannot come back over that.
+    t.agent.send(Command::ParkDialog { id: first, parked: false });
+    t.press(second, Key::Char('y'));
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    t.agent.send(Command::ParkDialog { id: first, parked: false });
+    t.press(first, Key::Char('q'));
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    assert!(!host.has_jobs());
+    let saved = format!("{:?}", t.saved());
+    assert!(saved.contains("got q"), "{saved}");
+}
+
+#[tokio::test]
 async fn a_user_who_closes_a_dialog_gets_no_other() {
     let mut t = with_ui("local ui = dialog() ui.show('x') print(ui.next()) print(pcall(ui.show, 'y')) ui.close() print(pcall(dialog))");
     t.agent.send(Command::Prompt("go".into()));

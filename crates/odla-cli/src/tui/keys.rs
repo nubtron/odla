@@ -23,11 +23,12 @@ pub enum Action {
     ToggleResults,
     ToggleThinking,
     ToggleCompact,
+    ParkDialog,
     Exit,
 }
 
 /// Each with its name in `init.lua`, and what /help says that its key does.
-const ACTIONS: [(Action, &str, &str); 11] = [
+const ACTIONS: [(Action, &str, &str); 12] = [
     (Action::Submit, "submit", "sends or steers"),
     (Action::Newline, "newline", "inserts a newline"),
     (Action::FollowUp, "follow-up", "queues a follow-up"),
@@ -38,10 +39,11 @@ const ACTIONS: [(Action, &str, &str); 11] = [
     (Action::ToggleResults, "toggle-results", "hides or shows what tools gave"),
     (Action::ToggleThinking, "toggle-thinking", "shows or hides what the model thinks"),
     (Action::ToggleCompact, "toggle-compact", "shows the chat and the calls that are running"),
+    (Action::ParkDialog, "park-dialog", "puts a script's dialog aside to write to the model, or brings it back"),
     (Action::Exit, "exit", "exits when nothing is typed"),
 ];
 
-const DEFAULTS: [(&str, &str); 14] = [
+const DEFAULTS: [(&str, &str); 15] = [
     ("enter", "submit"),
     ("shift+enter", "newline"),
     // For terminals that do not tell Shift+Enter from Enter.
@@ -56,6 +58,7 @@ const DEFAULTS: [(&str, &str); 14] = [
     ("ctrl+o", "toggle-results"),
     ("ctrl+t", "toggle-thinking"),
     ("ctrl+e", "toggle-compact"),
+    ("ctrl+g", "park-dialog"),
     ("ctrl+d", "exit"),
     ("ctrl+l", "/model"),
 ];

@@ -165,9 +165,17 @@ checks with `ui.snapshot()` that a view is not clipped before asking, and keeps 
 anything clickable still, so a mouse event lands where it was drawn. Whatever a panel showed, the reply
 afterwards says, as a panel is gone when its script ends.
 
+Ctrl+G puts a dialog aside, so you can write to the model about it. It stays in view above the
+prompt, dimmed, until you send something. Then it is one line, to leave room for the reply, and
+the script goes on as a [job](usage.md#long-calls). Where there is no room for both, the prompt
+covers the end of the dialog: the script is not told of another size, and nothing in it moves.
+Ctrl+G brings it back as it was. So do Esc and Ctrl+C at the prompt, as long as stopping the turn
+would close the dialog. The model is not told what the dialog shows, so say what you mean.
+Meanwhile another dialog can open, such as for an approval. Only dialogs of scripts can be put aside.
+
 The keys you press cost no turns, and the model sees what the script returns, plus one
 line about the dialog: its size, views, keys, how it ended and what was clipped. While a
-dialog is open, the script does not become a [job](usage.md#long-calls). Its first line says that
+dialog is in front, the script does not become a [job](usage.md#long-calls). Its first line says that
 it is from the agent's script, unlike the questions of odla itself. Ctrl+C closes it, and that
 script cannot open another. What a script opened goes when it ends or is stopped.
 

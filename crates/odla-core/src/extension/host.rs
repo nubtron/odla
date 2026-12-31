@@ -24,7 +24,7 @@ use tokio_util::task::task_tracker::TaskTrackerToken;
 use crate::agent::{CallKind, Command, Event};
 use crate::config::{Config, ModelConfig};
 use crate::decision::DecisionModel;
-use crate::dialog::{Choices, Dialog, Input, Shown, Step, WaitReason};
+use crate::dialog::{Choices, Dialog, InFront, Input, Shown, Step, WaitReason};
 use crate::extension::{Extension, LOOKING, Loaded, ensure_panic_hook, guard, guard_async, panes::Panes, terminal::TerminalWorkspace};
 use crate::mcp::Servers;
 use crate::mcp::auth::McpSignIn;
@@ -61,7 +61,7 @@ struct Shared {
     calls: Mutex<Calls>,
     observers: TaskTracker,
     dialogs: Mutex<Dialogs>,
-    /// Only one is open at a time.
+    /// Only one is in front at a time.
     dialog_turn: Arc<tokio::sync::Mutex<()>>,
     /// How many are open or wait for that.
     asking: watch::Sender<usize>,
@@ -74,7 +74,8 @@ struct Shared {
 #[derive(Default)]
 struct Dialogs {
     last: u64,
-    open: Option<OpenDialog>,
+    /// The one in front, and those that are parked.
+    open: Vec<OpenDialog>,
 }
 
 struct OpenDialog {
@@ -83,6 +84,21 @@ struct OpenDialog {
     /// The last [`Input::Shown`] a front end reported of this dialog.
     shown: watch::Sender<Option<Shown>>,
     waiting: Option<WaitReason>,
+    /// `None` while it is parked.
+    turn: Option<InFront>,
+    /// The call it is from.
+    call: Option<Arc<Call>>,
+}
+
+impl Dialogs {
+    fn get(&mut self, id: u64) -> Option<&mut OpenDialog> {
+        self.open.iter_mut().find(|open| open.id == id)
+    }
+
+    fn take(&mut self, id: u64) -> Option<OpenDialog> {
+        let at = self.open.iter().position(|open| open.id == id)?;
+        Some(self.open.remove(at))
+    }
 }
 
 /// How long [`Host::when_left`] may take.
@@ -407,7 +423,7 @@ impl Host {
 
     /// Stop what extensions do in the background, as the session is left.
     pub fn stop(&self) {
-        self.shared.dialogs.lock().unwrap().open = None;
+        self.shared.dialogs.lock().unwrap().open.clear();
         self.shared.script_tools.lock().unwrap().clear();
         let mut link = self.shared.link.lock().unwrap();
         link.front_end_wait = None;
@@ -725,21 +741,22 @@ impl Host {
         Arc::clone(&self.shared.dialog_turn)
     }
 
-    pub(crate) fn open_dialog(&self) -> (u64, UnboundedReceiver<Input>, watch::Receiver<Option<Shown>>) {
+    pub(crate) fn open_dialog(&self, turn: InFront, call: Option<Arc<Call>>) -> (u64, UnboundedReceiver<Input>, watch::Receiver<Option<Shown>>) {
         let (tx, inputs) = unbounded_channel();
         let (shown, last_shown) = watch::channel(None);
         let id = {
             let mut dialogs = self.shared.dialogs.lock().unwrap();
             dialogs.last += 1;
-            dialogs.open = Some(OpenDialog { id: dialogs.last, inputs: tx, shown, waiting: None });
-            dialogs.last
+            let id = dialogs.last;
+            dialogs.open.push(OpenDialog { id, inputs: tx, shown, waiting: None, turn: Some(turn), call });
+            id
         };
         self.step(id, Step::Open);
         (id, inputs, last_shown)
     }
 
     pub(crate) fn dialog_ready(&self, id: u64, reason: WaitReason) {
-        if let Some(open) = self.shared.dialogs.lock().unwrap().open.as_mut().filter(|open| open.id == id) {
+        if let Some(open) = self.shared.dialogs.lock().unwrap().get(id) {
             open.waiting = Some(reason);
         }
     }
@@ -753,13 +770,35 @@ impl Host {
     }
 
     pub(crate) fn user_wait(&self) -> Option<WaitReason> {
-        let waiting = self.shared.dialogs.lock().unwrap().open.as_ref().and_then(|open| open.waiting);
+        let waiting = self.shared.dialogs.lock().unwrap().open.iter().find(|open| open.turn.is_some()).and_then(|open| open.waiting);
         waiting.or_else(|| self.shared.link.lock().unwrap().front_end_wait)
     }
 
     pub(crate) fn close_dialog(&self, id: u64) {
-        self.shared.dialogs.lock().unwrap().open.take_if(|open| open.id == id);
+        self.shared.dialogs.lock().unwrap().take(id);
         self.step(id, Step::Close);
+    }
+
+    /// Put a dialog aside, or bring it back. Without its turn, its call can become a
+    /// job and another dialog can open, such as for an approval that the model needs.
+    pub(crate) fn park_dialog(&self, id: u64, parked: bool) {
+        {
+            let mut dialogs = self.shared.dialogs.lock().unwrap();
+            let Some(open) = dialogs.get(id).filter(|open| open.turn.is_none() != parked) else { return };
+            open.turn = if parked { None } else { InFront::now(self) };
+            // Another one has just opened, so this one stays aside. The front end
+            // does the same once it is told.
+            if open.turn.is_none() != parked {
+                return;
+            }
+        }
+        self.step(id, Step::Parked(parked));
+    }
+
+    /// Whether the call that opened this dialog is one the model still waits for,
+    /// so that stopping the turn would close it.
+    pub fn dialog_in_turn(&self, id: u64) -> bool {
+        self.shared.dialogs.lock().unwrap().get(id).and_then(|open| open.call.as_ref()).is_some_and(|call| !call.is_job())
     }
 
     pub(crate) fn step(&self, id: u64, step: Step) {
@@ -772,17 +811,17 @@ impl Host {
         // What was drawn is kept for `Dialog::shown`, not delivered: it is
         // not something a user did, and a view may be drawn many times.
         if let Input::Shown(shown) = input {
-            if let Some(open) = dialogs.open.as_ref().filter(|open| open.id == id) {
+            if let Some(open) = dialogs.get(id) {
                 let _ = open.shown.send(Some(shown));
             }
             return;
         }
         if input == Input::Closed {
             // No longer shown, even if the extension still holds it.
-            if let Some(open) = dialogs.open.take_if(|open| open.id == id) {
+            if let Some(open) = dialogs.take(id) {
                 let _ = open.inputs.send(input);
             }
-        } else if let Some(open) = dialogs.open.as_ref().filter(|open| open.id == id) {
+        } else if let Some(open) = dialogs.get(id) {
             let _ = open.inputs.send(input);
         }
     }
