@@ -123,6 +123,11 @@ pub enum Step {
     /// [`Input::Closed`] where there is nobody to ask.
     Open,
     Show(View),
+    /// The user may put this one aside, with `Command::ParkDialog`, and go on
+    /// at the prompt meanwhile.
+    Parkable,
+    /// The user did that, or with `false` came back to it.
+    Parked(bool),
     Close,
 }
 
@@ -135,19 +140,16 @@ pub struct Dialog {
     /// The last [`Input::Shown`] a front end reported, kept by the host.
     last_shown: watch::Receiver<Option<Shown>>,
     closed: bool,
-    /// The next one waits for this.
-    _turn: OwnedMutexGuard<()>,
-    _asking: Asking,
     _held: Held,
 }
 
 impl Dialog {
     /// `None` when there is nobody to ask.
     pub(crate) async fn open(host: &Host, reason: WaitReason) -> Option<Self> {
-        let (asking, held) = (Asking::new(host.asking()), hold());
-        let turn = host.dialog_turn().lock_owned().await;
-        let (id, inputs, last_shown) = host.open_dialog();
-        let mut dialog = Self { host: host.clone(), id, area: Area::default(), inputs, last_shown, closed: false, _turn: turn, _asking: asking, _held: held };
+        let held = hold();
+        let turn = InFront::wait(host).await;
+        let (id, inputs, last_shown) = host.open_dialog(turn, held.call());
+        let mut dialog = Self { host: host.clone(), id, area: Area::default(), inputs, last_shown, closed: false, _held: held };
         loop {
             match dialog.next().await {
                 Input::Resize(_) => {
@@ -170,6 +172,12 @@ impl Dialog {
     /// dialog may never do so.
     pub fn shown(&self) -> Option<Shown> {
         self.last_shown.borrow().clone()
+    }
+
+    /// Let the user put this aside and write to the model meanwhile. The call then
+    /// no longer keeps the model waiting, and another dialog can open.
+    pub fn let_park(&self) {
+        self.host.step(self.id, Step::Parkable);
     }
 
     /// Show this instead of what was there.
@@ -201,7 +209,27 @@ impl Drop for Dialog {
     }
 }
 
-/// Counts a dialog that is open or waits for its turn.
+/// Held for a dialog in front: the next one waits for this, and so does the model
+/// for the call. One that is parked has none.
+pub(crate) struct InFront {
+    _asking: Asking,
+    _lock: OwnedMutexGuard<()>,
+}
+
+impl InFront {
+    pub async fn wait(host: &Host) -> Self {
+        let asking = Asking::new(host.asking());
+        Self { _asking: asking, _lock: host.dialog_turn().lock_owned().await }
+    }
+
+    /// `None` while another dialog is in front.
+    pub fn now(host: &Host) -> Option<Self> {
+        let lock = host.dialog_turn().try_lock_owned().ok()?;
+        Some(Self { _asking: Asking::new(host.asking()), _lock: lock })
+    }
+}
+
+/// Counts a dialog that is in front or waits for its turn.
 struct Asking(watch::Sender<usize>);
 
 impl Asking {

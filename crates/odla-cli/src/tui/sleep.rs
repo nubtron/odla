@@ -1,25 +1,39 @@
 //! `/sleep` and `sleep_after`: leave this process to `odla-ghost`, which becomes this
 //! session again when there is something to do.
 
+#[cfg(unix)]
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Stdout, Write, stdout};
+#[cfg(unix)]
+use std::io::{Read, Seek, SeekFrom, Write, stdout};
+use std::io::Stdout;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use anyhow::{Context, ensure};
+#[cfg(unix)]
 use crossterm::event::{DisableMouseCapture, PopKeyboardEnhancementFlags};
+#[cfg(unix)]
 use crossterm::{execute, terminal};
+#[cfg(unix)]
 use odla_core::paths;
-use odla_core::sleep::{Left, leave};
+use odla_core::sleep::Left;
+#[cfg(unix)]
+use odla_core::sleep::leave;
 use serde::{Deserialize, Serialize};
 
-use super::{App, Inputs, RawMode, Screen, reload, until};
+use super::{App, Inputs, RawMode, Screen};
+#[cfg(unix)]
+use super::{reload, until};
 
 /// How long what came before others were held off may take to show.
+#[cfg(unix)]
 const LAST: Duration = Duration::from_millis(50);
 
 /// What the odla that wakes up has to know, as `--woken`.
@@ -46,6 +60,7 @@ pub struct Seen {
 /// read it, and it is gone when the next odla has read it or this one ends.
 /// It must stay open until the process replaces itself, and be inheritable:
 /// the file descriptor survives the `exec` into `odla-ghost` and out again.
+#[cfg(unix)]
 pub fn draft_file(text: &str) -> std::io::Result<File> {
     let mut file = tempfile::Builder::new().prefix("odla-draft-").tempfile()?;
     file.write_all(text.as_bytes())?;
@@ -75,11 +90,6 @@ pub unsafe fn take_draft(fd: i32) -> anyhow::Result<String> {
     let mut text = String::new();
     file.read_to_string(&mut text)?;
     Ok(text)
-}
-
-#[cfg(not(unix))]
-fn set_cloexec(_file: &File, _on: bool) -> std::io::Result<()> {
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -160,6 +170,7 @@ impl App {
     }
 }
 
+#[cfg(unix)]
 impl RawMode {
     /// For `odla-ghost`. Pasted text stays marked as such, or its first line would be sent
     /// when odla wakes up. The cursor stays hidden.

@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton as CButton, MouseEventKind};
 use odla_core::dialog::{Area, Key, MouseButton, MouseKind, Press, Shown};
 use odla_core::view::View;
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
 
 use super::view;
 
@@ -18,12 +19,14 @@ pub struct Open {
     pub view: View,
     /// What the extension was told last.
     pub area: Area,
+    /// Whether the user can put it aside.
+    pub parks: bool,
     ready: bool,
 }
 
 impl Open {
     pub fn new(id: u64, area: Area) -> Self {
-        Self { id, view: View::default(), area, ready: false }
+        Self { id, view: View::default(), area, parks: false, ready: false }
     }
 
     /// What `key` is to the extension, if it is meant for the dialog. `last` is when
@@ -71,6 +74,16 @@ impl Open {
         let clipped_cols = view::parts(&self.view, width).into_iter().filter(|(line, wraps)| !wraps && line.width() > width).count();
         let clipped_rows = total.saturating_sub(texts.len() - usize::from(marker));
         Shown { lines: texts, clipped_rows, clipped_cols }
+    }
+}
+
+/// Add `hint` to the first of `lines`, where it fits: a row of its own would move
+/// what a script has at a place for the mouse.
+pub fn hint(lines: &mut [Line<'static>], hint: String, width: usize) {
+    if let Some(first) = lines.first_mut()
+        && first.width() + hint.width() <= width
+    {
+        first.spans.push(Span::styled(hint, super::dim()));
     }
 }
 

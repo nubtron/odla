@@ -246,6 +246,7 @@ The actions, with the keys they have unless you set those to something else:
 | `toggle-results` | `ctrl+o` | hide or show what tools gave |
 | `toggle-thinking` | `ctrl+t` | show or hide what the model thinks |
 | `toggle-compact` | `ctrl+e` | show the chat and the calls that are running, or everything again |
+| `park-dialog` | `ctrl+g` | put a [script's dialog](scripts.md#dialogs-panels-and-charts) aside to write to the model, or bring it back |
 | `exit` | `ctrl+d` | exit, if nothing is typed |
 
 `ctrl+l` runs `/model`. Setting another key for something keeps the one it had: turn that

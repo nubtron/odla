@@ -72,6 +72,10 @@ impl Call {
         successors(Some(self), |call| call.script.as_deref()).find_map(|call| call.job.get())
     }
 
+    pub fn is_job(&self) -> bool {
+        self.job().is_some()
+    }
+
     /// Tell the model, as it would else take the user to have stopped it.
     pub fn say_why_stopped(&self, output: &mut ToolOutput) {
         // It may have ended by itself just before.
@@ -106,6 +110,12 @@ pub(crate) fn hold() -> Held {
 /// From [`hold`].
 #[must_use = "the call goes on once this is dropped"]
 pub(crate) struct Held(Option<Arc<Call>>);
+
+impl Held {
+    pub fn call(&self) -> Option<Arc<Call>> {
+        self.0.clone()
+    }
+}
 
 impl Drop for Held {
     fn drop(&mut self) {

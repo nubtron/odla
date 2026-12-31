@@ -480,7 +480,8 @@ to report a more specific reason to other odlas, such as `WaitReason::Approval`.
 short pause in typing, so that what is meant for the prompt does not answer.
 
 Every extension sees in `on_event` when a dialog opens and closes, whichever asked:
-`Event::Dialog` with `Step::Open` and `Step::Close`. With `Event::Prompt` and `Event::Idle`,
+`Event::Dialog` with `Step::Open` and `Step::Close`, and `Step::Parked` when the user puts
+one aside or comes back to it, which `dialog.let_park()` allows. With `Event::Prompt` and `Event::Idle`,
 one can tell another program whether odla works, is done or needs you. What you open
 yourself, such as `/model`, is not a dialog.
 

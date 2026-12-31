@@ -72,6 +72,8 @@ pub enum Command {
     StopShell,
     /// What the user did in the dialog `id`.
     Dialog { id: u64, input: Input },
+    /// Put aside a dialog that is [`Step::Parkable`], or bring it back.
+    ParkDialog { id: u64, parked: bool },
     /// A front-end prompt waiting for the user, or `None` when it is closed.
     UserWait(Option<WaitReason>),
     /// Set the thinking level for new model requests.
@@ -135,7 +137,7 @@ pub enum Event {
     /// Show this near the prompt from now on, instead of what the extension had there
     /// under the same key. `None` takes it away.
     Panel { extension: &'static str, key: String, panel: Option<Panel> },
-    /// An extension asks the user something. One dialog is open at a time. All
+    /// An extension asks the user something. One dialog is in front at a time. All
     /// extensions see this, so that one can tell others that the user is needed.
     Dialog { id: u64, step: Step },
     /// The work waits for older messages to be summed up.
@@ -443,6 +445,7 @@ impl Inbox {
             }
             Command::Run { name, arguments } => hooks.command(name, arguments),
             Command::Dialog { id, input } => hooks.host.dialog_input(id, input),
+            Command::ParkDialog { id, parked } => hooks.host.park_dialog(id, parked),
             Command::UserWait(reason) => hooks.front_end_wait(reason),
             Command::CancelSteering => self.cancel(false, hooks),
             Command::SetEffort(effort) => {

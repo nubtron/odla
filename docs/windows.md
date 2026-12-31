@@ -13,6 +13,14 @@ What differs:
 
 - A command that reaches its time limit stops with all that it started, also with `&`.
   Elsewhere what was started with `&` goes on.
-- `/sleep` does not work, and sessions do not sleep by themselves.
-- `/reload` does not work. Close odla, run `cargo publish-local`, and go on with `odla -c`.
+- There is no `/sleep`, and sessions do not sleep by themselves. `odla-ghost.exe`, which
+  Cargo installs too, does nothing.
+- [`/reload`](installing.md#reloading-while-developing-odla) starts the new odla beside the
+  one that the shell started, which waits until the end and takes about 2 MB. There are
+  never more than these two.
+- A program that runs cannot be overwritten, so `/reload` renames the installed one to
+  `odla-old-<number>.exe`. A later reload removes it, once no session runs it. The same
+  goes for `reload.command`: it can write to where odla is installed.
+- Keys come one by one from the terminal, also when they are pasted. Lines that come at once
+  are taken for a paste, and are not sent.
 - [Panes of tmux](tmux.md) need tmux, which Windows does not have.

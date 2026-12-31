@@ -167,6 +167,9 @@ impl Screen {
                     self.report.failed = Some(why.into());
                     return Err(why.into());
                 }
+                if let Some(dialog) = &self.dialog {
+                    dialog.let_park();
+                }
                 self.title = title.unwrap_or_default();
                 self.report.opened = true;
                 self.report.title = self.title.clone();

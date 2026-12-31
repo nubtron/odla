@@ -5,8 +5,12 @@ pub mod approval;
 mod clipboard;
 mod chart;
 mod code;
+#[cfg(windows)]
+mod console;
 mod dialog;
 mod editor;
+#[cfg(windows)]
+pub mod handover;
 mod keys;
 mod logo;
 mod look;
@@ -77,6 +81,9 @@ const FRAME: Duration = Duration::from_millis(33);
 /// How long the width must stay the same before everything is printed again, so
 /// that dragging the border of a pane does it once.
 const SETTLE: Duration = Duration::from_millis(100);
+/// How often to look whether keys are still listened for.
+#[cfg(windows)]
+const LISTEN: Duration = Duration::from_millis(250);
 const SPIN: Duration = Duration::from_millis(120);
 /// How long nothing has to happen before a restart that another odla asked for.
 const QUIET: Duration = Duration::from_secs(1);
@@ -130,7 +137,8 @@ impl RawMode {
         if guard.tmux {
             out.write_all(b"\x1b[>4;1m")?;
             out.flush()?;
-        } else {
+        } else if cfg!(unix) {
+            // On Windows crossterm refuses this. Keys come with all their modifiers there.
             execute!(out, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
         }
         Ok(guard)
@@ -143,7 +151,7 @@ impl RawMode {
         let mut out = stdout().lock();
         if tmux {
             let _ = out.write_all(b"\x1b[>4;0m");
-        } else {
+        } else if cfg!(unix) {
             let _ = execute!(out, PopKeyboardEnhancementFlags);
         }
         let _ = execute!(out, DisableBracketedPaste, DisableMouseCapture, cursor::Show);
@@ -192,18 +200,34 @@ type Inputs = mpsc::UnboundedReceiver<std::io::Result<Input>>;
 /// Read what is typed on a thread of its own. Once the terminal is gone, crossterm
 /// never returns from reading it, and here that must not keep a signal from ending
 /// odla. Its `EventStream` reads on the thread that polls it.
-fn read_inputs() -> Inputs {
+fn read_inputs() -> (Inputs, std::thread::JoinHandle<()>) {
     let (tx, inputs) = mpsc::unbounded_channel();
-    std::thread::spawn(move || {
+    let reader = std::thread::spawn(move || {
+        #[cfg(windows)]
+        let mut console = console::Console::default();
         loop {
-            let input = read();
-            let failed = input.is_err();
-            if tx.send(input).is_err() || failed {
+            // Ends once nobody listens: an odla that waits for the next one must not
+            // take its keys.
+            #[cfg(windows)]
+            while matches!(poll(LISTEN), Ok(false)) {
+                if tx.is_closed() {
+                    return;
+                }
+            }
+            #[cfg(windows)]
+            let input = console.next();
+            #[cfg(unix)]
+            let input = read().map(|input| [input]);
+            let sent = match input {
+                Ok(inputs) => inputs.into_iter().all(|input| tx.send(Ok(input)).is_ok()),
+                Err(error) => tx.send(Err(error)).is_ok_and(|()| false),
+            };
+            if !sent {
                 break;
             }
         }
     });
-    inputs
+    (inputs, reader)
 }
 
 pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: Option<String>, before: Before) -> anyhow::Result<()> {
@@ -221,7 +245,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     while asks && poll(Duration::ZERO)? {
         read()?;
     }
-    let mut inputs = read_inputs();
+    let (mut inputs, reader) = read_inputs();
     let mut problem = None;
     if asks {
         let cwd = setup.cwd.clone();
@@ -278,6 +302,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
             if !by_other {
                 app.note("Reloaded Odla.", dim());
             }
+            #[cfg(unix)]
             if let Some((build, quick)) = reload::without_ghost(&app.setup.cwd) {
                 app.reload = Some(Reload { build, quick, all: false, force: false, by_model: false, only_ghost: true });
             }
@@ -361,7 +386,10 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                     continue;
                 }
                 if app.reload.is_none() && let Some((binary, asked)) = app.restart.take() {
-                    raw = restart(raw, &mut app, &mut screen, &binary, asked).await?;
+                    match restart(raw, &mut app, &mut screen, &binary, asked).await? {
+                        Some(still) => raw = still,
+                        None => return handed_over(inputs, reader),
+                    }
                 }
             }
             _ = &mut signals.hangup => return Ok(()),
@@ -385,7 +413,10 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                         }
                     }
                     if force {
-                        raw = restart(raw, &mut app, &mut screen, &binary, true).await?;
+                        match restart(raw, &mut app, &mut screen, &binary, true).await? {
+                            Some(still) => raw = still,
+                            None => return handed_over(inputs, reader),
+                        }
                     } else {
                         // What came in during the build, such as a trigger,
                         // may have started a turn.
@@ -503,14 +534,43 @@ async fn sign_in(
     })
 }
 
-/// Go on with this session in `binary`. Returns only if that fails.
-async fn restart(raw: RawMode, app: &mut App, screen: &mut Screen<Stdout>, binary: &Path, announce: bool) -> anyhow::Result<RawMode> {
+/// Once this is over, `main` starts the next odla. It is the one to get the keys.
+fn handed_over(inputs: Inputs, reader: std::thread::JoinHandle<()>) -> anyhow::Result<()> {
+    drop(inputs);
+    let _ = reader.join();
+    Ok(())
+}
+
+/// Go on with this session in `binary`. Returns if that fails, and on Windows with `None`
+/// when all here has to end first.
+async fn restart(raw: RawMode, app: &mut App, screen: &mut Screen<Stdout>, binary: &Path, announce: bool) -> anyhow::Result<Option<RawMode>> {
     if announce {
         app.note("Odla installed. Reloading this session…", dim());
     }
     // Only what is in the editor goes along.
     app.keep_answers();
     app.unstash();
+    #[cfg(windows)]
+    {
+        // Nothing is closed yet, so this odla can still go on.
+        if !binary.is_file() {
+            app.note(&format!("Could not reload {}: it is not there", binary.display()), Style::new().fg(Color::Red));
+            return Ok(Some(raw));
+        }
+        let mut arguments = reload::arguments(&app.setup, &app.session);
+        arguments.extend(reload::reloaded(!announce).map(Into::into));
+        let draft = (!app.editor.is_empty()).then(|| app.editor.text());
+        handover::set(handover::Next { binary: binary.into(), cwd: app.setup.cwd.clone(), arguments, draft });
+        screen.draw(terminal::size()?, &app.take_done(), &[])?;
+        screen.title(None)?;
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    exec(raw, app, screen, binary, announce).await
+}
+
+#[cfg(unix)]
+async fn exec(raw: RawMode, app: &mut App, screen: &mut Screen<Stdout>, binary: &Path, announce: bool) -> anyhow::Result<Option<RawMode>> {
     // Carried in a file with no name, made before anything is closed, so failing
     // to carry it leaves this odla running instead of failing at the `exec`.
     let draft = if app.editor.is_empty() {
@@ -520,7 +580,7 @@ async fn restart(raw: RawMode, app: &mut App, screen: &mut Screen<Stdout>, binar
             Ok(file) => Some(file),
             Err(error) => {
                 app.note(&format!("Could not reload {}: {error}", binary.display()), dim());
-                return Ok(raw);
+                return Ok(Some(raw));
             }
         }
     };
@@ -533,7 +593,7 @@ async fn restart(raw: RawMode, app: &mut App, screen: &mut Screen<Stdout>, binar
     let error = reload::exec(binary, &app.setup, &app.session, draft.as_ref(), !announce);
     let raw = RawMode::enter()?;
     app.note(&format!("Could not reload {}: {error}", binary.display()), Style::new().fg(Color::Red));
-    Ok(raw)
+    Ok(Some(raw))
 }
 
 /// Ask whether to trust the project. `false` is to exit instead.
@@ -670,6 +730,11 @@ struct App {
     approval: Option<(Approval, String)>,
     /// The one of an extension.
     dialog: Option<dialog::Open>,
+    /// Those put aside, the last one first to come back.
+    parked: Vec<dialog::Open>,
+    /// Show the last of those above the prompt: until something is sent, as it may be
+    /// what the user writes about. Then it is a line, to leave room for the reply.
+    peek: bool,
     /// First row of the dialog as last drawn, and rows of it drawn: where a
     /// mouse input falls in it, if both are known.
     dialog_top: Option<usize>,
@@ -819,6 +884,8 @@ impl App {
             question: None,
             approval: None,
             dialog: None,
+            parked: Vec::new(),
+            peek: false,
             dialog_top: None,
             dialog_rows: 0,
             dialog_shown: None,
@@ -870,6 +937,7 @@ impl App {
         self.title = None;
         self.panels.clear();
         self.dialog = None;
+        self.parked.clear();
         self.recent = None;
         self.session = session.path.clone();
         self.agent = Agent::spawn_replaying(config, session, history, |agent, session, history| self.replay(agent, session, history));
@@ -1390,7 +1458,7 @@ impl App {
     /// How soon something of an extension looks different by itself.
     fn moves(&self) -> Option<Duration> {
         let statuses = self.statuses.values().flat_map(|line| &line.0).filter_map(|span| view::turns(&span.content));
-        let dialog = self.dialog.as_ref().and_then(|open| view::moves(&open.view));
+        let dialog = self.dialog.as_ref().or(self.parked.last().filter(|_| self.peek)).and_then(|open| view::moves(&open.view));
         statuses.chain(self.panels.moves()).chain(dialog).min()
     }
 
@@ -1495,9 +1563,12 @@ impl App {
             Some(Front::Leaving) => return lines,
             Some(Front::Dialog) => {
                 if let Some(open) = &self.dialog {
-                    let shown = open.lines();
+                    let mut shown = open.lines();
                     self.dialog_rows = shown.len();
                     self.dialog_shown = Some(open.snapshot(&shown));
+                    if open.parks && let Some(key) = self.keys.of(Action::ParkDialog) {
+                        dialog::hint(&mut shown, format!(" · {key} to chat"), width);
+                    }
                     lines.extend(shown);
                 }
                 return lines;
@@ -1542,6 +1613,7 @@ impl App {
         };
         // Short screens shed the status's descriptive parts (window, place, cost): see status().
         let short = height < editor.len() + below.len() + 6;
+        lines.extend(self.parked_lines(width, height.saturating_sub(editor.len() + below.len() + 2)));
         for (at, line) in editor.into_iter().enumerate() {
             let mut spans = vec![Span::styled(if at == 0 { "› " } else { "  " }, GOLD)];
             spans.extend(line.spans);
@@ -1558,6 +1630,54 @@ impl App {
         lines.extend(below);
         lines.push(cut(self.status(width, short), width));
         lines
+    }
+
+    /// The dialogs put aside. One in view keeps its first rows where the prompt needs
+    /// room: it is covered, not told of another size, so nothing in it moves.
+    fn parked_lines(&self, width: usize, room: usize) -> Vec<Line<'static>> {
+        let key = self.keys.of(Action::ParkDialog).unwrap_or_default();
+        let mut lines = Vec::new();
+        for (at, open) in self.parked.iter().enumerate() {
+            let last = at + 1 == self.parked.len();
+            let mut shown = open.lines();
+            if last && self.peek {
+                let room = room.saturating_sub(lines.len());
+                if room > 0 {
+                    dialog::hint(&mut shown, format!(" · {key} goes back"), width);
+                    lines.extend(tint(view::limited(shown, room, width), dim()));
+                }
+            } else if let Some(mut first) = shown.into_iter().next() {
+                if last {
+                    first.spans.insert(0, Span::raw(format!("{key} goes back to ")));
+                }
+                lines.extend(tint(vec![cut(first, width)], dim()));
+            }
+        }
+        lines
+    }
+
+    /// Put the dialog in front aside, or bring back the last one.
+    fn park(&mut self) {
+        let (id, parked) = if let Some(open) = self.dialog.take_if(|open| open.parks) {
+            let id = open.id;
+            self.parked.push(open);
+            self.peek = true;
+            (id, true)
+        } else if self.dialog.is_none() && let Some(open) = self.parked.pop() {
+            let id = open.id;
+            self.dialog = Some(open);
+            (id, false)
+        } else {
+            return;
+        };
+        self.dialog_shown = None;
+        self.agent.send(Command::ParkDialog { id, parked });
+    }
+
+    /// Whether stopping the turn would close a dialog that was put aside, with the
+    /// answers so far. Then the keys that stop go back to it first.
+    fn stop_closes_parked(&self) -> bool {
+        self.working.is_some() && self.parked.last().is_some_and(|open| self.setup.shared.host.dialog_in_turn(open.id))
     }
 
     // On a short screen (`short`) the descriptive parts — window, place and cost — give way,
@@ -1770,14 +1890,24 @@ impl App {
             Event::Dialog { id, step: Step::Open } => {
                 let (width, height) = terminal::size().unwrap_or((80, 24));
                 let area = dialog::area(width, height);
+                // It came just as this one was brought back, so that stays aside.
+                self.parked.extend(self.dialog.take());
                 self.dialog = Some(dialog::Open::new(id, area));
                 self.dialog_shown = None;
                 self.agent.send(Command::Dialog { id, input: DialogInput::Resize(area) });
             }
-            Event::Dialog { id, step } => if let Some(open) = self.dialog.as_mut().filter(|open| open.id == id) {
+            Event::Dialog { id, step: Step::Close } => {
+                self.parked.retain(|open| open.id != id);
+                if self.dialog.take_if(|open| open.id == id).is_some() {
+                    self.dialog_shown = None;
+                }
+            }
+            Event::Dialog { id, step } => if let Some(open) = self.dialog.iter_mut().chain(&mut self.parked).find(|open| open.id == id) {
                 match step {
                     Step::Show(view) => open.view = view,
-                    _ => { self.dialog = None; self.dialog_shown = None; }
+                    Step::Parkable => open.parks = true,
+                    // Done when the key was pressed.
+                    Step::Open | Step::Parked(_) | Step::Close => {}
                 }
             },
             Event::Panel { extension, key, panel } => self.panels.set(extension, key, panel),
@@ -1846,7 +1976,11 @@ impl App {
                 let front = self.front();
                 match front {
                     Some(Front::Dialog) => {
-                        if let Some(open) = &mut self.dialog
+                        if self.dialog.as_ref().is_some_and(|open| open.parks)
+                            && matches!(self.keys.find(key), Some(Binding::Action(Action::ParkDialog)))
+                        {
+                            self.park();
+                        } else if let Some(open) = &mut self.dialog
                             && let Some(press) = open.key(key, last_key)
                         {
                             self.agent.send(Command::Dialog { id: open.id, input: DialogInput::Key(press) });
@@ -1899,6 +2033,7 @@ impl App {
                         self.note("Reload cancelled.", dim());
                     }
                     KeyCode::Esc if self.shell.is_some() => self.agent.send(Command::StopShell),
+                    KeyCode::Esc if self.stop_closes_parked() => self.park(),
                     KeyCode::Esc if self.working.is_none() && self.editor.is_empty() => {
                         if previous_escape.is_some_and(|at| at.elapsed() < Duration::from_millis(500)) {
                             if let Err(error) = self.command("tree") {
@@ -1995,6 +2130,7 @@ impl App {
                 self.setup.shared.host.set_compact_view(self.setup.shared.shows.compact);
                 self.reflow_at = Some(Instant::now());
             }
+            Action::ParkDialog => self.park(),
             Action::Exit => self.quit = true,
         }
     }
@@ -2081,6 +2217,8 @@ impl App {
                     self.editor.set("");
                 } else if self.shell.is_some() {
                     self.agent.send(Command::StopShell);
+                } else if self.stop_closes_parked() {
+                    self.park();
                 } else if self.working.is_some() {
                     self.stop();
                 } else if self.quit_asked {
@@ -2148,6 +2286,7 @@ impl App {
 
     fn submit_text(&mut self, kind: PromptKind, text: String) {
         self.welcome = None;
+        self.peek = false;
         if let Some(command) = text.strip_prefix('!') {
             let (command, tell) = command.strip_prefix('!').map_or((command, true), |command| (command, false));
             let command = command.trim().to_owned();
@@ -2224,6 +2363,7 @@ impl App {
     fn is_idle(&self) -> bool {
         self.working.is_none()
             && self.shell.is_none()
+            && self.parked.is_empty()
             && !matches!(self.front(), Some(Front::Dialog | Front::Picker | Front::Answers | Front::Approval | Front::Question))
             && !self.setup.shared.host.is_busy()
     }
