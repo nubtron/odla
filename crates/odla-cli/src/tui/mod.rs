@@ -1186,8 +1186,9 @@ impl App {
 
     fn add_shell(&mut self, command: &str, tell: bool, dot: Style, output: &str, error: bool) {
         let about = View::code("sh", command).shortened(LINE_CHARS);
-        // As in add_tool: a failed command stays in compact view by itself.
-        self.recent = if error { None } else { Some((mark(tell).into(), about.clone(), Instant::now())) };
+        // The user's own command stays shown in compact view, so it needs no
+        // grey recent row; a failed command stays by itself too.
+        self.recent = None;
         self.add(Item::Tool { name: mark(tell).into(), about, dot, output: Output::Rows(text_rows(output, SHELL_ROWS)), by_user: true, error });
     }
 
