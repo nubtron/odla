@@ -35,7 +35,7 @@ const FORKED: &str = "You are another agent now, started by the one in the conve
 It goes on itself with what the user asked for there, and with what runs in the background. Do only the task that \
 follows. Your last reply goes to it by itself, once the agents you started are done. You cannot use `agent`.";
 pub(super) const NAME: &str = "panes";
-const ABOUT: usize = 200;
+const ABOUT: usize = 80;
 const COMMAND: &str = "command";
 /// For the descriptions of what [`report`] is about.
 const TOLD: &str = " You get its exit code and output by themselves when it ends, however long that takes: do not wait, \
@@ -416,10 +416,26 @@ struct Job {
     copy: Option<TempPath>,
 }
 
-/// The label is shown alongside the pane. Keep it on one line.
+/// Cut `text` to `max` characters at a word end, with an ellipsis when cut.
+fn words(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let head: String = text.chars().take(max.saturating_sub(1)).collect();
+    let head = match head.rfind(' ') {
+        Some(at) if at > 0 => &head[..at],
+        _ => &head,
+    };
+    format!("{}…", head.trim_end())
+}
+
+/// The label is shown alongside the pane, so a person can tell it apart at a
+/// glance. Keep it on one line: the task's first line, which a task begins
+/// with to name itself (see the agent tools' descriptions), cut at a word end.
 fn about(kind: &str, task: &str) -> String {
-    let task: String = task.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).take(ABOUT).collect();
-    format!("{kind} {}", task.trim_end_matches(';'))
+    let first = task.lines().find(|line| !line.trim().is_empty()).unwrap_or_default();
+    let flat: String = first.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).collect();
+    format!("{kind} {}", words(&flat, ABOUT).trim_end_matches(';'))
 }
 
 async fn open(
@@ -687,8 +703,7 @@ async fn report(host: Host, connection: Arc<Connection>) {
 }
 
 fn cut(task: &str) -> String {
-    let short: String = task.chars().take(80).collect();
-    if short.len() < task.len() { short + "…" } else { short }
+    words(task, 80)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -908,7 +923,9 @@ impl Tool for Agent {
             name: self.kind.name.clone(),
             description: format!(
                 "{} It runs in a new terminal pane. Returns the pane's id without waiting; {}. It knows nothing of \
-                 this conversation, so tell it all it needs. {}",
+                 this conversation, so tell it all it needs. Begin the task with one short line naming it for a \
+                 person, such as `Audit odla push state`: that line is the pane's name while it works, and what \
+                 is shown of it afterwards. Then the instructions. {}",
                 self.kind.about,
                 if self.opener.interactive {
                     "its final reply comes to you by itself, however long that takes, so do not wait, sleep or look for \
@@ -1136,6 +1153,21 @@ async fn screen(workspace: &dyn TerminalWorkspace, pane: &str) -> anyhow::Result
 mod tests {
     use super::*;
     use crate::extension::Hooks;
+
+    #[test]
+    fn a_pane_is_named_by_the_tasks_first_line() {
+        // The first line names it for a person; the rest is the instructions.
+        assert_eq!(about("agent", "Audit odla push state\n\nYou are auditing git push / merge state. READ-ONLY: do not push."), "agent Audit odla push state");
+        assert_eq!(about("scout", "\n  Map the disabled-by-default features  \nDetails follow."), "scout Map the disabled-by-default features");
+    }
+
+    #[test]
+    fn a_long_task_without_a_title_is_cut_at_a_word_end() {
+        let named = about("agent", &"audit ".repeat(30));
+        assert!(named.strip_prefix("agent ").is_some_and(|task| task.chars().count() <= ABOUT) && named.ends_with("audit…"), "{named}");
+        assert_eq!(cut("one two three"), "one two three");
+        assert!(cut(&"word ".repeat(30)).ends_with("word…"));
+    }
 
     #[derive(Default)]
     struct Tabs(Mutex<Vec<Pane>>);

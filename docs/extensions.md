@@ -38,6 +38,9 @@ with `host.spawn` is not held to this: a panic there ends only that work.
     A failure that only exits 1 would look like still waiting, so `fail_for` is required with it:
     a second script, looked at only while the first is not there, whose exit 0 ends the wait as a
     failure with what it printed — or `never: <why it cannot fail>`, which is shown with the trigger.
+    Both scripts get `$ODLA_WAITING`, the seconds waited so far, so `fail_for` can also end a wait
+    that has gone stale (`test $ODLA_WAITING -gt 1800`): checking the thing waited for cannot fail
+    one that never comes.
   - `watch`: when a script prints lines that it did not print before. Exit 1 is a failed
     look, and it goes on looking; another exit code ends it, with what it printed told
     once (`os.exit(2)` in Lua). `within` gives up after that many seconds without a new line.
@@ -215,7 +218,10 @@ with `host.spawn` is not held to this: a panic there ends only that work.
 
 - `pane-names` gives each terminal pane a human-readable name, such as what
   runs there, the kind and task of the agent in it, or what its session is
-  about, where a bare id such as `%113` would mean little. It looks at the
+  about, where a bare id such as `%113` would mean little. An agent pane is
+  named by its task's first line — the agent tools ask for a task to begin
+  with one short line naming it for a person — and a name cut for length
+  stops at a word end, never in the middle of a word. It looks at the
   panes every few seconds (`every`, as above), keeps a name after its pane
   closes, and gets those of this session's closed job panes back from their
   records, so that an old reply still says which pane it meant. The id stays

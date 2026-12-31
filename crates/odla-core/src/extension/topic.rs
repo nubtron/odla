@@ -136,9 +136,18 @@ async fn refine(host: &Host, role: &str, source: &str) -> Option<String> {
     Some(shorten(reply.text().lines().next().unwrap_or_default()))
 }
 
-/// `text` on one line, cut off after [`ABOUT`] characters.
+/// `text` on one line, cut off after [`ABOUT`] characters at a word end.
 fn shorten(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(ABOUT).collect::<String>().trim_end().trim_end_matches(';').to_owned()
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= ABOUT {
+        return flat.trim_end_matches(';').to_owned();
+    }
+    let head: String = flat.chars().take(ABOUT - 1).collect();
+    let head = match head.rfind(' ') {
+        Some(at) if at > 0 => &head[..at],
+        _ => &head,
+    };
+    format!("{}…", head.trim_end().trim_end_matches(';'))
 }
 
 #[cfg(test)]
@@ -167,7 +176,8 @@ mod tests {
     #[test]
     fn a_topic_is_one_short_line() {
         assert_eq!(shorten("Fix   the\nparser please;"), "Fix the parser please");
-        assert!(shorten(&"word ".repeat(40)).chars().count() <= ABOUT);
+        let long = shorten(&"word ".repeat(40));
+        assert!(long.chars().count() <= ABOUT && long.ends_with("word…"), "{long}");
     }
 
     #[tokio::test]
