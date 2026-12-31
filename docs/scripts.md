@@ -11,7 +11,8 @@ call in a script is shown and passes the extensions, like any other. The script
 is shown in colour, as are shell commands, and `lua` and `bash` code blocks in
 replies. Lua's standard library is there too, and `os.execute`
 and `io.popen` count as calls of `bash`; files changed through `io` and `os` are
-not shown and do not pass the extensions.
+not shown and do not pass the extensions. All scripts of a call are parsed before any
+of them runs, so if one does not parse, none of that call has run.
 
 The result reminds the model when it could do more at once: after every third reply in
 a row that made only one quick call, and when slow calls in a script ran one after another
