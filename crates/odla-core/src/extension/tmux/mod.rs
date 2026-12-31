@@ -129,7 +129,11 @@ impl TerminalWorkspace for Tmux {
     }
 
     async fn close(&self, pane: &str) -> anyhow::Result<()> {
-        tmux(&["kill-pane", "-t", target(pane)?]).await.map(drop)
+        match tmux(&["kill-pane", "-t", target(pane)?]).await {
+            // What ran in it may end just before.
+            Err(error) if !error.to_string().contains("can't find pane") => Err(error),
+            _ => Ok(()),
+        }
     }
 
     async fn focus(&self, pane: &str) -> anyhow::Result<()> {
