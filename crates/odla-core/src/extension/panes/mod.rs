@@ -600,7 +600,7 @@ impl Opener {
         let session = self.host.session().map(|(id, _)| id).unwrap_or_default();
         let connection = Arc::clone(&self.connection);
         let cancel = self.host.left().child_token();
-        self.host.finish(async move {
+        let opened = self.host.finish(async move {
             let launch = open(&connection, &cwd, &command, &session, job, &cancel);
             tokio::pin!(launch);
             let opened = tokio::select! {
@@ -612,16 +612,18 @@ impl Opener {
                 opened = &mut launch => opened,
             }?;
             opened.context("launch was cancelled")
-        }).await.map_err(anyhow::Error::from).and_then(|result| result)
-            .map_or_else(
-                |error| ToolOutput::error(format!("Could not open a pane: {error:#}")),
+        }).await.map_err(anyhow::Error::from).and_then(|result| result);
+        match opened {
+            Err(error) => ToolOutput::error(format!("Could not open a pane: {error:#}")),
+            Ok(pane) => {
                 // The text stays the id, for whoever is told to use it in a pane;
-                // what is shown gains the name an extension gives it, when it has one already.
-                |pane| match self.host.pane_name(&pane) {
+                // what is shown gains the name gathered now for this pane, when it has one.
+                match self.host.pane_names(std::slice::from_ref(&pane)).await.get(&pane).cloned() {
                     Some(label) => ToolOutput::ok(pane.clone()).shown(format!("{pane} · {label}").into()),
                     None => ToolOutput::ok(pane),
-                },
-            )
+                }
+            }
+        }
     }
 }
 
@@ -992,7 +994,7 @@ impl Tool for Agent {
         if !output.is_error {
             // Who it is, then what it was asked: the kind and pane are its identity in every session, the task only what it was told. A name the pane already has, beyond the kind, stands in for the task.
             let pane = output.text.clone();
-            let named = self.opener.host.pane_name(&pane);
+            let named = self.opener.host.pane_names(std::slice::from_ref(&pane)).await.get(&pane).cloned();
             let prefix = format!("{} ", self.kind.name);
             let asked = named.as_deref().and_then(|name| name.strip_prefix(&prefix)).unwrap_or(&args.task);
             output = output.shown(View::from(Line(vec![

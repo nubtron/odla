@@ -254,7 +254,17 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     let noted = app.done.len();
     match start {
         Start::New => {}
-        Start::Open(session, history) => app.open(App::agent_config(&app.setup)?, *session, history),
+        Start::Open(session, history) => {
+            // Names for the pane ids the replay mentions, gathered now, so showing them does not ask the workspace while drawing.
+            let mut ids = Vec::new();
+            for message in &history {
+                if let Message::Assistant(assistant) = message {
+                    ids.extend(odla_core::extension::pane_ids(&reply_markdown(assistant)));
+                }
+            }
+            app.agent.pane_names(&ids).await;
+            app.open(App::agent_config(&app.setup)?, *session, history);
+        }
         Start::Pick(asked) => app.pick(asked)?,
     }
     let resized = matches!(before, Before::Asleep(_, true));
@@ -318,7 +328,16 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                 Some(Err(_)) | None => return Ok(()),
             },
             event = app.agent.next() => match event {
-                Some(event) => app.event(event),
+                Some(event) => {
+                    // Names for the pane ids this reply mentions, gathered now, so showing it does not ask the workspace while drawing.
+                    if let Event::Reply { message, .. } = &event
+                        && let Message::Assistant(assistant) = message.as_ref()
+                    {
+                        let text = reply_markdown(assistant);
+                        app.agent.pane_names(&odla_core::extension::pane_ids(&text)).await;
+                    }
+                    app.event(event)
+                }
                 None => anyhow::bail!("the agent stopped unexpectedly"),
             },
             () = until(next) => {

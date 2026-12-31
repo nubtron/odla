@@ -54,6 +54,8 @@ struct Shared {
     tasks: TaskTracker,
     /// Those of [`Host::spawn_idle`].
     idle: TaskTracker,
+    /// Pane names gathered on demand, kept after their pane closes.
+    pane_names: Mutex<BTreeMap<String, String>>,
     info: InfoSource,
     mcp: Arc<Servers>,
     calls: Mutex<Calls>,
@@ -212,7 +214,7 @@ impl Host {
     pub fn with_mcp(info: InfoSource, mcp: Arc<Servers>) -> Self {
         let servers = Arc::clone(&mcp);
         ensure_panic_hook();
-        let host = Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), info, mcp, calls: Mutex::default(), observers: TaskTracker::new(), dialogs: Mutex::default(), dialog_turn: Arc::default(), asking: watch::Sender::new(0), crashed: Mutex::default() }) };
+        let host = Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), pane_names: Mutex::default(), info, mcp, calls: Mutex::default(), observers: TaskTracker::new(), dialogs: Mutex::default(), dialog_turn: Arc::default(), asking: watch::Sender::new(0), crashed: Mutex::default() }) };
         let offered = host.clone();
         servers.set_sign_in_hook(Arc::new(move |sign_in| offered.mcp_sign_in(sign_in)));
         host
@@ -567,6 +569,45 @@ impl Host {
             }
         }
         None
+    }
+
+    /// Any pane name already gathered, as by [`pane_names`](Host::pane_names).
+    pub(crate) fn remembered_pane_name(&self, pane: &str) -> Option<String> {
+        self.shared.pane_names.lock().unwrap().get(pane).cloned()
+    }
+
+    /// Remember pane names just gathered, for [`pane_name`](Host::pane_name) to answer from.
+    pub(crate) fn remember_pane_names(&self, names: &BTreeMap<String, String>) {
+        self.shared.pane_names.lock().unwrap().extend(names.iter().map(|(pane, name)| (pane.clone(), name.clone())));
+    }
+
+    /// Gather the names of `panes` now, asking the extensions in turn, the first to give one wins for each. Only the panes asked for are looked at, so what is shown may ask when it mentions an id. Names found are remembered for [`pane_name`](Host::pane_name); panes with no name yet are not, so a later ask may find one. This waits for the workspace, so it is not for while drawing.
+    pub async fn pane_names(&self, panes: &[String]) -> BTreeMap<String, String> {
+        let mut found = BTreeMap::new();
+        if panes.is_empty() {
+            return found;
+        }
+        // The lock is dropped before the awaits below, which is why this is its own block.
+        let all = self.shared.link.lock().unwrap().extensions.as_ref().and_then(Weak::upgrade);
+        if let Some(all) = all {
+            for (extension, host) in &*all {
+                if panes.iter().all(|pane| found.contains_key(pane)) {
+                    break;
+                }
+                if let Ok(got) = guard_async(host, &**extension, "pane_names", extension.pane_names(panes, self)).await {
+                    for (pane, name) in got {
+                        found.entry(pane).or_insert(name);
+                    }
+                }
+            }
+        }
+        for pane in panes {
+            // An extension that only answers the quick question.
+            if !found.contains_key(pane) && let Some(name) = self.pane_name(pane) {
+                found.insert(pane.clone(), name);
+            }
+        }
+        found
     }
 
     /// Show a few words in the status bar for as long as they hold. Each extension has

@@ -45,7 +45,7 @@ pub(super) async fn show(host: Host, connection: Arc<Connection>) {
                 async move { agents::activity(dir, pid, instance, pane).await.map(|activity| (pane, activity)) }
             })).await.into_iter().flatten().collect();
             let mut names = BTreeMap::new();
-            named(&tree, &host, &mut names);
+            named(&tree, &host, &mut names).await;
             let view = view(&tree, &activities, &names, &starts);
             if last.as_ref() != Some(&view) {
                 if tree.is_empty() {
@@ -105,13 +105,19 @@ fn view(tree: &[AgentPane], activities: &BTreeMap<&str, (Activity, Option<String
     if lines.is_empty() { View::default() } else { View::drawing(lines) }
 }
 
-/// The names the extensions give the panes in `tree`, by pane id.
-fn named(tree: &[AgentPane], host: &Host, names: &mut BTreeMap<String, String>) {
+/// The names the extensions give the panes in `tree`, by pane id, gathered now for those panes.
+async fn named(tree: &[AgentPane], host: &Host, names: &mut BTreeMap<String, String>) {
+    let mut panes = Vec::new();
+    collect(tree, &mut panes);
+    for (pane, name) in host.pane_names(&panes).await {
+        names.insert(pane, name);
+    }
+}
+
+fn collect(tree: &[AgentPane], panes: &mut Vec<String>) {
     for agent in tree {
-        if let Some(name) = host.pane_name(&agent.pane) {
-            names.insert(agent.pane.clone(), name);
-        }
-        named(&agent.agents, host, names);
+        panes.push(agent.pane.clone());
+        collect(&agent.agents, panes);
     }
 }
 

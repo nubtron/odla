@@ -334,6 +334,14 @@ impl Agent {
         extension::show_reply(&self.extensions, reply)
     }
 
+    /// Gather now the names of `panes`, so [`show_reply`](Agent::show_reply) and the like answer from them while drawing. Callers ask only for ids a message mentions.
+    pub async fn pane_names(&self, panes: &[String]) -> std::collections::BTreeMap<String, String> {
+        match self.extensions.first() {
+            Some((_, host)) => host.pane_names(panes).await,
+            None => std::collections::BTreeMap::new(),
+        }
+    }
+
     /// What to show of a prompt from an extension or a completed background call.
     pub fn wake_preview<'a>(&self, (name, text): (&str, &'a str)) -> &'a str {
         if name == crate::extension::JOBS {

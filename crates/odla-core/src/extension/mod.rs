@@ -26,6 +26,7 @@ pub mod triggers;
 
 use std::any::Any;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, PanicHookInfo};
 use std::path::Path;
@@ -281,11 +282,16 @@ pub trait Extension: Any + Send + Sync {
     /// bare id would mean little: its window, what runs there, or the task of
     /// the agent in it. The first extension to give one wins; `None` leaves the
     /// id as it is. The interface asks while it draws, so this must be quick:
-    /// answer from what the extension has gathered in the background, such as
-    /// in `session_start`, not by asking tmux here. The session and the model
+    /// answer from what has been gathered, as [`pane_names`](Extension::pane_names)
+    /// gathers it, not by asking the workspace here. The session and the model
     /// keep the id; only the showing gains the name.
     fn pane_name(&self, _pane: &str, _host: &Host) -> Option<String> {
         None
+    }
+
+    /// Gather the names of `panes` now, for each one this extension can name. What is shown mentions an id (`%5`), so only those are looked at, and only when mentioned. Remember what is found, for [`pane_name`](Extension::pane_name) to answer from while drawing; leave a pane with no name yet unremembered, so a later ask may find one.
+    async fn pane_names(&self, _panes: &[String], _host: &Host) -> BTreeMap<String, String> {
+        BTreeMap::new()
     }
 
     // The agent waits for these, one extension after another, until the user
@@ -482,6 +488,31 @@ pub(crate) fn show_reply(all: &Loaded, reply: ShownReply<'_>) -> Option<String> 
     if named != base { Some(named) } else { shown }
 }
 
+/// The pane ids mentioned in `markdown`, each once, in the order seen. A `%` that is part of a word or of a number, as in `100%`, is not an id, as in [`expand_pane_names`].
+pub fn pane_ids(markdown: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut prev: Option<char> = None;
+    let mut rest = markdown;
+    while let Some(c) = rest.chars().next() {
+        if c == '%' && prev.is_none_or(|p| !(p.is_alphanumeric() || p == '%' || p == '_')) {
+            let digits = rest[1..].bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 0 {
+                let pane = &rest[..digits + 1];
+                if !ids.iter().any(|id: &String| id == pane) {
+                    ids.push(pane.to_owned());
+                }
+                // As when the id is shown with its name, so a following `%` starts an id.
+                prev = Some(')');
+                rest = &rest[digits + 1..];
+                continue;
+            }
+        }
+        prev = Some(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    ids
+}
+
 /// `markdown` with each pane id that `name` names shown as `name (%id)`: the id
 /// stays, so that it can still be copied into a command. A `%` that is part of
 /// a word or of a number, as in `100%`, is not an id.
@@ -621,7 +652,7 @@ impl Hooks {
 
 #[cfg(test)]
 mod tests {
-    use super::expand_pane_names;
+    use super::{expand_pane_names, pane_ids};
     use std::collections::BTreeMap;
 
     #[test]
@@ -631,5 +662,7 @@ mod tests {
         assert_eq!(expand_pane_names("in %113, not %9", name), "in intel-quota (%113), not %9");
         // A `%` that is part of a number or a word is not an id.
         assert_eq!(expand_pane_names("100% and a%113 and %%113 and (%113)", name), "100% and a%113 and %%113 and (intel-quota (%113))");
+        // The ids to gather for that text are the ones expansion would name, each once.
+        assert_eq!(pane_ids("100% and a%113 and %%113 and (%113) and %9 again %9"), ["%113", "%9"]);
     }
 }
