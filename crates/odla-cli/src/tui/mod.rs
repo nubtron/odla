@@ -1524,7 +1524,7 @@ impl App {
                 let Some(number) = call.job else { continue };
                 if shown.contains(&number) { continue; }
                 shown.push(number);
-                let text = format!("Waiting for job {number} · {} · {}", duration::human(call.since.elapsed()), call.about);
+                let text = format!("Waiting for background job {number} · {} · {}", duration::human(call.since.elapsed()), call.about);
                 lines.push(cut(Line::styled(text, dim()), width));
             }
             self.jobs_at = Some(Instant::now() + Duration::from_secs(1));
@@ -2510,8 +2510,8 @@ impl App {
             }
             "jobs" => match argument.strip_prefix("stop").map(|number| number.trim().parse()) {
                 Some(Ok(number)) => {
-                    anyhow::ensure!(self.setup.shared.host.stop_job(number), "There is no job {number}.");
-                    self.note(&format!("Stopping job {number}."), dim());
+                    anyhow::ensure!(self.setup.shared.host.stop_job(number), "There is no background job {number}.");
+                    self.note(&format!("Stopping background job {number}."), dim());
                 }
                 None if argument.is_empty() => self.note(&self.setup.shared.host.list_jobs(), dim()),
                 _ => anyhow::bail!("Use /jobs or /jobs stop <number>."),

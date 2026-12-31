@@ -372,17 +372,17 @@ fn jobs(separate: bool) {
     term.shows(&[("▸ bash  until", 1)]);
     term.keys("look at this\r");
     home.idle(&term, 1);
-    assert_eq!(home.logged("goes on in the background as job 1, as a message came in"), 1);
-    term.shows(&[("/work · ", 1), (" · 1 job", 1), ("Waiting for job 1 ·", 1)]);
+    assert_eq!(home.logged("goes on as background job 1, as a message came in"), 1);
+    term.shows(&[("/work · ", 1), (" · 1 background job", 1), ("Waiting for background job 1 ·", 1)]);
     term.keys("/jobs\r");
-    term.shows(&[("Job 1 (", 1), ("  printed nothing so far", 1)]);
+    term.shows(&[("Background job 1 (", 1), ("  printed nothing so far", 1)]);
     std::fs::write(home.path("work/go"), "").unwrap();
     home.idle(&term, 2);
-    assert_eq!(home.logged("Job 1 ("), 1);
+    assert_eq!(home.logged("Background job 1 ("), 1);
     // In the report that wakes it, and in Lua once more for the script that made the call.
     let shown = |line: &str| line.trim_start_matches(['│', ' ']).trim_end() == "job-is-over";
     term.lines("the job's output", if separate { 2 } else { 3 }, shown);
-    term.shows(&[(" · 1 job", 0)]);
+    term.shows(&[(" · 1 background job", 0)]);
     std::fs::remove_file(home.path("work/go")).unwrap();
     term.keys(&call("until [ -e go ]; do sleep .02; done"));
     term.shows(&[("▸ bash  until", 2)]);

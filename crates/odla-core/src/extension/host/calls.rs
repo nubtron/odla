@@ -231,7 +231,7 @@ impl Host {
     pub(crate) fn job_ended(&self, call: &Call, output: ToolOutput) {
         let Some(job) = call.job.get().filter(|job| !job.left.is_cancelled()) else { return };
         let how = if output.is_error { "failed" } else { "ended" };
-        let text = format!("Job {} ({}) {how} after {}. Its result:\n\n{}", job.number, call.about, human(call.since.elapsed()), output.text);
+        let text = format!("Background job {} ({}) {how} after {}. Its result:\n\n{}", job.number, call.about, human(call.since.elapsed()), output.text);
         self.command(Command::JobEnded { text: from(JOBS, &text), images: output.images, calls: call.take_made() });
     }
 
@@ -267,10 +267,10 @@ impl Host {
             // A script can run several commands at once.
             let printed = calls.parts(call).filter_map(|part| part.printed.read()).max_by_key(|printed| printed.last);
             let printed = printed.map(|printed| format!("\n  {}", last_line(&printed))).unwrap_or_default();
-            format!("Job {} ({}) for {}{waits}{printed}", job.number, call.about, human(call.since.elapsed()))
+            format!("Background job {} ({}) for {}{waits}{printed}", job.number, call.about, human(call.since.elapsed()))
         };
         let lines: Vec<_> = calls.jobs().map(line).collect();
-        if lines.is_empty() { "No jobs are running.".into() } else { lines.join("\n") }
+        if lines.is_empty() { "No background jobs are running.".into() } else { lines.join("\n") }
     }
 
     pub fn has_jobs(&self) -> bool {
@@ -288,8 +288,8 @@ impl Host {
         let count = self.shared.calls.lock().unwrap().jobs().count();
         let text = match count {
             0 => None,
-            1 => Some("1 job".into()),
-            count => Some(format!("{count} jobs").into()),
+            1 => Some("1 background job".into()),
+            count => Some(format!("{count} background jobs").into()),
         };
         self.emit(Event::Status { extension: JOBS, text });
     }
