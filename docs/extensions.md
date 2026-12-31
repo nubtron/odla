@@ -38,6 +38,9 @@ with `host.spawn` is not held to this: a panic there ends only that work.
     A failure that only exits 1 would look like still waiting, so `fail_for` is required with it:
     a second script, looked at only while the first is not there, whose exit 0 ends the wait as a
     failure with what it printed — or `never: <why it cannot fail>`, which is shown with the trigger.
+    Both scripts get `$ODLA_WAITING`, the seconds waited so far, so `fail_for` can also end a wait
+    that has gone stale (`test $ODLA_WAITING -gt 1800`): checking the thing waited for cannot fail
+    one that never comes.
   - `watch`: when a script prints lines that it did not print before. Exit 1 is a failed
     look, and it goes on looking; another exit code ends it, with what it printed told
     once (`os.exit(2)` in Lua). `within` gives up after that many seconds without a new line.

@@ -106,54 +106,48 @@ A text, a part, or a list of parts below each other:
 - `{fields = {{"Label", "value"}, ...}, title=, back=}`: values beside their labels.
 - `{chart=, series=, x=, y=, height=}`
 - `{banner = "good", title = "CI passed", text = "5 checks"}`: how something ended, on a colored background with a
-  big sign (in a wide pane, where the text fits beside it), and a small one before the title where there is no room for it: `good` is green with a tick, `bad` red with an exclamation mark, `warn` yellow, `accent` blue.
+  big sign (in a wide pane, where the text fits beside it), and a small one before the title where there is no room for it: `good` is green with a tick, `bad` red with an exclamation mark, `warn` yellow, `accent` blue. A fixed template: for anything composed of your own, `draw` it instead.
+- `{draw = {...}}`: a free-form grid of text, boxes, rects and buttons at x, y, in any colour. See Drawings.
 
 ## Drawings
 
-Never type the rows of a drawing as whole strings: their edges will not line up. Put each thing at
-its column and row on a grid, and change only the numbers for the next frame:
+A drawing is `{draw = {...}}`: parts at a column and row (from 1, at the top-left), each later part
+over earlier ones. Its size is what the parts ask for, and it is drawn as given, cut at the width
+there is. `style` and `back` are as for text, any `"#rrggbb"` included.
+
+- `{text = {x=, y=, text=, style=, back=}}`
+- `{box = {x=, y=, w=, h=, style=, back=}}`: a border of `─│┌┐└┘`.
+- `{rect = {x=, y=, w=, h=, char=, style=, back=}}`: filled, `char` (one column) default `█`.
+- `{button = {x=, y=, label=, style=, back=}}`: ` label `, reversed unless a style is given. In a dialog, a
+  click comes back from `ui.next()` as x, y counted from 1 at the dialog's top-left, its title line first, so a
+  click on a view's row is at y, one more than the row. Test the button's columns and row yourself, and give
+  it a key as well, for those who type.
 
 ```lua
-local function canvas(width, height)
-  local rows, c = {}, {}
-  for y = 1, height do
-    rows[y] = {}
-    for x = 1, width do rows[y][x] = " " end
-  end
-  function c.text(x, y, text, style)
-    for _, code in utf8.codes(text) do
-      if rows[y] and rows[y][x] then rows[y][x] = {text = utf8.char(code), style = style} end
-      x = x + 1
-    end
-  end
-  function c.box(x, y, w, h, style)
-    c.text(x, y, "┌" .. ("─"):rep(w - 2) .. "┐", style)
-    for at = y + 1, y + h - 2 do c.text(x, at, "│", style) c.text(x + w - 1, at, "│", style) end
-    c.text(x, y + h - 1, "└" .. ("─"):rep(w - 2) .. "┘", style)
-  end
-  function c.parts(...)
-    local parts = {}
-    for y, row in ipairs(rows) do parts[y] = {line = row, wrap = false} end
-    for _, part in ipairs{...} do parts[#parts + 1] = part end
-    return parts
-  end
-  return c
+local function view(depth)
+  return {{draw = {
+    {box = {x = 10, y = 1, w = 14, h = 8 - depth, style = "accent"}},
+    {box = {x = 11, y = 2 + depth, w = 12, h = 3, style = "good"}},
+    {text = {x = 14, y = 3 + depth, text = "piston"}},
+    {text = {x = 1, y = 3, text = "fuel ──►", style = "good"}},
+    {rect = {x = 1, y = 6, w = 8, h = 1, char = "▓", style = "#ff8800"}},
+    {button = {x = 2, y = 9, label = "quit"}},
+  }}}
 end
 
 local depth = 0
-repeat
-  local c = canvas(30, 8)
-  c.box(10, 1, 14, 8)
-  c.box(11, 2 + depth, 12, 3, "accent")
-  c.text(14, 3 + depth, "piston")
-  c.text(1, 3, "fuel ──►", "good")
-  ui.show(c.parts({text = "q quit", style = "dim"}))
-  depth = (depth + 1) % 4
-until ui.next(0.3) ~= "timeout"
+while true do
+  ui.show(view(depth))
+  local key, _, x, y = ui.next(0.3)
+  if key == "q" or (key == "click" and y == 10 and x >= 2 and x <= 7) then break end
+  if key == "timeout" then depth = (depth + 1) % 4 end
+end
 ```
 
 - Use characters of one column: letters, `─│┌┐└┘├┤┬┴┼`, `▁▂▃▄▅▆▇█░▒▓`, `▲▼◄►●○`. Emoji take two and move the rest of the row.
 - Fit it to `ui.width` and `ui.height`, with room for what is below it. Color tells parts apart better than more lines.
+- The same drawing in a panel is for showing: buttons there answer nothing, as the mouse is captured only
+  in a dialog, and at the prompt the user is typing. There, say what happened in words.
 - For something that moves, `ui.next(seconds)` is the clock. Keep each frame the same size, move things in
   several small steps, and let the user pause and step through it.
 - Label the parts in the drawing, and don't say the same again below it.
