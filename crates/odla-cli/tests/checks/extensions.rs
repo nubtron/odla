@@ -400,6 +400,24 @@ fn a_recap_can_be_off() {
     term.shows(&[("Recap", 1), ("• first item that is also long", 2)]);
     term.keys("/recap off\r");
     term.shows(&[("Recap", 0)]);
+
+    // Also while it is written, and then it does not come after all.
+    let (home, term) = with("extensions.recap = {after = 0}");
+    home.mock.release("slow");
+    term.keys("slow hello\r");
+    term.shows(&[("word0 ", 1), ("word199", 1)]);
+    term.until("nothing runs", |grid| !grid.screen().lines().any(|line| line.starts_with(['◐', '◓', '◑', '◒'])));
+    home.mock.hold("slow");
+    term.keys("/recap\r");
+    term.shows(&[("Recap", 1)]);
+    term.keys("/recap off\r");
+    term.shows(&[("Recap", 0)]);
+    home.mock.release("slow");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    term.shows(&[("Recap", 0)]);
+    term.keys("/recap\r");
+    term.shows(&[("Recap", 1), ("word0 ", 2)]);
+
     let term = with("extensions.recap = false").1;
     term.keys("/recap\r");
     term.shows(&[("There is no command or skill /recap.", 1)]);
