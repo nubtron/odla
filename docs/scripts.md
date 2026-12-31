@@ -14,6 +14,10 @@ and `io.popen` count as calls of `bash`; files changed through `io` and `os` are
 not shown and do not pass the extensions. All scripts of a call are parsed before any
 of them runs, so if one does not parse, none of that call has run.
 
+In a quoted string, an escape that Lua does not have keeps its backslash instead of being an
+error: `bash("grep 'a\|b' file")` passes `\|` to the shell. Escapes that Lua has work as usual,
+so `\b` is still a backspace; in `[=[...]=]` every backslash stays.
+
 The result reminds the model when it could do more at once: after every third reply in
 a row that made only one quick call, and when slow calls in a script ran one after another
 with no change of a file between them, and running them together could save 10 seconds or more.

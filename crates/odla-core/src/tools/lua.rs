@@ -197,7 +197,7 @@ pub fn spec(tools: &[ToolSpec]) -> ToolSpec {
              - inspect(...): show yourself values, one a line, with all that is in them: tables also where print has no \
              JSON for them, and images.\n\
              - json.decode(text), json.encode(value)\n\n\
-             Standard library available. Quote code with [=[...]=], as ]] ends [[. Tables print as JSON. Of output over {} KB, or {} KB if the script calls read, you get the start and the end, and a file with all of it. Failed calls raise errors.",
+             Standard library available. Quote code, and commands with backslashes, with [=[...]=]: it keeps backslashes as they are, and ]] ends [[. Tables print as JSON. Of output over {} KB, or {} KB if the script calls read, you get the start and the end, and a file with all of it. Failed calls raise errors.",
             functions.join("\n"),
             MAX_PRINTED / 1024,
             MAX_BYTES / 1024
@@ -717,7 +717,56 @@ pub(crate) fn compile(code: &str) -> Result<(), String> {
 }
 
 fn compile_in(lua: &Lua, code: &str) -> Result<(), String> {
-    lua.load(code).set_name("=script").set_mode(mlua::chunk::ChunkMode::Text).into_function().map(drop).map_err(|error| syntax_text(&error, code))
+    load(lua, code).map(drop).map_err(|error| syntax_text(&error, code))
+}
+
+/// Load a script. One that fails on an escape Lua does not have, such as `"grep 'a\|b'"`,
+/// is loaded with that backslash kept, as was almost surely meant.
+fn load(lua: &Lua, code: &str) -> mlua::Result<mlua::Function> {
+    let load = |code: &str| lua.load(code).set_name("=script").set_mode(mlua::chunk::ChunkMode::Text).into_function();
+    match load(code) {
+        Err(mlua::Error::SyntaxError { message, .. }) if message.contains("invalid escape sequence") => load(&keep_backslashes(code)),
+        result => result,
+    }
+}
+
+/// `code` with the backslash doubled of each unknown escape in a quoted string.
+fn keep_backslashes(code: &str) -> String {
+    let mut kept = String::with_capacity(code.len() + 16);
+    let mut rest = code;
+    let mut quote = None;
+    while let Some(c) = rest.chars().next() {
+        let mut end = c.len_utf8();
+        if quote.is_some() {
+            if c == '\\' {
+                let next = rest[1..].chars().next();
+                if next.is_some_and(|next| !next.is_ascii_digit() && !"abfnrtvxzu\\\"'\n\r".contains(next)) {
+                    kept.push('\\');
+                }
+                end += next.map_or(0, char::len_utf8);
+            } else if quote == Some(c) {
+                quote = None;
+            }
+        } else if let Some(comment) = rest.strip_prefix("--") {
+            let after = long(comment).unwrap_or_else(|| comment.find('\n').map_or("", |at| &comment[at..]));
+            end = rest.len() - after.len();
+        } else if let Some(after) = long(rest) {
+            end = rest.len() - after.len();
+        } else if matches!(c, '\'' | '"') {
+            quote = Some(c);
+        }
+        kept.push_str(&rest[..end]);
+        rest = &rest[end..];
+    }
+    kept
+}
+
+/// Past a string or the rest of a comment in long brackets, such as `[=[...]=]`.
+pub(crate) fn long(code: &str) -> Option<&str> {
+    let inner = code.strip_prefix('[')?;
+    let level = inner.len() - inner.trim_start_matches('=').len();
+    let inner = inner[level..].strip_prefix('[')?;
+    inner.split_once(&format!("]{}]", "=".repeat(level))).map(|(_, rest)| rest)
 }
 
 /// A failed load, with what is easily missed in quoted code, such as `a[b[0]]`.
@@ -963,8 +1012,8 @@ impl State {
 
     /// This and the next two say whether Lua has to start anew.
     fn start(&self, job: Job) -> bool {
-        let load = || {
-            let main = self.lua.load(&job.code).set_name("=script").set_mode(mlua::chunk::ChunkMode::Text).into_function()?;
+        let prepare = || {
+            let main = load(&self.lua, &job.code)?;
             if !job.globals.is_empty() {
                 let globals = self.lua.globals();
                 for (key, value) in &job.globals {
@@ -975,7 +1024,7 @@ impl State {
             place.set("path", job.output.as_path())?;
             Ok((self.lua.create_thread(main)?, place))
         };
-        match load() {
+        match prepare() {
             Ok((coroutine, place)) => {
                 let running = Rc::new(Running {
                     id: job.id, code: job.code, calls: job.calls, stop: job.stop, images: job.images,
@@ -1530,6 +1579,19 @@ mod tests {
         assert!(text.starts_with("[Script 2, which failed]\n[script:1:") && text.ends_with("No script of this call ran."), "{text}");
         let text = syntax(&["write('x', [[a[b[0]] = 1]])"]).unwrap_err();
         assert!(text.contains("[=[...]=]"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn unknown_escapes_keep_their_backslash() {
+        let dir = tempfile::tempdir().unwrap();
+        // The known ones in the same script stay as they are.
+        let code = r#"print("a\|b\.c\\|\t\65\"\$", 'é\é\'\(') -- "\|
+            print([[\|"]], [=[\.]]]=]) --[[ '\| ]] print("\[")"#;
+        assert_eq!(ok(dir.path(), code).await, "a\\|b\\.c\\|\tA\"\\$\té\\é'\\(\n\\|\"\t\\.]]\n\\[\n");
+        assert!(syntax(&[code]).is_ok());
+        // Another mistake is still told, with its line.
+        let text = syntax(&["print('\\|')\nx = = 1"]).unwrap_err();
+        assert!(text.contains("script:2:") && !text.contains("escape"), "{text}");
     }
 
     #[tokio::test]
