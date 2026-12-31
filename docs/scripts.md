@@ -149,7 +149,7 @@ local chosen = ui.choose("Which should I look into?", names)
 `panel(key, view)` shows something above the prompt while the script runs and you go on typing,
 such as the progress of a long job. Views have styled text, Markdown, code, labelled
 fields, banners, drawings, and charts: `line`, `scatter`, `bar` and `spark`. For what goes on after the script,
-a [trigger](extensions.md) has a panel of its own. The model reads all about
+a [trigger](extensions.md) has a panel of its own, with the same Lua and tools as the script. The model reads all about
 them in `odla://ui.md` ([here](../crates/odla-core/src/tools/ui.md)) when it needs that.
 
 Reach for one when the work calls for it, not only when asked: several things to judge one by one,

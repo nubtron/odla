@@ -1250,8 +1250,8 @@ async fn a_quiet_one_only_shows() {
 async fn a_panel_that_breaks_is_named_and_does_not_stop_the_trigger() {
     let dir = tempfile::tempdir().unwrap();
     let mut one = one(dir.path());
-    let bad = one.set(json!({"name": "ci", "wait_for": "exit 1", "fail_for": "never: a test", "panel": "return phase == 'there' and nil + 1 or ''"})).await;
-    assert!(bad.is_error && bad.text.contains("`phase` as `there`") && bad.text.contains("arithmetic"), "{}", bad.text);
+    let bad = one.set(json!({"name": "ci", "wait_for": "exit 1", "fail_for": "never: a test", "panel": "return ("})).await;
+    assert!(bad.is_error && bad.text.contains("`panel`"), "{}", bad.text);
     let set = one.set(json!({"name": "ci", "wait_for": "cat status; test -e there", "fail_for": "never: a test", "panel": "if output == 'odd' then error('no idea') end return output"})).await;
     assert!(!set.is_error, "{}", set.text);
     fs::write(dir.path().join("status"), "odd").unwrap();
@@ -1260,6 +1260,91 @@ async fn a_panel_that_breaks_is_named_and_does_not_stop_the_trigger() {
     let text = one.turn().await;
     assert!(text.contains("[The user sees less than you meant, as its `panel` failed"), "{text}");
     assert!(shown(&one)["ci"].ends_with("ci: it is there\nodd"));
+}
+
+#[tokio::test]
+async fn a_panel_runs_as_a_script_with_the_session_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("status"), "ok").unwrap();
+    let mut one = one(dir.path());
+    one.host.set_script_tools(crate::tools::builtin(false));
+    let code = r#"
+        assert(io and os and load and package and json and inspect and parallel and workspace)
+        local text = read("status")
+        local out = bash("printf hi").output
+        write("written", "yes")
+        state.looks = (state.looks or 0) + 1
+        return {line = {"got ", text, " ", out, " ", tostring(state.looks)}}
+    "#;
+    let set = one.set(json!({"name": "ci", "wait_for": "exit 1", "fail_for": "never: a test", "prompt": "x", "panel": code})).await;
+    assert!(!set.is_error, "{}", set.text);
+    one.until(|one| shown(one).get("ci").is_some_and(|text| text.ends_with("got ok hi 1"))).await;
+    assert_eq!(fs::read_to_string(dir.path().join("written")).unwrap(), "yes");
+    one.until(|one| shown(one).get("ci").is_some_and(|text| text.ends_with("got ok hi 2"))).await;
+    one.command("delete ci").await;
+}
+
+#[tokio::test]
+async fn a_panel_keeps_its_view_valid_and_its_state_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut one = one(dir.path());
+    for (name, panel, says) in [
+        ("badview", "return {txet = 'a'}", "a part of a view"),
+        ("bigstate", "state.x = ('x'):rep(20000) return 'x'", "16 KB"),
+        ("nostate", "state = nil return 'x'", "`state` has to stay a table"),
+    ] {
+        let set = one.set(json!({"name": name, "wait_for": "exit 1", "fail_for": "never: a test", "prompt": "x", "panel": panel})).await;
+        assert!(!set.is_error, "{}", set.text);
+        one.until(|one| shown(one).values().any(|text| text.contains("its `panel` failed: ") && text.contains(says))).await;
+        one.command(&format!("delete {name}")).await;
+    }
+}
+
+#[tokio::test]
+async fn a_panel_can_give_its_view_with_panel() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tools = crate::tools::builtin(false);
+    tools.push(Arc::new(crate::tools::Ui));
+    let mut one = one(dir.path());
+    one.host.set_script_tools(tools);
+    let set = one.set(json!({"name": "board", "wait_for": "exit 1", "fail_for": "never: a test", "prompt": "x",
+        "panel": "assert(type(dialog) == 'function' and type(panel) == 'function') panel('board', {fields = {{'Status', 'ok'}}})"})).await;
+    assert!(!set.is_error, "{}", set.text);
+    one.until(|one| shown(one).get("board").is_some_and(|text| text.contains("Status") && text.contains("ok"))).await;
+    one.command("delete board").await;
+}
+
+#[tokio::test]
+async fn a_panel_script_can_open_a_dialog() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tools = crate::tools::builtin(false);
+    tools.push(Arc::new(crate::tools::Ui));
+    let mut one = one(dir.path());
+    one.host.set_script_tools(tools);
+    let mut events = std::mem::replace(&mut one.events, mpsc::unbounded_channel().1);
+    let code = r#"
+        local board = dialog("Board")
+        board.show("your board")
+        local key = board.next()
+        board.close()
+        return {line = {"pressed ", tostring(key)}}
+    "#;
+    let set = one.set(json!({"name": "board", "wait_for": "exit 1", "fail_for": "never: a test", "prompt": "x", "panel": code})).await;
+    assert!(!set.is_error, "{}", set.text);
+    let shown_dialog = loop {
+        match timeout(Duration::from_secs(8), events.recv()).await.expect("no dialog").unwrap() {
+            Event::Dialog { id, step: Step::Open } => one.host.dialog_input(id, Input::Resize(Area { width: 80, height: 24 })),
+            Event::Dialog { id, step: Step::Show(view) } => {
+                let shown = view.plain();
+                one.host.dialog_input(id, Input::Key(Key::Char('q').into()));
+                break shown;
+            }
+            _ => {}
+        }
+    };
+    assert!(shown_dialog.contains("Board") && shown_dialog.contains("your board"), "{shown_dialog}");
+    one.until(|one| shown(one).get("board").is_some_and(|text| text.ends_with("pressed q"))).await;
+    one.command("delete board").await;
 }
 
 #[tokio::test]

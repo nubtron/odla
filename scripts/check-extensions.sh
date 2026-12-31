@@ -221,6 +221,18 @@ ok "and stays after the turn" "$(until_ 8 '• ci  ended')$(n 'CI failed')" 11
 key C-d; open --session "$(ls -t "$T"/home/sessions/*/*.jsonl | head -1)"; ok "also in the session opened again" "$(until_ 5 'CI failed')" 1
 printf 'pending lint\n' > checks; key 'lua:dofile("ci.lua")' Enter; ok "until the user goes on" "$(until_ 5 '● lint')$(n '██     CI failed')" 10
 until_ 5 LAST-LINE > /dev/null; printf 'pass lint\n' > checks; ok "all is well" "$(until_ 5 'CI passed')" 1
+
+cat > tools.lua <<'LUA'
+trigger("tools", {wait_for = "exit 1", fail_for = "never: a test", prompt = "Say it", panel = [[
+  local text = read("note"):gsub("\n", "")
+  local out = bash("printf hi").output
+  return {fields = {{"note", text .. out}}}
+]]})
+LUA
+printf look > note
+key 'lua:dofile("tools.lua")' Enter
+ok "a panel runs as a script with the session's tools" "$(until_ 8 '● tools' > /dev/null; until_ 8 'note lookhi' > /dev/null; n 'note lookhi')" 1
+key "/triggers delete tools" Enter
 }
 
 settings(){

@@ -87,12 +87,16 @@ trigger("ci", {
 })
 ```
 
-It gets `output`, all that the script printed (at most the last 32 KB), or `fail_for` once that succeeded;
-`phase`, which is `waiting`, `there` (for a `watch`, once its script ended it) or `failed`; `why` it failed or ended; `name`; `now` in
-seconds; and `state`, a table of at most 16 KB for what it needs at the next look, such as the values of a
-chart. That starts empty when the session is opened again. It has `string`, `math`, `table` and `utf8`, but no tools.
-Setting the trigger tries all three phases with the output of now, so it must take any output.
-How it ended stays until the user's next message.
+It runs like a script of the session does: the same Lua, standard library, tools and
+permissions, including `dialog` and `panel` (`panel(key, view)` also sets the view, used when the
+script returns nothing). Its tool calls go through the extensions' hooks as a script's do, and
+the user does not see them in the conversation. Besides the globals of a script it gets
+`output`, all that the script printed (at most the last 32 KB), or `fail_for` once that
+succeeded; `phase`, which is `waiting`, `there` (for a `watch`, once its script ended it) or
+`failed`; `why` it failed or ended; `name`; `now` in seconds; and `state`, a table of at most
+16 KB for what it needs at the next look, such as the values of a chart. That starts empty when
+the session is opened again. Setting the trigger checks that the panel compiles, not that it
+runs: it must take any output. How it ended stays until the user's next message.
 
 ## Views
 

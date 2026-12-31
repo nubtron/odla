@@ -270,6 +270,7 @@ impl Agent {
         let extensions = Arc::clone(&hooks.all);
         tools.extend(hooks.tools());
         let mode = tools::without(&config.exclude_tools, &mut tools, config.tool_mode);
+        config.host.set_script_tools(tools.clone());
         let names: Vec<ToolSpec> = tools.iter().map(|tool| tool.spec()).collect();
         let shown = names.iter().map(|spec| spec.name.clone()).zip(tools.iter().cloned()).collect();
         let agent = Self { commands, events, extra, tools: shown, extensions };
