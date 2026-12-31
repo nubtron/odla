@@ -347,7 +347,7 @@ const BUILT_IN: &[(&str, Load)] = &[
     (pane_names::NAME, pane_names::load),
     (exit::NAME, exit::load),
 ];
-/// A stand-in that answers sign-ins from a socket, for `scripts/check-mcp.sh`.
+/// A stand-in that answers sign-ins from a socket, for the tests in `odla-cli`.
 #[cfg(debug_assertions)]
 const TEST_HOOKS: &[(&str, Load)] = &[(answered::NAME, answered::load)];
 #[cfg(not(debug_assertions))]

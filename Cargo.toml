@@ -13,8 +13,11 @@ rust-version = "1.97.1"
 [profile.dev]
 debug = "line-tables-only"
 
+# The tests run odla many times, which takes five times the work without this. A first
+# build takes half a minute more, later ones no more.
 [profile.dev.package."*"]
 debug = false
+opt-level = 1
 
 [profile.release]
 lto = "thin"

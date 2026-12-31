@@ -1,5 +1,5 @@
 //! A stand-in extension that answers sign-ins from a socket, so that
-//! `scripts/check-mcp.sh` can try one as a browser on another computer
+//! a test of `odla-cli` can try one as a browser on another computer
 //! would be carried. Only in a debug build, and only with the socket named.
 
 use std::path::PathBuf;
