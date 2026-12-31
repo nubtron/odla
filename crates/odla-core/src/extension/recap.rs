@@ -98,6 +98,9 @@ struct Session {
     /// What the panel showed, and the transcript it was made from: a timer
     /// that finds the same transcript again makes nothing.
     shown: Option<Summary>,
+    /// The agent is working on a prompt: the panel is taken away until it
+    /// next idles, so it never stands under a prompt being worked on.
+    working: bool,
 }
 
 struct Summary {
@@ -170,14 +173,59 @@ impl Extension for Recap {
     }
 
     fn on_event(&self, event: &Event, host: &Host) {
-        let Event::Prompt { kind: PromptKind::Steering | PromptKind::FollowUp, .. } = event else { return };
-        if let Some((id, _)) = host.session() {
-            self.arm(host, id);
+        match event {
+            Event::Prompt { kind, .. } => {
+                if let Some((id, _)) = host.session() {
+                    self.set_working(&id, true);
+                    host.close_panel(PANEL);
+                    if matches!(kind, PromptKind::Steering | PromptKind::FollowUp) {
+                        self.arm(host, id);
+                    }
+                }
+            }
+            Event::Compacting => {
+                if let Some((id, _)) = host.session() {
+                    self.set_working(&id, true);
+                    host.close_panel(PANEL);
+                }
+            }
+            Event::Idle(_) => {
+                if let Some((id, _)) = host.session() {
+                    self.set_working(&id, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn foreground_idle(&self, host: &Host) {
+        // The front end has finished with the turn, so a summary kept back
+        // while the agent worked can be shown again.
+        if let Some((id, _)) = host.session()
+            && let Some(view) = self.shown_view(&id)
+        {
+            host.panel(PANEL, Place::Below, view);
         }
     }
 }
 
 impl Recap {
+    fn set_working(&self, id: &str, working: bool) {
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.retain(|kept, _| kept == id);
+        sessions.entry(id.to_owned()).or_default().working = working;
+    }
+
+    /// The panel for `id` when it is not working, if a summary stands there.
+    fn shown_view(&self, id: &str) -> Option<View> {
+        let sessions = self.sessions.lock().unwrap();
+        let session = sessions.get(id)?;
+        if session.working {
+            return None;
+        }
+        session.shown.as_ref().map(|summary| summary.view())
+    }
+
     /// Count down to one recap, unless one is already counting. The task is
     /// observer work: it does not hold the session awake, it goes away when
     /// the session is left or sleeps, and `agent_replaced` starts it again
@@ -277,8 +325,12 @@ async fn generate(host: Host, sessions: Sessions, id: String, role: String, manu
     match outcome {
         Outcome::Shown(text, hash) => {
             let summary = Summary { hash, text, at: SystemTime::now() };
-            host.panel(PANEL, Place::Below, summary.view());
+            let view = summary.view();
             session.shown = Some(summary);
+            // Made while the agent works, it stands once the agent idles.
+            if !session.working {
+                host.panel(PANEL, Place::Below, view);
+            }
         }
         Outcome::Same | Outcome::Gone => {}
         Outcome::Empty => {
@@ -289,10 +341,13 @@ async fn generate(host: Host, sessions: Sessions, id: String, role: String, manu
             }
         }
         Outcome::Failed(why) => {
-            // What stood there stands again; only the spinner goes.
-            match &session.shown {
-                Some(summary) => host.panel(PANEL, Place::Below, summary.view()),
-                None => host.close_panel(PANEL),
+            // What stood there stands again once the agent idles; only the
+            // spinner goes.
+            if !session.working {
+                match &session.shown {
+                    Some(summary) => host.panel(PANEL, Place::Below, summary.view()),
+                    None => host.close_panel(PANEL),
+                }
             }
             host.note(format!("Recap failed: {why}"));
         }
@@ -319,7 +374,10 @@ async fn run(host: &Host, sessions: &Sessions, id: &str, role: &str, manual: boo
             return Outcome::Same;
         }
     }
-    host.panel(PANEL, Place::Below, loading());
+    let working = sessions.lock().unwrap().get(id).is_some_and(|session| session.working);
+    if !working {
+        host.panel(PANEL, Place::Below, loading());
+    }
     let model = match host.model(role).await {
         Ok(model) => model,
         Err(error) => return Outcome::Failed(format!("{error:#}")),
@@ -540,6 +598,21 @@ mod tests {
         assert_eq!(cut.chars().count(), CHARS, "{cut}");
         assert_eq!(fitted(&"é".repeat(CHARS + 50)).chars().count(), CHARS);
         assert_eq!(fitted("short"), "short");
+    }
+
+    #[test]
+    fn a_summary_is_kept_back_while_working_and_shown_on_idle() {
+        let recap = Recap { role: "flash".to_owned(), after: Duration::ZERO, sessions: Arc::default() };
+        recap.set_working("s", true);
+        {
+            let mut sessions = recap.sessions.lock().unwrap();
+            sessions.get_mut("s").unwrap().shown = Some(Summary { hash: 0, text: "done".to_owned(), at: SystemTime::UNIX_EPOCH });
+        }
+        assert!(recap.shown_view("s").is_none());
+        recap.set_working("s", false);
+        let view = recap.shown_view("s").expect("shown again on idle");
+        assert!(view.plain().starts_with("Recap"), "{}", view.plain());
+        assert!(recap.shown_view("other").is_none());
     }
 
     #[test]
