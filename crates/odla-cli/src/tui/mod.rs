@@ -626,7 +626,7 @@ struct App {
     sleepy: Option<bool>,
     asleep: bool,
     editor: Editor,
-    /// A few session titles, dropped at the first key.
+    /// A few session titles, dropped when the first prompt is sent, not while it is typed.
     welcome: Option<OnceLock<Vec<(String, String)>>>,
     /// A prompt put aside while something else is sent first.
     stash: Option<String>,
@@ -1338,7 +1338,7 @@ impl App {
         let compact = self.setup.shared.shows.compact;
         if !self.reply.is_empty() {
             let body = self.reply_shown.render(&self.reply, printed::body_width(width), height);
-            lines.extend(printed::timeline(body, width, true));
+            lines.extend(printed::timeline(body, width, true, false));
         }
         let thinks = self.setup.shared.shows.thinking && !compact;
         if thinks && !self.thought.trim().is_empty() {
@@ -1463,7 +1463,7 @@ impl App {
             }
             None => {}
         }
-        if width >= 32 && height >= 23 && self.working.is_none() && self.editor.is_empty() {
+        if width >= 32 && height >= 23 && self.working.is_none() {
             lines.extend(self.welcome(width, height));
         }
         lines.extend(self.panels.lines(Place::Above, width, height));
@@ -1763,9 +1763,6 @@ impl App {
     // What the user does
 
     fn input(&mut self, input: Input) -> anyhow::Result<()> {
-        if matches!(input, Input::Key(_) | Input::Paste(_)) {
-            self.welcome = None;
-        }
         match input {
             Input::Key(key) if key.kind != KeyEventKind::Release => {
                 let previous_escape = self.last_escape.take();
@@ -2087,6 +2084,7 @@ impl App {
     }
 
     fn submit_text(&mut self, kind: PromptKind, text: String) {
+        self.welcome = None;
         if let Some(command) = text.strip_prefix('!') {
             let (command, tell) = command.strip_prefix('!').map_or((command, true), |command| (command, false));
             let command = command.trim().to_owned();
@@ -2537,7 +2535,7 @@ fn reply_markdown(message: &AssistantMessage) -> String {
 
 /// What the model thinks, to tell apart from what it says.
 fn thought_lines(text: &str, width: usize) -> Vec<Line<'static>> {
-    let mut lines = printed::timeline(markdown::render(text, printed::body_width(width)), width, true);
+    let mut lines = printed::timeline(markdown::render(text, printed::body_width(width)), width, true, false);
     for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
         span.style = span.style.patch(dim().add_modifier(Modifier::ITALIC));
     }

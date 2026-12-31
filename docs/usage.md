@@ -45,7 +45,7 @@ At the start, after `/new` and after `/trust`, the workspace line shows the
 folder, branch and counts of instruction files, skills and MCP servers in use.
 `/context` lists the files and servers by name. When there is room, a fresh
 prompt also shows shortcuts and up to three recent sessions from this directory
-until you start typing. `/resume` opens the full list.
+until you send your first prompt. `/resume` opens the full list.
 
 On the right of the bottom line are how full the context is, as a short line
 filled to the share used beside the percentage, and what the models
@@ -92,7 +92,7 @@ Shift+Enter needs a terminal that reports modified Enter keys. In tmux, use
 `set -s extended-keys on` and `set -s extended-keys-format csi-u`.
 
 The conversation uses the terminal's theme. **◆ You** and **● Odla** mark the
-start of a turn, with its local time. `├` marks a tool call, `╰` the answer.
+start of a turn, with its local time. `├` marks a tool call, `╰` the answer, and a `┤` in the rail the start of a message that more follows.
 The editor is marked by `›`, with the status line under it; on a short screen that line sheds the window size, directory and cost, keeping the model, effort and context share. Code blocks have
 colors in Lua, shell, Rust, Python, SQL, JSON, YAML, TOML, diffs, and languages like
 JavaScript, Go, C and Java.
