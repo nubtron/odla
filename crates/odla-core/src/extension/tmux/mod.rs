@@ -303,36 +303,61 @@ done
 echo $_odla_code > "$_odla_record/code"
 "#;
 
+/// The window for work started in a window named `name`: `<name>/jobs`, or
+/// that window itself when it already is one, so work started there stays there.
+fn jobs_name(name: &str) -> String {
+    format!("{}/jobs", name.strip_suffix("/jobs").unwrap_or(name))
+}
+
+/// The id of the window named `name`, in `list-windows` lines of `<id> <name>`.
+fn window_named<'a>(windows: &'a str, name: &str) -> Option<&'a str> {
+    windows.lines().filter_map(|line| {
+        let (id, shown) = line.split_once(' ')?;
+        (shown == name).then_some(id)
+    }).next()
+}
+
 async fn place(owner: &str, cwd: &Path, script: &Path, cancel: &CancellationToken) -> anyhow::Result<Option<String>> {
     let launch = |args: &[&str]| {
         let mut command = Command::new("tmux");
         command.args(args).arg("-c").arg(cwd).args(["-P", "-F", "#{pane_id}", "bash"]).arg(script);
         command
     };
-    let ours = format!("#{{==:#{{{OWNER}}},{owner}}}");
-    // Split the largest rather than set a layout, which would also move panes
-    // that are not from here.
-    let format = format!("#{{e|*:#{{pane_width}},#{{pane_height}}}} {DIRECTION} #{{pane_id}}");
-    let panes = tmux(&["list-panes", "-s", "-t", owner, "-f", &ours, "-F", &format]).await?;
-    let largest = panes.lines().filter_map(|line| {
-        let (area, rest) = line.split_once(' ')?;
-        Some((area.parse::<u32>().ok()?, rest.split_once(' ')?))
-    });
-    if let Some((_, (direction, beside))) = largest.max_by_key(|(area, _)| *area) {
-        if cancel.is_cancelled() {
-            return Ok(None);
-        }
-        // Fails when there is no room, and then another window has some.
-        if let Ok(pane) = output(&mut launch(&["split-window", "-d", direction, "-t", beside])).await {
-            return Ok(Some(pane));
-        }
-    }
     let window = tmux(&["display-message", "-p", "-t", owner, "#{window_id} #{window_name}"]).await?;
     let (window, name) = window.split_once(' ').context("tmux did not name the window")?;
-    let name = format!("{name}/jobs");
+    let name = jobs_name(name);
+    // All background work goes in the jobs window, never beside the owner:
+    // splitting the owner's window would shrink what is being watched there.
+    let windows = tmux(&["list-windows", "-t", window, "-F", "#{window_id} #{window_name}"]).await.unwrap_or_default();
+    if let Some(jobs) = window_named(&windows, &name) {
+        // Beside one of the owner's own panes there when it has one, so its
+        // panes cluster; else beside the largest pane there, the user's included.
+        let ours = format!("#{{==:#{{{OWNER}}},{owner}}}");
+        let format = format!("#{{e|*:#{{pane_width}},#{{pane_height}}}} {DIRECTION} {ours} #{{pane_id}}");
+        let panes = tmux(&["list-panes", "-t", jobs, "-F", &format]).await.unwrap_or_default();
+        let mut beside: Vec<(bool, u64, &str, &str)> = panes.lines().filter_map(|line| {
+            let mut fields = line.split(' ');
+            let area = fields.next()?.parse().ok()?;
+            let direction = fields.next()?;
+            let own = fields.next()? == "1";
+            let id = fields.next()?;
+            Some((own, area, direction, id))
+        }).collect();
+        beside.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        for (_, _, direction, pane) in beside {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            // Fails when there is no room beside that pane; try the next.
+            if let Ok(pane) = output(&mut launch(&["split-window", "-d", direction, "-t", pane])).await {
+                return Ok(Some(pane));
+            }
+        }
+    }
     if cancel.is_cancelled() {
         return Ok(None);
     }
+    // No jobs window yet, or no room in it: make one after the owner's.
     output(&mut launch(&["new-window", "-d", "-a", "-t", window, "-n", &name])).await.map(Some)
 }
 
@@ -355,6 +380,14 @@ mod tests {
         let text = String::from_utf8(launch_script(b"true", &env, None)).unwrap();
         assert!(text.contains("\nexport ODLA_T='it'\\''s'\n") && text.contains("\nunset HOME\n"), "{text}");
         assert!(!text.contains("export HOME=") && !text.contains("a;b"));
+    }
+
+    #[test]
+    fn jobs_windows_are_named_after_the_window_they_serve() {
+        assert_eq!(jobs_name("odla"), "odla/jobs");
+        assert_eq!(jobs_name("odla/jobs"), "odla/jobs");
+        assert_eq!(window_named("@1 main\n@2 main/jobs\n@3 other", "main/jobs"), Some("@2"));
+        assert_eq!(window_named("@1 main\n@3 other", "main/jobs"), None);
     }
 
     #[test]

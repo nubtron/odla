@@ -811,6 +811,8 @@ async fn a_wait_for_needs_a_way_to_fail() {
     let set = one.set(json!({"name": "ci", "wait_for": "exit 1", "fail_for": "never: it is only a test"})).await;
     assert!(!set.is_error, "{}", set.text);
     assert!(one.command("").await.contains("cannot fail: it is only a test"), "{}", one.command("").await);
+    let set = one.set(json!({"name": "ci", "wait_for": "exit 1", "fail_for": "test $ODLA_WAITING -gt 999999 || exit 1", "within": 7200})).await;
+    assert!(!set.is_error, "{}", set.text);
 }
 
 #[tokio::test]
@@ -927,7 +929,7 @@ async fn a_lua_script_that_takes_too_long_is_stopped() {
     for script in ["while true do end", "bash('sleep .3; touch late')"] {
         let when = When::Watch { script: script.into(), every: 1, lua: true, timeout: None, within: None };
         let bash: Arc<dyn Tool> = Arc::new(Bash::default());
-        let (Look::Failed { why, .. }, _) = look(&when, None, dir.path(), &host, 0, &bash).await else { panic!("{script}") };
+        let (Look::Failed { why, .. }, _) = look(&when, None, dir.path(), &host, 0, 0, &bash).await else { panic!("{script}") };
         assert_eq!(why, "the script did not finish");
     }
     sleep(Duration::from_millis(800)).await;
@@ -979,29 +981,43 @@ async fn a_look_reads_answers_without_a_shell() {
     });
     let tool: Arc<dyn Tool> = fake.clone();
     let waiting = When::WaitFor { script: "check".into(), every: 1, within: None, again: false, timeout: None, fail_for: Some("failed?".into()), cant_fail: None };
-    assert!(matches!(look(&waiting, None, dir.path(), &host, 30, &tool).await, (Look::No(text), _) if text == "not yet"));
-    let (Look::Failed { why, text }, _) = look(&waiting, None, dir.path(), &host, 30, &tool).await else { panic!("a failure check that succeeds") };
+    assert!(matches!(look(&waiting, None, dir.path(), &host, 30, 0, &tool).await, (Look::No(text), _) if text == "not yet"));
+    let (Look::Failed { why, text }, _) = look(&waiting, None, dir.path(), &host, 30, 0, &tool).await else { panic!("a failure check that succeeds") };
     assert_eq!((why.as_str(), text.as_str()), ("its failure check succeeded", "it failed"));
-    let (Look::Yes(due, _), _) = look(&waiting, None, dir.path(), &host, 30, &tool).await else { panic!("what was waited for") };
+    let (Look::Yes(due, _), _) = look(&waiting, None, dir.path(), &host, 30, 0, &tool).await else { panic!("what was waited for") };
     assert_eq!((due.why.as_str(), due.text.as_str()), ("it is there (exit code 0)", "green"));
 
     let watching = When::Watch { script: "list".into(), every: 1, lua: false, timeout: None, within: None };
-    let (Look::First(first), _) = look(&watching, None, dir.path(), &host, 30, &tool).await else { panic!("the first look") };
+    let (Look::First(first), _) = look(&watching, None, dir.path(), &host, 30, 0, &tool).await else { panic!("the first look") };
     assert_eq!(first.len(), 2);
-    let (Look::Yes(due, new), _) = look(&watching, Some(&first), dir.path(), &host, 30, &tool).await else { panic!("a new line") };
+    let (Look::Yes(due, new), _) = look(&watching, Some(&first), dir.path(), &host, 30, 0, &tool).await else { panic!("a new line") };
     assert_eq!(new, ["c"]);
     let mut known = first.clone();
     known.extend(due.seen.iter().copied());
-    assert!(matches!(look(&watching, Some(&known), dir.path(), &host, 30, &tool).await, (Look::No(text), _) if text.is_empty()));
-    let (Look::Over { why, .. }, _) = look(&watching, Some(&known), dir.path(), &host, 30, &tool).await else { panic!("exit code 2") };
+    assert!(matches!(look(&watching, Some(&known), dir.path(), &host, 30, 0, &tool).await, (Look::No(text), _) if text.is_empty()));
+    let (Look::Over { why, .. }, _) = look(&watching, Some(&known), dir.path(), &host, 30, 0, &tool).await else { panic!("exit code 2") };
     assert!(why.contains("exit code 2"), "{why}");
-    let (Look::Over { why, .. }, _) = look(&watching, Some(&known), dir.path(), &host, 30, &tool).await else { panic!("exit code 3") };
+    let (Look::Over { why, .. }, _) = look(&watching, Some(&known), dir.path(), &host, 30, 0, &tool).await else { panic!("exit code 3") };
     assert!(why.contains("exit code 3"), "{why}");
-    let (Look::Failed { why, .. }, _) = look(&waiting, None, dir.path(), &host, 30, &tool).await else { panic!("waiting, exit code 3") };
+    let (Look::Failed { why, .. }, _) = look(&waiting, None, dir.path(), &host, 30, 0, &tool).await else { panic!("waiting, exit code 3") };
     assert!(why.contains("exit code 3"), "{why}");
-    let (Look::Failed { why, .. }, _) = look(&watching, Some(&known), dir.path(), &host, 30, &tool).await else { panic!("no answer") };
+    let (Look::Failed { why, .. }, _) = look(&watching, Some(&known), dir.path(), &host, 30, 0, &tool).await else { panic!("no answer") };
     assert_eq!(why, "the script did not finish");
     assert_eq!(*fake.asked.lock().unwrap(), ["check", "failed?", "check", "failed?", "check", "list", "list", "list", "list", "list", "check", "list"]);
+}
+
+#[tokio::test]
+async fn a_failure_check_sees_how_long_it_has_waited() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new(|_| None);
+    let when = When::WaitFor {
+        script: "exit 1".into(), every: 1, within: Some(7200), again: false, timeout: None,
+        fail_for: Some("test $ODLA_WAITING -gt 50 && echo stale || exit 1".into()), cant_fail: None,
+    };
+    let bash: Arc<dyn Tool> = Arc::new(Bash::default());
+    assert!(matches!(look(&when, None, dir.path(), &host, 30, 0, &bash).await, (Look::No(_), _)));
+    let (Look::Failed { why, text }, _) = look(&when, None, dir.path(), &host, 30, 100, &bash).await else { panic!("a wait that has gone stale") };
+    assert_eq!((why.as_str(), text.as_str()), ("its failure check succeeded", "stale"));
 }
 
 fn script(when: When, prompt: &str) -> Spec {

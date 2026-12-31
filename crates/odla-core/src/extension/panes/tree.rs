@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 use futures::future::join_all;
 use tokio::time::sleep;
 
-use super::{Connection, AgentPane, AgentState, working_agents};
+use super::{Connection, AgentPane, AgentState, RETAIN, working_agents};
 use crate::extension::{Host, agents::{self, Activity}};
 use crate::paths;
 use crate::view::{Line, Place, Span, Style, View};
@@ -17,8 +17,9 @@ const EVERY: Duration = Duration::from_secs(1);
 /// agent that just got a message does not work yet.
 const LOOKS: usize = 3;
 const PANEL: &str = "agents";
-/// How long a finished agent stays in the panel after its reply was collected, so its end is still there to see where the work was watched. It is hidden, not gone: it can still be asked.
-const RETAIN: Duration = Duration::from_secs(30);
+// RETAIN (in mod.rs) is also how long a finished agent stays in the panel after
+// its reply was collected, so its end is still there to see where the work was
+// watched. Then it is hidden, not gone: it can still be asked.
 
 /// Poll while any child works, and start again when a pane may have new work.
 pub(super) async fn show(host: Host, connection: Arc<Connection>) {
@@ -45,7 +46,7 @@ pub(super) async fn show(host: Host, connection: Arc<Connection>) {
                 async move { agents::activity(dir, pid, instance, pane).await.map(|activity| (pane, activity)) }
             })).await.into_iter().flatten().collect();
             let mut names = BTreeMap::new();
-            named(&tree, &host, &mut names);
+            named(&tree, &host, &mut names).await;
             let view = view(&tree, &activities, &names, &starts);
             if last.as_ref() != Some(&view) {
                 if tree.is_empty() {
@@ -105,13 +106,19 @@ fn view(tree: &[AgentPane], activities: &BTreeMap<&str, (Activity, Option<String
     if lines.is_empty() { View::default() } else { View::drawing(lines) }
 }
 
-/// The names the extensions give the panes in `tree`, by pane id.
-fn named(tree: &[AgentPane], host: &Host, names: &mut BTreeMap<String, String>) {
+/// The names the extensions give the panes in `tree`, by pane id, gathered now for those panes.
+async fn named(tree: &[AgentPane], host: &Host, names: &mut BTreeMap<String, String>) {
+    let mut panes = Vec::new();
+    collect(tree, &mut panes);
+    for (pane, name) in host.pane_names(&panes).await {
+        names.insert(pane, name);
+    }
+}
+
+fn collect(tree: &[AgentPane], panes: &mut Vec<String>) {
     for agent in tree {
-        if let Some(name) = host.pane_name(&agent.pane) {
-            names.insert(agent.pane.clone(), name);
-        }
-        named(&agent.agents, host, names);
+        panes.push(agent.pane.clone());
+        collect(&agent.agents, panes);
     }
 }
 

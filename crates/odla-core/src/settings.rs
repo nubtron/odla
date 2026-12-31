@@ -24,6 +24,8 @@ struct File {
     /// Read only for a reload, so that a mistake in it stops nothing else.
     reload: Value,
     terminal_workspace: Value,
+    /// How many of the last messages to repaint when a session is opened.
+    replayed_messages: Value,
 }
 
 /// How sign-ins are kept.
@@ -47,6 +49,9 @@ pub struct Reload {
     pub command: Option<String>,
 }
 
+/// How many of the last messages to repaint when a session is opened, unless `init.lua` says otherwise.
+pub const REPLAYED_MESSAGES: usize = 200;
+
 #[derive(Debug, Default)]
 pub struct Settings {
     extensions: BTreeMap<String, Value>,
@@ -55,6 +60,7 @@ pub struct Settings {
     pub secrets: Secrets,
     reload: Value,
     terminal_workspace: Value,
+    replayed_messages: Value,
     /// Why the file could not be used.
     broken: Option<String>,
 }
@@ -69,7 +75,7 @@ impl Settings {
         match init::load::<File>(path) {
             Ok(file) => Self {
                 extensions: file.extensions, keys: file.keys, secrets: file.secrets, reload: file.reload,
-                terminal_workspace: file.terminal_workspace, broken: None,
+                terminal_workspace: file.terminal_workspace, replayed_messages: file.replayed_messages, broken: None,
             },
             Err(error) => Self {
                 broken: Some(format!("Extensions are off, because of a mistake: {error:#}")),
@@ -94,6 +100,18 @@ impl Settings {
         match self.extensions.get(extension) {
             None | Some(Value::Null | Value::Bool(true)) => Ok(T::default()),
             Some(value) => Ok(T::deserialize(value)?),
+        }
+    }
+
+    /// How many of the last messages to repaint when a session is opened.
+    pub fn replayed_messages(&self) -> anyhow::Result<usize> {
+        match &self.replayed_messages {
+            Value::Null => Ok(REPLAYED_MESSAGES),
+            Value::Number(number) => {
+                let whole = number.as_u64().or_else(|| number.as_f64().filter(|n| n.fract() == 0.0 && *n >= 0.0).map(|n| n as u64));
+                whole.and_then(|n| usize::try_from(n).ok()).ok_or_else(|| anyhow::anyhow!("init.lua: replayed_messages must be a whole number of 0 or more"))
+            }
+            _ => anyhow::bail!("init.lua: replayed_messages must be a whole number of 0 or more"),
         }
     }
 
@@ -255,6 +273,25 @@ mod tests {
         }
         // It stops nothing else.
         assert_eq!(loaded("reload.form = 1"), (vec!["agents", "triggers", "continuations", "loop-guard", "topic", "recap", "provider-colors", "pane-names", "exit"], vec![]));
+    }
+
+    #[test]
+    fn replayed_messages_are_as_set() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let replayed = |text: &str| {
+            std::fs::write(file.path(), text).unwrap();
+            Settings::load_from(file.path()).replayed_messages().map_err(|error| format!("{error:#}"))
+        };
+        for unset in ["", "replayed_messages = nil"] {
+            assert_eq!(replayed(unset), Ok(REPLAYED_MESSAGES), "{unset}");
+        }
+        assert_eq!(replayed("replayed_messages = 5"), Ok(5));
+        assert_eq!(replayed("replayed_messages = 0"), Ok(0));
+        for text in ["replayed_messages = 'many'", "replayed_messages = -1", "replayed_messages = 1.5"] {
+            assert!(replayed(text).unwrap_err().contains("whole number"), "{text}");
+        }
+        // It stops nothing else.
+        assert_eq!(loaded("replayed_messages = 'many'"), (vec!["agents", "triggers", "continuations", "loop-guard", "topic", "recap", "provider-colors", "pane-names", "exit"], vec![]));
     }
 
     #[test]

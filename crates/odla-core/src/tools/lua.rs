@@ -683,6 +683,36 @@ pub(crate) fn label(name: &str, arguments: &Value) -> String {
     format!("{} {short}{dots}{more}", shown(name)).trim_end().to_owned()
 }
 
+/// Whether every script parses, without running any of them: Err is what the model is shown.
+///
+/// Compilation needs no globals, so a fresh Lua does it, dropped straight after. That cannot
+/// touch scripts that are already running, and does not queue behind one that is computing on
+/// the engine's thread, as a check there would.
+pub(crate) fn syntax(codes: &[&str]) -> Result<(), String> {
+    let lua = Lua::new_with(StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8, LuaOptions::default()).map_err(|error| message(&error))?;
+    lua.set_memory_limit(MAX_MEMORY).map_err(|error| message(&error))?;
+    for (code, number) in codes.iter().zip(1..) {
+        let loaded = lua.load(*code).set_name("=script").set_mode(mlua::chunk::ChunkMode::Text).into_function();
+        if let Err(error) = loaded {
+            return Err(format!("[Script {number}, which failed]\n[{}]\nNo script of this call ran.", syntax_text(&error, code)));
+        }
+    }
+    Ok(())
+}
+
+/// A failed load, with what is easily missed in quoted code, such as `a[b[0]]`.
+fn syntax_text(error: &mlua::Error, code: &str) -> String {
+    let mut text = message(error);
+    if matches!(error, mlua::Error::SyntaxError { .. }) && code.contains("[[") && code.contains("]]") {
+        text += "\nA [[ string ends at the first ]]. Quote text that has ]] with [=[...]=]";
+    }
+    // Such as `git status`, which has nothing that a script would.
+    if matches!(error, mlua::Error::SyntaxError { .. }) && !code.contains(['(', '=', '\n']) {
+        text += "\nA script is Lua. Run a shell command with print(bash(\"...\"))";
+    }
+    text
+}
+
 /// The error without mlua's own words and the stack.
 pub(crate) fn message(error: &mlua::Error) -> String {
     let text = match error {
@@ -922,15 +952,7 @@ impl State {
                 self.go_on(Script { running, coroutine, place, end: job.end }, None)
             }
             Err(error) => {
-                let mut text = message(&error);
-                // Easily missed in quoted code, such as `a[b[0]]`.
-                if matches!(error, mlua::Error::SyntaxError { .. }) && job.code.contains("[[") && job.code.contains("]]") {
-                    text += "\nA [[ string ends at the first ]]. Quote text that has ]] with [=[...]=]";
-                }
-                // Such as `git status`, which has nothing that a script would.
-                if matches!(error, mlua::Error::SyntaxError { .. }) && !job.code.contains(['(', '=', '\n']) {
-                    text += "\nA script is Lua. Run a shell command with print(bash(\"...\"))";
-                }
+                let text = syntax_text(&error, &job.code);
                 let _ = job.end.send((Err(text), false, None));
                 false
             }
@@ -1438,6 +1460,18 @@ mod tests {
         assert!(error(dir.path(), "coroutine.wrap(function() os.exit(4) end)() print(2)").await.starts_with("[The script ended with os.exit(4)"));
         let output = script(dir.path(), "print('x') os.exit(3)", &CancellationToken::new()).await;
         assert_eq!((output.exit_code, output.is_error), (Some(3), true), "{}", output.text);
+    }
+
+    #[test]
+    fn syntax_of_a_batch_is_checked_without_running_it() {
+        // `error` would fail at once if run, so parsing it proves nothing ran.
+        assert!(syntax(&["error('boom')", "write('x', '1')"]).is_ok());
+        // An undefined name is a runtime matter, not syntax.
+        assert!(syntax(&["nosuchtool('x')"]).is_ok());
+        let text = syntax(&["write('x', '1')", "local x = = 1"]).unwrap_err();
+        assert!(text.starts_with("[Script 2, which failed]\n[script:1:") && text.ends_with("No script of this call ran."), "{text}");
+        let text = syntax(&["write('x', [[a[b[0]] = 1]])"]).unwrap_err();
+        assert!(text.contains("[=[...]=]"), "{text}");
     }
 
     #[tokio::test]

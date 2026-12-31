@@ -529,7 +529,7 @@ impl State {
         // A mistake in the script shows at once, and what is there now is known.
         if !matches!(spec.when, When::At(_)) {
             let bash: Arc<dyn Tool> = Arc::new(Bash::default());
-            let first = look(&spec.when, None, cwd, host, spec.look_timeout(self.settings.check_timeout), &bash);
+            let first = look(&spec.when, None, cwd, host, spec.look_timeout(self.settings.check_timeout), 0, &bash);
             // A `WaitFor` can do without, and its script may itself wait.
             let limit = if matches!(spec.when, When::WaitFor { .. }) { FIRST } else { Duration::MAX };
             let first = timeout(limit, first).await.map(|(look, output)| {
@@ -993,10 +993,13 @@ fn new_lines(new: &[String]) -> Due {
 
 /// Run the script of `when` once, and give what it printed, too. `known` are the lines
 /// seen so far. The tool that runs a bash script is given, so a test can look without
-/// a shell; production passes `Bash`.
-async fn look(when: &When, known: Option<&[u64]>, cwd: &Path, host: &Host, seconds: u64, tool: &Arc<dyn Tool>) -> (Look, String) {
+/// a shell; production passes `Bash`. `waiting` is the seconds waited so far, as
+/// `$ODLA_WAITING` for the scripts, so a failure check can fail a wait that has gone
+/// stale, which checking the thing waited for cannot.
+async fn look(when: &When, known: Option<&[u64]>, cwd: &Path, host: &Host, seconds: u64, waiting: u64, tool: &Arc<dyn Tool>) -> (Look, String) {
     let (When::WaitFor { script, .. } | When::Watch { script, .. }) = when else { return (Look::No(String::new()), String::new()) };
-    let ctx = ToolCtx { cwd: cwd.into(), env: host.env(), cancel: CancellationToken::new(), whole: true, printed: Default::default() };
+    let mut ctx = ToolCtx { cwd: cwd.into(), env: host.env(), cancel: CancellationToken::new(), whole: true, printed: Default::default() };
+    ctx.env.insert("ODLA_WAITING".into(), Some(waiting.to_string()));
     let output = if matches!(when, When::Watch { lua: true, .. }) {
         in_lua(script, &ctx, host, seconds, Arc::clone(tool)).await
     } else {
@@ -1196,7 +1199,8 @@ impl Tend {
         let cwd = self.state.now.lock().unwrap().cwd.clone();
         let known = self.trigger().and_then(|trigger| trigger.known);
         let bash: Arc<dyn Tool> = Arc::new(Bash::default());
-        let (look, output) = look(&trigger.spec.when, known.as_deref(), &cwd, &self.host, trigger.spec.look_timeout(self.state.settings.check_timeout), &bash).await;
+        let waiting = Timestamp::now().duration_since(trigger.since).as_secs().max(0) as u64;
+        let (look, output) = look(&trigger.spec.when, known.as_deref(), &cwd, &self.host, trigger.spec.look_timeout(self.state.settings.check_timeout), waiting, &bash).await;
         self.output = output;
         let mut now = self.state.now.lock().unwrap();
         if self.state.is(&now, &self.name, self.id) {
@@ -1656,14 +1660,16 @@ impl Tool for Create {
                                         code when it went wrong. Many commands exit with 1 on errors too, \
                                         so tell these apart. It should only look, not change anything. Print what shows \
                                         how things are, such as the last lines of the log, not only that it happened: \
-                                        `only_if` and you go by that"
+                                        `only_if` and you go by that. Both scripts get `$ODLA_WAITING`, the seconds waited so far"
                     },
                     "fail_for": {
                         "type": "string",
                         "description": "With `wait_for`, required unless it cannot fail: a bash script looked at only while `wait_for` is not there, \
                                         for all that is a problem, such as the first failed check. \
                                         When it exits with 0 the trigger ends and tells you it failed, with what it printed; 1 means not failed, and another \
-                                        code means the check itself is broken. Or give `never: <why it cannot fail>`, which is shown with the trigger"
+                                        code means the check itself is broken. Or give `never: <why it cannot fail>`, which is shown with the trigger. \
+                                        It can fail a wait that has gone stale, which checking the thing waited for cannot: \
+                                        `test $ODLA_WAITING -gt 1800` exits with 0 once waiting that long is no longer normal"
                     },
                     "watch": {
                         "type": "string",

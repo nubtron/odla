@@ -2182,20 +2182,30 @@ async fn a_script_can_be_an_interface() {
 /// What the guide says to copy has to work.
 #[tokio::test]
 async fn the_drawing_in_the_guide_lines_up() {
-    let mut t = with_ui("ui = dialog() assert(load(read('odla://ui.md'):match('```lua\\r?\\n(local function canvas.-)```')))()");
+    let mut t = with_ui("ui = dialog() assert(load(read('odla://ui.md'):match('```lua\\r?\\n(local function view.-)```')))()");
     t.agent.send(Command::Prompt("go".into()));
     let id = t.dialog().await;
     let mut frames = Vec::new();
+    // Bounded, like `until_idle`: a guide that stops matching must fail here, not hang the suite.
     while frames.len() < 4 {
-        if let Event::Dialog { step: DialogStep::Show(view), .. } = t.agent.next().await.unwrap() {
+        let event = tokio::time::timeout(Duration::from_secs(10), t.agent.next()).await.expect("the guide's drawing was not shown");
+        if let Event::Dialog { step: DialogStep::Show(view), .. } = event.unwrap() {
             frames.push(view.plain());
         }
     }
     t.press(id, Key::Char('q'));
     assert_eq!(t.until_idle().await.1, Outcome::Done);
     for frame in &frames {
-        let rows: Vec<Vec<char>> = frame.lines().skip(1).take(8).map(|row| row.chars().collect()).collect();
-        assert!(rows.iter().all(|row| row.len() == 30 && "┌│└".contains(row[9]) && "┐│┘".contains(row[22])), "{frame}");
+        let rows: Vec<Vec<char>> = frame.lines().skip(1).map(|row| row.chars().collect()).collect();
+        assert_eq!(rows[0].get(9), Some(&'┌'), "{frame}");
+        assert_eq!(rows[0].get(22), Some(&'┐'), "{frame}");
+        assert!(rows.iter().any(|row| row.get(9) == Some(&'└') && row.get(22) == Some(&'┘')), "{frame}");
+        // The outer box ends higher in later frames, so rows past it have no edge at those columns.
+        for row in &rows {
+            let left = row.get(9).copied().unwrap_or(' ');
+            let right = row.get(22).copied().unwrap_or(' ');
+            assert!("┌│└ ".contains(left) && "┐│┘ ".contains(right) && (left == ' ') == (right == ' '), "{frame}");
+        }
     }
     assert!(frames[0] != frames[1] && frames[3].contains("piston"));
 }

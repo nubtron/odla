@@ -11,7 +11,8 @@ call in a script is shown and passes the extensions, like any other. The script
 is shown in colour, as are shell commands, and `lua` and `bash` code blocks in
 replies. Lua's standard library is there too, and `os.execute`
 and `io.popen` count as calls of `bash`; files changed through `io` and `os` are
-not shown and do not pass the extensions.
+not shown and do not pass the extensions. All scripts of a call are parsed before any
+of them runs, so if one does not parse, none of that call has run.
 
 The result reminds the model when it could do more at once: after every third reply in
 a row that made only one quick call, and when slow calls in a script ran one after another
@@ -147,7 +148,7 @@ local chosen = ui.choose("Which should I look into?", names)
 
 `panel(key, view)` shows something above the prompt while the script runs and you go on typing,
 such as the progress of a long job. Views have styled text, Markdown, code, labelled
-fields, banners, and charts: `line`, `scatter`, `bar` and `spark`. For what goes on after the script,
+fields, banners, drawings, and charts: `line`, `scatter`, `bar` and `spark`. For what goes on after the script,
 a [trigger](extensions.md) has a panel of its own. The model reads all about
 them in `odla://ui.md` ([here](../crates/odla-core/src/tools/ui.md)) when it needs that.
 
