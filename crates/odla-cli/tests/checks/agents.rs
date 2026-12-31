@@ -204,6 +204,9 @@ fn all_reload_but_one_with_a_draft() {
     tmux.shows(draft, &[("› a draft", 1)]);
     tmux.say(MAIN, "/reload-quick all");
     tmux.until("the free ones reload at once", || reloaded(&tmux, &others) == "1101");
+    // Only the one that was asked says so.
+    tmux.shows(MAIN, &[("Reloaded Odla.", 1)]);
+    tmux.shows(hello, &[("Reloaded Odla.", 0), ("LAST-LINE", 1)]);
     assert!(arguments(&tmux.x(&["display-message", "-p", "-t", hello, "#{pane_pid}"])).contains(&format!("--session {}/", tmux.home.path("home").display())));
     tmux.shows(draft, &[("once it is free", 1)]);
     tmux.shows(stash, &[("stashed one", 1)]);
@@ -237,6 +240,21 @@ fn all_reload_once_their_work_is_done() {
     assert_eq!((builds().lines().count(), builds().matches("--profile quick").count()), (1, 1));
     tmux.say(MAIN, "/reload all");
     tmux.until("a full build", || builds().matches("--profile release").count() == 1);
+}
+
+#[test]
+fn one_that_sleeps_reloads_with_the_others() {
+    let tmux = reloading();
+    let other = two(&tmux);
+    let arguments = || arguments(&tmux.x(&["display-message", "-p", "-t", &other, "#{pane_pid}"]));
+    tmux.say(&other, "hello");
+    tmux.replied(&other, 1);
+    tmux.say(&other, "/sleep");
+    tmux.shows(&other, &[(" · asleep", 1)]);
+    tmux.until("the ghost waits in its place", || arguments().split(' ').next().unwrap().ends_with("odla-ghost"));
+    tmux.say(MAIN, "/reload-quick all");
+    tmux.until("it is reloaded", || arguments().contains(" --by-other"));
+    tmux.shows(&other, &[("Reloaded Odla.", 0), ("asleep", 0), ("LAST-LINE", 1)]);
 }
 
 fn arguments(pid: &str) -> String {

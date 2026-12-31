@@ -573,7 +573,6 @@ pub(crate) fn matches(pattern: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     fn config(text: &str) -> anyhow::Result<Config> {
         configured(text).map(|(config, _)| config)
@@ -582,7 +581,7 @@ mod tests {
     fn configured(text: &str) -> anyhow::Result<(Config, Vec<String>)> {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("init.lua");
-        fs::write(&path, text).unwrap();
+        crate::approval::write(&path, text);
         Config::load_from(&path)
     }
 

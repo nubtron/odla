@@ -93,8 +93,8 @@ pub(super) fn load(loader: &Loader) -> anyhow::Result<Option<Arc<dyn Extension>>
 struct Session {
     /// A timer is counting down to a recap, until this is cancelled.
     stop: Option<CancellationToken>,
-    /// A recap is being made, so a second asking does not make another.
-    running: bool,
+    /// A recap is being made, until this is cancelled, so a second asking does not make another.
+    running: Option<CancellationToken>,
     /// What the panel showed, and the transcript it was made from: a timer
     /// that finds the same transcript again makes nothing.
     shown: Option<Summary>,
@@ -286,13 +286,13 @@ impl Drop for Armed {
     }
 }
 
-/// Forget a session's panel and stop its timer, as `/recap off` asks.
+/// Forget a session's panel, and stop its timer and the recap being made, as `/recap off` asks.
 fn take(sessions: &Sessions, id: &str) {
     let mut sessions = sessions.lock().unwrap();
     sessions.retain(|kept, _| kept == id);
     if let Some(session) = sessions.get_mut(id) {
         session.shown = None;
-        if let Some(stop) = session.stop.take() {
+        for stop in [session.stop.take(), session.running.take()].into_iter().flatten() {
             stop.cancel();
         }
     }
@@ -309,19 +309,28 @@ enum Outcome {
 
 /// Make the panel anew, unless it already says what the session now is.
 async fn generate(host: Host, sessions: Sessions, id: String, role: String, manual: bool) {
+    let running = CancellationToken::new();
     {
         let mut sessions = sessions.lock().unwrap();
         sessions.retain(|kept, _| kept == &id);
         let session = sessions.entry(id.clone()).or_default();
-        if session.running {
+        if session.running.is_some() {
             return;
         }
-        session.running = true;
+        session.running = Some(running.clone());
     }
-    let outcome = run(&host, &sessions, &id, &role, manual).await;
+    let outcome = running.run_until_cancelled(run(&host, &sessions, &id, &role, manual)).await;
     let mut sessions = sessions.lock().unwrap();
     let Some(session) = sessions.get_mut(&id) else { return };
-    session.running = false;
+    if session.running.as_ref() != Some(&running) {
+        // It may have put up its spinner just as it was taken away.
+        if session.running.is_none() && session.shown.is_none() {
+            host.close_panel(PANEL);
+        }
+        return;
+    }
+    session.running = None;
+    let Some(outcome) = outcome else { return };
     match outcome {
         Outcome::Shown(text, hash) => {
             let summary = Summary { hash, text, at: SystemTime::now() };

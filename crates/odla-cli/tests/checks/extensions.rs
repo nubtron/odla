@@ -337,6 +337,20 @@ fn a_trigger_has_a_panel() {
 }
 
 #[test]
+fn a_panel_has_the_tools_of_the_session() {
+    let home = Home::new(QUICK);
+    file(&home, "note", "look");
+    file(&home, "tools.lua", r#"
+        trigger("tools", {wait_for = "exit 1", fail_for = "never: a test", prompt = "Say it", panel = [[
+            local text = read("note"):gsub("\n", "")
+            return {fields = {{"note", text .. bash("printf hi").output}}}
+        ]]})"#);
+    let term = open(&home, &[]);
+    term.keys("lua:dofile(\"tools.lua\")\r");
+    term.shows(&[("• tools  waiting", 1), ("note lookhi", 1)]);
+}
+
+#[test]
 fn the_list_of_triggers_says_what_was_found() {
     let home = Home::new(QUICK);
     file(&home, "status", "waiting for checks\n");
@@ -400,6 +414,24 @@ fn a_recap_can_be_off() {
     term.shows(&[("Recap", 1), ("• first item that is also long", 2)]);
     term.keys("/recap off\r");
     term.shows(&[("Recap", 0)]);
+
+    // Also while it is written, and then it does not come after all.
+    let (home, term) = with("extensions.recap = {after = 0}");
+    home.mock.release("slow");
+    term.keys("slow hello\r");
+    term.shows(&[("word0 ", 1), ("word199", 1)]);
+    term.until("nothing runs", |grid| !grid.screen().lines().any(|line| line.starts_with(['◐', '◓', '◑', '◒'])));
+    home.mock.hold("slow");
+    term.keys("/recap\r");
+    term.shows(&[("Recap", 1)]);
+    term.keys("/recap off\r");
+    term.shows(&[("Recap", 0)]);
+    home.mock.release("slow");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    term.shows(&[("Recap", 0)]);
+    term.keys("/recap\r");
+    term.shows(&[("Recap", 1), ("word0 ", 2)]);
+
     let term = with("extensions.recap = false").1;
     term.keys("/recap\r");
     term.shows(&[("There is no command or skill /recap.", 1)]);

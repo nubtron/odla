@@ -163,7 +163,7 @@ mod tests {
         // Files odla read before init.lua are simply not read any more.
         fs::write(temp.path().join("config.yaml"), "secrets: plain").unwrap();
         assert_eq!(load::<Json>(&path).unwrap(), Json::Null);
-        fs::write(&path, "a = 1").unwrap();
+        approval::write(&path, "a = 1");
         assert_eq!(load::<Json>(&path).unwrap()["a"], 1);
     }
 }

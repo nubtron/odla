@@ -191,6 +191,8 @@ impl Triggers {
     /// Otherwise, returns the first look (if any), or an error if the script failed.
     pub async fn set(&self, host: &Host, name: &str, spec: Spec) -> anyhow::Result<Option<Outset>> {
         let name = name_for(host, name)?;
+        // Until then it is not known which there are, and one set again would count as new.
+        self.0.ensure_opened(&host.named(NAME)).await?;
         let cwd = {
             let now = self.0.now.lock().unwrap();
             if now.all.get(&name).is_some_and(|trigger| trigger.spec == spec) {
@@ -530,15 +532,14 @@ impl State {
                 self.judge(host).await.context("`only_if` needs a decision model")?;
             }
         }
-        let (mut seen, mut found, mut printed) = (None, String::new(), String::new());
+        let (mut seen, mut found) = (None, String::new());
         // A mistake in the script shows at once, and what is there now is known.
         if !matches!(spec.when, When::At(_)) {
             let bash: Arc<dyn Tool> = Arc::new(Bash::default());
             let first = look(&spec.when, None, cwd, host, spec.look_timeout(self.settings.check_timeout), 0, &bash);
             // A `WaitFor` can do without, and its script may itself wait.
             let limit = if matches!(spec.when, When::WaitFor { .. }) { FIRST } else { Duration::MAX };
-            let first = timeout(limit, first).await.map(|(look, output)| {
-                printed = output;
+            let first = timeout(limit, first).await.map(|(look, _)| {
                 if spec.allow.is_some() { withhold(look) } else { look }
             });
             match first {
@@ -553,7 +554,7 @@ impl State {
             }
         }
         if let Some(code) = &spec.panel {
-            panel::check(code, name, &printed).await?;
+            panel::check(code).map_err(anyhow::Error::msg)?;
         }
         self.ensure_opened(host).await?;
         let mut now = self.now.lock().unwrap();
@@ -1237,7 +1238,7 @@ impl Tend {
         let is_broken = self.state.now.lock().unwrap().broken.contains_key(&self.name);
         let (mut view, mut broken) = (None, None);
         if let Some(code) = spec.panel.as_ref().filter(|_| !is_broken) {
-            match panel::draw(code, scene(), self.panel.clone()).await {
+            match panel::draw(&self.host, code, scene(), self.panel.clone()).await {
                 Ok((drawn, state)) => (view, self.panel) = (drawn, state),
                 Err(error) => broken = Some(format!("its `panel` failed: {error:#}")),
             }
@@ -1792,14 +1793,17 @@ impl Tool for Create {
                     },
                     "panel": {
                         "type": "string",
-                        "description": format!("Always give one with `wait_for` or `watch`: Lua run after each look that returns what the user \
-                                        sees above the prompt, at most 10 rows. Show how each thing is while `phase` is `waiting`, and the outcome \
-                                        big, as it stays until the user goes on: `{{banner=\"good\", title=\"CI passed\", text=\"5 checks\"}}` is green with a \
-                                        tick, `bad` is red with an exclamation mark, also `warn` and `accent`. Other parts are such as \
+                        "description": format!("Always give one with `wait_for` or `watch`: Lua run after each look, like a `run_parallel` script: \
+                                        the same Lua, standard library, tools and permissions, including `dialog` and `panel`. It returns what the user \
+                                        sees above the prompt, at most 10 rows, or gives it to `panel(key, view)`. Show how each thing is while \
+                                        `phase` is `waiting`, and the outcome big, as it stays until the user goes on: \
+                                        `{{banner=\"good\", title=\"CI passed\", text=\"5 checks\"}}` is green with a tick, `bad` is red with an \
+                                        exclamation mark, also `warn` and `accent`. Other parts are such as \
                                         `{{line={{{{text=\"● \", style=\"good\"}}, \"lint\"}}}}` and `{{chart=\"spark\", series={{{{\"ms\", state.ms}}}}}}`; {} has all, under Views. \
-                                        It has `output` (all that the script printed, so print what it needs), `phase` (`waiting`; `there`, of a `watch` once \
-                                        its script ended it; `failed`), `why` it failed or ended, `now` in seconds, and `state`, a table kept between looks; no tools. \
-                                        It must take any output, also none", ui::GUIDE_PATH)
+                                        Besides the globals of a script, it has `output` (all that the script printed, so print what it needs), `phase` \
+                                        (`waiting`; `there`, of a `watch` once its script ended it; `failed`), `why` it failed or ended, `name`, `now` in \
+                                        seconds, and `state`, a table of at most 16 KB kept between looks. It must take any output, also none. \
+                                        Tool calls go through the extensions' hooks as a script's do, and are not shown in the conversation", ui::GUIDE_PATH)
                     },
                     "quiet": {"type": "boolean", "description": "With `wait_for` or `watch`: only show the panel, and never tell you, for when the user just wants to see it"},
                     "prompt": {"type": "string", "description": "What to tell you to do then"},

@@ -1325,7 +1325,7 @@ mod tests {
             "private": {"command": "y", "excludeAgents": ["scout"], "env": {"K": format!("!{excluded}")}},
             "scouts": {"command": "z", "excludeAgents": ["main"], "env": {"K": format!("!{mains}")}}
         }});
-        std::fs::write(dir.path().join("mcp.json"), mcp.to_string()).unwrap();
+        crate::approval::write(dir.path().join("mcp.json"), &mcp.to_string());
         // This parent started a scout, and an ordinary agent like itself.
         let started = |id: &str, agent: Option<&str>| {
             let directory = dir.path().join("sessions").join("p");
