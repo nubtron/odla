@@ -95,7 +95,7 @@ fn skip(mut code: &str) -> &str {
     loop {
         code = code.trim_start_matches(|c: char| c.is_whitespace() || c == ';');
         let Some(comment) = code.strip_prefix("--") else { return code };
-        code = long(comment).unwrap_or_else(|| comment.split_once('\n').map_or("", |(_, rest)| rest));
+        code = lua::long(comment).unwrap_or_else(|| comment.split_once('\n').map_or("", |(_, rest)| rest));
     }
 }
 
@@ -128,7 +128,7 @@ fn constant(code: &str) -> Option<&str> {
 
 /// Past a string.
 fn text(code: &str) -> Option<&str> {
-    let Some(quote) = code.chars().next().filter(|c| matches!(c, '\'' | '"')) else { return long(code) };
+    let Some(quote) = code.chars().next().filter(|c| matches!(c, '\'' | '"')) else { return lua::long(code) };
     let mut chars = code.char_indices().skip(1);
     while let Some((at, c)) = chars.next() {
         if c == '\\' {
@@ -138,14 +138,6 @@ fn text(code: &str) -> Option<&str> {
         }
     }
     None
-}
-
-/// Past a string or the rest of a comment in long brackets, such as `[=[...]=]`.
-fn long(code: &str) -> Option<&str> {
-    let inner = code.strip_prefix('[')?;
-    let level = inner.len() - inner.trim_start_matches('=').len();
-    let inner = inner[level..].strip_prefix('[')?;
-    inner.split_once(&format!("]{}]", "=".repeat(level))).map(|(_, rest)| rest)
 }
 
 #[cfg(test)]
