@@ -92,6 +92,9 @@ struct Cli {
     /// Say so when it starts; how /reload tells the new Odla it is one
     #[arg(long, hide = true)]
     reloaded: bool,
+    /// Another odla asked for it; how /reload all tells this one to say nothing
+    #[arg(long, hide = true)]
+    by_other: bool,
     /// Start with the results of tools shown; how /reload keeps that
     #[arg(long, hide = true, conflicts_with = "hide_results")]
     show_results: bool,
@@ -642,7 +645,7 @@ async fn odla() -> anyhow::Result<()> {
     let setup = Setup::new(model, &config, effort, cwd, shared, trust)?;
     let before = match cli.woken {
         Some(woken) => tui::Before::Asleep(woken.seen, cli.resized),
-        None if cli.reloaded => tui::Before::Reload,
+        None if cli.reloaded => tui::Before::Reload(cli.by_other),
         None => tui::Before::Nothing,
     };
     if interactive && let Some(guard) = &mut wake_guard {

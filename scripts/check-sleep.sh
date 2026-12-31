@@ -108,7 +108,7 @@ ok "also while it falls asleep" "$(until_is 10 3 shown %0 'race ')" 3
 until_is 9 ready status %0 > /dev/null; asleep %0
 # As /reload all does.
 python3 -I -c 'import json,socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(json.dumps({"restart": {"binary": sys.argv[2]}}).encode()+b"\n"); s.recv(99)' "$T/home/run/$before" "$B"
-ok "it reloads with the others" "$(until_is 6 1 shown %0 'Reloaded Odla.')" 1
+ok "it reloads with the others, quietly" "$(until_is 6 yes sh -c "ps -o args= -p $(pid %0) | grep -q -- --by-other && echo yes")/$(shown %0 'Reloaded Odla.')" yes/0
 ;;
 lock)
 hello %0; asleep %0; id=$(basename "$T"/home/sessions/*/*.jsonl .jsonl)
