@@ -5,6 +5,8 @@ pub mod approval;
 mod clipboard;
 mod chart;
 mod code;
+#[cfg(windows)]
+mod console;
 mod dialog;
 mod editor;
 mod keys;
@@ -128,7 +130,8 @@ impl RawMode {
         if guard.tmux {
             out.write_all(b"\x1b[>4;1m")?;
             out.flush()?;
-        } else {
+        } else if cfg!(unix) {
+            // On Windows crossterm refuses this. Keys come with all their modifiers there.
             execute!(out, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
         }
         Ok(guard)
@@ -141,7 +144,7 @@ impl RawMode {
         let mut out = stdout().lock();
         if tmux {
             let _ = out.write_all(b"\x1b[>4;0m");
-        } else {
+        } else if cfg!(unix) {
             let _ = execute!(out, PopKeyboardEnhancementFlags);
         }
         let _ = execute!(out, DisableBracketedPaste, DisableMouseCapture, cursor::Show);
@@ -193,10 +196,18 @@ type Inputs = mpsc::UnboundedReceiver<std::io::Result<Input>>;
 fn read_inputs() -> Inputs {
     let (tx, inputs) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
+        #[cfg(windows)]
+        let mut console = console::Console::default();
         loop {
-            let input = read();
-            let failed = input.is_err();
-            if tx.send(input).is_err() || failed {
+            #[cfg(windows)]
+            let input = console.next();
+            #[cfg(unix)]
+            let input = read().map(|input| [input]);
+            let sent = match input {
+                Ok(inputs) => inputs.into_iter().all(|input| tx.send(Ok(input)).is_ok()),
+                Err(error) => tx.send(Err(error)).is_ok_and(|()| false),
+            };
+            if !sent {
                 break;
             }
         }

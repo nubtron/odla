@@ -15,4 +15,6 @@ What differs:
   Elsewhere what was started with `&` goes on.
 - `/sleep` does not work, and sessions do not sleep by themselves.
 - `/reload` does not work. Close odla, run `cargo publish-local`, and go on with `odla -c`.
+- Keys come one by one from the terminal, also when they are pasted. Lines that come at once
+  are taken for a paste, and are not sent.
 - [Panes of tmux](tmux.md) need tmux, which Windows does not have.
