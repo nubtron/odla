@@ -215,7 +215,10 @@ with `host.spawn` is not held to this: a panic there ends only that work.
 
 - `pane-names` gives each terminal pane a human-readable name, such as what
   runs there, the kind and task of the agent in it, or what its session is
-  about, where a bare id such as `%113` would mean little. It looks at the
+  about, where a bare id such as `%113` would mean little. An agent pane is
+  named by its task's first line — the agent tools ask for a task to begin
+  with one short line naming it for a person — and a name cut for length
+  stops at a word end, never in the middle of a word. It looks at the
   panes every few seconds (`every`, as above), keeps a name after its pane
   closes, and gets those of this session's closed job panes back from their
   records, so that an old reply still says which pane it meant. The id stays

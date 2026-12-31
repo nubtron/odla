@@ -62,14 +62,19 @@ pub fn load(loader: &Loader) -> anyhow::Result<Option<Arc<dyn Extension>>> {
     }) as Arc<dyn Extension>))
 }
 
-/// One line of a name: whitespace as one space, and cut at [`LONGEST`].
+/// One line of a name: whitespace as one space, and cut at [`LONGEST`] at a
+/// word end, so a name never stops in the middle of a word.
 fn short(text: &str) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() > LONGEST {
-        format!("{}…", flat.chars().take(LONGEST - 1).collect::<String>().trim_end())
-    } else {
-        flat
+    if flat.chars().count() <= LONGEST {
+        return flat;
     }
+    let head: String = flat.chars().take(LONGEST - 1).collect();
+    let head = match head.rfind(' ') {
+        Some(at) if at > 0 => &head[..at],
+        _ => &head,
+    };
+    format!("{}…", head.trim_end())
 }
 
 /// What a job record says, as a name: the command, without the `command` it starts with.
@@ -169,7 +174,9 @@ mod tests {
     #[test]
     fn a_name_is_cut_at_a_word_end() {
         let name = short(&"word ".repeat(30));
-        assert!(name.chars().count() <= LONGEST && name.ends_with('…'), "{name}");
+        assert!(name.chars().count() <= LONGEST && name.ends_with("word…"), "{name}");
+        // Not in the middle of a word, as a task cut at 60 characters was.
+        assert!(short("You are auditing git push / merge state for the odla repository. READ-ONLY").ends_with("odla…"));
     }
 
     #[test]
