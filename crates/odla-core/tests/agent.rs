@@ -1786,13 +1786,13 @@ async fn a_long_call_goes_on_and_its_result_starts_a_turn() {
     t.agent.send(Command::Prompt("go".into()));
     assert_eq!(t.until_idle().await.1, Outcome::Done);
     let (told, is_error) = result(&t.saved()[2]);
-    assert!(told.contains("as job 1, after 0s") && !is_error, "{told}");
-    assert!(host.has_jobs() && host.is_busy() && host.list_jobs().starts_with("Job 1 (bash until"));
+    assert!(told.contains("as background job 1, after 0s") && !is_error, "{told}");
+    assert!(host.has_jobs() && host.is_busy() && host.list_jobs().starts_with("Background job 1 (bash until"));
     std::fs::write(t.dir.path().join("go"), "").unwrap();
     assert_eq!(t.until_idle().await.1, Outcome::Done);
     let saved = t.saved();
     let (from, news) = (text(&saved[4]), saved.len());
-    assert!(from.starts_with("<from extension=\"jobs\">\nJob 1 (bash until") && from.contains("ended after") && from.contains("\nfinished"), "{from}");
+    assert!(from.starts_with("<from extension=\"jobs\">\nBackground job 1 (bash until") && from.contains("ended after") && from.contains("\nfinished"), "{from}");
     assert!(news == 6 && !host.has_jobs() && !host.is_busy());
 }
 
@@ -1873,7 +1873,7 @@ async fn the_model_can_choose_not_to_wait() {
         t.agent.send(Command::Prompt("go".into()));
         assert_eq!(t.until_idle().await.1, Outcome::Done);
         let saved = format!("{:?}", t.saved());
-        assert!(saved.contains("as job 1, as you asked") && saved.contains("second\\n") && !saved.contains("Not run"), "{saved}");
+        assert!(saved.contains("as background job 1, as you asked") && saved.contains("second\\n") && !saved.contains("Not run"), "{saved}");
         assert!(host.has_jobs());
         std::fs::write(t.dir.path().join("go"), "").unwrap();
         t.until_saved("finished\\n").await;
@@ -1882,7 +1882,7 @@ async fn the_model_can_choose_not_to_wait() {
         let text = std::fs::read_to_string(&t.path).unwrap();
         let with: Vec<&str> = text.lines().filter(|line| line.contains(r#""calls":["line 1: "#)).collect();
         assert_eq!(with.len(), if in_scripts { 2 } else { 0 });
-        assert!(!in_scripts || with[1].contains("Job 1"), "{with:?}");
+        assert!(!in_scripts || with[1].contains("Background job 1"), "{with:?}");
     }
 }
 
@@ -1911,7 +1911,7 @@ async fn jobs_can_be_stopped_and_end_with_the_session() {
     let steps = vec![sleep(), Step::Call("jobs", json!({"stop": 1})), Step::Say("stopping"), Step::Say("stopped")];
     let (t, host) = impatient(ToolMode::Separate, SHORT, steps);
     t.agent.send(Command::Prompt("go".into()));
-    t.until_saved("Job 1 (bash sleep 60) failed after").await;
+    t.until_saved("Background job 1 (bash sleep 60) failed after").await;
     assert!(!host.has_jobs() && !host.stop_job(1));
 
     let (mut t, host) = impatient(ToolMode::Separate, SHORT, vec![sleep(), Step::Say("on")]);
@@ -2020,7 +2020,7 @@ async fn a_job_says_what_it_waits_for() {
         t.agent.send(Command::Prompt("go".into()));
         assert_eq!(t.until_idle().await.1, Outcome::Done);
         let told = result(&t.saved()[2]).0;
-        assert!(told.contains("as job 1, after 0s. It waits for approval in #ops. You get"), "{told}");
+        assert!(told.contains("as background job 1, after 0s. It waits for approval in #ops. You get"), "{told}");
         assert!(host.list_jobs().ends_with(", waits for approval in #ops"), "{}", host.list_jobs());
         assert!(!t.dir.path().join("a").exists());
         // The call itself, not the script that it is in.

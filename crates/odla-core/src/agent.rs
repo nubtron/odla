@@ -1345,7 +1345,7 @@ impl Worker {
         };
         let waits = host.waits(&this).map(|about| format!(" It waits for {about}.")).unwrap_or_default();
         let output = ToolOutput::ok(format!(
-            "[Not done yet: this goes on in the background as job {job}, {why}.{waits} You get its result by itself when it ends, \
+            "[Not done yet: this goes on as background job {job}, {why}.{waits} You get its result by itself when it ends, \
              however long that takes, so do not wait, sleep or look for it, or do the same again. It may still change files. \
              Do what does not depend on it, or end your turn. jobs with stop={job} stops it.]"
         ));

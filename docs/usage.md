@@ -264,15 +264,15 @@ at the start and changes nothing else. After a change, use `/reload`.
 
 ## Long calls
 
-The model waits for its calls, which costs nothing. But a call goes on without it, as a
+The model waits for its calls, which costs nothing. But a call goes on without it, as a background
 job, when you, a trigger or another agent write something meanwhile, when the model
 asked for that (`background` of `bash`, for a server or when it has other work), or after
 10 minutes. The model is told so, and does something else or ends its turn. The result
 reaches it by itself, with its next request or as a new turn, however long that takes.
 Until then the job may still change files.
 
-The status shows how many jobs there are, `/jobs` lists them with the last line that
-each printed, and `/jobs stop 3` stops one; the model can do the same. While a job
+The status shows how many background jobs there are, `/jobs` lists them with the last line that
+each printed, and `/jobs stop 3` stops one; the model can do the same. While a background job
 goes on after the model ended its turn, a dim line above the prompt says which job
 it waits for and for how long, counted up every second, so the pane does not look
 idle when a new turn is still to come; in a narrow pane the status bar gives up
