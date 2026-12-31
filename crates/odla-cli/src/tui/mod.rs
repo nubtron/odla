@@ -1189,7 +1189,9 @@ impl App {
         // A failed call stays in compact view, so the grey of the last finished
         // call is not needed for it, and would only show it twice.
         self.recent = if error { None } else { Some((name.clone(), about.clone(), Instant::now())) };
-        self.add(Item::Tool { name, about, dot, output, by_user: false, error });
+        // A call in a script is told by its id, `<script>/<number>`.
+        let in_script = call.id.to_string().contains('/');
+        self.add(Item::Tool { name, about, dot, output, by_user: false, error, in_script, more: 0, told: false });
     }
 
     fn add_shell(&mut self, command: &str, tell: bool, dot: Style, output: &str, error: bool) {
@@ -1197,7 +1199,9 @@ impl App {
         // The user's own command stays shown in compact view, so it needs no
         // grey recent row; a failed command stays by itself too.
         self.recent = None;
-        self.add(Item::Tool { name: mark(tell).into(), about, dot, output: Output::Rows(text_rows(output, SHELL_ROWS)), by_user: true, error });
+        self.add(Item::Tool {
+            name: mark(tell).into(), about, dot, output: Output::Rows(text_rows(output, SHELL_ROWS)), by_user: true, error, in_script: false, more: 0, told: false,
+        });
     }
 
     fn print_prompt(&mut self, prompt: &str) {
@@ -1293,7 +1297,7 @@ impl App {
                         let dot = if error { Style::new().fg(Color::Red) } else { Style::new() };
                         let name = odla_core::tools::lua::shown(call.function.name.as_str()).to_owned();
                         let about = agent.show(call).shortened(LINE_CHARS);
-                        self.add(Item::Tool { name, about, dot, output: Output::Rows(Vec::new()), by_user: false, error });
+                        self.add(Item::Tool { name, about, dot, output: Output::Rows(Vec::new()), by_user: false, error, in_script: false, more: 0, told: false });
                     }
                 }
                 _ => {}
