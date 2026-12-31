@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::time::timeout;
 
 use super::{Tool, ToolCtx, ToolOutput, ToolSpec, parse};
-use crate::dialog::{Choices, Dialog, Input, Key, Press, Shown, TextField};
+use crate::dialog::{Choices, Dialog, Input, Key, MouseButton, MouseKind, Press, Shown, TextField};
 use crate::extension::{Host, parse_color};
 use crate::view::{Content, Mood, Block, Chart, ChartKind, Color, Field, Line, Place, Series, Span, Style, View};
 
@@ -212,10 +212,21 @@ impl Screen {
                         self.report.input("paste".into());
                         json!({"key": "paste", "text": text})
                     }
-                    // Lua counts from 1, as `choose` does.
-                    Input::Click { x, y } => {
-                        self.report.input("click".into());
-                        json!({"key": "click", "x": x + 1, "y": y + 1})
+                    // Lua counts from 1, as `choose` does. The button, where
+                    // there is one, takes the place of a paste's text: the
+                    // second value ui.next returns.
+                    Input::Mouse { kind, x, y } => {
+                        let (key, button) = mouse(kind);
+                        // Motion is a position, not an answer: counting it
+                        // would drown the keys in the report.
+                        if !matches!(kind, MouseKind::Move | MouseKind::Drag(_)) {
+                            self.report.input(key.into());
+                        }
+                        let mut got = json!({"key": key, "x": x + 1, "y": y + 1});
+                        if let Some(button) = button {
+                            got["text"] = button.into();
+                        }
+                        got
                     }
                     Input::Resize(_) => json!({"key": "resize"}),
                     // The host keeps these for `shown` and never delivers one;
@@ -275,7 +286,7 @@ impl Screen {
                             self.report.ended = Some("the user pressed Ctrl+C");
                             return self.data(json!({}));
                         }
-                        Input::Paste(_) | Input::Resize(_) | Input::Click { .. } | Input::Shown(_) => {}
+                        Input::Paste(_) | Input::Resize(_) | Input::Mouse { .. } | Input::Shown(_) => {}
                     }
                 }
             }
@@ -295,7 +306,7 @@ impl Screen {
                         Input::Key(Press { key: Key::Esc, .. }) => return self.data(json!({})),
                         Input::Key(press) => drop(field.key(press)),
                         Input::Paste(text) => field.paste(&text),
-                        Input::Resize(_) | Input::Click { .. } | Input::Shown(_) => {}
+                        Input::Resize(_) | Input::Mouse { .. } | Input::Shown(_) => {}
                         Input::Closed => {
                             self.refused = true;
                             self.report.ended = Some("the user pressed Ctrl+C");
@@ -427,6 +438,25 @@ fn shown_json(shown: &Shown, lines: bool) -> Value {
 }
 
 /// `a`, `A`, `enter`, `ctrl+x`, `shift+tab`.
+/// What `ui.next` calls a [`MouseKind`], and its button where it has one.
+fn mouse(kind: MouseKind) -> (&'static str, Option<&'static str>) {
+    let name_of = |button| match button {
+        MouseButton::Left => "left",
+        MouseButton::Middle => "middle",
+        MouseButton::Right => "right",
+    };
+    match kind {
+        MouseKind::Down(button) => ("down", Some(name_of(button))),
+        MouseKind::Up(button) => ("up", Some(name_of(button))),
+        MouseKind::Drag(button) => ("drag", Some(name_of(button))),
+        MouseKind::Move => ("move", None),
+        MouseKind::ScrollUp => ("scrollup", None),
+        MouseKind::ScrollDown => ("scrolldown", None),
+        MouseKind::ScrollLeft => ("scrollleft", None),
+        MouseKind::ScrollRight => ("scrollright", None),
+    }
+}
+
 fn name(press: Press) -> String {
     let (key, shift) = match press.key {
         Key::Char(' ') => ("space".into(), press.shift),

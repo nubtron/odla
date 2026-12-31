@@ -64,7 +64,7 @@ async fn ask(host: &Host, question: &str) -> Option<String> {
             Input::Key(Press { key: Key::Esc, .. }) | Input::Closed => return None,
             Input::Key(press) => { field.key(press); }
             Input::Paste(text) => field.paste(&text),
-            Input::Resize(_) | Input::Click { .. } | Input::Shown(_) => {}
+            Input::Resize(_) | Input::Mouse { .. } | Input::Shown(_) => {}
         }
     }
 }

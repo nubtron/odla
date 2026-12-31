@@ -712,7 +712,7 @@ impl Host {
                     return Some(chosen);
                 },
                 Input::Closed => return None,
-                Input::Paste(_) | Input::Resize(_) | Input::Click { .. } | Input::Shown(_) => {}
+                Input::Paste(_) | Input::Resize(_) | Input::Mouse { .. } | Input::Shown(_) => {}
             }
         }
     }

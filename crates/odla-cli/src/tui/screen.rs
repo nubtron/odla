@@ -69,7 +69,7 @@ impl<W: Write> Screen<W> {
 
     /// The cursor rests on this row where this process starts, asked before
     /// the thread that reads inputs starts: every draw after that moves it
-    /// by rows it can count, so a click can be told from the top of the live
+    /// by rows it can count, so mouse input can be told from the top of the live
     /// rows. A draw that fills the screen says it again, at its last row.
     pub fn resume_row(&mut self, row: usize) {
         self.row = Some(row);

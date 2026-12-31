@@ -2,8 +2,8 @@
 
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use odla_core::dialog::{Area, Key, Press, Shown};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton as CButton, MouseEventKind};
+use odla_core::dialog::{Area, Key, MouseButton, MouseKind, Press, Shown};
 use odla_core::view::View;
 use ratatui::text::Line;
 
@@ -32,9 +32,9 @@ impl Open {
         if self.accepts(last) { press(key) } else { None }
     }
 
-    /// Whether a click may answer it yet, as in `key`: one meant for the
+    /// Whether mouse input may answer it yet, as in `key`: one meant for the
     /// terminal just before the dialog was shown does not.
-    pub fn click(&mut self, last: Option<Instant>) -> bool {
+    pub fn mouse(&mut self, last: Option<Instant>) -> bool {
         self.accepts(last)
     }
 
@@ -79,9 +79,28 @@ pub fn area(width: u16, height: u16) -> Area {
     Area { width: width.max(1).into(), height: usize::from(height).saturating_sub(1).max(1) }
 }
 
-/// A click at (`column`, `row`) in a dialog drawn `rows` rows from `top` down,
+/// What odla calls a crossterm mouse event.
+pub fn kind(kind: MouseEventKind) -> Option<MouseKind> {
+    let which = |button| match button {
+        CButton::Left => MouseButton::Left,
+        CButton::Middle => MouseButton::Middle,
+        CButton::Right => MouseButton::Right,
+    };
+    Some(match kind {
+        MouseEventKind::Down(button) => MouseKind::Down(which(button)),
+        MouseEventKind::Up(button) => MouseKind::Up(which(button)),
+        MouseEventKind::Drag(button) => MouseKind::Drag(which(button)),
+        MouseEventKind::Moved => MouseKind::Move,
+        MouseEventKind::ScrollUp => MouseKind::ScrollUp,
+        MouseEventKind::ScrollDown => MouseKind::ScrollDown,
+        MouseEventKind::ScrollLeft => MouseKind::ScrollLeft,
+        MouseEventKind::ScrollRight => MouseKind::ScrollRight,
+    })
+}
+
+/// Where (`column`, `row`) falls in a dialog drawn `rows` rows from `top` down,
 /// as 0-based columns and rows in it. `None` outside those rows.
-pub fn click(column: u16, row: u16, top: usize, rows: usize) -> Option<(usize, usize)> {
+pub fn at(column: u16, row: u16, top: usize, rows: usize) -> Option<(usize, usize)> {
     let y = usize::from(row).checked_sub(top)?;
     (y < rows).then(|| (usize::from(column), y))
 }
@@ -143,15 +162,19 @@ mod tests {
     }
 
     #[test]
-    fn a_click_in_the_dialog_as_drawn() {
-        assert_eq!(click(3, 7, 5, 4), Some((3, 2)));
-        assert_eq!(click(3, 4, 5, 4), None);
-        assert_eq!(click(3, 9, 5, 4), None);
-        // A click meant for the terminal just before it opened does not answer.
+    fn a_mouse_event_in_the_dialog_as_drawn() {
+        assert_eq!(at(3, 7, 5, 4), Some((3, 2)));
+        assert_eq!(at(3, 4, 5, 4), None);
+        assert_eq!(at(3, 9, 5, 4), None);
+        assert_eq!(kind(MouseEventKind::Down(CButton::Left)), Some(MouseKind::Down(MouseButton::Left)));
+        assert_eq!(kind(MouseEventKind::Drag(CButton::Right)), Some(MouseKind::Drag(MouseButton::Right)));
+        assert_eq!(kind(MouseEventKind::Moved), Some(MouseKind::Move));
+        assert_eq!(kind(MouseEventKind::ScrollDown), Some(MouseKind::ScrollDown));
+        // Mouse input meant for the terminal just before it opened does not answer.
         let mut open = Open { view: "Sure?".into(), ..Open::new(1, area(80, 24)) };
         let recent = Instant::now().checked_sub(Duration::from_millis(10));
-        assert!(!open.click(recent));
-        assert!(open.click(None));
+        assert!(!open.mouse(recent));
+        assert!(open.mouse(None));
     }
 
     #[test]

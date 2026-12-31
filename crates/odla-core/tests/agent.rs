@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use odla_core::agent::{Agent, CallKind, Command, CompactionModel, Config, Event, Outcome, PromptKind, Why};
 use odla_core::decision::DecisionModel;
-use odla_core::dialog::{Area, Choices, Input, Key, Shown, Step as DialogStep};
+use odla_core::dialog::{Area, Choices, Input, Key, MouseButton, MouseKind, Shown, Step as DialogStep};
 use odla_core::extension::{CommandSpec, Decision, Extension, Host, ModelCall, RunningCall, SessionState, ShownReply, woken};
 use odla_core::message::{AssistantContent, AssistantMessage, Message, ToolCall, UserContent};
 use odla_core::model::{Delta, Effort, ModelClient, ModelError, Pricing, ReplyTime, Request, Retry, Turn, Usage};
@@ -2220,18 +2220,28 @@ async fn a_command_as_a_script_says_what_to_do() {
 }
 
 #[tokio::test]
-async fn a_script_can_be_clicked() {
-    let mut t = with_ui("local ui = dialog('Clicks') ui.show{'one', 'two', 'three'} local key, _, x, y = ui.next() print(key, x, y) ui.close()");
+async fn a_script_gets_mouse_events() {
+    let mut t = with_ui("local ui = dialog('Mouse') ui.show{'one', 'two', 'three'} for _ = 1, 4 do local key, button, x, y = ui.next() print(key, button, x, y) end ui.close()");
     t.agent.send(Command::Prompt("go".into()));
     let id = t.dialog().await;
     // Longer than a call may take before it becomes a job, as in the test above.
     tokio::time::sleep(3 * SHORT).await;
-    t.agent.send(Command::Dialog { id, input: Input::Click { x: 2, y: 3 } });
+    for input in [
+        Input::Mouse { kind: MouseKind::Down(MouseButton::Left), x: 2, y: 3 },
+        Input::Mouse { kind: MouseKind::Move, x: 3, y: 4 },
+        Input::Mouse { kind: MouseKind::Drag(MouseButton::Right), x: 4, y: 5 },
+        Input::Mouse { kind: MouseKind::Up(MouseButton::Left), x: 5, y: 6 },
+    ] {
+        t.agent.send(Command::Dialog { id, input });
+    }
     let (_, outcome) = t.until_idle().await;
     assert_eq!(outcome, Outcome::Done);
-    // Lua counts columns and rows from 1.
+    // Lua counts columns and rows from 1, and the button takes the paste text's place.
     let text = result(&t.saved()[2]).0;
-    assert!(text.contains("click\t3\t4"), "{text}");
+    assert!(text.contains("down\tleft\t3\t4"), "{text}");
+    assert!(text.contains("move\tnil\t4\t5"), "{text}");
+    assert!(text.contains("drag\tright\t5\t6"), "{text}");
+    assert!(text.contains("up\tleft\t6\t7"), "{text}");
 }
 
 #[tokio::test]
