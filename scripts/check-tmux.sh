@@ -9,8 +9,6 @@ if [ $# = 1 ]; then
     wait; cat "$out"/*; rm -r "$out"; exit
 fi
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir -p "$T/work" "$T/home"
-git -C "$T/work" init -q; echo old > "$T/work/file"; git -C "$T/work" add .
-git -C "$T/work" -c user.name=x -c user.email=x@x -c commit.gpgsign=false commit -qm one; echo changed > "$T/work/file"
 unset TMUX TMUX_PANE ODLA_CHILD
 X(){ tmux -L "odlatmux-$$" "$@"; }
 O(){ tmux -L "odlaouter-$$" "$@"; }
@@ -374,10 +372,9 @@ ok "leaving the session removes its unfinished fork" "$(until_is 5 1 files)/$(X 
 ;;
 popups)
 say "hello"; until_is 5 working status >/dev/null; until_is 5 ready status >/dev/null
-say "/diff"; ok "/diff shows the changes" "$(until_is 5 1 popup '+changed')" 1; O send-keys q
-ok "q closes it" "$(until_is 5 0 popup '+changed')" 0
 say "/log"; O send-keys -t 0 ""; until_is 5 1 popup ' Session ' >/dev/null; O send-keys g
 ok "/log shows the session from the start" "$(until_is 5 1 popup '│› hello')" 1; O send-keys q
+ok "q closes it" "$(until_is 5 0 popup ' Session ')" 0
 ;;
 separate)
 say 'call:pane_run {"command":"echo apart; exit 4"}'

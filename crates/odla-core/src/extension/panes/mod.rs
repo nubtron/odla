@@ -1227,19 +1227,24 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Tabs(Mutex<Vec<Pane>>);
+    struct Tabs {
+        panes: Mutex<Vec<Pane>>,
+        popups: Mutex<Vec<(String, PathBuf, Vec<u8>)>>,
+        show_popup: bool,
+    }
 
     #[async_trait]
     impl TerminalWorkspace for Tabs {
         fn instance(&self) -> &str { "test:tabs" }
         fn current_pane(&self) -> &str { "main-tab" }
+        fn can_show_popup(&self) -> bool { self.show_popup }
 
         async fn open(&self, request: OpenPane<'_>) -> anyhow::Result<Option<String>> {
             if request.cancel.is_cancelled() {
                 return Ok(None);
             }
             let id = "other-tab".to_owned();
-            self.0.lock().await.push(Pane {
+            self.panes.lock().await.push(Pane {
                 id: id.clone(),
                 group: "workspace".into(),
                 owner: request.owner.map(str::to_owned),
@@ -1251,16 +1256,16 @@ mod tests {
         }
 
         async fn panes(&self) -> anyhow::Result<Vec<Pane>> {
-            Ok(self.0.lock().await.clone())
+            Ok(self.panes.lock().await.clone())
         }
 
         async fn close(&self, pane: &str) -> anyhow::Result<()> {
-            self.0.lock().await.retain(|tab| tab.id != pane);
+            self.panes.lock().await.retain(|tab| tab.id != pane);
             Ok(())
         }
 
         async fn update(&self, pane: &str, change: PaneChange<'_>) -> anyhow::Result<()> {
-            if let Some(tab) = self.0.lock().await.iter_mut().find(|tab| tab.id == pane) {
+            if let Some(tab) = self.panes.lock().await.iter_mut().find(|tab| tab.id == pane) {
                 match change {
                     PaneChange::Result(result) => {
                         tab.status = Status::Ready;
@@ -1273,12 +1278,17 @@ mod tests {
             }
             Ok(())
         }
+
+        async fn popup(&self, title: &str, cwd: &Path, command: &[u8]) -> anyhow::Result<()> {
+            self.popups.lock().await.push((title.to_owned(), cwd.to_owned(), command.to_owned()));
+            Ok(())
+        }
     }
 
     #[tokio::test]
     async fn extensions_and_pane_workflows_share_a_terminal_adapter() {
         let tabs = Tabs::default();
-        tabs.0.lock().await.push(Pane { id: "main-tab".into(), group: "workspace".into(), ..Pane::default() });
+        tabs.panes.lock().await.push(Pane { id: "main-tab".into(), group: "workspace".into(), ..Pane::default() });
         let panes = Panes::new(Arc::new(tabs), true, false);
         let host = Host::new(|_| None);
         assert!(host.terminal_workspace().is_none());
@@ -1307,5 +1317,26 @@ mod tests {
         assert!(panes.runs(&opened).await);
         panes.shutdown().await;
         assert!(panes.runs(&opened).await);
+    }
+
+    #[tokio::test]
+    async fn diff_opens_the_uncommitted_changes_in_a_popup() {
+        let tabs = Arc::new(Tabs { show_popup: true, ..Default::default() });
+        let panes = Panes::new(tabs.clone(), true, false);
+        let host = Host::new(|_| None);
+        let (commands, _from_commands) = mpsc::unbounded_channel::<crate::agent::Command>();
+        let (events, _to_host) = mpsc::unbounded_channel::<Event>();
+        host.attach(&commands, &events, "session", Path::new("session.jsonl"), Path::new("/work/project"));
+        assert_eq!(panes.commands(), COMMANDS);
+        assert_eq!(panes.command("diff", "", &host).await.unwrap(), "");
+        {
+            let popups = tabs.popups.lock().await;
+            assert_eq!(popups.as_slice(), [(" Changes ".to_owned(), PathBuf::from("/work/project"),
+                b"{ git -c color.status=always status --short; echo; git -c color.ui=always diff HEAD; } 2>&1 | less -R".to_vec())]);
+        }
+        let refused = panes.command("diff", "HEAD~1", &host).await.unwrap_err();
+        assert!(refused.to_string().contains("without arguments"), "{refused}");
+        assert_eq!(tabs.popups.lock().await.len(), 1);
+        panes.shutdown().await;
     }
 }
