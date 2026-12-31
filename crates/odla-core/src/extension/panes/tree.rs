@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 use futures::future::join_all;
 use tokio::time::sleep;
 
-use super::{Connection, AgentPane, AgentState, working_agents};
+use super::{Connection, AgentPane, AgentState, RETAIN, working_agents};
 use crate::extension::{Host, agents::{self, Activity}};
 use crate::paths;
 use crate::view::{Line, Place, Span, Style, View};
@@ -17,8 +17,9 @@ const EVERY: Duration = Duration::from_secs(1);
 /// agent that just got a message does not work yet.
 const LOOKS: usize = 3;
 const PANEL: &str = "agents";
-/// How long a finished agent stays in the panel after its reply was collected, so its end is still there to see where the work was watched. It is hidden, not gone: it can still be asked.
-const RETAIN: Duration = Duration::from_secs(30);
+// RETAIN (in mod.rs) is also how long a finished agent stays in the panel after
+// its reply was collected, so its end is still there to see where the work was
+// watched. Then it is hidden, not gone: it can still be asked.
 
 /// Poll while any child works, and start again when a pane may have new work.
 pub(super) async fn show(host: Host, connection: Arc<Connection>) {

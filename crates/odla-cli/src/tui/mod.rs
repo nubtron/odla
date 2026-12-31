@@ -91,7 +91,6 @@ const OUTPUT_ROWS: usize = 5;
 const SHELL_ROWS: usize = 50;
 /// Of what a tool shows of its result, such as a diff.
 const VIEW_ROWS: usize = 16;
-const REPLAYED: usize = 40;
 /// Characters kept of a line that is shown in a few rows at most.
 const LINE_CHARS: usize = 4096;
 
@@ -676,6 +675,8 @@ struct App {
     /// Lines to print on the next draw.
     done: Vec<Line<'static>>,
     printed: Printed,
+    /// How many of the last messages to repaint when a session is opened.
+    replayed_messages: usize,
     /// The width at the last draw, and when to print everything again, for it or for
     /// what is shown of the work.
     width: u16,
@@ -770,8 +771,16 @@ fn width() -> usize {
 impl App {
     fn new(mut setup: Setup) -> anyhow::Result<Self> {
         let suggested = setup.shared.extensions.iter().flat_map(|extension| extension.keys()).copied();
-        let (keys, problems) = Keys::new(&Settings::load().keys, suggested);
+        let settings = Settings::load();
+        let (keys, problems) = Keys::new(&settings.keys, suggested);
         setup.shared.problems.extend(problems);
+        let replayed_messages = match settings.replayed_messages() {
+            Ok(replayed) => replayed,
+            Err(error) => {
+                setup.shared.problems.push(format!("{error:#}"));
+                odla_core::settings::REPLAYED_MESSAGES
+            }
+        };
         let session = setup.new_session();
         let path = session.path.clone();
         let agent = Agent::spawn(Self::agent_config(&setup)?, session, Vec::new());
@@ -808,6 +817,7 @@ impl App {
             menu: None,
             done: Vec::new(),
             printed: Printed::default(),
+            replayed_messages,
             width: terminal::size()?.0,
             reflow_at: None,
             reply: String::new(),
@@ -1213,7 +1223,7 @@ impl App {
             }).collect::<Vec<_>>(),
             _ => Vec::new(),
         }).collect();
-        let skipped = history.len().saturating_sub(REPLAYED);
+        let skipped = history.len().saturating_sub(self.replayed_messages);
         if skipped > 0 {
             self.note(&format!("{skipped} earlier messages are not shown."), dim());
         }

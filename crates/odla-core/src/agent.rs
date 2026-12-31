@@ -1461,6 +1461,11 @@ impl Caller {
                 return ToolOutput::error("Give a list of Lua scripts: {\"scripts\": [\"print(1)\", ...]}");
             };
             let many = codes.len() > 1;
+            // One script that does not parse must not leave the others half applied:
+            // a lone script is parsed before it runs anyway, in `Engine::start`.
+            if many && let Err(text) = lua::syntax(&codes) {
+                return ToolOutput::error(text);
+            }
             // Of the calls of all scripts: how many were made, and how many ended.
             let (made, ended) = (&AtomicUsize::new(0), &AtomicUsize::new(0));
             let runs = codes.into_iter().zip(1..).map(|(code, number)| async move {
