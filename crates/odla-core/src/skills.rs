@@ -5,7 +5,8 @@
 //! `/name` brings the skill's text along.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -16,6 +17,12 @@ use crate::{context, paths};
 const MAX_DESCRIPTION: usize = 1024;
 /// The most of a skill that goes in a prompt.
 const MAX_BYTES: usize = 64 * 1024;
+/// The most of a skill's header read when looking for skills. Headers are
+/// tiny, so this is generous; a skill whose header fits is used however
+/// long its body is, because looking for skills never reads the body past
+/// this. One whose header does not fit is reported in `Skills::problems`,
+/// which the interface shows, rather than dropped without a word.
+const MAX_HEADER: usize = 1024 * 1024;
 /// Between a prompt as it was typed and the skill added to it.
 const ADDED: &str = "\n\n<skill name=\"";
 
@@ -88,8 +95,24 @@ fn load_from(user: &[PathBuf], cwd: &Path, trusted: bool) -> Skills {
     Skills { found: found.into_values().collect(), problems }
 }
 
+/// The start of a file, as text, and whether the file goes on past `most`.
+/// A pipe would wait for a writer and a device may have no end, so only a
+/// regular file is read, and only `most` bytes of it.
+fn limited(path: &Path, most: usize) -> anyhow::Result<(String, bool)> {
+    anyhow::ensure!(fs::metadata(path)?.is_file(), "not a regular file");
+    let mut bytes = Vec::new();
+    File::open(path)?.take(most as u64 + 1).read_to_end(&mut bytes)?;
+    let cut = bytes.len() > most;
+    bytes.truncate(most);
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), cut))
+}
+
 fn read(path: &Path) -> anyhow::Result<Skill> {
-    parse(&String::from_utf8_lossy(&fs::read(path)?), path)
+    let (text, cut) = limited(path, MAX_HEADER)?;
+    if cut && split(&text).0.is_none() {
+        anyhow::bail!("its `---` header is longer than {MAX_HEADER} bytes");
+    }
+    parse(&text, path)
 }
 
 fn parse(text: &str, path: &Path) -> anyhow::Result<Skill> {
@@ -186,16 +209,20 @@ pub fn is_call(cwd: &Path, trusted: bool, prompt: &str) -> bool {
 pub fn expand(cwd: &Path, trusted: bool, prompt: &str) -> anyhow::Result<Option<String>> {
     let Some(name) = named(prompt) else { return Ok(None) };
     let Some(skill) = load(cwd, trusted).found.into_iter().find(|skill| skill.name == name) else { return Ok(None) };
-    let text = match embedded(skill.path.to_str().unwrap_or_default()) {
-        Some(text) => text.to_owned(),
-        None => String::from_utf8_lossy(&fs::read(&skill.path).with_context(|| format!("reading {}", skill.path.display()))?).into_owned(),
+    // Generous in the same way: the header gets its own allowance, so a
+    // skill keeps the full MAX_BYTES of body however long its header is.
+    let (text, cut) = match embedded(skill.path.to_str().unwrap_or_default()) {
+        Some(text) => (text.to_owned(), false),
+        None => limited(&skill.path, MAX_HEADER + MAX_BYTES)
+            .with_context(|| format!("reading {}", skill.path.display()))?,
     };
     let mut body = split(&text).1.trim();
-    let mut note = String::new();
+    let mut cut = cut;
     if body.len() > MAX_BYTES {
         body = &body[..body.floor_char_boundary(MAX_BYTES)];
-        note = format!("\n[The rest was cut. It is in {}.]", skill.path.display());
+        cut = true;
     }
+    let note = if cut { format!("\n[The rest was cut. It is in {}.]", skill.path.display()) } else { String::new() };
     let directory = skill.path.parent().unwrap_or(cwd).display();
     Ok(Some(format!(
         "{prompt}{ADDED}{name}\">\nFollow this skill. Relative paths in it start at {directory}.\n\n{body}{note}\n</skill>"
@@ -286,6 +313,35 @@ mod tests {
             assert_eq!(expand(prompt), None);
             assert_eq!(typed(prompt), prompt);
         }
+    }
+
+    #[test]
+    fn reads_only_the_start_of_a_file_and_warns_about_the_rest() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        // A body past every limit: the skill is still found (looking for
+        // skills needs only its header), and expanding it says what was cut.
+        write(root, ".agents/skills/big", &format!("---\ndescription: d\n---\n{}", "é".repeat(MAX_HEADER)));
+        let skills = load_from(&[root.join("user")], root, true);
+        assert!(skills.found.iter().any(|s| s.name == "big") && skills.problems.is_empty(), "{:?}", skills.problems);
+        let text = expand(root, true, "/big now").unwrap().unwrap();
+        assert!(text.contains("[The rest was cut.") && text.len() <= MAX_BYTES + 1024, "{}", text.len());
+        // Generous the other way: a header past MAX_BYTES still leaves the
+        // body its full MAX_BYTES when the skill is expanded.
+        write(root, ".agents/skills/wide", &format!("---\ndescription: d\n{}\n---\n{}", "# pad\n".repeat(20_000), "y".repeat(MAX_BYTES + 10)));
+        let text = expand(root, true, "/wide now").unwrap().unwrap();
+        assert!(text.contains(&"y".repeat(MAX_BYTES)) && text.contains("[The rest was cut."), "{}", text.len());
+        // A header past the generous limit is not used, but it is reported
+        // (the interface shows `problems`) instead of vanishing.
+        write(root, ".agents/skills/huge-header", &format!("---\ndescription: d\n{}", "#".repeat(MAX_HEADER + 1)));
+        let skills = load_from(&[root.join("user")], root, true);
+        assert!(skills.found.iter().all(|s| s.name != "huge-header"));
+        assert!(skills.problems.iter().any(|p| p.contains("header is longer than")), "{:?}", skills.problems);
+        // And a device is refused outright, not read to its (no) end.
+        let zero = root.join("dev/SKILL.md");
+        fs::create_dir_all(zero.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+        assert!(format!("{:#}", read(&zero).unwrap_err()).contains("not a regular file"));
     }
 
     #[test]

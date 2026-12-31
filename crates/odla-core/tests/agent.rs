@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use odla_core::agent::{Agent, CallKind, Command, CompactionModel, Config, Event, Outcome, PromptKind, Why};
 use odla_core::decision::DecisionModel;
-use odla_core::dialog::{Area, Choices, Input, Key, Step as DialogStep};
+use odla_core::dialog::{Area, Choices, Input, Key, Shown, Step as DialogStep};
 use odla_core::extension::{CommandSpec, Decision, Extension, Host, ModelCall, RunningCall, SessionState, ShownReply, woken};
 use odla_core::message::{AssistantContent, AssistantMessage, Message, ToolCall, UserContent};
 use odla_core::model::{Delta, Effort, ModelClient, ModelError, Pricing, ReplyTime, Request, Retry, Turn, Usage};
@@ -2206,6 +2206,35 @@ async fn a_command_as_a_script_says_what_to_do() {
     t.agent.send(Command::Prompt("go".into()));
     t.until_idle().await;
     assert!(result(&t.saved()[2]).0.contains("print(bash("));
+}
+
+#[tokio::test]
+async fn a_script_can_be_clicked() {
+    let mut t = with_ui("local ui = dialog('Clicks') ui.show{'one', 'two', 'three'} local key, _, x, y = ui.next() print(key, x, y) ui.close()");
+    t.agent.send(Command::Prompt("go".into()));
+    let id = t.dialog().await;
+    // Longer than a call may take before it becomes a job, as in the test above.
+    tokio::time::sleep(3 * SHORT).await;
+    t.agent.send(Command::Dialog { id, input: Input::Click { x: 2, y: 3 } });
+    let (_, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Done);
+    // Lua counts columns and rows from 1.
+    let text = result(&t.saved()[2]).0;
+    assert!(text.contains("click\t3\t4"), "{text}");
+}
+
+#[tokio::test]
+async fn a_script_can_see_what_was_drawn() {
+    let mut t = with_ui("local ui = dialog('See') ui.show{'one', 'two'} local s = ui.snapshot() print('snap=' .. s.clipped_rows .. ',' .. s.clipped_cols .. ',' .. s.lines[3]) local key, _, _, _, shown = ui.next() print('next=' .. key .. ',' .. shown.clipped_rows) ui.close()");
+    t.agent.send(Command::Prompt("go".into()));
+    let id = t.dialog().await;
+    tokio::time::sleep(3 * SHORT).await;
+    t.agent.send(Command::Dialog { id, input: Input::Shown(Shown { lines: vec!["title".into(), "one".into(), "two".into()], clipped_rows: 2, clipped_cols: 1 }) });
+    t.press(id, Key::Char('q'));
+    let (_, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Done);
+    let text = result(&t.saved()[2]).0;
+    assert!(text.contains("snap=2,1,two") && text.contains("next=q,2"), "{text}");
 }
 
 #[tokio::test]

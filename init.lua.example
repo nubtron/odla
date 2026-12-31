@@ -38,8 +38,8 @@
 --decision_model = "openrouter/typesafe/jev-1.16"
 --compact_at_checkpoints = false -- do not ask it where to sum up
 
--- Leave an idle session to a program that takes 1 MB, after so many minutes. It is back
--- at the next key or message. Off unless set.
+-- Leave an idle session to a program that takes 1 MB after so many minutes. It is back
+-- at the next key or message. Thirty minutes by default; 0 is never.
 --sleep_after = 30
 
 -- How long an MCP server of the session may be idle before it is stopped, in minutes;
@@ -110,6 +110,7 @@
 --extensions.tmux = false        -- turn off the tmux terminal adapter
 --extensions.continuations = false -- leave out to suggest triggers when a decision model is set
 --extensions["loop-guard"] = false -- leave out to stop a model that keeps running scripts that do nothing
+--extensions.exit = false -- leave out to let the model exit odla itself, with its exit tool, when asked to
 --extensions.topic = {role = "flash"} -- reword each session's pane topic with a model; its name or first prompt by default
 --extensions["provider-colors"] = {openrouter = "#a277d6"} -- colour of a provider's models, like "#rrggbb"; un-named ones get one from a palette by name
 --extensions.redact = true -- hide secrets in tool results, before the model and the session see them; {values = {"..."}} also hides those literals

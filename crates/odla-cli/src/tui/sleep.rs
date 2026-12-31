@@ -11,7 +11,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
-use crossterm::event::PopKeyboardEnhancementFlags;
+use crossterm::event::{DisableMouseCapture, PopKeyboardEnhancementFlags};
 use crossterm::{execute, terminal};
 use odla_core::paths;
 use odla_core::sleep::{Left, leave};
@@ -168,6 +168,7 @@ impl RawMode {
             execute!(stdout(), PopKeyboardEnhancementFlags)?;
         }
         stdout().flush()?;
+        let _ = execute!(stdout(), DisableMouseCapture);
         terminal::disable_raw_mode()
     }
 

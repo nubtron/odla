@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use odla_core::dialog::{Area, Key, Press};
+use odla_core::dialog::{Area, Key, Press, Shown};
 use odla_core::view::View;
 use ratatui::text::Line;
 
@@ -29,9 +29,19 @@ impl Open {
     /// What `key` is to the extension, if it is meant for the dialog. `last` is when
     /// the one before it was typed.
     pub fn key(&mut self, key: KeyEvent, last: Option<Instant>) -> Option<Press> {
+        if self.accepts(last) { press(key) } else { None }
+    }
+
+    /// Whether a click may answer it yet, as in `key`: one meant for the
+    /// terminal just before the dialog was shown does not.
+    pub fn click(&mut self, last: Option<Instant>) -> bool {
+        self.accepts(last)
+    }
+
+    fn accepts(&mut self, last: Option<Instant>) -> bool {
         self.ready |= last.is_none_or(|last| last.elapsed() >= PAUSE);
         // It cannot be an answer to what is not shown yet.
-        if self.ready && !self.view.0.is_empty() { press(key) } else { None }
+        self.ready && !self.view.0.is_empty()
     }
 
     pub fn lines(&self) -> Vec<Line<'static>> {
@@ -48,11 +58,32 @@ impl Open {
         }
         view::limited(view::lines(&self.view, width), height, width)
     }
+
+    /// What `lines`, as drawn by [`lines`](Open::lines), left out: the plain
+    /// text of those rows, how many rows of the view are not among them, and
+    /// how many lines were cut at the right edge instead of wrapping.
+    pub fn snapshot(&self, lines: &[Line]) -> Shown {
+        let width = self.area.width.max(1);
+        let texts: Vec<String> = lines.iter().map(Line::to_string).collect();
+        // The row that says how many are left out is drawn, but is not one of them.
+        let marker = texts.iter().any(|line| line.starts_with(char::from_u32(0x2026).unwrap()));
+        let total = view::lines(&self.view, width).len();
+        let clipped_cols = view::parts(&self.view, width).into_iter().filter(|(line, wraps)| !wraps && line.width() > width).count();
+        let clipped_rows = total.saturating_sub(texts.len() - usize::from(marker));
+        Shown { lines: texts, clipped_rows, clipped_cols }
+    }
 }
 
 /// The room in a terminal of this size, whose first row stays free.
 pub fn area(width: u16, height: u16) -> Area {
     Area { width: width.max(1).into(), height: usize::from(height).saturating_sub(1).max(1) }
+}
+
+/// A click at (`column`, `row`) in a dialog drawn `rows` rows from `top` down,
+/// as 0-based columns and rows in it. `None` outside those rows.
+pub fn click(column: u16, row: u16, top: usize, rows: usize) -> Option<(usize, usize)> {
+    let y = usize::from(row).checked_sub(top)?;
+    (y < rows).then(|| (usize::from(column), y))
 }
 
 pub fn press(key: KeyEvent) -> Option<Press> {
@@ -109,5 +140,27 @@ mod tests {
         let shown = |height| Open { view: view.clone(), ..Open::new(1, area(20, height)) }.lines().iter().map(Line::to_string).collect::<Vec<_>>();
         assert_eq!(shown(4), ["1", "… 3 more lines", "yes or no"]);
         assert_eq!(shown(9), ["1", "2", "3", "4", "yes or no"]);
+    }
+
+    #[test]
+    fn a_click_in_the_dialog_as_drawn() {
+        assert_eq!(click(3, 7, 5, 4), Some((3, 2)));
+        assert_eq!(click(3, 4, 5, 4), None);
+        assert_eq!(click(3, 9, 5, 4), None);
+        // A click meant for the terminal just before it opened does not answer.
+        let mut open = Open { view: "Sure?".into(), ..Open::new(1, area(80, 24)) };
+        let recent = Instant::now().checked_sub(Duration::from_millis(10));
+        assert!(!open.click(recent));
+        assert!(open.click(None));
+    }
+
+    #[test]
+    fn a_snapshot_says_what_was_cut() {
+        let view = View::drawing(vec!["0123456789ABCDEF".into(), "x".into(), "y".into(), "z".into(), "w".into(), "v".into()]);
+        let open = Open { view, ..Open::new(1, area(10, 4)) };
+        let shown = open.snapshot(&open.lines());
+        assert_eq!(shown.lines.len(), 3);
+        assert!(shown.lines[0].starts_with("012345678") && shown.lines[1] == "x" && shown.lines[2].contains("4 more"), "{:?}", shown.lines);
+        assert_eq!((shown.clipped_rows, shown.clipped_cols), (4, 1));
     }
 }

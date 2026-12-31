@@ -346,6 +346,8 @@ async fn a_provider_can_say_how_long_to_wait() {
         ("429 Too Many Requests\r\nretry-after: 45", "{\"error\":{\"message\":\"no\"}}".to_owned(), Retry::Busy, Some(45)),
         // A plan that is used up.
         ("429 Too Many Requests", limit(json!({"resets_at": soon})), Retry::Never, Some(7200)),
+        // A `resets_at` no `SystemTime` can hold: no wait, and still never retried.
+        ("429 Too Many Requests", limit(json!({"resets_at": u64::MAX})), Retry::Never, Some(0)),
         ("429 Too Many Requests", limit(json!({})), Retry::Never, None),
         ("429 Too Many Requests", json!({"type": "error", "error": {"type": "GoUsageLimitError", "message": "Go usage limit exceeded"}}).to_string(), Retry::Never, None),
         // A gateway that says nothing of use.

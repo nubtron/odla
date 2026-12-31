@@ -4,6 +4,8 @@
 //! ratatui's inline viewport has a fixed height and clears the screen when the
 //! terminal gets narrower, so this does the placement itself.
 
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+use crossterm::execute;
 use std::io::{self, Write};
 use std::sync::Mutex;
 
@@ -17,6 +19,13 @@ pub struct Screen<W: Write> {
     live: Vec<usize>,
     clear: bool,
     title: Option<String>,
+    /// Terminal row (0-based) of the cursor after the last draw: the start of
+    /// its last live row. `None` until one is known, see `resume_row`.
+    row: Option<usize>,
+    /// Height of the last draw, so a resize can say the row is unknown again.
+    height: Option<u16>,
+    /// Whether mouse capture is on.
+    captured: bool,
 }
 
 /// The pages of all links so far.
@@ -45,7 +54,7 @@ fn page(style: Style) -> Option<String> {
 
 impl<W: Write> Screen<W> {
     pub fn new(out: W) -> Self {
-        Self { out, live: Vec::new(), clear: false, title: None }
+        Self { out, live: Vec::new(), clear: false, title: None, row: None, height: None, captured: false }
     }
 
     /// The live rows, for [`Self::resume`].
@@ -56,6 +65,34 @@ impl<W: Write> Screen<W> {
     /// Go on where another process stopped.
     pub fn resume(&mut self, live: Vec<usize>) {
         self.live = live;
+    }
+
+    /// The cursor rests on this row where this process starts, asked before
+    /// the thread that reads inputs starts: every draw after that moves it
+    /// by rows it can count, so a click can be told from the top of the live
+    /// rows. A draw that fills the screen says it again, at its last row.
+    pub fn resume_row(&mut self, row: usize) {
+        self.row = Some(row);
+    }
+
+    /// Where the cursor rests after the last draw, if that is known.
+    pub fn cursor_row(&self) -> Option<usize> {
+        self.row
+    }
+
+    /// Capture the mouse, or let the terminal have it back for selecting text
+    /// and following links. Only a dialog asks for it, and only while it is open.
+    pub fn mouse(&mut self, on: bool) -> io::Result<()> {
+        if self.captured == on {
+            return Ok(());
+        }
+        if on {
+            execute!(self.out, EnableMouseCapture)?;
+        } else {
+            execute!(self.out, DisableMouseCapture)?;
+        }
+        self.captured = on;
+        Ok(())
     }
 
     /// Set the title of the window. `None` puts back the one from before: the terminal
@@ -87,10 +124,19 @@ impl<W: Write> Screen<W> {
         // The top row stays free, so the live rows never scroll away.
         let room = usize::from(height).saturating_sub(1).max(1);
         let live = &live[live.len().saturating_sub(room)..];
+        let bottom = usize::from(height.max(1)) - 1;
+        let mut row = self.row;
+        if self.height.is_some_and(|seen| seen != height) {
+            row = None;
+        }
+        self.height = Some(height);
+        let mut down = 0usize;
 
         // Begin a synchronized update, so nothing half-drawn shows.
         let mut frame = String::from("\x1b[?2026h\r");
-        if std::mem::take(&mut self.clear) {
+        let cleared = std::mem::take(&mut self.clear);
+        if cleared {
+            row = Some(0);
             // The scrollback last: tmux saves the cleared rows to it.
             frame.push_str("\x1b[2J\x1b[H\x1b[3J");
         }
@@ -99,6 +145,9 @@ impl<W: Write> Screen<W> {
         let above = self.live.split_last().map_or(0, |(_, rest)| {
             rest.iter().map(|used| used.div_ceil(width).max(1)).sum::<usize>()
         });
+        if !cleared {
+            row = row.map(|rest| rest.saturating_sub(above));
+        }
         if above > 0 {
             frame.push_str(&format!("\x1b[{above}A"));
         }
@@ -113,12 +162,20 @@ impl<W: Write> Screen<W> {
             print(&mut frame, line);
             if at + 1 < rows || live.is_empty() {
                 frame.push_str("\r\n");
+                // A line wider than the terminal wraps onto more rows.
+                down += line.width().div_ceil(width).max(1);
             }
         }
         if rows == 0 {
             frame.push_str("\x1b[J");
         }
         frame.push_str("\r\x1b[?2026l");
+        self.row = match row {
+            Some(rest) => Some((rest + down).min(bottom)),
+            // Filling the screen pins the cursor to its last row, known or not.
+            None if down >= bottom => Some(bottom),
+            other => other,
+        };
         self.live = live.iter().map(Line::width).collect();
         self.out.write_all(frame.as_bytes())?;
         self.out.flush()
@@ -267,5 +324,40 @@ mod tests {
         let live: Vec<Line> = (0..9).map(|n| Line::from(n.to_string())).collect();
         screen.draw((10, 3), &[], &live).unwrap();
         assert!(String::from_utf8_lossy(&screen.out).contains("\x1b[2K7\r\n\x1b[2K\x1b[J8\r"));
+    }
+
+    #[test]
+    fn the_cursor_row_is_tracked_over_draws() {
+        let mut screen = Screen::new(Vec::new());
+        screen.resume_row(10);
+        let live = [Line::from("a"), Line::from("b"), Line::from("c")];
+        screen.draw((10, 20), &[], &live).unwrap();
+        // Down over the rows above the last one.
+        assert_eq!(screen.cursor_row(), Some(12));
+        // Redrawing moves up over them, then down the same again.
+        screen.draw((10, 20), &[], &live).unwrap();
+        assert_eq!(screen.cursor_row(), Some(12));
+        // One row: up over both rows above it, and no way down.
+        screen.draw((10, 20), &[], &live[..1]).unwrap();
+        assert_eq!(screen.cursor_row(), Some(10));
+        // A screenful pins it to the last row, and a new height loses it.
+        let mut screen = Screen::new(Vec::new());
+        screen.resume_row(5);
+        let full: Vec<Line> = (0..19).map(|n| Line::from(n.to_string())).collect();
+        screen.draw((10, 20), &[], &full).unwrap();
+        assert_eq!(screen.cursor_row(), Some(19));
+        screen.draw((10, 10), &[], &live[..1]).unwrap();
+        assert_eq!(screen.cursor_row(), None);
+        // More rows printed than the screen has pins it, known or not.
+        let mut screen = Screen::new(Vec::new());
+        let done: Vec<Line> = (0..10).map(|n| Line::from(n.to_string())).collect();
+        screen.draw((10, 20), &done, &full).unwrap();
+        assert_eq!(screen.cursor_row(), Some(19));
+        // Clearing starts at the top.
+        let mut screen = Screen::new(Vec::new());
+        screen.resume_row(10);
+        screen.clear();
+        screen.draw((10, 20), &[], &live).unwrap();
+        assert_eq!(screen.cursor_row(), Some(2));
     }
 }

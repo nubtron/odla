@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
 use odla_core::duration;
-use odla_core::view::{self, Block, Content, Panel, Place, View};
+use odla_core::view::{self, Block, Content, Mood, Panel, Place, View};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -31,6 +31,7 @@ pub fn lines_within(view: &View, width: usize, most: usize) -> Vec<Line<'static>
         let got = match block {
             Block::Fields { title, back, rows } => fields(title.as_ref(), *back, rows, width, now, room),
             Block::Chart(chart) => chart::lines(chart, width, room),
+            Block::Banner { mood, title, text } => banner(*mood, title, text, width, room),
             _ => block_parts(block, width, now).into_iter().flat_map(|(line, wraps)| if wraps { wrap(&line, width, &[]) } else { vec![cut(line, width)] }).collect(),
         };
         room = room.saturating_sub(got.len());
@@ -59,6 +60,7 @@ fn block_parts(block: &Block, width: usize, now: SystemTime) -> Vec<(Line<'stati
         // Already laid out for this width, so there is nothing left to wrap.
         Block::Fields { title, back, rows } => fields(title.as_ref(), *back, rows, width, now, usize::MAX).into_iter().map(|line| (line, false)).collect(),
         Block::Chart(chart) => chart::lines(chart, width, usize::MAX).into_iter().map(|line| (line, false)).collect(),
+        Block::Banner { mood, title, text } => banner(*mood, title, text, width, usize::MAX).into_iter().map(|line| (line, false)).collect(),
     }
 }
 
@@ -122,6 +124,58 @@ fn fields(title: Option<&view::Line>, back: view::Color, rows: &[view::Field], w
     let omitted = whole - kept.len();
     kept.push(on_back(cut(Line::styled(format!("… {omitted} more lines"), dim()), width), back));
     kept
+}
+
+const TICK: [&str; 5] = ["     ██", "    ██ ", "██ ██  ", " ███   ", "  █    "];
+const EXCLAMATION: [&str; 5] = ["  ██   ", "  ██   ", "  ██   ", "       ", "  ██   "];
+const LETTER_I: [&str; 5] = ["  ██   ", "       ", "  ██   ", "  ██   ", "  ██   "];
+
+/// A big sign with the text beside it, on a colour to the edge of the pane. Where there
+/// is no room for the sign, a small one goes before the title.
+fn banner(mood: Mood, title: &str, text: &str, width: usize, most: usize) -> Vec<Line<'static>> {
+    // Colours of its own, as text on those of a theme may not be readable.
+    let (sign, small, back, front) = match mood {
+        Mood::Good => (TICK, "✓", Color::Rgb(22, 110, 55), Color::White),
+        Mood::Warn => (EXCLAMATION, "!", Color::Rgb(225, 170, 0), Color::Black),
+        Mood::Bad => (EXCLAMATION, "!", Color::Rgb(175, 25, 35), Color::White),
+        Mood::Accent => (LETTER_I, "i", Color::Rgb(25, 90, 160), Color::White),
+    };
+    let style = Style::new().fg(front).bg(back);
+    let mut title = clean(title).lines().map(|line| Line::styled(line.to_owned(), Modifier::BOLD)).collect::<Vec<_>>();
+    let text = clean(text).lines().map(|line| Line::from(line.to_owned())).collect::<Vec<_>>();
+    let wrapped = |gutter: usize, title: &[Line<'static>]| {
+        title.iter().chain(&text).flat_map(|line| wrap(line, width.saturating_sub(gutter + 1).max(1), &[])).collect::<Vec<_>>()
+    };
+    // The big sign takes 11 columns and 5 rows. It earns them only in a pane wide
+    // enough that the text beside it still reads in whole lines, and short enough
+    // to sit within the sign. Otherwise the text wraps again and again beside a
+    // sign it has outgrown, splitting long words such as paths, and the small
+    // sign gives the words the whole width instead.
+    let big = most >= sign.len() && width >= 60 && wrapped(11, &title).len() <= sign.len();
+    let gutter = if big { 11 } else { 1 };
+    if !big {
+        let small = Span::styled(format!("{small} "), Modifier::BOLD);
+        if title.is_empty() {
+            title.push(Line::from(small));
+        } else {
+            title[0].spans.insert(0, small);
+        }
+    }
+    let rows = limited(wrapped(gutter, &title), most, width.saturating_sub(gutter));
+    let sign: &[&str] = if big { &sign } else { &[] };
+    // A few lines are in the middle of the sign.
+    let above = sign.len().saturating_sub(rows.len()) / 2;
+    (0..sign.len().max(above + rows.len())).map(|at| {
+        let sign = sign.get(at).map_or(String::new(), |row| format!("  {row}"));
+        let mut line = Line::from(format!("{sign:gutter$}"));
+        line.spans.extend(at.checked_sub(above).and_then(|at| rows.get(at)).into_iter().flat_map(|row| row.clone().patch_style(row.style).spans));
+        line.spans.push(Span::raw(" ".repeat(width.saturating_sub(line.width()))));
+        // Also over the dim line that says what was left out.
+        for span in &mut line.spans {
+            span.style = span.style.patch(style);
+        }
+        cut(line, width)
+    }).collect()
 }
 
 fn on_back(line: Line<'static>, back: Option<Style>) -> Line<'static> {
@@ -297,6 +351,30 @@ mod tests {
         assert_eq!(text(&shown)[1], "k v0");
         assert_eq!(text(&shown)[8], "k v7");
         assert_eq!(text(&shown)[9], "… 4 more lines");
+    }
+
+    #[test]
+    fn a_banner_fills_the_width_and_keeps_its_title() {
+        let view = View(vec![Block::Banner { mood: Mood::Bad, title: "CI failed".into(), text: "lint\ntest".into() }]);
+        let shown = lines_within(&view, 80, 10);
+        assert_eq!(shown.len(), 5);
+        assert!(shown.iter().all(|line| line.width() == 80 && line.spans.iter().all(|span| span.style.bg.is_some())));
+        let shown = text(&shown);
+        assert_eq!([shown[0].trim(), shown[1].trim(), shown[4].trim()], ["██", "██     CI failed", "██"]);
+        // Without room for the sign.
+        for (width, most) in [(20, 10), (40, 3)] {
+            let shown = text(&lines_within(&view, width, most));
+            assert_eq!((shown.len(), shown[0].trim()), (3, "! CI failed"));
+        }
+    }
+
+    #[test]
+    fn a_banner_in_a_narrow_pane_keeps_its_words_whole() {
+        let view = View(vec![Block::Banner { mood: Mood::Accent, title: "Install finished".into(), text: "installed /Users/enricodonnici/.cargo/bin/odla mtime 1798670703 marker 1798670580".into() }]);
+        let shown = text(&lines_within(&view, 46, 10));
+        assert_eq!(shown[0].trim(), "i Install finished");
+        assert!(shown.iter().any(|line| line.contains("/Users/enricodonnici/.cargo/bin/odla")));
+        assert!(shown.iter().all(|line| !line.contains("██")));
     }
 
     #[test]

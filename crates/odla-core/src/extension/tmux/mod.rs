@@ -129,6 +129,13 @@ impl TerminalWorkspace for Tmux {
         tmux(&["kill-pane", "-t", target(pane)?]).await.map(drop)
     }
 
+    async fn focus(&self, pane: &str) -> anyhow::Result<()> {
+        let window = tmux(&["display-message", "-p", "-t", target(pane)?, "#{window_id}"]).await?;
+        let window = window.trim().to_owned();
+        tmux(&["select-pane", "-t", target(pane)?]).await.map(drop)?;
+        tmux(&["select-window", "-t", window.as_str()]).await.map(drop)
+    }
+
     async fn update(&self, pane: &str, change: PaneChange<'_>) -> anyhow::Result<()> {
         let pane = target(pane)?;
         let result;

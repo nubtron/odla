@@ -24,7 +24,7 @@ use tokio_util::task::task_tracker::TaskTrackerToken;
 use crate::agent::{CallKind, Command, Event};
 use crate::config::{Config, ModelConfig};
 use crate::decision::DecisionModel;
-use crate::dialog::{Choices, Dialog, Input, Step, WaitReason};
+use crate::dialog::{Choices, Dialog, Input, Shown, Step, WaitReason};
 use crate::extension::{Extension, LOOKING, Loaded, ensure_panic_hook, guard, guard_async, panes::Panes, terminal::TerminalWorkspace};
 use crate::mcp::Servers;
 use crate::mcp::auth::McpSignIn;
@@ -76,6 +76,8 @@ struct Dialogs {
 struct OpenDialog {
     id: u64,
     inputs: UnboundedSender<Input>,
+    /// The last [`Input::Shown`] a front end reported of this dialog.
+    shown: watch::Sender<Option<Shown>>,
     waiting: Option<WaitReason>,
 }
 
@@ -106,6 +108,8 @@ struct Link {
     compact: bool,
     /// Why the turn is to end; see [`Host::end_turn`].
     end: Option<String>,
+    /// The model asked to exit with the `exit` tool; see [`Host::exit`].
+    exit: bool,
     /// Whether the front end shows compact view, for the panes it starts.
     compact_view: bool,
     /// How many replies it asked other models for since the user's last prompt.
@@ -232,7 +236,7 @@ impl Host {
         link.unsaved_name.take_if(|_| !same);
         link.session = Some((session_id.into(), file.into()));
         link.cwd = Some(cwd.into());
-        (link.state, link.compact, link.end) = (State { cost, ..State::default() }, false, None);
+        (link.state, link.compact, link.end, link.exit) = (State { cost, ..State::default() }, false, None, false);
         link.front_end_wait = None;
     }
 
@@ -356,6 +360,18 @@ impl Host {
 
     pub(crate) fn take_end(&self) -> Option<String> {
         self.shared.link.lock().unwrap().end.take()
+    }
+
+    /// Exit odla once the calls that run now have their results, as the model
+    /// asked with the `exit` tool. For a tool: at other times there may be no
+    /// turn, and the next one with calls would exit.
+    pub fn exit(&self) {
+        self.shared.link.lock().unwrap().exit = true;
+    }
+
+    /// Whether the model asked for that since the last time.
+    pub(crate) fn take_exit(&self) -> bool {
+        std::mem::take(&mut self.shared.link.lock().unwrap().exit)
     }
 
     /// The user said something.
@@ -646,7 +662,7 @@ impl Host {
                     return Some(chosen);
                 },
                 Input::Closed => return None,
-                Input::Paste(_) | Input::Resize(_) => {}
+                Input::Paste(_) | Input::Resize(_) | Input::Click { .. } | Input::Shown(_) => {}
             }
         }
     }
@@ -659,16 +675,17 @@ impl Host {
         Arc::clone(&self.shared.dialog_turn)
     }
 
-    pub(crate) fn open_dialog(&self) -> (u64, UnboundedReceiver<Input>) {
+    pub(crate) fn open_dialog(&self) -> (u64, UnboundedReceiver<Input>, watch::Receiver<Option<Shown>>) {
         let (tx, inputs) = unbounded_channel();
+        let (shown, last_shown) = watch::channel(None);
         let id = {
             let mut dialogs = self.shared.dialogs.lock().unwrap();
             dialogs.last += 1;
-            dialogs.open = Some(OpenDialog { id: dialogs.last, inputs: tx, waiting: None });
+            dialogs.open = Some(OpenDialog { id: dialogs.last, inputs: tx, shown, waiting: None });
             dialogs.last
         };
         self.step(id, Step::Open);
-        (id, inputs)
+        (id, inputs, last_shown)
     }
 
     pub(crate) fn dialog_ready(&self, id: u64, reason: WaitReason) {
@@ -702,6 +719,14 @@ impl Host {
     /// What the user did in a dialog, unless it is closed by now.
     pub(crate) fn dialog_input(&self, id: u64, input: Input) {
         let mut dialogs = self.shared.dialogs.lock().unwrap();
+        // What was drawn is kept for `Dialog::shown`, not delivered: it is
+        // not something a user did, and a view may be drawn many times.
+        if let Input::Shown(shown) = input {
+            if let Some(open) = dialogs.open.as_ref().filter(|open| open.id == id) {
+                let _ = open.shown.send(Some(shown));
+            }
+            return;
+        }
         if input == Input::Closed {
             // No longer shown, even if the extension still holds it.
             if let Some(open) = dialogs.open.take_if(|open| open.id == id) {

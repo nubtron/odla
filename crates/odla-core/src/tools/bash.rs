@@ -37,6 +37,14 @@ const SPILL_RECENT: Duration = Duration::from_secs(3600);
 const BACKGROUND: &str = "Do not wait: you go on at once and get the result by itself when it ends. For a server, or when \
                           you have other work meanwhile; else just wait, which costs nothing";
 
+/// A timeout in whole seconds, at least one.
+fn whole_seconds<'de, D>(deserializer: D) -> Result<Option<Duration>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<u64>::deserialize(deserializer)?.map(|seconds| Duration::from_secs(seconds.max(1))))
+}
+
 #[derive(Default)]
 pub struct Bash {
     /// Stop a command only after the time that the call gives, if any, and let the
@@ -47,7 +55,9 @@ pub struct Bash {
 #[derive(Deserialize)]
 struct BashArgs {
     command: String,
-    timeout: Option<u64>,
+    /// Whole seconds as given; a `Duration` inside, so tests need not wait whole seconds.
+    #[serde(default, deserialize_with = "whole_seconds")]
+    timeout: Option<Duration>,
     cwd: Option<String>,
     #[serde(default)]
     check: bool,
@@ -107,7 +117,7 @@ impl Tool for Bash {
             Err(output) => return output,
         };
         if !self.patient {
-            args.timeout.get_or_insert(DEFAULT_TIMEOUT);
+            args.timeout.get_or_insert(Duration::from_secs(DEFAULT_TIMEOUT));
         } else if args.background {
             go_to_background();
         }
@@ -192,10 +202,9 @@ async fn run(args: &BashArgs, ctx: &ToolCtx) -> std::io::Result<ToolOutput> {
         }
     });
 
-    let seconds = args.timeout.map(|seconds| seconds.max(1));
     let deadline = async {
-        match seconds {
-            Some(seconds) => sleep(Duration::from_secs(seconds)).await,
+        match args.timeout {
+            Some(limit) => sleep(limit).await,
             None => std::future::pending().await,
         }
     };
@@ -272,10 +281,16 @@ async fn run(args: &BashArgs, ctx: &ToolCtx) -> std::io::Result<ToolOutput> {
         End::TimedOut => ToolOutput {
             timed_out: ctx.whole && !args.check,
             output_path,
-            ..ToolOutput::error(format!("{text}\n[Stopped after {} s{}]", seconds.unwrap_or_default(), still_running(&background)))
+            ..ToolOutput::error(format!("{text}\n[Stopped after {} s{}]", how_long(args.timeout.unwrap_or_default()), still_running(&background)))
         },
         End::Cancelled => ToolOutput::error(format!("{text}\n[Cancelled]")),
     })
+}
+
+/// A limit as the note shows it: whole seconds as before, and a fraction only when a test set one.
+fn how_long(limit: Duration) -> String {
+    let seconds = limit.as_secs_f64();
+    if seconds.fract() == 0.0 { (seconds as u64).to_string() } else { format!("{seconds:.3}").trim_end_matches('0').trim_end_matches('.').to_owned() }
 }
 
 /// For the note about a command that was stopped.
@@ -490,6 +505,12 @@ mod tests {
         Bash::default().run(json!({"command": command}), &ctx()).await
     }
 
+    /// A command with a limit a test can set below a second, which the tool's seconds cannot.
+    async fn timed(command: &str, limit: Duration) -> ToolOutput {
+        let args = BashArgs { command: command.into(), timeout: Some(limit), cwd: None, check: false, background: false, stdin_from: None, stderr_to: None };
+        run(&args, &ctx()).await.unwrap()
+    }
+
     #[tokio::test]
     async fn merges_streams_and_reports_failure() {
         assert_eq!(bash("echo a; echo b >&2").await, ToolOutput::ok("a\nb\n"));
@@ -508,22 +529,33 @@ mod tests {
     async fn stops_on_timeout_and_cancel_with_its_children() {
         let marker = tempfile::tempdir().unwrap();
         let file = marker.path().join("late");
-        let command = format!("(sleep 2; touch {}); true", file.display());
-        let out = Bash::default().run(json!({"command": command, "timeout": 1}), &ctx()).await;
-        assert!(out.is_error && out.text.contains("Stopped after 1 s"), "{}", out.text);
+        let started = Instant::now();
+        let command = format!("(sleep 0.5; touch {}); true", file.display());
+        let out = timed(&command, Duration::from_millis(100)).await;
+        assert!(out.is_error && out.text.contains("Stopped after 0.1 s"), "{}", out.text);
 
         let ctx = ctx();
         ctx.cancel.cancel();
         assert!(Bash::default().run(json!({"command": "sleep 9"}), &ctx).await.text.contains("Cancelled"));
-        sleep(Duration::from_millis(1500)).await;
+        // Past when the child would have touched it, it has not: it did not outlive the timeout.
+        while started.elapsed() < Duration::from_millis(550) {
+            assert!(!file.exists(), "the child outlived the timeout");
+            sleep(Duration::from_millis(10)).await;
+        }
         assert!(!file.exists(), "the child outlived the timeout");
     }
 
-    /// Whether `file` gets longer.
-    async fn grows(file: &std::path::Path) -> bool {
+    /// Whether `file` gets longer within `within`, looked for every 10 ms rather than waited out.
+    async fn grows(file: &std::path::Path, within: Duration) -> bool {
         let size = || std::fs::metadata(file).map_or(0, |file| file.len());
         let before = size();
-        sleep(Duration::from_millis(700)).await;
+        let end = Instant::now() + within;
+        while Instant::now() < end {
+            if size() > before {
+                return true;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
         size() > before
     }
 
@@ -539,9 +571,9 @@ mod tests {
         let file = dir.path().join("ticks");
         let out = bash(&format!("{} echo $!", server(&file))).await;
         let pid: i32 = out.text.lines().next().unwrap().parse().unwrap();
-        assert!(!out.is_error && grows(&file).await, "{}", out.text);
+        assert!(!out.is_error && grows(&file, Duration::from_secs(2)).await, "{}", out.text);
         rustix::process::kill_process(rustix::process::Pid::from_raw(pid).unwrap(), rustix::process::Signal::KILL).unwrap();
-        assert!(!grows(&file).await);
+        assert!(!grows(&file, Duration::from_millis(300)).await);
     }
 
     #[cfg(unix)]
@@ -564,17 +596,22 @@ mod tests {
         let _handler = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let (server_file, late) = (dir.path().join("ticks"), dir.path().join("late"));
+        let started = Instant::now();
         // The last part ignores nothing but does not end at a SIGINT either.
-        let command = format!("{} (trap : INT; sleep 2; touch {}); true", server(&server_file), late.display());
-        let out = Bash::default().run(json!({"command": command, "timeout": 1}), &ctx()).await;
+        let command = format!("{} (trap : INT; sleep 0.5; touch {}); true", server(&server_file), late.display());
+        let out = timed(&command, Duration::from_millis(100)).await;
         let (_, pids) = out.text.split_once("go on in the background: ").expect(&out.text);
-        assert!(out.is_error && grows(&server_file).await, "{}", out.text);
+        assert!(out.is_error && grows(&server_file, Duration::from_secs(2)).await, "{}", out.text);
         for pid in pids.trim_end_matches(']').split(", ") {
             // Its `sleep` may have ended by itself.
             let _ = rustix::process::kill_process(rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap(), rustix::process::Signal::KILL);
         }
-        sleep(Duration::from_millis(1000)).await;
-        assert!(!late.exists() && !grows(&server_file).await);
+        // Past when the stopped part would have touched it, it has not.
+        while started.elapsed() < Duration::from_millis(550) {
+            assert!(!late.exists(), "the stopped part went on");
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!late.exists() && !grows(&server_file, Duration::from_millis(300)).await);
     }
 
     #[tokio::test]

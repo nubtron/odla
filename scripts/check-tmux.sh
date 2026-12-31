@@ -5,7 +5,7 @@
 # Its parts do not depend on each other, so they run at the same time.
 if [ $# = 1 ]; then
     out=$(mktemp -d)
-    for part in status jobs agent fork fork-pane scout progress types popups separate resurrect disabled no-workspace policy fork-cancel; do "$0" "$1" $part > "$out/$part" 2>&1 & done
+    for part in status jobs agent fork fork-pane scout progress types popups separate resurrect disabled no-workspace policy fork-cancel manage; do "$0" "$1" $part > "$out/$part" 2>&1 & done
     wait; cat "$out"/*; rm -r "$out"; exit
 fi
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); T=$(realpath "$(mktemp -d)"); mkdir -p "$T/work" "$T/home"
@@ -16,13 +16,12 @@ X(){ tmux -L "odlatmux-$$" "$@"; }
 O(){ tmux -L "odlaouter-$$" "$@"; }
 MOCK_REQUESTS=$T/requests python3 -I "$here/mock-server.py" "$T/port" & mock=$!; disown
 trap '{ O kill-server; X kill-server; } 2>/dev/null; kill $mock; rm -rf "$T"; :' EXIT
-until [ -s "$T/port" ]; do sleep .1; done
+. "$here/lib.sh"
+wait_file "$T/port"
 run="ODLA_HOME=$T/home OPENROUTER_API_KEY=x ONLY_HERE=\"it's here\" OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") $B -m openrouter/z-ai/glm-5.3-flash --hide-compact"
 X -f /dev/null new-session -d -x 120 -y 40 -c "$T/work" -n main sh; X new-window -d -n other sh
 O -f /dev/null new-session -d -x 122 -y 42 "TMUX= tmux -L odlatmux-$$ attach"
-ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; X capture-pane -p -t %0 -S -30; X list-panes -a; fi; }
-# until_is <seconds> <want> <command...>: what the command prints, once it is that or time is up.
-until_is(){ local end=$((SECONDS+$1)) want=$2 got; shift 2; while got=$("$@"); [ "$got" != "$want" ] && [ $SECONDS -lt $end ]; do sleep .1; done; echo "$got"; }
+diag(){ X capture-pane -p -t %0 -S -30; X list-panes -a; }
 opt(){ X show-options -pqv -t "$1" "$2"; }
 status(){ opt %0 @pi_agent_status; }
 say(){ X send-keys -t %0 -l "$1"; X send-keys -t %0 Enter; }
@@ -56,6 +55,9 @@ if [ "$2" = scout ]; then
     # Notes what each pane says of itself, in order.
     mkdir "$T/bin"; printf '#!/bin/sh\necho "$TMUX_PANE $*" >> %s\nexec %s "$@"\n' "$T/calls" "$(command -v tmux)" > "$T/bin/tmux"; chmod +x "$T/bin/tmux"
     run="PATH=$T/bin:\$PATH $run"
+fi
+if [ "$2" = manage ]; then
+    echo 'roles.scout = "openrouter/z-ai/small"' >> "$T/home/init.lua"
 fi
 if [ "$2" = disabled ] || [ "$2" = no-workspace ]; then
     if [ "$2" = no-workspace ]; then
@@ -94,9 +96,9 @@ case $2 in
 disabled|no-workspace)
 until_is 10 1 shown 'glm-5.3-flash 1M ' >/dev/null
 say 'lua:print((not pane_run and not pane_wait and not agent and agents) and bash("echo plain-tools-work").output)'
-plain_result(){ X capture-pane -p -J -t %0 -S - | grep -c '^│  plain-tools-work *$'; }
+plain_result(){ X capture-pane -p -J -t %0 -S - | grep -c '^│ plain-tools-work *$'; }
 ok "inside tmux without panes, Lua, bash and agent messaging are available" "$(until_is 5 2 plain_result)" 2
-say /help; until_is 5 1 shown 'Tab completes a name' >/dev/null
+say /help; until_is 5 1 shown 'completes a name after /' >/dev/null
 ok "pane commands are absent from help" "$(shown '/fork-pane')" 0
 X send-keys -t %0 C-d; until_is 5 1 shown 'odla --session' >/dev/null
 ok "the extension does not run tmux or alter a pane marker" "$([ ! -e "$T/tmux-called" ] && opt %0 @odla_session_resurrect_v1)" previous
@@ -120,8 +122,9 @@ X select-window -t main
 say "slow one"; ok "working" "$(until_is 5 working status)" working
 X send-keys -t %0 Escape; ok "ready after a stop" "$(until_is 5 ready status)" ready
 ok "a stop is no result" "$(opt %0 @odla_result)" ""
-X send-keys -t %0 C-c; X send-keys -t %0 C-c; sleep .5
-ok "the pane is cleared at the end" "$(X show-options -p -t %0 | grep -cE 'odl[ae]|agent')" 0
+X send-keys -t %0 C-c; X send-keys -t %0 C-c
+cleared(){ X show-options -p -t %0 | grep -cE 'odl[ae]|agent'; }
+ok "the pane is cleared at the end" "$(until_is 5 0 cleared)" 0
 ;;
 resurrect)
 say "hello"; until_is 5 1 shown LAST-LINE >/dev/null; until_is 5 ready status >/dev/null
@@ -153,8 +156,8 @@ told='ended with exit code 3. Its output:\n\n'"it's here\n$T/work"
 ok "a command's end, output, environment and directory are told" "$(until_is 8 1 logged "$told")" 1
 ok "in one line for the user, with its output under it" "$(until_is 5 1 shown ') ended with exit code 3.')/$(shown "  $T/work")" 1/1
 ok "there is nothing to wait with" "$(logged 'opened %')/$(logged '\tnil')" 1/1
-until_is 5 ready status >/dev/null; sleep 1; ok "and it is told once" "$(logged "$told")" 1
-ok "its pane closed, with the window" "$(until_is 5 "main other " windows)" "main other "
+until_is 5 ready status >/dev/null; until_is 5 "main other " windows >/dev/null; ok "and it is told once" "$(logged "$told")" 1
+ok "its pane closed, with the window" "$(windows)" "main other "
 ok "and nothing is left of it" "$(records)" 0
 cat > "$T/loud" <<'END'
 [ -t 1 ] && printf '\033[31mfrom the start\033[0m\n'; seq 5000; printf '1%%\r2%%\r3%%\n'; kill -9 $$
@@ -169,10 +172,10 @@ ok "a Ctrl-C in its pane is for the command" "$(until_is 8 1 shown 'ended with e
 X set -g remain-on-exit on; say 'lua:pane_run("echo kept")'
 ok "it is told too when the user has tmux keep the panes" "$(until_is 8 1 logged 'Its output:\n\nkept')" 1; until_is 5 ready status >/dev/null
 X set -g remain-on-exit off; X kill-pane -t "$(jobs_ | tr -d ' ')"
-say 'lua:pane_run("echo gone; sleep 30")'; until_is 5 1 one >/dev/null; until_is 5 ready status >/dev/null; sleep .5; X kill-pane -t "$(jobs_ | tr -d ' ')"
+say 'lua:pane_run("echo gone; sleep 30")'; until_is 5 1 one >/dev/null; until_is 5 ready status >/dev/null; X kill-pane -t "$(jobs_ | tr -d ' ')"
 ok "nothing is told of a pane that the user closed" "$(until_is 12 0 records)/$(logged 'Its output:\n\ngone')" 0/0
 
-say 'lua:pane_run("sleep 20") bash("sleep 20")'; until_is 5 1 shown '├  bash  sleep 20' >/dev/null; sleep .5; X send-keys -t %0 Escape
+say 'lua:pane_run("sleep 20") bash("sleep 20")'; until_is 5 1 shown '├ bash  sleep 20' >/dev/null; X send-keys -t %0 Escape
 ok "a stop ends the call" "$(until_is 5 ready status)" ready
 ok "but not the command" "$(X list-panes -a -f '#{==:#{@odla_owner},%0}' -F '#{pane_dead}' | tr '\n' ' ')" "0 "
 
@@ -189,8 +192,10 @@ three(){ jobs_ | wc -w | tr -d ' '; }
 ok "more commands open next to a pane of the user" "$(until_is 8 3 three)/$(X list-windows | wc -l | tr -d ' ')" "3/$windows"
 until_is 5 ready status >/dev/null
 ok "which keeps its place" "$(place)" "$before"
-until_is 5 ready status >/dev/null; say 'lua:pane_run("sleep 3; echo late")'; until_is 5 1 shown '├  pane_run sleep 3' >/dev/null; until_is 5 ready status >/dev/null
-X send-keys -t %0 C-c C-c; until_is 5 "" status >/dev/null; sleep 3.5
+until_is 5 ready status >/dev/null; say 'lua:pane_run("sleep 3; echo late")'; until_is 5 1 shown '├ pane_run sleep 3' >/dev/null; until_is 5 ready status >/dev/null
+X send-keys -t %0 C-c C-c; until_is 5 "" status >/dev/null
+late(){ pgrep -f 'sleep 3; echo lat[e]' | wc -l | tr -d ' '; }
+until_is 8 0 late >/dev/null  # the late job has ended: now its output must not be there
 ok "nobody was there when it ended" "$(logged 'Its output:\n\nlate')/$(X list-panes -a -f '#{pane_dead}' | wc -l | tr -d ' ')" 0/0
 X send-keys -t %0 "clear; $run -c" Enter
 ok "it is told once the session is open again" "$(until_is 8 1 logged 'Its output:\n\nlate')" 1
@@ -203,10 +208,13 @@ child=$(X list-panes -a -f '#{&&:#{==:#{@odla_owner},%0},#{@odla_result}}' -F '#
 first=$child
 ok "its reply was collected" "$(opt "$child" @odla_seen | grep -c .)" 1
 ok "it stays open, with its task" "$(X capture-pane -p -t "$child" -S - | grep -c "it's your turn")" 1
-X send-keys -t "$child" -l 'lua:print("no", agent, pane_run ~= nil)'; X send-keys -t "$child" Enter; sleep 1
-ok "new work makes it unseen again" "$(opt "$child" @odla_seen)" ""
-ok "an agent starts no others" "$(X capture-pane -p -t "$child" -S - | grep -cE 'no\s+nil\s+true')" 1
-until_is 5 ready status >/dev/null; say 'lua:agent("slow one")'; until_is 5 1 shown '├  agent slow one' >/dev/null; sleep 1.5
+X send-keys -t "$child" -l 'lua:print("no", agent, pane_run ~= nil)'; X send-keys -t "$child" Enter
+nonil(){ X capture-pane -p -J -t "$child" -S - | grep -cE 'no\s+nil\s+true'; }
+ok "new work makes it unseen again" "$(until_is 5 "" opt "$child" @odla_seen)" ""
+ok "an agent starts no others" "$(until_is 5 1 nonil)" 1
+until_is 5 ready status >/dev/null; say 'lua:agent("slow one")'; until_is 5 1 shown '├ agent slow one' >/dev/null
+slowpane(){ X list-panes -a -f '#{m:agent slow*,#{@odla_agent}}' -F '#{pane_id}' | grep -c .; }
+until_is 5 1 slowpane >/dev/null
 child=$(X list-panes -a -f '#{m:agent slow*,#{@odla_agent}}' -F '#{pane_id}'); kill "$(X display -p -t "$child" '#{pane_pid}')"
 ok "one that is quit is told too" "$(until_is 10 1 shown "The agent in the pane $child (slow one) was quit before it had a reply")" 1
 until_is 5 ready status >/dev/null; say 'lua:agent("hello again")'; known(){ X list-panes -a -f '#{&&:#{==:#{@odla_agent},agent hello again},#{@odla_seen}}' -F '#{pane_id}'; }; seen(){ known | grep -c .; }
@@ -223,12 +231,12 @@ say 'lua:print(agent("look again", {fork = true}))'
 ok "an agent with the conversation replies" "$(until_is 10 1 shown 'The agent you started')" 1; until_is 5 ready status >/dev/null
 child=$(X list-panes -a -f '#{==:#{@odla_owner},%0}' -F '#{pane_id}')
 its(){ X capture-pane -p -J -t "$child" -S - | grep -cF -- "$1"; }
-ok "it shows that, who it is and its task" "$(its '│  remember the marmot')/$(its 'You are another agent now')/$(its '│  look again')" 1/1/1
+ok "it shows that, who it is and its task" "$(its '│ remember the marmot')/$(its 'You are another agent now')/$(its '│ look again')" 1/1/1
 # Its first request against the one before in which the parent asked for it.
 same=$(python3 -I - "$T/requests" <<'END'
 import json,sys
 all=[json.loads(line) for line in open(sys.argv[1])]
-at=next(i for i,q in enumerate(all) if '│  look again' in str(q['messages'][-1]) and 'another agent now' in str(q['messages']))
+at=next(i for i,q in enumerate(all) if '│ look again' in str(q['messages'][-1]) and 'another agent now' in str(q['messages']))
 fork=all[at]; parent=next(q for q in all if 'lua:print(agent(' in str(q['messages'][-1]))
 # The last one has the note and the task too, as prompts in a row are one message.
 *start,last=parent['messages']; *same,joined=fork['messages']
@@ -289,6 +297,21 @@ say 'lua:agent([==[lua:scout("slow one")]==])'
 ok "who works is shown below who started it" "$(until_is 10 1 lines '^└─ agent %[0-9]+ [a-z]+( for [0-9]+[a-z]+( [0-9]+[a-z]+)?)?( \([^)]+\))? · lua:scout')/$(until_is 10 1 lines '^   └─ scout %[0-9]+ working( for [0-9]+[a-z]+( [0-9]+[a-z]+)?)?( \([^)]+\))? · slow one$')" 1/1
 ok "until the work is done" "$(until_is 25 0 lines '^ *└─ ')" 0
 ;;
+manage)
+owned(){ X list-panes -a -f '#{==:#{@odla_owner},%0}' -F '#{pane_id}' | grep -c .; }
+say 'lua:local id = scout([[lua:bash("sleep 30")]]) print("started", id) print(agent_stop(id))'
+ok "an agent can be stopped" "$(until_is 20 2 shown 'Stopped the agent in pane')/$(until_is 5 0 owned)" 2/0
+wakes(){ X capture-pane -p -J -t %0 -S - | grep -cE '^● WAKE ME NOW$'; }
+say 'lua:local id = scout([[lua:print("later")]]) print(when_done(id, "WAKE ME NOW"))'
+ok "when_done wakes with its prompt" "$(until_is 25 1 wakes)" 1; until_is 5 ready status >/dev/null
+before=$(shown 'The agent you started'); say 'lua:scout([[lua:print("bye")]])'; until_is 20 $((before + 1)) shown 'The agent you started' >/dev/null
+say '/close-agents'; ok "close-agents closes reported panes" "$(until_is 10 0 owned)/$(until_is 5 1 shown 'Closed ')" 0/1
+say 'lua:local id = scout([[lua:bash("sleep 30")]]) print("focused", id)'
+fid=''; for _ in $(seq 150); do fid=$(X capture-pane -p -J -t %0 -S - | grep -oE 'focused +%[0-9]+' | tail -1 | grep -oE '%[0-9]+$'); [ -n "$fid" ] && break; sleep .1; done
+say "/focus-agent $fid"; active(){ X list-panes -a -F '#{pane_active} #{pane_id}' | grep -c "^1 $fid$"; }
+ok "focus-agent focuses the pane" "$(until_is 10 1 active)" 1
+say "lua:print(agent_stop('$fid'))"; until_is 10 0 active >/dev/null
+;;
 progress)
 say 'lua:scout([[lua:bash("tmux wait-for first")]]) scout([[lua:bash("tmux wait-for second")]])'
 phase(){ X capture-pane -p -J -t %0 | grep -cE '^.─ scout %[0-9]+ working( for [0-9]+[a-z]+( [0-9]+[a-z]+)?)? \(running a command'; }
@@ -328,7 +351,7 @@ say "slow one"; until_is 5 working status >/dev/null; say "/fork-pane"
 panes(){ X list-panes -t main -F x | wc -l | tr -d ' '; }
 ok "a pane opens in the same window" "$(until_is 5 2 panes)" 2
 new=$(X display -p -t main '#{pane_id}'); its(){ X capture-pane -p -J -t "$new" -S - | grep -cF -- "$1"; }
-ok "with the conversation" "$(until_is 5 1 its 'This session is a copy of')/$(its '│  remember the marmot')" 1/1
+ok "with the conversation" "$(until_is 5 1 its 'This session is a copy of')/$(its '│ remember the marmot')" 1/1
 args(){ ps -p "$(X display -p -t "$new" '#{pane_pid}')" -o args=; }
 ok "with the current effort and display settings" "$(args | grep -cE -- '--effort high .*--hide-results --show-thinking --compact( |$)')" 1
 ok "and the keys go there" "$([ "$new" != %0 ] && echo yes)" yes
@@ -351,10 +374,10 @@ ok "leaving the session removes its unfinished fork" "$(until_is 5 1 files)/$(X 
 ;;
 popups)
 say "hello"; until_is 5 working status >/dev/null; until_is 5 ready status >/dev/null
-say "/diff"; ok "/diff shows the changes" "$(until_is 5 1 popup '+changed')" 1; O send-keys q; sleep .4
-ok "q closes it" "$(popup '+changed')" 0
-say "/log"; O send-keys -t 0 ""; until_is 5 1 popup ' Session ' >/dev/null; O send-keys g; sleep .3
-ok "/log shows the session from the start" "$(popup '│› hello')" 1; O send-keys q; sleep .4
+say "/diff"; ok "/diff shows the changes" "$(until_is 5 1 popup '+changed')" 1; O send-keys q
+ok "q closes it" "$(until_is 5 0 popup '+changed')" 0
+say "/log"; O send-keys -t 0 ""; until_is 5 1 popup ' Session ' >/dev/null; O send-keys g
+ok "/log shows the session from the start" "$(until_is 5 1 popup '│› hello')" 1; O send-keys q
 ;;
 separate)
 say 'call:pane_run {"command":"echo apart; exit 4"}'

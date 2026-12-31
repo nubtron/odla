@@ -21,12 +21,9 @@ in `~/.odla/init.lua`. See [What is shown](#what-is-shown).
 - **`/retry`** asks for the reply that failed or was stopped, without adding a message. When none is missing it says so.
 - **`/fork-pane`** goes on in a [copy of the session](sessions.md) in a new pane when a [terminal adapter](extensions.md#terminal-adapters) is active.
 - **`/sleep`** takes less memory until the next key or message; see [Sleeping](#sleeping).
-- **Ctrl+C** twice, **Ctrl+D** in the empty editor or **`/quit`** exits, and prints the command that resumes the session: `odla --session <id>`, for the same directory.
+- **Ctrl+C** twice, **Ctrl+D** in the empty editor or **`/quit`** exits, and prints the command that resumes the session: `odla --session <id>`, for the same directory. The model's `exit` tool does the same, only when asked to (see the `exit` extension).
 - **Esc** stops the work, but not [jobs](#long-calls); `/help` lists the commands.
 - **Esc Esc** with an empty editor or **`/tree`** opens the current session's tree when idle.
-
-After five minutes idle with an empty prompt, odla shows a random grey 💡 tip in the
-input bar. It disappears when you press a key or paste; shortcut tips use your key bindings.
 
 The agent you are talking to asks in the chat, and goes on when you reply. An agent
 that another one started can instead open an `ask_user` dialog in its own pane:
@@ -48,7 +45,7 @@ At the start, after `/new` and after `/trust`, the workspace line shows the
 folder, branch and counts of instruction files, skills and MCP servers in use.
 `/context` lists the files and servers by name. When there is room, a fresh
 prompt also shows shortcuts and up to three recent sessions from this directory
-until you start typing. `/resume` opens the full list.
+until you send your first prompt. `/resume` opens the full list.
 
 On the right of the bottom line are how full the context is, as a short line
 filled to the share used beside the percentage, and what the models
@@ -95,8 +92,8 @@ Shift+Enter needs a terminal that reports modified Enter keys. In tmux, use
 `set -s extended-keys on` and `set -s extended-keys-format csi-u`.
 
 The conversation uses the terminal's theme. **◆ You** and **● Odla** mark the
-start of a turn, with its local time. `├` marks a tool call, `╰─` the answer.
-The editor sits between two rules when there is room. Code blocks have
+start of a turn, with its local time. `├` marks a tool call, `╰` the answer, and a `┤` in the rail the start of a message that more follows.
+The editor is marked by `›`, with the status line under it; on a short screen that line sheds the window size, directory and cost, keeping the model, effort and context share. Code blocks have
 colors in Lua, shell, Rust, Python, SQL, JSON, YAML, TOML, diffs, and languages like
 JavaScript, Go, C and Java.
 

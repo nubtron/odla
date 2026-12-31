@@ -51,10 +51,30 @@ pub struct Area {
     pub height: usize,
 }
 
+/// What a front end last drew of a dialog, as [`Input::Shown`] tells it: the
+/// plain lines, as drawn, and what did not fit. Styles are not in it, so it
+/// is the text a model can check alignment on, not a picture of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Shown {
+    pub lines: Vec<String>,
+    /// Rows of the view left out where the dialog is too short, not counting
+    /// the row that says how many are left out.
+    pub clipped_rows: usize,
+    /// Lines cut at the right edge because they do not wrap.
+    pub clipped_cols: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Input {
     Key(Press),
     Paste(String),
+    /// A left click at (`x`, `y`): 0-based columns and rows from the top-left
+    /// of the dialog as drawn, the front end's title line included where it
+    /// adds one. A front end without a mouse never sends it.
+    Click { x: usize, y: usize },
+    /// What the front end last drew, see [`Shown`]. The host keeps it for
+    /// [`Dialog::shown`] and never delivers it as the next input.
+    Shown(Shown),
     /// There is another [`Dialog::area`] now, so show another view if that matters.
     Resize(Area),
     /// The user closed it with Ctrl+C, or there is nobody to ask. Nothing follows.
@@ -88,6 +108,8 @@ pub struct Dialog {
     id: u64,
     area: Area,
     inputs: UnboundedReceiver<Input>,
+    /// The last [`Input::Shown`] a front end reported, kept by the host.
+    last_shown: watch::Receiver<Option<Shown>>,
     closed: bool,
     /// The next one waits for this.
     _turn: OwnedMutexGuard<()>,
@@ -100,8 +122,8 @@ impl Dialog {
     pub(crate) async fn open(host: &Host, reason: WaitReason) -> Option<Self> {
         let (asking, held) = (Asking::new(host.asking()), hold());
         let turn = host.dialog_turn().lock_owned().await;
-        let (id, inputs) = host.open_dialog();
-        let mut dialog = Self { host: host.clone(), id, area: Area::default(), inputs, closed: false, _turn: turn, _asking: asking, _held: held };
+        let (id, inputs, last_shown) = host.open_dialog();
+        let mut dialog = Self { host: host.clone(), id, area: Area::default(), inputs, last_shown, closed: false, _turn: turn, _asking: asking, _held: held };
         loop {
             match dialog.next().await {
                 Input::Resize(_) => {
@@ -110,13 +132,20 @@ impl Dialog {
                 }
                 Input::Closed => return None,
                 // It cannot be about what is not there yet.
-                Input::Key(_) | Input::Paste(_) => {}
+                Input::Key(_) | Input::Paste(_) | Input::Click { .. } | Input::Shown(_) => {}
             }
         }
     }
 
     pub fn area(&self) -> Area {
         self.area
+    }
+
+    /// What a front end last drew of this dialog, as it was drawn. `None`
+    /// until a front end has reported one: a front end that draws no
+    /// dialog may never do so.
+    pub fn shown(&self) -> Option<Shown> {
+        self.last_shown.borrow().clone()
     }
 
     /// Show this instead of what was there.

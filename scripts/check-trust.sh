@@ -17,12 +17,13 @@ unset TMUX TMUX_PANE ODLA_CHILD
 X(){ tmux -L "odlatrust-$$" "$@"; }
 python3 -I "$here/mock-server.py" "$T/port" & mock=$!; disown
 trap 'X kill-server 2>/dev/null; kill $mock; rm -rf "$T"' EXIT
-until [ -s "$T/port" ]; do sleep .1; done
+. "$here/lib.sh"
+wait_file "$T/port"
 # The user's own instructions and skills would be counted too.
 echo 'show_results = true' > "$T/home/init.lua"
 export HOME=$T/user ODLA_HOME=$T/home OPENROUTER_API_KEY=x OPENROUTER_BASE_URL=http://127.0.0.1:$(cat "$T/port") ODLA_MODEL=openrouter/z-ai/glm-5.3-flash
 X -f /dev/null new-session -d -x 150 -y 40 sh
-ok(){ if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: got '$2', want '$3'"; X capture-pane -p; fi; }
+diag(){ X capture-pane -p; }
 n(){ X capture-pane -p -S - | grep -cF -- "$1"; }
 # sees <text>: 1 once it is there, or 0 when time is up.
 sees(){ for _ in $(seq 60); do [ "$(n "$1")" = 0 ] || { echo 1; return; }; sleep .1; done; echo 0; }

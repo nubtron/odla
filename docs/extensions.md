@@ -38,8 +38,9 @@ with `host.spawn` is not held to this: a panic there ends only that work.
     A failure that only exits 1 would look like still waiting, so `fail_for` is required with it:
     a second script, looked at only while the first is not there, whose exit 0 ends the wait as a
     failure with what it printed — or `never: <why it cannot fail>`, which is shown with the trigger.
-  - `watch`: when a script prints lines that it did not print before. `within` gives up
-    after that many seconds without a new line.
+  - `watch`: when a script prints lines that it did not print before. Exit 1 is a failed
+    look, and it goes on looking; another exit code ends it, with what it printed told
+    once (`os.exit(2)` in Lua). `within` gives up after that many seconds without a new line.
 
   A slow script of either kind may set its own `timeout`: how long one look may take,
   instead of the session's `check_timeout` (for example, a network call that takes over a minute).
@@ -116,7 +117,16 @@ with `host.spawn` is not held to this: a panic there ends only that work.
   minutes.
 
   Those of the session are shown above the prompt: what each waits for or its next time,
-  what the last look got, and what it is for. `/triggers` lists them in full, and
+  what the last look got, and what it is for. With a `panel` the model draws more than that
+  line: the state of each check, a trend, or whatever fits. It is a piece of Lua that runs after
+  each look and returns a [view](scripts.md#dialogs-panels-and-charts), without a turn; it can
+  only draw, and has `output`, `phase`, `why`, `now` and a small `state` to remember things in.
+  How a `wait_for` ended stays in view, big and green or red with an exclamation mark,
+  until your next message, also when odla slept or was closed meanwhile; `/triggers delete`
+  with its name takes it away. Without a `panel`, or if that fails, odla shows the end itself.
+  With `quiet` the model is not told at all: "show me the CI of PR 42, no need to say anything".
+
+  `/triggers` lists them in full, and
   `/triggers pause`, `resume`, `run` or `delete` with a name change one; `pause` and
   `resume` without a name are for all. What was due by then comes when it goes on. `/triggers log` shows what happened. It is kept
   in a journal next to the session's file, ending in `.triggers`.
@@ -149,6 +159,14 @@ with `host.spawn` is not held to this: a panic there ends only that work.
   why. It goes by the text of the scripts, without another model: only those that print or
   return nothing but constants count. `extensions["loop-guard"] = false` turns it off.
 
+- `exit` gives the model an `exit` tool that closes this odla, as `/quit` does, once the calls
+  of that reply have their results and the session has them: the resume command is printed,
+  and no further reply is made. Its description tells the model to use it only when the work
+  is done and it was asked to exit when done, with its final answer in the same reply; prompts
+  queued meanwhile are lost and background jobs end with odla. A scout does not get it, and
+  there is no such tool in `odla "..."` or over ACP, where closing down is the client's to ask
+  for. `extensions.exit = false` turns it off.
+
 - [`tmux`](tmux.md) is the built-in terminal adapter. In a usable tmux pane it
   enables Odla's shared pane jobs, agent launches, popups, and session restoration.
 
@@ -162,7 +180,7 @@ with `host.spawn` is not held to this: a panic there ends only that work.
   sent to that model. Turning it off may leave a stale label until the session
   is left. Set `extensions.topic = false` in `init.lua` to turn it off.
 
-- `recap` shows a summary of this session below the prompt: what was asked for, what is done or in progress, and what is left. It is made by the `flash` role's model (set `role` to another) when its timer runs out — five minutes (`after`, in seconds) after the session opens or a prompt is typed, and again after a later prompt once that timer has fired — or at once with `/recap`, for which `alt+r` is suggested as a key. The cost is the session's. The timer stops when the session sleeps and starts again when it wakes. By default the panel shows its age and up to two preview lines. **Alt+U** or `/recap toggle` expands or folds the existing summary without calling the model. If the panel still cuts off lines, `/recap full` prints the cached text in the scrollback. `/recap off` takes the panel away, and a timer that finds the session unchanged since the panel was made makes nothing. The summary is made from the conversation on its current branch, with tool results cut down. `after = 0` means only `/recap` makes one, and `extensions.recap = false` turns the extension off.
+- `recap` shows a summary of this session below the prompt: what was asked for, what is done or in progress, and what is left. It is made by the `flash` role's model (set `role` to another) when its timer runs out — five minutes (`after`, in seconds) after the session opens or a prompt is typed, and again after a later prompt once that timer has fired — or at once with `/recap`, for which `alt+r` is suggested as a key. The cost is the session's. The timer stops when the session sleeps and starts again when it wakes. By default the panel shows its age and the summary's bullets wrapped to the pane, cut at the panel's rows with a line saying more are there. **Alt+U** or `/recap toggle` expands or folds the existing summary without calling the model. If the panel still cuts off lines, `/recap full` prints the cached text in the scrollback. `/recap off` takes the panel away, and a timer that finds the session unchanged since the panel was made makes nothing. The summary is made from the conversation on its current branch, with tool results cut down. `after = 0` means only `/recap` makes one, and `extensions.recap = false` turns the extension off.
 
 - `agents` lets open odlas send each other messages in any terminal. `agents` and
   `/agents` list them, and `agent_send` writes to one by its session ID, its pane if available, or
@@ -197,7 +215,10 @@ with `host.spawn` is not held to this: a panic there ends only that work.
 
 - `pane-names` gives each terminal pane a human-readable name, such as what
   runs there, the kind and task of the agent in it, or what its session is
-  about, where a bare id such as `%113` would mean little. It looks at the
+  about, where a bare id such as `%113` would mean little. An agent pane is
+  named by its task's first line — the agent tools ask for a task to begin
+  with one short line naming it for a person — and a name cut for length
+  stops at a word end, never in the middle of a word. It looks at the
   panes every few seconds (`every`, as above), keeps a name after its pane
   closes, and gets those of this session's closed job panes back from their
   records, so that an old reply still says which pane it meant. The id stays
@@ -415,7 +436,9 @@ hook, so don't read the session file or make network calls from it.
 
 `host.ask(view, choices)` asks the user for one of some choices. For anything else,
 `host.dialog()` gives an extension the place of the prompt and all keys, until it
-drops it: it shows a `View`, waits for the next input, and shows another. In
+drops it: it shows a `View`, waits for the next input, and shows another. `Input::Click { x, y }` is a left click, 0-based columns and
+rows from the top-left of the dialog as drawn; the mouse is captured while a dialog is open, and a front end
+without one never sends it. `dialog.shown()` is what a front end last drew of it (`lines`, `clipped_rows`, `clipped_cols`), reported as `Input::Shown`, which `next()` never delivers; a front end that never reports one leaves it `None`. In
 `crates/odla-core/src/dialog.rs` are buttons, lists, a text field and a canvas for
 diagrams to use there. Ctrl+C always closes a dialog, and `odla "..."` has nobody to
 ask, so an extension must know what to do without an answer. Use `host.dialog_for(reason)`

@@ -11,7 +11,7 @@ use super::text::clean;
 use super::{cut, dim};
 
 const ROWS: usize = 8;
-const COMMANDS: &[(&str, &str)] = &[
+pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("new", "Start a new session"),
     ("clear", "Start a new session (alias for /new)"),
     ("tree", "Browse and branch this session (Esc Esc)"),
@@ -31,6 +31,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("skills", "List the skills"),
     ("trust", "Choose whether to use this project's instructions and skills"),
     ("unstash", "Bring back the stashed prompt"),
+    ("help", "Show the keys and commands"),
     ("quit", "Exit"),
 ];
 
@@ -178,6 +179,14 @@ mod tests {
         assert_eq!(menu.lines(40, 0).len(), 1);
         menu.close();
         assert!(menu.lines(40, 2).is_empty());
+    }
+
+    #[test]
+    fn help_is_completed_from_the_builtin_commands() {
+        let all: Vec<&str> = COMMANDS.iter().map(|(name, _)| *name).collect();
+        let mut menu = menu(&all);
+        menu.filter("he");
+        assert_eq!(menu.marked(), Some("help"));
     }
 
     #[test]

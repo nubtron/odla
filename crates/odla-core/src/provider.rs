@@ -586,7 +586,8 @@ fn to_error(report: ErrorReport, offline: bool) -> ModelError {
     if matches!(code, Some("usage_limit_reached" | "usage_not_included")) {
         let body = report.provider_response_json().ok().flatten();
         let resets = body.as_ref().and_then(|body| body.pointer("/error/resets_at")?.as_u64());
-        wait = resets.map(|at| (SystemTime::UNIX_EPOCH + Duration::from_secs(at)).duration_since(now).unwrap_or_default());
+        // An absurd `resets_at` overflows `SystemTime`; that is no wait, not a panic.
+        wait = resets.map(|at| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(at)).map_or(Duration::ZERO, |reset| reset.duration_since(now).unwrap_or_default()));
         retry = Retry::Never;
     }
     ModelError { message, retry, quick, overflow, wait, usage: None }

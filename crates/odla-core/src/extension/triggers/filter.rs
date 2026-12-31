@@ -70,7 +70,7 @@ impl OnlyIf {
 
     pub(super) fn check_lua(&self) -> Result<()> {
         if let Self::Lua { keep, .. } = self {
-            chunk(&vm()?, keep).into_function().map_err(lua_error)?;
+            chunk(&vm().map_err(lua_error)?, keep).into_function().map_err(lua_error)?;
         }
         Ok(())
     }
@@ -181,21 +181,19 @@ fn lua_error(error: mlua::Error) -> anyhow::Error {
     anyhow::anyhow!("`only_if.keep`: {}", lua::message(&error))
 }
 
-fn vm() -> Result<Lua> {
-    let run = || -> mlua::Result<Lua> {
-        let lua = Lua::new_with(StdLib::MATH | StdLib::TABLE | StdLib::UTF8, LuaOptions::default())?;
-        lua.set_memory_limit(MEMORY)?;
-        let globals = lua.globals();
-        // A condition has no side effects. It must not be able to catch the limit.
-        for name in ["load", "loadfile", "dofile", "print", "warn", "pcall", "xpcall"] {
-            globals.set(name, Value::Nil)?;
-        }
-        lua.set_hook(HookTriggers::new().every_nth_instruction(INSTRUCTIONS), |_, _| {
-            Err::<VmState, _>(mlua::Error::runtime("instruction limit exceeded"))
-        })?;
-        Ok(lua)
-    };
-    run().map_err(lua_error)
+/// A Lua that can only compute, and not for long.
+pub(super) fn vm() -> mlua::Result<Lua> {
+    let lua = Lua::new_with(StdLib::MATH | StdLib::TABLE | StdLib::UTF8, LuaOptions::default())?;
+    lua.set_memory_limit(MEMORY)?;
+    let globals = lua.globals();
+    // A condition has no side effects. It must not be able to catch the limit.
+    for name in ["load", "loadfile", "dofile", "print", "warn", "pcall", "xpcall"] {
+        globals.set(name, Value::Nil)?;
+    }
+    lua.set_hook(HookTriggers::new().every_nth_instruction(INSTRUCTIONS), |_, _| {
+        Err::<VmState, _>(mlua::Error::runtime("instruction limit exceeded"))
+    })?;
+    Ok(lua)
 }
 
 fn chunk<'a>(lua: &'a Lua, code: &'a str) -> Chunk<'a> {
@@ -203,7 +201,7 @@ fn chunk<'a>(lua: &'a Lua, code: &'a str) -> Chunk<'a> {
 }
 
 fn evaluate(code: &str, event: &str, there_for: Option<i64>, scores: Scores) -> Result<bool> {
-    let lua = vm()?;
+    let lua = vm().map_err(lua_error)?;
     let run = || -> mlua::Result<Value> {
         let globals = lua.globals();
         globals.set("event", event)?;
