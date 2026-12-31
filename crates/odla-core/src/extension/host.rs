@@ -67,6 +67,8 @@ struct Shared {
     asking: watch::Sender<usize>,
     /// Extensions whose crash the user has been told of, once each.
     crashed: Mutex<HashSet<&'static str>>,
+    /// The tools of the session's scripts, for an extension that runs Lua as the model does.
+    script_tools: Mutex<Vec<Arc<dyn Tool>>>,
 }
 
 #[derive(Default)]
@@ -214,7 +216,7 @@ impl Host {
     pub fn with_mcp(info: InfoSource, mcp: Arc<Servers>) -> Self {
         let servers = Arc::clone(&mcp);
         ensure_panic_hook();
-        let host = Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), pane_names: Mutex::default(), info, mcp, calls: Mutex::default(), observers: TaskTracker::new(), dialogs: Mutex::default(), dialog_turn: Arc::default(), asking: watch::Sender::new(0), crashed: Mutex::default() }) };
+        let host = Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), pane_names: Mutex::default(), info, mcp, calls: Mutex::default(), observers: TaskTracker::new(), dialogs: Mutex::default(), dialog_turn: Arc::default(), asking: watch::Sender::new(0), crashed: Mutex::default(), script_tools: Mutex::default() }) };
         let offered = host.clone();
         servers.set_sign_in_hook(Arc::new(move |sign_in| offered.mcp_sign_in(sign_in)));
         host
@@ -240,6 +242,7 @@ impl Host {
         link.cwd = Some(cwd.into());
         (link.state, link.compact, link.end, link.exit) = (State { cost, ..State::default() }, false, None, false);
         link.front_end_wait = None;
+        self.shared.script_tools.lock().unwrap().clear();
     }
 
     /// What the session cost before it was opened, unless that is part of the cost.
@@ -405,6 +408,7 @@ impl Host {
     /// Stop what extensions do in the background, as the session is left.
     pub fn stop(&self) {
         self.shared.dialogs.lock().unwrap().open = None;
+        self.shared.script_tools.lock().unwrap().clear();
         let mut link = self.shared.link.lock().unwrap();
         link.front_end_wait = None;
         link.env.clear();
@@ -813,6 +817,50 @@ impl Host {
         }
     }
 
+    /// The tools that the session's Lua scripts can call, as `run_parallel` gives them.
+    pub(crate) fn script_tools(&self) -> Vec<Arc<dyn Tool>> {
+        self.shared.script_tools.lock().unwrap().clone()
+    }
+
+    /// Keep the tools of the session's Lua scripts, as the agent makes them.
+    pub(crate) fn set_script_tools(&self, tools: Vec<Arc<dyn Tool>>) {
+        *self.shared.script_tools.lock().unwrap() = tools;
+    }
+
+    /// Run the tool `name` as a script of the session would, through the extensions'
+    /// `tool_call` and `tool_result`, in the session's directory and environment. `None`
+    /// when the session has no such tool. The user does not see it in the conversation.
+    pub(crate) async fn run_tool(&self, name: &str, arguments: Value, cancel: CancellationToken) -> Option<ToolOutput> {
+        if LOOKING.try_with(|()| ()).is_ok() {
+            return Some(ToolOutput::error("An extension cannot call a tool while it looks at a call"));
+        }
+        let tool = self.shared.script_tools.lock().unwrap().iter().find(|tool| tool.spec().name == name).cloned()?;
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = format!("{}/{}", self.name, NEXT.fetch_add(1, Ordering::Relaxed));
+        let call = ToolCall::from_wire(id, ToolFunction::new(name.try_into().expect("the name of a tool"), arguments));
+        let extensions = self.extensions();
+        let changed = match extensions.as_ref() {
+            Some(extensions) => match super::tool_call(extensions, &call, Some(&*tool)).await {
+                Ok(changed) => changed,
+                Err(reason) => return Some(ToolOutput::error(reason)),
+            },
+            None => None,
+        };
+        let call = changed.as_deref().unwrap_or(&call);
+        let ctx = ToolCtx {
+            cwd: self.cwd().unwrap_or_default(),
+            env: self.env(),
+            cancel,
+            whole: true,
+            printed: Default::default(),
+        };
+        let mut output = tool.run(call.function.arguments_value(), &ctx).await;
+        if let Some(extensions) = &extensions {
+            super::tool_result(extensions, call, &mut output).await;
+        }
+        Some(output)
+    }
+
     /// The tools of the session's MCP server `server`, without those that the user hides.
     /// It is started if it does not run, which may take a minute.
     pub fn mcp_tools<'a>(&'a self, server: &'a str) -> BoxFuture<'a, anyhow::Result<Arc<Vec<McpTool>>>> {
@@ -1160,6 +1208,43 @@ mod tests {
         assert!(host.mcp_tools("any").await.is_err());
         assert!(host.hold_mcp("any", 60).await.is_err());
         assert!(host.stop_mcp("any").await.is_err());
+    }
+
+    struct Gate;
+
+    #[async_trait::async_trait]
+    impl Extension for Gate {
+        fn name(&self) -> &'static str {
+            "gate"
+        }
+
+        async fn tool_call(&self, call: &ToolCall, _: Option<&dyn Tool>, _: &Host) -> Decision {
+            if call.function.arguments["command"] == "no" {
+                Decision::Block("not that command".into())
+            } else {
+                Decision::Allow
+            }
+        }
+
+        async fn tool_result(&self, _: &ToolCall, output: &mut ToolOutput, _: &Host) {
+            output.text += "!";
+        }
+    }
+
+    #[tokio::test]
+    async fn tools_of_scripts_pass_the_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Host::new(|_| None);
+        let (commands, _c) = unbounded_channel();
+        let (events, _e) = unbounded_channel();
+        host.attach(&commands, &events, "s", Path::new("s.jsonl"), dir.path());
+        host.set_script_tools(crate::tools::builtin(false));
+        let _hooks = Hooks::new(&[Arc::new(Gate)], &host, events);
+        let cancel = CancellationToken::new();
+        let run = |command: &str| host.run_tool("bash", json!({"command": command}), cancel.clone());
+        assert_eq!(run("printf hi").await.unwrap().text, "hi!");
+        assert_eq!(run("no").await.unwrap().text, "not that command");
+        assert!(host.run_tool("none", json!({}), cancel).await.is_none());
     }
 
     /// Says in what it was asked, then crashes there.

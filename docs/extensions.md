@@ -149,10 +149,13 @@ with `host.spawn` is not held to this: a panic there ends only that work.
 
   Those of the session are shown above the prompt: what each waits for or its next time,
   what the last look got, and what it is for. With a `panel` the model draws more than that
-  line: the state of each check, a trend, or whatever fits. It is a piece of Lua that runs after
-  each look and returns a [view](scripts.md#dialogs-panels-and-charts), without a turn; it can
-  only draw, and has `output`, `phase`, `why`, `now` and a small `state` to remember things in.
-  How a `wait_for` ended stays in view, big and green or red with an exclamation mark,
+  line: the state of each check, a trend, or whatever fits. It is Lua that runs after each look,
+  without a turn, like a `run_parallel` script: the same Lua, standard library, tools and
+  permissions, including `dialog` and `panel`. It returns a
+  [view](scripts.md#dialogs-panels-and-charts), or gives one to `panel(key, view)`, and has
+  `output`, `phase`, `why`, `name`, `now` and a small `state` to remember things in. Its tool
+  calls go through the extensions' hooks as a script's do, and the user does not see them in the
+  conversation. How a `wait_for` ended stays in view, big and green or red with an exclamation mark,
   until your next message, also when odla slept or was closed meanwhile; `/triggers delete`
   with its name takes it away. Without a `panel`, or if that fails, odla shows the end itself.
   With `quiet` the model is not told at all: "show me the CI of PR 42, no need to say anything".
