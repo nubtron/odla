@@ -1202,7 +1202,7 @@ mod tests {
         let (a, mut b) = (one(dir.path(), pids().0, "a", None), one(dir.path(), pids().1, "b", None));
         b.event(prompt(PromptKind::Steering));
         b.host.front_end_wait(&b._links.1, Some(WaitReason::Trust));
-        let (id, _, _) = b.host.open_dialog();
+        let (id, _, _) = b.host.open_dialog(crate::dialog::InFront::wait(&b.host).await, None);
         let peer = |mut peers: Vec<Peer>| peers.pop().unwrap();
         assert_eq!(peer(a.agents.peers().await).waiting, Some(WaitReason::Trust), "not shown yet");
         b.host.dialog_ready(id, WaitReason::Approval);

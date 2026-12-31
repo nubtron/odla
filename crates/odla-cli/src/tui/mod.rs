@@ -728,6 +728,11 @@ struct App {
     approval: Option<(Approval, String)>,
     /// The one of an extension.
     dialog: Option<dialog::Open>,
+    /// Those put aside, the last one first to come back.
+    parked: Vec<dialog::Open>,
+    /// Show the last of those above the prompt: until something is sent, as it may be
+    /// what the user writes about. Then it is a line, to leave room for the reply.
+    peek: bool,
     /// First row of the dialog as last drawn, and rows of it drawn: where a
     /// mouse input falls in it, if both are known.
     dialog_top: Option<usize>,
@@ -875,6 +880,8 @@ impl App {
             question: None,
             approval: None,
             dialog: None,
+            parked: Vec::new(),
+            peek: false,
             dialog_top: None,
             dialog_rows: 0,
             dialog_shown: None,
@@ -925,6 +932,7 @@ impl App {
         self.title = None;
         self.panels.clear();
         self.dialog = None;
+        self.parked.clear();
         self.recent = None;
         self.session = session.path.clone();
         self.agent = Agent::spawn_replaying(config, session, history, |agent, session, history| self.replay(agent, session, history));
@@ -1430,7 +1438,7 @@ impl App {
     /// How soon something of an extension looks different by itself.
     fn moves(&self) -> Option<Duration> {
         let statuses = self.statuses.values().flat_map(|line| &line.0).filter_map(|span| view::turns(&span.content));
-        let dialog = self.dialog.as_ref().and_then(|open| view::moves(&open.view));
+        let dialog = self.dialog.as_ref().or(self.parked.last().filter(|_| self.peek)).and_then(|open| view::moves(&open.view));
         statuses.chain(self.panels.moves()).chain(dialog).min()
     }
 
@@ -1532,9 +1540,12 @@ impl App {
             Some(Front::Leaving) => return lines,
             Some(Front::Dialog) => {
                 if let Some(open) = &self.dialog {
-                    let shown = open.lines();
+                    let mut shown = open.lines();
                     self.dialog_rows = shown.len();
                     self.dialog_shown = Some(open.snapshot(&shown));
+                    if open.parks && let Some(key) = self.keys.of(Action::ParkDialog) {
+                        dialog::hint(&mut shown, format!(" · {key} to chat"), width);
+                    }
                     lines.extend(shown);
                 }
                 return lines;
@@ -1579,6 +1590,7 @@ impl App {
         };
         // Short screens shed the status's descriptive parts (window, place, cost): see status().
         let short = height < editor.len() + below.len() + 6;
+        lines.extend(self.parked_lines(width, height.saturating_sub(editor.len() + below.len() + 2)));
         for (at, line) in editor.into_iter().enumerate() {
             let mut spans = vec![Span::styled(if at == 0 { "› " } else { "  " }, Color::Cyan)];
             spans.extend(line.spans);
@@ -1595,6 +1607,54 @@ impl App {
         lines.extend(below);
         lines.push(cut(self.status(width, short), width));
         lines
+    }
+
+    /// The dialogs put aside. One in view keeps its first rows where the prompt needs
+    /// room: it is covered, not told of another size, so nothing in it moves.
+    fn parked_lines(&self, width: usize, room: usize) -> Vec<Line<'static>> {
+        let key = self.keys.of(Action::ParkDialog).unwrap_or_default();
+        let mut lines = Vec::new();
+        for (at, open) in self.parked.iter().enumerate() {
+            let last = at + 1 == self.parked.len();
+            let mut shown = open.lines();
+            if last && self.peek {
+                let room = room.saturating_sub(lines.len());
+                if room > 0 {
+                    dialog::hint(&mut shown, format!(" · {key} goes back"), width);
+                    lines.extend(tint(view::limited(shown, room, width), dim()));
+                }
+            } else if let Some(mut first) = shown.into_iter().next() {
+                if last {
+                    first.spans.insert(0, Span::raw(format!("{key} goes back to ")));
+                }
+                lines.extend(tint(vec![cut(first, width)], dim()));
+            }
+        }
+        lines
+    }
+
+    /// Put the dialog in front aside, or bring back the last one.
+    fn park(&mut self) {
+        let (id, parked) = if let Some(open) = self.dialog.take_if(|open| open.parks) {
+            let id = open.id;
+            self.parked.push(open);
+            self.peek = true;
+            (id, true)
+        } else if self.dialog.is_none() && let Some(open) = self.parked.pop() {
+            let id = open.id;
+            self.dialog = Some(open);
+            (id, false)
+        } else {
+            return;
+        };
+        self.dialog_shown = None;
+        self.agent.send(Command::ParkDialog { id, parked });
+    }
+
+    /// Whether stopping the turn would close a dialog that was put aside, with the
+    /// answers so far. Then the keys that stop go back to it first.
+    fn stop_closes_parked(&self) -> bool {
+        self.working.is_some() && self.parked.last().is_some_and(|open| self.setup.shared.host.dialog_in_turn(open.id))
     }
 
     // On a short screen (`short`) the descriptive parts — window, place and cost — give way,
@@ -1807,14 +1867,24 @@ impl App {
             Event::Dialog { id, step: Step::Open } => {
                 let (width, height) = terminal::size().unwrap_or((80, 24));
                 let area = dialog::area(width, height);
+                // It came just as this one was brought back, so that stays aside.
+                self.parked.extend(self.dialog.take());
                 self.dialog = Some(dialog::Open::new(id, area));
                 self.dialog_shown = None;
                 self.agent.send(Command::Dialog { id, input: DialogInput::Resize(area) });
             }
-            Event::Dialog { id, step } => if let Some(open) = self.dialog.as_mut().filter(|open| open.id == id) {
+            Event::Dialog { id, step: Step::Close } => {
+                self.parked.retain(|open| open.id != id);
+                if self.dialog.take_if(|open| open.id == id).is_some() {
+                    self.dialog_shown = None;
+                }
+            }
+            Event::Dialog { id, step } => if let Some(open) = self.dialog.iter_mut().chain(&mut self.parked).find(|open| open.id == id) {
                 match step {
                     Step::Show(view) => open.view = view,
-                    _ => { self.dialog = None; self.dialog_shown = None; }
+                    Step::Parkable => open.parks = true,
+                    // Done when the key was pressed.
+                    Step::Open | Step::Parked(_) | Step::Close => {}
                 }
             },
             Event::Panel { extension, key, panel } => self.panels.set(extension, key, panel),
@@ -1883,7 +1953,11 @@ impl App {
                 let front = self.front();
                 match front {
                     Some(Front::Dialog) => {
-                        if let Some(open) = &mut self.dialog
+                        if self.dialog.as_ref().is_some_and(|open| open.parks)
+                            && matches!(self.keys.find(key), Some(Binding::Action(Action::ParkDialog)))
+                        {
+                            self.park();
+                        } else if let Some(open) = &mut self.dialog
                             && let Some(press) = open.key(key, last_key)
                         {
                             self.agent.send(Command::Dialog { id: open.id, input: DialogInput::Key(press) });
@@ -1936,6 +2010,7 @@ impl App {
                         self.note("Reload cancelled.", dim());
                     }
                     KeyCode::Esc if self.shell.is_some() => self.agent.send(Command::StopShell),
+                    KeyCode::Esc if self.stop_closes_parked() => self.park(),
                     KeyCode::Esc if self.working.is_none() && self.editor.is_empty() => {
                         if previous_escape.is_some_and(|at| at.elapsed() < Duration::from_millis(500)) {
                             if let Err(error) = self.command("tree") {
@@ -2032,6 +2107,7 @@ impl App {
                 self.setup.shared.host.set_compact_view(self.setup.shared.shows.compact);
                 self.reflow_at = Some(Instant::now());
             }
+            Action::ParkDialog => self.park(),
             Action::Exit => self.quit = true,
         }
     }
@@ -2118,6 +2194,8 @@ impl App {
                     self.editor.set("");
                 } else if self.shell.is_some() {
                     self.agent.send(Command::StopShell);
+                } else if self.stop_closes_parked() {
+                    self.park();
                 } else if self.working.is_some() {
                     self.stop();
                 } else if self.quit_asked {
@@ -2185,6 +2263,7 @@ impl App {
 
     fn submit_text(&mut self, kind: PromptKind, text: String) {
         self.welcome = None;
+        self.peek = false;
         if let Some(command) = text.strip_prefix('!') {
             let (command, tell) = command.strip_prefix('!').map_or((command, true), |command| (command, false));
             let command = command.trim().to_owned();
@@ -2261,6 +2340,7 @@ impl App {
     fn is_idle(&self) -> bool {
         self.working.is_none()
             && self.shell.is_none()
+            && self.parked.is_empty()
             && !matches!(self.front(), Some(Front::Dialog | Front::Picker | Front::Answers | Front::Approval | Front::Question))
             && !self.setup.shared.host.is_busy()
     }

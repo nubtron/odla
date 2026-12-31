@@ -115,6 +115,41 @@ fn ctrl_c_closes_a_dialog_for_good() {
 }
 
 #[test]
+fn a_dialog_is_put_aside_to_write_to_the_model() {
+    let (home, term) = with("");
+    // Taller than the terminal, so the prompt has to cover a part.
+    file(&home, "tall.lua", r#"
+local ui, rows = dialog("Tall"), {}
+for i = 1, ui.height - 1 do rows[i] = "row " .. i .. "." end
+rows[#rows + 1] = "q quits"
+ui.show(rows)
+print("SAID " .. ui.next() .. ui.next())
+"#);
+    term.keys("lua:dofile(\"tall.lua\")\r");
+    term.shows(&[("Tall · from the agent's script · Ctrl+G to chat", 1), ("q quits", 1)]);
+    settle();
+    term.keys("a");
+    term.keys(&ctrl('g'));
+    term.until("the prompt covers the end", |grid| {
+        let screen = grid.screen();
+        screen.contains("Ctrl+G goes back") && screen.contains("row 1.") && screen.contains("more lines") && screen.contains("Steer odla") && !screen.contains("q quits")
+    });
+    // Stopping would lose the answers, so this goes back first.
+    term.keys("\x1b");
+    term.until("the dialog is back", |grid| grid.screen().contains("q quits") && !grid.screen().contains("Steer odla"));
+    term.keys(&ctrl('g'));
+    term.until("the prompt is back", |grid| grid.screen().contains("Steer odla"));
+    term.keys("what is row 1?\r");
+    has(&term, &["LAST-LINE"]);
+    term.until("a line is left of it", |grid| grid.screen().contains("Ctrl+G goes back to ◆ Tall") && !grid.screen().contains("row 1."));
+    term.keys(&ctrl('g'));
+    term.until("the dialog is back again", |grid| grid.screen().contains("q quits"));
+    term.keys("q");
+    has(&term, &["SAID aq"]);
+    term.until("nothing is left of it", |grid| !grid.screen().contains("goes back"));
+}
+
+#[test]
 fn a_trigger_waits_without_the_model() {
     let (home, term) = with(QUICK);
     term.keys("lua:print(trigger(\"ci\", {wait_for = \"echo look >> looks; test -e there && echo it is green || exit 1\", fail_for = \"never: a file appears or not\", prompt = \"Merge it\"}))\r");
