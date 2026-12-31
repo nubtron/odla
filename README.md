@@ -37,6 +37,7 @@ start with. MCP servers are in `~/.odla/mcp.json`. Sessions and sign-ins are kep
 
 - [Using odla](docs/usage.md): keys, commands, the session tree, long calls
 - [Installing and reloading](docs/installing.md): `/reload` while developing odla
+- [Windows](docs/windows.md): what it needs, and what differs
 - [Models](docs/models.md): `init.lua`, providers, roles, effort, decision models
 - [Sessions and instructions](docs/sessions.md): `AGENTS.md`, skills, summing up, trust, secrets
 - [Scripts and tools](docs/scripts.md): code mode in Lua, `history` and `ask`, images
