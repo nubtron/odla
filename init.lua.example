@@ -38,8 +38,8 @@
 --decision_model = "openrouter/typesafe/jev-1.16"
 --compact_at_checkpoints = false -- do not ask it where to sum up
 
--- Leave an idle session to a program that takes 1 MB, after so many minutes. It is back
--- at the next key or message. Off unless set.
+-- Leave an idle session to a program that takes 1 MB after so many minutes. It is back
+-- at the next key or message. Thirty minutes by default; 0 is never.
 --sleep_after = 30
 
 -- How long an MCP server of the session may be idle before it is stopped, in minutes;
