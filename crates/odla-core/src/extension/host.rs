@@ -692,9 +692,14 @@ impl Host {
 
     /// Ask for one of `choices`, below `about`. `None` when the user closes this, or
     /// there is nobody to ask. For more than this, use [`Self::dialog`].
-    pub async fn ask(&self, about: impl Into<View>, mut choices: Choices) -> Option<usize> {
+    pub async fn ask(&self, about: impl Into<View>, choices: Choices) -> Option<usize> {
+        self.ask_for(WaitReason::Dialog, about, choices).await
+    }
+
+    /// Like [`Self::ask`], with a reason reported to other Odlas.
+    pub async fn ask_for(&self, reason: WaitReason, about: impl Into<View>, mut choices: Choices) -> Option<usize> {
         let about = about.into();
-        let mut dialog = self.dialog().await?;
+        let mut dialog = self.dialog_for(reason).await?;
         loop {
             dialog.show(about.clone().and(choices.view()));
             match dialog.next().await {

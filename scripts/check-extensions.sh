@@ -1,10 +1,10 @@
 #!/bin/bash
 # Checks extensions and their settings in the interface, against a mock server.
-# Usage: scripts/check-extensions.sh path/to/odla [section...]   (all: fire keep judge panels continuations lua settings guard recap ui leave)
+# Usage: scripts/check-extensions.sh path/to/odla [section...]   (all: fire keep allow judge panels continuations lua settings guard recap ui leave)
 here=$(cd "$(dirname "$0")" && pwd); B=$(realpath "$1"); shift
 # Each section has a home of its own, as they count what is in the sessions there.
 if [ $# != 1 ]; then
-  out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; sections=${*:-fire keep judge panels continuations lua settings guard recap ui leave}
+  out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; sections=${*:-fire keep allow judge panels continuations lua settings guard recap ui leave}
   for section in $sections; do "$here/check-extensions.sh" "$B" "$section" > "$out/$section" 2>&1 & done; wait
   for section in $sections; do cat "$out/$section"; done; exit
 fi
@@ -131,6 +131,17 @@ ok "extensions can block its calls" "$(until_is 5 1 n 'mcp: The user does not al
 key C-d; for _ in $(seq 30); do [ "$(servers)" = 0 ] && break; sleep .1; done; ok "the server ends with odla" "$(servers)" 0
 }
 
+# Who may reach the agent, and that the user is asked before that changes.
+allow(){
+quick; touch list; open
+key 'lua:trigger("ops", {lua = true, watch = "for line in io.lines([[list]]) do local user, text = line:match([[(%S+) (.*)]]) print(json.encode{user = user, text = text}) end", allow = "return event.user == [[me]]", prompt = "Do it"})' Enter; until_ 5 '• ops  watching' > /dev/null; until_ 5 LAST-LINE > /dev/null
+echo "you hidden words" >> list; ok "what others say is refused, and counted" "$(until_ 5 '• ops  watching · 1 refused')/$(n 'fired')" 1/0
+echo "me open sesame" >> list; ok "what the user says wakes the agent" "$(until_ 5 'The trigger `ops` fired: there is a new line.')/$([ "$(n 'open sesame')" -gt 0 ] && echo yes)/$(n 'hidden words')" 1/yes/0
+ok "the journal does not have the rest" "$(journal '"event":"refused"')/$(journal 'hidden words')" 1/0
+key 'lua:print(pcall(trigger, "ops", {watch = "cat list", prompt = "Do it"}))' Enter; ok "the user is asked before it changes" "$(until_ 5 'The model wants to change who can reach it')$(n 'Everything')" 11
+sleep 1.2 # keys right after a dialog opens are not for it
+key n; ok "and can say no" "$([ "$(until_ 5 'did not agree to this')" -gt 0 ] && echo yes)" yes
+}
 # With a mock of the decision model, which says yes to what has "yes" in it.
 judge(){
 quick; touch list; open

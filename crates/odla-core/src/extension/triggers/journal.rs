@@ -17,7 +17,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 
-use super::filter::{OnlyIf, Verdict};
+use super::filter::{OnlyIf, Verdict, check_allow};
 use super::when::Schedule;
 
 /// Longer files are cut to the last [`KEEP`] lines when they are opened.
@@ -73,6 +73,10 @@ pub enum When {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Spec {
     pub when: When,
+    /// Lua that says which lines of a `Watch` may reach the agent or the command, by
+    /// `event`, the line's JSON. What it does not clearly allow is dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow: Option<String>,
     /// A filter for what the script printed. Without one, each time counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only_if: Option<OnlyIf>,
@@ -118,6 +122,11 @@ impl Spec {
             }
             When::Watch { every, .. } => ensure!(*every > 0, "`every` has to be 1 or more"),
         }
+        if let Some(allow) = &self.allow {
+            ensure!(matches!(self.when, When::Watch { .. }), "`allow` is for `watch`");
+            ensure!(!self.quiet, "nothing is told or run with `quiet`, so leave out `allow`");
+            check_allow(allow)?;
+        }
         check_budget(self.judging, self.judged)?;
         if let Some(filter) = &self.only_if {
             filter.check()?;
@@ -130,6 +139,15 @@ impl Spec {
             ensure!(self.panel.is_some() || self.is_once(), "`quiet` needs a `panel`, as nothing else shows what comes");
         }
         Ok(())
+    }
+
+    /// What decides who can reach the agent: the rule, and the script, as that says who
+    /// each line is from. `None` without a rule.
+    pub(super) fn guard(&self) -> Option<(&str, &str, bool)> {
+        match (&self.allow, &self.when) {
+            (Some(allow), When::Watch { script, lua, .. }) => Some((allow, script, *lua)),
+            _ => None,
+        }
     }
 
     /// Seconds one look may take: this trigger's `timeout`, or `default`.
@@ -215,6 +233,9 @@ pub struct Trigger {
     /// How much was left out since it last fired.
     #[serde(default)]
     pub left_out: usize,
+    /// How many lines `allow` has refused.
+    #[serde(default)]
+    pub refused: usize,
     /// What was due when it was paused, for when it goes on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<Due>,
@@ -242,6 +263,12 @@ pub enum What {
         left_out: bool,
         /// Of the whole line or output.
         hash: u64,
+    },
+    /// `allow` did not let these lines through. Not what they say, as the agent can read this.
+    Refused {
+        lines: Vec<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        broken: Option<String>,
     },
     Due(Due),
     /// Told to the agent, or its command runs. It will not be repeated.
@@ -304,7 +331,7 @@ pub fn apply(all: &mut All, record: &Record) {
         }
         What::Created { spec } => {
             all.left.remove(name);
-            all.insert(name.clone(), Trigger { spec: spec.clone(), phase: Phase::Waiting, since: *at, armed: true, known: None, left_out: 0, held: None });
+            all.insert(name.clone(), Trigger { spec: spec.clone(), phase: Phase::Waiting, since: *at, armed: true, known: None, left_out: 0, refused: 0, held: None });
             return;
         }
         What::Kept { state } => {
@@ -320,6 +347,10 @@ pub fn apply(all: &mut All, record: &Record) {
     let Some(trigger) = all.get_mut(name) else { return };
     match what {
         What::Seen { lines } => learn(trigger, lines),
+        What::Refused { lines, .. } => {
+            learn(trigger, lines);
+            trigger.refused += lines.len();
+        }
         What::Armed => {
             trigger.armed = true;
             trigger.known = None;
@@ -537,7 +568,7 @@ mod tests {
     }
 
     fn watch() -> What {
-        What::Created { spec: Spec { when: When::Watch { script: "ls".into(), every: 5, lua: false, timeout: None, within: None }, only_if: None, judging: None, judged: None, prompt: None, run: None, panel: None, quiet: false } }
+        What::Created { spec: Spec { when: When::Watch { script: "ls".into(), every: 5, lua: false, timeout: None, within: None }, allow: None, only_if: None, judging: None, judged: None, prompt: None, run: None, panel: None, quiet: false } }
     }
 
     fn due() -> What {

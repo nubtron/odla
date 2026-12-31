@@ -9,6 +9,7 @@ use super::*;
 use crate::agent::Command;
 use crate::config::Config;
 use crate::decision::{Endpoint, Format};
+use crate::dialog::{Area, Input, Key, Step};
 use crate::view::{Block, Content};
 
 struct One {
@@ -1021,7 +1022,7 @@ async fn a_failure_check_sees_how_long_it_has_waited() {
 }
 
 fn script(when: When, prompt: &str) -> Spec {
-    Spec { when, only_if: None, judging: None, judged: None, prompt: Some(prompt.into()), run: None, panel: None, quiet: false }
+    Spec { when, allow: None, only_if: None, judging: None, judged: None, prompt: Some(prompt.into()), run: None, panel: None, quiet: false }
 }
 
 #[tokio::test]
@@ -1287,4 +1288,110 @@ async fn a_watch_that_its_script_ends_shows_how() {
         assert!(shown(&one)["build"].ends_with(end), "{:?}", shown(&one));
         fs::remove_file(dir.path().join("done")).unwrap();
     }
+}
+
+const MINE: &str = "return event.user == 'me'";
+
+/// Answers the next dialog with `key`, or as where nobody is there. Returns what it showed.
+async fn answer(host: Host, events: &mut UnboundedReceiver<Event>, key: Option<char>) -> String {
+    loop {
+        match timeout(Duration::from_secs(8), events.recv()).await.expect("no dialog").unwrap() {
+            Event::Dialog { id, step: Step::Open } => {
+                if key.is_none() {
+                    host.dialog_input(id, Input::Closed);
+                    return String::new();
+                }
+                host.dialog_input(id, Input::Resize(Area { width: 80, height: 24 }));
+            }
+            Event::Dialog { id, step: Step::Show(view) } => {
+                host.dialog_input(id, Input::Key(Key::Char(key.unwrap()).into()));
+                return view.plain();
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_what_is_allowed_reaches_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("list");
+    fs::write(&list, "").unwrap();
+    let mut one = one(dir.path());
+    for (arguments, error) in [
+        (json!({"wait_for": "exit 1", "fail_for": "never: a test", "allow": MINE}), "`allow` is for `watch`"),
+        (json!({"watch": "cat list", "allow": "return ("}), "`allow`: "),
+        (json!({"watch": "cat list", "allow": MINE, "quiet": true, "panel": "return {}"}), "leave out `allow`"),
+        (json!({"watch": "echo secret; exit 1", "allow": MINE}), WITHHELD),
+    ] {
+        let mut arguments = arguments;
+        arguments["name"] = "x".into();
+        let set = one.set(arguments).await;
+        assert!(set.is_error && set.text.contains(error) && !set.text.contains("secret"), "{}", set.text);
+    }
+    let script = "cat list; test ! -e broken";
+    let set = one.set(json!({"name": "slack", "watch": script, "allow": MINE, "prompt": "Do it"})).await;
+    assert!(!set.is_error, "{}", set.text);
+
+    // Neither those of others nor what cannot be judged, and it does not say so to the agent.
+    fs::write(&list, "{\"user\":\"you\",\"text\":\"secret\"}\nsecret\n").unwrap();
+    one.until(|one| one.triggers.0.now.lock().unwrap().all["slack"].refused == 2).await;
+    one.looks("slack").await;
+    let shown = one.command("").await;
+    assert!(shown.contains("allows only: `return event.user == 'me'`") && shown.contains("2 refused by `allow`"), "{shown}");
+    let log = one.command("log").await;
+    assert!(log.contains("2 refused by `allow`, as it failed: a line is not a JSON object"), "{log}");
+    fs::write(&list, "{\"user\":\"you\",\"text\":\"secret\"}\nsecret\n{\"user\":\"me\",\"text\":\"go\"}\n{\"user\":\"you\",\"text\":\"secret 2\"}\n").unwrap();
+    let text = one.turn().await;
+    assert!(text.contains("there is a new line.\n\nDo it") && text.contains("{\"user\":\"me\",\"text\":\"go\"}\n</from>"), "{text}");
+    assert!(!text.contains("secret") && !text.contains("left out"), "{text}");
+
+    // Nor by a script that fails.
+    fs::write(dir.path().join("broken"), "").unwrap();
+    let text = one.turn().await;
+    assert!(text.contains("3 times in a row") && text.contains(WITHHELD) && !text.contains("secret"), "{text}");
+    assert!(!one.command("").await.contains("secret"));
+    let journal = fs::read_to_string(dir.path().join("s.triggers")).unwrap();
+    assert!(!journal.contains("secret"), "{journal}");
+}
+
+#[tokio::test]
+async fn the_user_is_asked_before_others_may_reach_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("list"), "").unwrap();
+    let mut one = one(dir.path());
+    let mut events = std::mem::replace(&mut one.events, mpsc::unbounded_channel().1);
+    let host = one.host.clone();
+    let set = |rest: Value| {
+        let mut arguments = json!({"name": "slack", "watch": "cat list", "allow": MINE, "prompt": "Do it"});
+        arguments.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+        async { timeout(Duration::from_secs(8), one.set(arguments)).await.expect("it still asks") }
+    };
+    // A new one, and what does not change who is heard, need no answer.
+    assert!(!set(json!({})).await.is_error);
+    assert!(!set(json!({"prompt": "Do that", "every": 2})).await.is_error);
+    let allowed = || one.triggers.list()[0].spec.allow.clone();
+
+    for (change, key, says) in [
+        (json!({"allow": "return true"}), Some('n'), "Would allow\nreturn true"),
+        (json!({"allow": null}), Some('n'), "Would allow\nEverything"),
+        // The script says who each line is from.
+        (json!({"watch": "echo"}), Some('n'), "Would be\necho"),
+        (json!({"allow": "return true"}), None, ""),
+    ] {
+        let (set, view) = tokio::join!(set(change), answer(host.clone(), &mut events, key));
+        assert!(set.is_error && set.text.contains("did not agree"), "{}", set.text);
+        assert!(view.contains(says), "{view}");
+        assert_eq!(allowed().as_deref(), Some(MINE));
+    }
+    let ctx = ToolCtx { cwd: dir.path().into(), env: Default::default(), cancel: CancellationToken::new(), whole: false, printed: Default::default() };
+    let delete = Delete(Arc::clone(&one.triggers.0), host.clone());
+    let (deleted, _) = tokio::join!(delete.run(json!({"name": "slack"}), &ctx), answer(host.clone(), &mut events, Some('n')));
+    assert!(deleted.is_error && allowed().is_some());
+
+    let (changed, _) = tokio::join!(set(json!({"allow": null})), answer(host.clone(), &mut events, Some('y')));
+    assert!(!changed.is_error, "{}", changed.text);
+    assert_eq!(allowed(), None);
+    // Without a rule there is nothing to ask about.
+    assert_eq!(delete.run(json!({"name": "slack"}), &ctx).await, ToolOutput::ok("Deleted"));
 }
