@@ -322,8 +322,10 @@ async fn a_server_error_can_be_retried_and_a_bad_key_cannot() {
 
 #[tokio::test]
 async fn no_connection_is_told_from_a_broken_one() {
-    // Nobody listens there any more.
-    let url = format!("http://{}", TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap());
+    // Nobody listens there, and it is kept, as another test could get the port otherwise.
+    let taken = tokio::net::TcpSocket::new_v4().unwrap();
+    taken.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("http://{}", taken.local_addr().unwrap());
     let error = client("chatgpt", "gpt-6.2-sol", url).stream(request(vec![Message::user("hi")]), &mut |_| {}).await.unwrap_err();
     assert_eq!((error.retry, error.quick), (Retry::Online, true), "{error}");
 

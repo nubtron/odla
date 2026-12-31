@@ -56,6 +56,15 @@ pub(crate) fn read(path: &Path) -> io::Result<String> {
     Ok(text)
 }
 
+/// Write such a file for a test, whatever the umask lets others do to it and its directory.
+#[cfg(test)]
+pub(crate) fn write(path: impl AsRef<Path>, text: &str) {
+    #[cfg(unix)]
+    fs::set_permissions(path.as_ref().parent().unwrap(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let mut file = sys::private(fs::OpenOptions::new().write(true).create(true).truncate(true)).open(path).unwrap();
+    io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+}
+
 fn ours(about: &Metadata, path: &Path) -> io::Result<()> {
     let refuse = |why: String| Err(io::Error::new(ErrorKind::PermissionDenied, why));
     if !sys::owned_by_current_user(about) {
@@ -320,8 +329,8 @@ mod tests {
         }
 
         fn set(&self, init: &str, mcp: &str) {
-            fs::write(self.at("init.lua"), init).unwrap();
-            fs::write(self.at("mcp.json"), format!(r#"{{"mcpServers": {{{mcp}}}}}"#)).unwrap();
+            write(self.at("init.lua"), init);
+            write(self.at("mcp.json"), &format!(r#"{{"mcpServers": {{{mcp}}}}}"#));
         }
 
         fn at(&self, name: &str) -> PathBuf {
@@ -452,7 +461,7 @@ mod tests {
     #[test]
     fn what_cannot_be_read_approves_nothing() {
         let home = Home::new("reload.command = 'x'", "");
-        fs::write(home.at("approved.json"), "{").unwrap();
+        write(home.at("approved.json"), "{");
         assert!(home.changes().len() == 1 && home.settings()["reload"]["command"].is_null());
     }
 
