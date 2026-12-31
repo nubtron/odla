@@ -106,7 +106,7 @@ A text, a part, or a list of parts below each other:
 - `{fields = {{"Label", "value"}, ...}, title=, back=}`: values beside their labels.
 - `{chart=, series=, x=, y=, height=}`
 - `{banner = "good", title = "CI passed", text = "5 checks"}`: how something ended, on a colored background with a
-  big sign: `good` is green with a tick, `bad` red with an exclamation mark, `warn` yellow, `accent` blue. 5 rows.
+  big sign (in a wide pane, where the text fits beside it), and a small one before the title where there is no room for it: `good` is green with a tick, `bad` red with an exclamation mark, `warn` yellow, `accent` blue.
 
 ## Drawings
 
