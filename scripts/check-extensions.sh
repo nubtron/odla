@@ -55,6 +55,20 @@ ok "a panel while it works" "$(until_ 5 'done ██')" 1; ok "after the dialog"
 touch go; ok "the model gets the answers" "$(until_ 5 'SAID a-s-2-it is')" 1; ok "and the panel is gone" "$(gone 3 'done ██')" 0
 key 'lua:dialog("Loop"):next() dialog("Again")' Enter; until_ 5 'Loop · from' > /dev/null; key C-c
 ok "Ctrl+C closes it for good" "$(until_ 5 'already. Close it first\|user closed the dialog' > /dev/null; gone 3 'Loop · from')$(n 'Again · from')" 00
+cat > draw.lua <<'LUA'
+local ui = dialog("Draw")
+ui.show{{draw = {
+  {box = {x = 1, y = 1, w = 7, h = 3, style = "accent"}},
+  {text = {x = 9, y = 2, text = "hé", style = "#ff8800"}},
+  {rect = {x = 9, y = 3, w = 2, h = 1, char = "█", back = "#00ff00"}},
+  {button = {x = 2, y = 5, label = "go", style = "good"}},
+}}}
+local key = ui.next()
+ui.close()
+print("SAID drawn " .. tostring(key))
+LUA
+key 'lua:dofile("draw.lua")' Enter; ok "a draw is drawn" "$(until_ 5 '┌─────┐')$(until_ 5 'hé')" 11
+sleep .7; key Enter; ok "a draw answers a key" "$(until_ 5 'SAID drawn enter')" 1
 }
 
 fire(){

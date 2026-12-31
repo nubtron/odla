@@ -17,7 +17,7 @@ use tokio::time::timeout;
 use super::{Tool, ToolCtx, ToolOutput, ToolSpec, parse};
 use crate::dialog::{Choices, Dialog, Input, Key, Press, Shown, TextField};
 use crate::extension::{Host, parse_color};
-use crate::view::{Mood, Block, Chart, ChartKind, Color, Field, Line, Place, Series, Span, Style, View};
+use crate::view::{Content, Mood, Block, Chart, ChartKind, Color, Field, Line, Place, Series, Span, Style, View};
 
 pub const NAME: &str = "ui";
 /// How to use it in full, for `read`: most sessions never need that.
@@ -46,7 +46,7 @@ impl Tool for Ui {
                  - panel(key, view): show something near the prompt while the script runs, such as progress (a bar of what is done, \
                  a spark of a metric); without a view, close it. The user goes on typing while it is up, and it is gone when \
                  the script ends, so say in your reply what it showed.\n  \
-                 A view is text, or a list of parts such as {{markdown=}}, {{code=, language=}} or {{chart=\"line\", series=}}. \
+                 A view is text, or a list of parts such as {{markdown=}}, {{code=, language=}} , {{draw=}} or {{chart=\"line\", series=}}. \
                  Read {GUIDE_PATH} before you first use either: it also has how to draw and animate."
             ),
             parameters: json!({"type": "object", "properties": {"step": {"type": "string"}}, "required": ["step"]}),
@@ -401,6 +401,56 @@ struct Notice {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Draw {
+    draw: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DrawText {
+    x: usize,
+    y: usize,
+    text: String,
+    style: Option<String>,
+    back: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DrawBox {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    style: Option<String>,
+    back: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DrawRect {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    #[serde(rename = "char", default)]
+    fill: Option<String>,
+    style: Option<String>,
+    back: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DrawButton {
+    x: usize,
+    y: usize,
+    label: String,
+    style: Option<String>,
+    back: Option<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum Values {
     One(f64),
@@ -414,6 +464,9 @@ fn part(value: &Value) -> Result<Block, String> {
     if has("banner") {
         let Notice { banner: mood, title, text } = take("banner", value)?;
         return Ok(Block::Banner { mood, title, text });
+    }
+    if has("draw") {
+        return draw(value);
     }
     if value.is_string() || value.is_number() || has("text") {
         let text = text(value)?;
@@ -451,7 +504,7 @@ fn part(value: &Value) -> Result<Block, String> {
         let chart = Chart::new(chart, series.collect())?;
         return Ok(Block::Chart(Chart { x: x.unwrap_or_default(), y: y.unwrap_or_default(), height: height.unwrap_or(chart.height).clamp(4, 60), ..chart }));
     }
-    Err(format!("a part of a view is a text, or a table with text, line, markdown, code, fields, chart or banner, not {value}. See {GUIDE_PATH}"))
+    Err(format!("a part of a view is a text, or a table with text, line, markdown, code, fields, chart, banner or draw, not {value}. See {GUIDE_PATH}"))
 }
 
 fn take<T: DeserializeOwned>(what: &str, value: &Value) -> Result<T, String> {
@@ -489,7 +542,11 @@ fn span(text: &str, style: Style, link: Option<&str>) -> Span {
 }
 
 fn style(text: &Text) -> Result<Style, String> {
-    let mut style = match text.style.as_deref() {
+    style_of(text.style.as_deref(), text.back.as_deref())
+}
+
+fn style_of(style: Option<&str>, back: Option<&str>) -> Result<Style, String> {
+    let mut style = match style {
         None | Some("plain") => Style::PLAIN,
         Some("dim") => Style::DIM,
         Some("good") => Style::GOOD,
@@ -502,7 +559,7 @@ fn style(text: &Text) -> Result<Style, String> {
             format!("style is plain, dim, good, warn, bad, accent, strong, selected or a color like \"#a277d6\", not `{other}`")
         })?),
     };
-    if let Some(back) = &text.back {
+    if let Some(back) = back {
         style.back = color(back)?;
     }
     Ok(style)
@@ -512,6 +569,97 @@ fn color(text: &str) -> Result<Color, String> {
     text.starts_with('#').then(|| parse_color(text)).flatten().ok_or_else(|| format!("`{text}` is not a color like \"#a277d6\""))
 }
 
+/// A free-form grid for a script to draw in: text, boxes, filled rects and buttons
+/// at a column and row (from 1, at the top-left), in any colour. It becomes lines
+/// of styled spans that never wrap, so the front end draws it as given, cut at the
+/// width there is. Its size is what the parts ask for.
+fn draw(value: &Value) -> Result<Block, String> {
+    let Draw { draw: ops } = take("draw", value)?;
+    if ops.is_empty() {
+        return Err(format!("draw needs at least one of text, box, rect or button. See {GUIDE_PATH}"));
+    }
+    // (character, style) per cell, grown as parts reach further.
+    let mut cells: Vec<Vec<(char, Style)>> = Vec::new();
+    let put = |cells: &mut Vec<Vec<(char, Style)>>, x: usize, y: usize, ch: char, style: Style| {
+        while cells.len() < y {
+            cells.push(Vec::new());
+        }
+        let row = &mut cells[y - 1];
+        while row.len() < x {
+            row.push((' ', Style::PLAIN));
+        }
+        row[x - 1] = (ch, style);
+    };
+    let at = |x: usize, y: usize| -> Result<(), String> {
+        (x > 0 && y > 0).then_some(()).ok_or_else(|| format!("draw: x and y start at 1. See {GUIDE_PATH}"))
+    };
+    let size = |w: usize, h: usize, least: usize| -> Result<(), String> {
+        (w >= least && h >= least).then_some(()).ok_or_else(|| format!("draw: w and h are at least {least}. See {GUIDE_PATH}"))
+    };
+    for op in &ops {
+        if op.get("text").is_some() {
+            let op = take::<DrawText>("draw text", &op["text"])?;
+            at(op.x, op.y)?;
+            let style = style_of(op.style.as_deref(), op.back.as_deref())?;
+            for (i, ch) in op.text.chars().enumerate() {
+                put(&mut cells, op.x + i, op.y, ch, style);
+            }
+        } else if op.get("box").is_some() {
+            let op = take::<DrawBox>("draw box", &op["box"])?;
+            at(op.x, op.y)?;
+            size(op.w, op.h, 2)?;
+            let style = style_of(op.style.as_deref(), op.back.as_deref())?;
+            for x in op.x..op.x + op.w {
+                put(&mut cells, x, op.y, '─', style);
+                put(&mut cells, x, op.y + op.h - 1, '─', style);
+            }
+            for y in op.y..op.y + op.h {
+                put(&mut cells, op.x, y, '│', style);
+                put(&mut cells, op.x + op.w - 1, y, '│', style);
+            }
+            put(&mut cells, op.x, op.y, '┌', style);
+            put(&mut cells, op.x + op.w - 1, op.y, '┐', style);
+            put(&mut cells, op.x, op.y + op.h - 1, '└', style);
+            put(&mut cells, op.x + op.w - 1, op.y + op.h - 1, '┘', style);
+        } else if op.get("rect").is_some() {
+            let op = take::<DrawRect>("draw rect", &op["rect"])?;
+            at(op.x, op.y)?;
+            size(op.w, op.h, 1)?;
+            let style = style_of(op.style.as_deref(), op.back.as_deref())?;
+            let fill = op.fill.as_deref().and_then(|fill| fill.chars().next()).unwrap_or('█');
+            for y in op.y..op.y + op.h {
+                for x in op.x..op.x + op.w {
+                    put(&mut cells, x, y, fill, style);
+                }
+            }
+        } else if op.get("button").is_some() {
+            let op = take::<DrawButton>("draw button", &op["button"])?;
+            at(op.x, op.y)?;
+            let style = if op.style.is_none() && op.back.is_none() {
+                Style::SELECTED
+            } else {
+                style_of(op.style.as_deref(), op.back.as_deref())?
+            };
+            for (i, ch) in format!(" {} ", op.label).chars().enumerate() {
+                put(&mut cells, op.x + i, op.y, ch, style);
+            }
+        } else {
+            return Err(format!("a draw part is text, box, rect or button, not {op}. See {GUIDE_PATH}"));
+        }
+    }
+    // Neighbouring cells of one style become one span.
+    let lines = cells.iter().map(|row| {
+        let mut spans: Vec<Span> = Vec::new();
+        for (ch, style) in row {
+            match spans.last_mut() {
+                Some(Span { content: Content::Text(text), style: last, .. }) if *last == *style => text.push(*ch),
+                _ => spans.push(Span::new(ch.to_string(), *style)),
+            }
+        }
+        Line(spans)
+    }).collect();
+    Ok(Block::Lines { lines, wraps: false })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -541,13 +689,43 @@ mod tests {
     #[test]
     fn mistakes_say_what_is_wrong() {
         let error = |value| read(&value).unwrap_err();
-        assert!(error(json!({"txet": "a"})).contains("markdown, code, fields, chart or banner"));
+        assert!(error(json!({"txet": "a"})).contains("markdown, code, fields, chart, banner or draw"));
         assert!(error(json!({"code": "a", "lang": "sh"})).contains("lang"));
         assert!(error(json!({"text": "a", "style": "pink"})).contains("`pink`"));
         assert!(error(json!({"banner": "great", "title": "x"})).contains("great"));
         assert!(error(json!({"chart": "pie", "series": []})).contains("pie"));
         assert!(error(json!({"chart": "line", "series": []})).contains("no values"));
         assert!(error(json!("x".repeat(MAX_VIEW))).contains("256 KB"));
+    }
+
+    #[test]
+    fn a_draw_is_a_grid_of_styled_cells() {
+        let view = read(&json!({"draw": [
+            {"box": {"x": 1, "y": 1, "w": 5, "h": 3, "style": "accent"}},
+            {"text": {"x": 2, "y": 2, "text": "hi", "style": "#0a141e", "back": "#ff0000"}},
+            {"rect": {"x": 7, "y": 2, "w": 2, "h": 1, "char": "█", "back": "#00ff00"}},
+            {"button": {"x": 2, "y": 4, "label": "go"}},
+        ]})).unwrap();
+        let hi = Style { color: Color::Rgb(10, 20, 30), back: Color::Rgb(255, 0, 0), ..Style::PLAIN };
+        let rect = Style { back: Color::Rgb(0, 255, 0), ..Style::PLAIN };
+        assert_eq!(view, View::drawing(vec![
+            Line(vec![Span::new("┌───┐", Style::ACCENT)]),
+            Line(vec![
+                Span::new("│", Style::ACCENT), Span::new("hi", hi), Span::new(" ", Style::PLAIN),
+                Span::new("│", Style::ACCENT), Span::new(" ", Style::PLAIN), Span::new("██", rect),
+            ]),
+            Line(vec![Span::new("└───┘", Style::ACCENT)]),
+            Line(vec![Span::new(" ", Style::PLAIN), Span::new(" go ", Style::SELECTED)]),
+        ]));
+    }
+
+    #[test]
+    fn a_draw_says_what_is_wrong() {
+        let error = |value| read(&value).unwrap_err();
+        assert!(error(json!({"draw": [{"text": {"x": 0, "y": 1, "text": "a"}}]})).contains("start at 1"));
+        assert!(error(json!({"draw": [{"box": {"x": 1, "y": 1, "w": 1, "h": 3}}]})).contains("at least 2"));
+        assert!(error(json!({"draw": [{"circle": {"x": 1, "y": 1}}]})).contains("text, box, rect or button"));
+        assert!(error(json!({"draw": []})).contains("at least one"));
     }
 
     #[test]
