@@ -1042,7 +1042,14 @@ async fn another_extension_can_set_triggers() {
 
     // The same again, as at each start, does not take what came meanwhile for known.
     fs::write(&list, "a\nb\n").unwrap();
+    // Another process may have the journal open for a moment, as one just being started.
+    let held = fs::File::open(dir.path().join("s.triggers")).unwrap();
+    held.lock().unwrap();
     let mut second = one(dir.path());
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        drop(held);
+    });
     let other = second.host.named("other");
     assert_eq!(second.triggers.set(&other, "my list", watch.clone()).await.unwrap(), None);
     // It knows when the turn is over, and waits again.
@@ -1182,7 +1189,7 @@ async fn a_panel_follows_the_looks_and_stays_with_the_outcome() {
 
     // Also after odla slept or was closed, until the user goes on.
     let mut two = one(dir.path());
-    assert!(shown(&two)["ci"].ends_with("\nCI passed\nok"));
+    two.until(|one| shown(one).get("ci").is_some_and(|text| text.ends_with("\nCI passed\nok"))).await;
     user_goes_on(&two);
     assert!(shown(&two).is_empty());
 

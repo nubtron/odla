@@ -191,6 +191,8 @@ impl Triggers {
     /// Otherwise, returns the first look (if any), or an error if the script failed.
     pub async fn set(&self, host: &Host, name: &str, spec: Spec) -> anyhow::Result<Option<Outset>> {
         let name = name_for(host, name)?;
+        // Until then it is not known which there are, and one set again would count as new.
+        self.0.ensure_opened(&host.named(NAME)).await?;
         let cwd = {
             let now = self.0.now.lock().unwrap();
             if now.all.get(&name).is_some_and(|trigger| trigger.spec == spec) {
