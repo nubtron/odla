@@ -83,9 +83,9 @@ fn trust_is_for_the_repository_or_all_above_it() {
 fn a_prompt_waits_for_the_answer_which_can_change_later() {
     let home = repos();
     let term = open(&home, "one", &["-i", "hello"]);
-    term.shows(&[(ASKS, 1), ("│ hello", 0)]);
+    term.shows(&[(ASKS, 1), ("› hello", 0)]);
     term.keys(&format!("{}{ENTER}", DOWN.repeat(3)));
-    term.shows(&[("│ hello", 1), ("Instructions:", 0)]);
+    term.shows(&[("› hello", 1), ("Instructions:", 0)]);
     assert_eq!(saved(&home), [("one".into(), false)]);
     home.idle(&term, 1);
     term.keys("/theirs go\r");

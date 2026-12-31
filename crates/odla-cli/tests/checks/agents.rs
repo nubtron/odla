@@ -60,7 +60,7 @@ fn a_message_wakes_another() {
     tmux.say(MAIN, &format!("lua:print(agent_send(\"{other}\", \"ping from one\"))"));
     tmux.shows(&other, &[("ping from one", 1), ("not from the user (pane %0, session ", 1), ("LAST-LINE", 2)]);
     // For the call, and as printed.
-    tmux.shows(MAIN, &[("│ Delivered.", 2)]);
+    tmux.shows(MAIN, &[("  Delivered.", 2)]);
     tmux.replied(MAIN, 1);
     tmux.say(MAIN, "lua:print(pcall(agent_send, \"%77\", \"x\"))");
     tmux.shows(MAIN, &[("no open agent has the address `%77`", 2)]);
@@ -390,7 +390,7 @@ fn an_agent_can_have_the_conversation() {
     tmux.say(MAIN, "lua:print(agent(\"look again\", {fork = true}))");
     tmux.shows(MAIN, &[(REPORTS, 1)]);
     let child = tmux.of(MAIN).remove(0);
-    tmux.shows(&child, &[("│ remember the marmot", 1), ("You are another agent now", 1), ("│ look again", 1)]);
+    tmux.shows(&child, &[("› remember the marmot", 1), ("You are another agent now", 1), ("› look again", 1)]);
     // Its first request starts like the one in which its parent asked for it, for the cache.
     let all = tmux.home.mock.requests();
     let last = |request: &Value| request["messages"].as_array().unwrap().last().unwrap().clone();
@@ -522,7 +522,7 @@ fn agents_can_be_stopped_and_waited_for() {
     tmux.until("its pane closes", || tmux.of(MAIN).is_empty());
     tmux.answered(MAIN, "Stopped the agent in pane");
     tmux.say(MAIN, "lua:local id = scout([[lua:print(\"later\")]]) print(when_done(id, \"WAKE ME NOW\"))");
-    tmux.until("it wakes with its prompt", || tmux.text(MAIN).lines().any(|line| line.trim_end() == "● WAKE ME NOW"));
+    tmux.until("it wakes with its prompt", || tmux.text(MAIN).lines().any(|line| line.trim_end() == "◌ WAKE ME NOW"));
 }
 
 #[test]

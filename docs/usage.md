@@ -91,8 +91,17 @@ how to read branch markers.
 Shift+Enter needs a terminal that reports modified Enter keys. In tmux, use
 `set -s extended-keys on` and `set -s extended-keys-format csi-u`.
 
-The conversation uses the terminal's theme. **◆ You** and **● Odla** mark the
-start of a turn, with its local time. `├` marks a tool call, `╰` the answer, and a `┤` in the rail the start of a message that more follows.
+What you say stands on a band marked with `›`, with the local time at its edge. Below it,
+`·` marks each step: what the agent says before it calls tools. `▸` marks a call, `✗` one
+that failed, and `◌` work that comes back from the background or another pane. The answer
+follows after an empty line, without a mark.
+In compact view a step of one paragraph takes one line, cut at the end of a sentence or
+clause, with the time its calls took and, from 70 columns on, the tools they used. It
+moves into the scrollback when the next step starts. Leave compact view with **Ctrl+E** to
+read all of it. In a session that was opened again, a script counts as `lua` rather than as
+the tools it used.
+The conversation has the colors of the logo; the status line, notes and what extensions
+draw use the terminal's theme.
 The editor is marked by `›`, with the status line under it; on a short screen that line sheds the window size, directory and cost, keeping the model, effort and context share. Code blocks have
 colors in Lua, shell, Rust, Python, SQL, JSON, YAML, TOML, diffs, and languages like
 JavaScript, Go, C and Java.

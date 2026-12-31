@@ -18,7 +18,7 @@ fn the_welcome_stays_until_the_first_prompt() {
     term.shows(&[("› hello", 1), ("Recent sessions", 1)]);
     term.keys(ENTER);
     home.idle(&term, 1);
-    term.shows(&[("◆ You", 1), ("● Odla", 1), ("╰ Plan", 1), ("Recent sessions", 0)]);
+    term.shows(&[("› hello", 1), ("  Plan", 1), ("Recent sessions", 0)]);
     term.keys("/new\r");
     term.shows(&[("New session.", 1), ("╱╲╱╲╱", 2), ("╭───╮ ╭───┤", 2)]);
     drop(term);
@@ -45,9 +45,9 @@ fn text_is_wrapped_again_for_a_new_width() {
     term.until("at words", |grid| {
         grid.rows().lines().filter(|line| line.starts_with("  ") && line.ends_with("narrow pane")).count() == 2
     });
-    term.shows(&[("├ bash  printf", 1), ("│ hello", 1)]);
+    term.shows(&[("▸ bash  printf", 1), ("› hello", 1)]);
     term.resize(100, 24);
-    term.shows(&[(MODEL, 1), ("LAST-LINE", 2), ("├ bash  printf", 1), ("├ lua   print", 1), ("│ hello", 1)]);
+    term.shows(&[(MODEL, 1), ("LAST-LINE", 2), ("▸ bash  printf", 1), ("▸ lua   print", 1), ("› hello", 1)]);
 }
 
 #[test]
@@ -73,7 +73,7 @@ fn the_menu_completes_commands_and_skills() {
     term.shows(&[("/try-me  Tries it.", 1)]);
     term.keys("/ry-m\tnow\r");
     home.idle(&term, 1);
-    term.shows(&[("│ /try-me now", 1), ("SKILL-BODY", 0)]);
+    term.shows(&[("› /try-me now", 1), ("SKILL-BODY", 0)]);
     assert_eq!(home.logged("SKILL-BODY"), 1);
 }
 
@@ -120,7 +120,7 @@ fn a_prompt_can_be_put_aside() {
     term.keys("/effort low\r");
     term.shows(&[("flash 1M L ·", 1), ("› my draft", 1), ("prompt stashed", 0)]);
     term.keys(&format!("{stash}hello\r"));
-    term.shows(&[("│ hello", 1), ("› my draft", 1), ("prompt stashed", 0)]);
+    term.shows(&[("› hello", 1), ("› my draft", 1), ("prompt stashed", 0)]);
     home.idle(&term, 1);
     // It does not replace a prompt from the tree.
     term.keys(&stash);
@@ -145,11 +145,11 @@ fn a_failed_reply_can_be_asked_for_again() {
     term.keys("/retry\r");
     term.shows(&[("There is nothing to retry.", 1)]);
     term.keys("failonce please\r");
-    term.shows(&[("MOCK-FORBIDDEN", 1), ("│ failonce please", 1)]);
+    term.shows(&[("MOCK-FORBIDDEN", 1), ("› failonce please", 1)]);
     home.idle(&term, 0);
     term.keys("/retry\r");
     home.idle(&term, 1);
-    term.shows(&[("│ failonce please", 1), ("› retry", 0), ("LAST-LINE", 1)]);
+    term.shows(&[("› failonce please", 1), ("› retry", 0), ("LAST-LINE", 1)]);
     assert_eq!(home.logged("failonce please"), 1);
     term.keys("/retry\r");
     term.shows(&[("There is nothing to retry.", 2)]);
@@ -175,7 +175,7 @@ fn thinking_is_shown_when_asked_for() {
     term.keys("ponder on\r");
     term.shows(&[("more3 ", 1), ("First thought", 2), ("Second thought more0", 1)]);
     term.keys(&toggle);
-    term.shows(&[("First thought", 0), ("│ ponder", 2), ("thinking shown", 0)]);
+    term.shows(&[("First thought", 0), ("› ponder", 2), ("thinking shown", 0)]);
     term.lines("its last line, next to the spinner", 1, |line| line.starts_with(['◐', '◓', '◑', '◒']) && line.contains(" · Second thought"));
     term.keys(ESC);
     term.shows(&[("Stopped.", 1)]);
@@ -202,7 +202,7 @@ fn a_reply_can_be_answered_part_by_part() {
     term.keys("/reply\r");
     term.shows(&[("▌ Plan", 1)]);
     term.keys(&format!("{TAB}{TAB}first answer{TAB}second answer{ENTER}"));
-    term.shows(&[("│ > - first item", 1), ("│ first answer", 1), ("│ > - second", 1), ("│ second answer", 1), ("Enter sends all", 0)]);
+    term.shows(&[("› > - first item", 1), ("  first answer", 1), ("  > - second", 1), ("  second answer", 1), ("Enter sends all", 0)]);
     home.idle(&term, 2);
     assert_eq!(home.logged(r"narrow pane\n\nfirst answer\n\n> - second\n\nsecond answer"), 1);
 }
@@ -260,9 +260,9 @@ fn the_user_runs_commands() {
     let home = show_results();
     let term = home.open(&[]);
     term.keys("!echo to-the-model; exit 3\r");
-    term.shows(&[("● ! echo to-the-model", 1), ("│ to-the-model", 1), ("exit status: 3", 1), ("  Running", 0)]);
+    term.shows(&[("› ! echo to-the-model", 1), ("  to-the-model", 1), ("exit status: 3", 1), ("  Running", 0)]);
     term.keys("!!echo not-to-the-model\r");
-    term.shows(&[("● !! echo not-to-the-model", 1), ("│ not-to-the-model", 1)]);
+    term.shows(&[("› !! echo not-to-the-model", 1), ("  not-to-the-model", 1)]);
     assert_eq!((home.logged("<command-run-by-user>"), home.logged("not-to-the-model")), (1, 0));
     term.keys("!sleep 61\r");
     term.shows(&[("  Running", 1)]);
@@ -272,7 +272,7 @@ fn the_user_runs_commands() {
     term.keys("hello\r");
     term.shows(&[("⎈ hello", 1)]);
     term.keys(ESC);
-    term.shows(&[("[Cancelled]", 1), ("│ hello", 1), ("⎈ hello", 0)]);
+    term.shows(&[("[Cancelled]", 1), ("› hello", 1), ("⎈ hello", 0)]);
     home.idle(&term, 1);
 }
 
@@ -304,7 +304,7 @@ fn leaving_says_how_to_resume() {
     term.shows(&[("To resume this session:", 1), (MODEL, 0)]);
     assert!(term.grid().cursor_shown);
     let term = home.open(&["-c"]);
-    term.shows(&[("│ hello", 1), ("LAST-LINE", 1), ("╭───╮ ╭───┤", 0)]);
+    term.shows(&[("› hello", 1), ("LAST-LINE", 1), ("╭───╮ ╭───┤", 0)]);
 }
 
 /// The settings and the prompt that runs a command in `bash`: through a script, or as a
@@ -334,7 +334,7 @@ in_both_modes! {
 }
 
 fn is_result(line: &str) -> bool {
-    matches!(line.trim_end(), "│ 8" | "│ 9")
+    matches!(line.trim_end(), "  8" | "  9")
 }
 
 fn results(separate: bool) {
@@ -346,30 +346,30 @@ fn results(separate: bool) {
     term.keys("usetool\r");
     home.idle(&term, 1);
     term.keys("!echo of-the-user\r");
-    term.shows(&[("│ of-the-user", 1)]);
+    term.shows(&[("  of-the-user", 1)]);
     term.lines("results", each, is_result);
     term.keys(&format!("a draft{toggle}"));
     term.lines("results", 0, is_result);
-    term.shows(&[("├ bash  printf", 1), ("LAST-LINE", 1), ("› a draft", 1), ("│ of-the-user", 1)]);
+    term.shows(&[("▸ bash  printf", 1), ("LAST-LINE", 1), ("› a draft", 1), ("  of-the-user", 1)]);
     term.keys(&ctrl('c'));
     term.shows(&[("› a draft", 0)]);
     term.keys("usetool\r");
     home.idle(&term, 2);
-    term.shows(&[("├ bash  printf", 2), ("│ 9", 0), ("earlier lines", 0)]);
+    term.shows(&[("▸ bash  printf", 2), ("  9", 0), ("earlier lines", 0)]);
     term.keys(&toggle);
     term.lines("results", 2 * each, is_result);
-    term.shows(&[("├ bash  printf", 2), ("│ usetool", 2)]);
+    term.shows(&[("▸ bash  printf", 2), ("› usetool", 2)]);
     term.keys("slow one\r");
     term.shows(&[("word0 ", 1)]);
     term.keys(&toggle);
-    term.shows(&[("│ 9", 0), ("word0 ", 1)]);
+    term.shows(&[("  9", 0), ("word0 ", 1)]);
 }
 
 fn jobs(separate: bool) {
     let (home, call) = mode(separate);
     let term = home.start(home.interactive(&[]), 120, 40);
     term.keys(&call("until [ -e go ]; do sleep .02; done; echo job-is-over"));
-    term.shows(&[("├ bash  until", 1)]);
+    term.shows(&[("▸ bash  until", 1)]);
     term.keys("look at this\r");
     home.idle(&term, 1);
     assert_eq!(home.logged("goes on in the background as job 1, as a message came in"), 1);
@@ -385,7 +385,7 @@ fn jobs(separate: bool) {
     term.shows(&[(" · 1 job", 0)]);
     std::fs::remove_file(home.path("work/go")).unwrap();
     term.keys(&call("until [ -e go ]; do sleep .02; done"));
-    term.shows(&[("├ bash  until", 2)]);
+    term.shows(&[("▸ bash  until", 2)]);
     term.keys("and this\r");
     home.idle(&term, 3);
     term.keys("/reload\r");
@@ -416,33 +416,33 @@ fn compact(separate: bool) {
     let term = home.start(home.command(&["-m", "openrouter/z-ai/glm-5.3-flash"]), 80, 24);
     term.keys("usetool\r");
     home.idle(&term, 1);
-    let finished = |line: &str| line.starts_with("├ bash  until") || line.starts_with("├ lua   print");
+    let finished = |line: &str| line.starts_with("▸ bash  until") || line.starts_with("▸ lua   print");
     term.keys(&toggle);
-    term.shows(&[("├ bash  printf", 1), ("LAST-LINE", 1)]);
+    term.shows(&[("▸ bash  printf", 1), ("LAST-LINE", 1)]);
     term.keys("!echo of-the-user\r");
-    term.shows(&[("│ of-the-user", 1)]);
+    term.shows(&[("  of-the-user", 1)]);
     term.keys(&call("until [ -e go ]; do sleep .02; done; echo compact-over"));
-    term.shows(&[("├ bash  until", 1)]);
+    term.shows(&[("▸ bash  until", 1)]);
     term.keys(&format!("a draft{toggle}"));
-    term.shows(&[("├ bash  until", 1), ("› a draft", 1), ("├ bash  printf", 0), ("│ usetool", 1), ("LAST-LINE", 1), ("● ! echo of-the-user", 1), ("│ of-the-user", 1)]);
+    term.shows(&[("▸ bash  until", 1), ("› a draft", 1), ("▸ bash  printf", 0), ("› usetool", 1), ("LAST-LINE", 1), ("› ! echo of-the-user", 1), ("  of-the-user", 1)]);
     std::fs::write(home.path("work/go"), "").unwrap();
     home.idle(&term, 2);
     term.shows(&[("LAST-LINE", 2), ("› a draft", 1)]);
-    let printed = |line: &str| line.trim_end() == "│ compact-over";
+    let printed = |line: &str| line.trim_end() == "  compact-over";
     term.lines("what it printed", 0, printed);
     term.lines("the finished call, for a while", 1, finished);
     // The user's own commands stay too, with what they gave.
     term.keys(&ctrl('c'));
     term.shows(&[("› a draft", 0)]);
     term.keys("!!echo compact-ok\r");
-    term.shows(&[("● !! echo compact-ok", 1), ("│ compact-ok", 1)]);
+    term.shows(&[("› !! echo compact-ok", 1), ("  compact-ok", 1)]);
     // Errors are not hidden: a failed command stays, with what it gave.
     term.keys("!!echo compact-error; exit 3\r");
-    term.shows(&[("● !! echo compact-error", 1), ("│ compact-error", 1), ("exit status: 3", 1)]);
+    term.shows(&[("› !! echo compact-error", 1), ("  compact-error", 1), ("exit status: 3", 1)]);
     term.keys("/effort off\r");
     term.shows(&[("Use /effort minimal", 1)]);
     term.keys(&toggle);
-    term.shows(&[("├ bash  printf", 1), ("│ usetool", 1), ("LAST-LINE", 2)]);
+    term.shows(&[("▸ bash  printf", 1), ("› usetool", 1), ("LAST-LINE", 2)]);
     term.lines("what the finished call gave", if separate { 1 } else { 2 }, printed);
     term.keys(&toggle);
     term.keys("/clear\r");
@@ -457,7 +457,7 @@ fn compact(separate: bool) {
     term.shows(&[("Use the new ones", 0), (MODEL, 1)]);
     term.keys("usetool\r");
     home.idle(&term, 3);
-    term.shows(&[("├ bash  printf", 2)]);
+    term.shows(&[("▸ bash  printf", 2)]);
     term.keys(&toggle);
     term.until("what tools gave is hidden", |grid| !grid.all().lines().any(is_result));
 }
@@ -561,7 +561,7 @@ fn runaway(separate: bool) {
     term.keys("runaway tool input\r");
     term.shows(&[(&writes, 1)]);
     home.mock.release("runaway");
-    term.shows(&[("more than 256 KiB of tool arguments", 1), (&writes, 0), ("├ ", 0), ("LAST-LINE", 0)]);
+    term.shows(&[("more than 256 KiB of tool arguments", 1), (&writes, 0), ("▸ ", 0), ("LAST-LINE", 0)]);
     home.idle(&term, 0);
     term.keys("/retry\r");
     home.idle(&term, 1);
@@ -588,7 +588,7 @@ fn keys_can_be_set() {
     term.shows(&[("flash 1M L ·", 1), ("› one", 1)]);
     term.keys(&ctrl('s'));
     term.keys("\x1bg");
-    term.shows(&[("│ from-a-key", 1), ("› one", 1), ("prompt stashed", 0)]);
+    term.shows(&[("  from-a-key", 1), ("› one", 1), ("prompt stashed", 0)]);
     term.keys(&submit);
     home.idle(&term, 1);
     assert_eq!(home.logged(r"one\ntwo"), 1);
@@ -602,7 +602,7 @@ fn keys_can_be_set() {
     term.keys(&format!("/reply{submit}"));
     term.shows(&[("Ctrl+O sends all", 1)]);
     term.keys(&format!("an answer{submit}"));
-    term.shows(&[("│ an answer", 1), ("sends all", 0)]);
+    term.shows(&[("  an answer", 1), ("sends all", 0)]);
 }
 
 const PICKER: &str = r#"
@@ -771,20 +771,20 @@ fn a_session_is_open_in_one_odla_at_a_time() {
     term.keys(ENTER);
     term.shows(&[("Another odla has this session open", 1), ("Fork it", 1)]);
     term.keys(ENTER);
-    term.shows(&[("Fork it", 0), ("│ hello", 0)]);
+    term.shows(&[("Fork it", 0), ("› hello", 0)]);
     term.keys("/resume\r");
     term.shows(&[("Resume a session", 1)]);
     term.keys(ENTER);
     term.shows(&[("Fork it", 1)]);
     term.keys(&format!("{DOWN}{ENTER}"));
-    term.shows(&[("│ hello", 1), (&copy, 1)]);
+    term.shows(&[("› hello", 1), (&copy, 1)]);
     term.keys("in the fork\r");
     // The fork has the first reply too.
     home.idle(&term, 3);
     assert_eq!(home.logged("in the fork"), 1);
     assert!(!std::fs::read_to_string(&home.sessions()[0]).unwrap().contains("in the fork"));
     let term = home.open(&["--session", &id, "--fork"]);
-    term.shows(&[("│ hello", 1), (&copy, 1), ("in the fork", 0)]);
+    term.shows(&[("› hello", 1), (&copy, 1), ("in the fork", 0)]);
 }
 
 #[test]
@@ -800,14 +800,15 @@ fn the_tree_sums_up_a_branch_that_is_left() {
     term.keys(ESC);
     term.shows(&[("Session tree", 1)]);
     term.keys("FIRST PATH\r");
-    term.shows(&[("› first path", 1), ("Session tree", 0)]);
+    // In the conversation, and to edit.
+    term.shows(&[("› first path", 2), ("Session tree", 0)]);
     term.keys(&ctrl('c'));
     term.keys("third path\r");
     home.idle(&term, 3);
     term.keys("/tree\r");
     term.shows(&[("Session tree", 1)]);
     term.keys(&format!("other path{ALT_ENTER}"));
-    term.shows(&[("The branch you left was summed up.", 1), ("› other path", 1)]);
+    term.shows(&[("The branch you left was summed up.", 1), ("› other path", 2)]);
     assert_eq!(home.logged("[Summary of a branch"), 1);
     term.keys(&ctrl('c'));
     term.keys("/tree\r");

@@ -30,8 +30,8 @@ fn sleeps(term: &Term) {
 /// What a command of the user sees of the files and settings of odla.
 fn inherited(term: &Term, seen: usize) -> String {
     term.keys("!!echo files-$(ls /dev/fd | wc -l | tr -d ' ') sparing-$(env | grep -c MallocSpace)\r");
-    term.shows(&[("│ files-", seen)]);
-    term.grid().all().lines().rfind(|line| line.contains("│ files-")).unwrap().to_owned()
+    term.shows(&[("  files-", seen)]);
+    term.grid().all().lines().rfind(|line| line.contains("  files-")).unwrap().to_owned()
 }
 
 #[test]
@@ -50,7 +50,7 @@ fn a_key_wakes_it() {
     assert!(before.contains(" sparing-0"));
     sleeps(&term);
     term.keys("x");
-    term.shows(&[("› x", 1), ("│ hello", 1), ("LAST-LINE", 1), ("asleep", 0), ("glm-5.3-flash 1M", 1)]);
+    term.shows(&[("› x", 1), ("› hello", 1), ("LAST-LINE", 1), ("asleep", 0), ("glm-5.3-flash 1M", 1)]);
     assert!(!is_ghost(&term));
     term.keys("\x7f");
     term.keys("again\r");
@@ -64,9 +64,9 @@ fn a_key_wakes_it() {
     term.keys("\x7f");
     term.keys("usetool\r");
     home.idle(&term, 3);
-    term.shows(&[("│ 9", 0)]);
+    term.shows(&[("  9", 0)]);
     term.keys(&ctrl('o'));
-    term.until("results show again", |grid| grid.all().contains("│ 9"));
+    term.until("results show again", |grid| grid.all().contains("  9"));
     sleeps(&term);
     term.keys(&ctrl('d'));
     assert!(term.ends().success());
@@ -90,7 +90,7 @@ fn it_wraps_again_for_a_new_size_and_sleeps_on() {
     term.resize(70, 40);
     term.until("wrapped by odla", |grid| grid.rows().lines().any(|line| line.trim_end().ends_with("pane is")));
     eventually("it sleeps again", || is_ghost(&term));
-    term.shows(&[("│ hello", 1), ("LAST-LINE", 1), ("asleep", 1)]);
+    term.shows(&[("› hello", 1), ("LAST-LINE", 1), ("asleep", 1)]);
     term.keys("x");
     term.shows(&[("› x", 1), ("asleep", 0)]);
 }
@@ -148,7 +148,7 @@ fn a_mistake_in_the_settings_does_not_end_it() {
     sleeps(&term);
     home.settings("x = = 1");
     term.keys("x");
-    term.shows(&[("› x", 1), ("built-in settings instead", 1), ("│ hello", 1), ("LAST-LINE", 1)]);
+    term.shows(&[("› x", 1), ("built-in settings instead", 1), ("› hello", 1), ("LAST-LINE", 1)]);
     term.keys("\x7f");
     term.keys("again\r");
     home.idle(&term, 2);
@@ -168,7 +168,7 @@ fn keys_of_servers_are_kept() {
     let runs = || std::fs::read_to_string(home.path("runs")).unwrap().lines().count();
     term.keys(call);
     home.idle(&term, 1);
-    term.lines("the answer", 1, |line| line.trim_end() == "│ keyed");
+    term.lines("the answer", 1, |line| line.trim_end() == "  keyed");
     assert_eq!(runs(), 2);
     sleeps(&term);
     term.keys("x");
@@ -176,6 +176,6 @@ fn keys_of_servers_are_kept() {
     term.keys("\x7f");
     term.keys(call);
     home.idle(&term, 2);
-    term.lines("both answers", 2, |line| line.trim_end() == "│ keyed");
+    term.lines("both answers", 2, |line| line.trim_end() == "  keyed");
     assert_eq!(runs(), 2);
 }

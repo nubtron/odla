@@ -391,7 +391,7 @@ fn the_list_of_triggers_says_what_was_found() {
     file(&home, "status", "waiting for checks\n");
     let term = open(&home, &[]);
     term.keys("lua:print(trigger(\"ci\", {wait_for = \"cat status; exit 1\", fail_for = \"never: a status file cannot fail\"}))\r");
-    has(&term, &["If this shows a mistake, set it again", "│ waiting for checks"]);
+    has(&term, &["If this shows a mistake, set it again", "  waiting for checks"]);
     file(&home, "status", "waiting for review\n");
     term.shows(&[("• ci  waiting · waiting for review", 1)]);
     term.keys("/triggers\r");
@@ -416,7 +416,7 @@ fn an_extension_can_be_off() {
     term.shows(&[("The extension triggers is off", 1)]);
     term.keys("lua:print(\"is\", trigger)\r");
     home.idle(&term, 1);
-    term.lines("no trigger", 1, |line| line.starts_with("│ is ") && line.trim_end().ends_with(" nil"));
+    term.lines("no trigger", 1, |line| line.starts_with("  is ") && line.trim_end().ends_with(" nil"));
     term.keys("/trig");
     term.shows(&[("/trig", 1), ("List the triggers", 0)]);
     with("extensions.monitor = false").1.shows(&[("monitor is now part of triggers", 1)]);
@@ -478,11 +478,11 @@ fn the_exit_tool_closes_odla() {
     term.keys("lua:print(exit())\r");
     assert!(term.ends().success());
     assert_eq!(home.logged("Odla exits after the calls"), 1);
-    open(&home, &["-c"]).shows(&[("ended while", 0), ("│ lua:print(exit())", 1)]);
+    open(&home, &["-c"]).shows(&[("ended while", 0), ("› lua:print(exit())", 1)]);
     let (home, term) = with("extensions.exit = false");
     term.keys("lua:print(\"is\", exit)\r");
     home.idle(&term, 1);
-    term.lines("no exit", 1, |line| line.starts_with("│ is ") && line.trim_end().ends_with(" nil"));
+    term.lines("no exit", 1, |line| line.starts_with("  is ") && line.trim_end().ends_with(" nil"));
 }
 
 /// A home with a `gh` that only notes what it is asked.
@@ -577,7 +577,7 @@ fn what_is_typed_when_a_question_opens_does_not_answer_it() {
     let guarded = Guarded::new("{allowed = {}}");
     let term = guarded.open();
     term.keys(&format!("lua:bash(\"until [ -e go ]; do sleep .02; done\") print({})\r", pull("you/yours")));
-    term.shows(&[("├ bash  until", 1)]);
+    term.shows(&[("▸ bash  until", 1)]);
     term.keys("a draft");
     file(&guarded.0, "go", "");
     term.shows(&[(ASKS, 1)]);

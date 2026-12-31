@@ -13,6 +13,7 @@ mod editor;
 pub mod handover;
 mod keys;
 mod logo;
+mod look;
 mod lua;
 mod markdown;
 mod menu;
@@ -62,6 +63,7 @@ use crate::{Asked, Setup, context_window, model_infos, not_restored, open_page};
 use answers::Answers;
 use editor::Editor;
 use keys::{Action, Binding, Keys};
+use look::{BLUE, CORAL, GOLD};
 use menu::Menu;
 use picker::{Choice, Picker, ServerAction, ServerRow};
 use printed::{Item, Output, Printed, Row};
@@ -757,6 +759,8 @@ struct App {
     /// `reply` rendered up to its last finished block, kept so that drawing
     /// it again while it streams does not render the whole of it again.
     reply_shown: markdown::Growing,
+    /// When the agent last said something before its calls.
+    noted: Instant,
     /// The part of what the model thinks that is not printed yet.
     thought: String,
     /// What else it does, next to the spinner.
@@ -895,6 +899,7 @@ impl App {
             reflow_at: None,
             reply: String::new(),
             reply_shown: markdown::Growing::default(),
+            noted: Instant::now(),
             thought: String::new(),
             doing: None,
             tool_input: None,
@@ -1221,7 +1226,7 @@ impl App {
             });
             for (i, (title, age)) in recent.iter().enumerate() {
                 let link = if i + 1 == recent.len() { "╰─ " } else if i == 0 { "╭─ " } else { "├─ " };
-                rows.push(pair(Line::from(vec![Span::styled(link, Color::Cyan), Span::raw(title.clone())]), age));
+                rows.push(pair(Line::from(vec![Span::styled(link, BLUE), Span::raw(title.clone())]), age));
             }
             rows.push(Line::default());
             rows.push(Line::styled("Shortcuts", bold));
@@ -1259,6 +1264,7 @@ impl App {
         self.recent = if error { None } else { Some((name.clone(), about.clone(), Instant::now())) };
         // A call in a script is told by its id, `<script>/<number>`.
         let in_script = call.id.to_string().contains('/');
+        self.printed.worked(self.noted.elapsed());
         self.add(Item::Tool { name, about, dot, output, by_user: false, error, in_script, more: 0, told: false });
     }
 
@@ -1279,10 +1285,13 @@ impl App {
     fn add_reply(&mut self, text: String, shown: Option<String>, more: bool) {
         let shown = shown.map(|shown| clean(&shown));
         if !markdown::render(shown.as_ref().unwrap_or(&text), width()).is_empty() {
-            self.add(Item::Reply { text, shown, more });
+            if more {
+                self.noted = Instant::now();
+            }
+            self.add(Item::Reply { text, shown, more, work: Default::default() });
         } else if shown.is_some() {
             // An extension can hide a reply, but /reply still quotes the original.
-            self.add(Item::Reply { text, shown: Some(String::new()), more });
+            self.add(Item::Reply { text, shown: Some(String::new()), more, work: Default::default() });
         }
     }
 
@@ -1308,6 +1317,7 @@ impl App {
         if skipped > 0 {
             self.note(&format!("{skipped} earlier messages are not shown."), dim());
         }
+        let mut noted = None;
         for (at, (id, message)) in session.ids().iter().copied().zip(history).enumerate() {
             match message.as_ref() {
                 Message::User { content } => {
@@ -1359,7 +1369,15 @@ impl App {
                         markdown: &text, id, has_tool_calls: message.tool_calls().next().is_some(),
                         replay_before: Some(&history[..at]),
                     });
+                    if !text.is_empty() {
+                        noted = odla_core::session::time(id);
+                    }
                     self.add_reply(text, shown, message.tool_calls().next().is_some());
+                    // The next message has what the calls gave, and was made when they ended.
+                    let ended = session.ids().get(at + 1).and_then(|id| odla_core::session::time(*id));
+                    if let (Some(noted), Some(ended)) = (noted, ended) && message.tool_calls().next().is_some() {
+                        self.printed.worked(ended.duration_since(noted).unwrap_or_default());
+                    }
                     for call in message.tool_calls() {
                         let error = failed.iter().any(|id| *id == call.id.to_string());
                         let dot = if error { Style::new().fg(Color::Red) } else { Style::new() };
@@ -1377,7 +1395,9 @@ impl App {
         self.recent = None;
     }
 
+    /// What to print for good, with the last step: nothing more is added to it.
     fn take_done(&mut self) -> Vec<Line<'static>> {
+        self.done.extend(self.printed.release(width(), self.setup.shared.shows));
         std::mem::take(&mut self.done)
     }
 
@@ -1394,7 +1414,7 @@ impl App {
                 self.agent.send(Command::Dialog { id: open.id, input: DialogInput::Resize(area) });
             }
         }
-        let mut done = self.take_done();
+        let mut done = if self.working.is_some() { std::mem::take(&mut self.done) } else { self.take_done() };
         if self.reflow_at.is_some_and(|at| at <= Instant::now()) {
             self.reflow_at = None;
             // Before that, there is nothing to gain from clearing the terminal.
@@ -1446,29 +1466,32 @@ impl App {
     fn live(&mut self, width: usize, height: usize) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         let compact = self.setup.shared.shows.compact;
+        if self.working.is_some() {
+            lines.extend(self.printed.held_lines(width, self.setup.shared.shows));
+        }
         if !self.reply.is_empty() {
-            let body = self.reply_shown.render(&self.reply, printed::body_width(width), height);
-            lines.extend(printed::timeline(body, width, true, false));
+            self.reply_shown.gutter = printed::has_gutter(width);
+            lines.extend(self.reply_shown.render(&self.reply, width, height));
         }
         let thinks = self.setup.shared.shows.thinking && !compact;
         if thinks && !self.thought.trim().is_empty() {
             lines.extend(thought_lines(&self.thought, width));
         }
         for (call, about, since) in &self.running {
-            let mut call_lines = about_lines(odla_core::tools::lua::shown(call.function.name.as_str()), about, width, Style::new().fg(Color::Yellow), self.setup.shared.shows.results);
-            // How long this call has run, at the end of its last line when it fits there: several at once, as parallel calls and calls in a script are, each get theirs. On a full line it goes on its own row under the rail, not past the edge.
+            let mut call_lines = about_lines(odla_core::tools::lua::shown(call.function.name.as_str()), about, width, Style::new().fg(GOLD), self.setup.shared.shows.results);
+            // How long this call has run, at the end of its last line when it fits there: several at once, as parallel calls and calls in a script are, each get theirs. On a full line it goes on its own row, not past the edge.
             let ran = odla_core::duration::human(since.elapsed());
             if let Some(last) = call_lines.last_mut()
                 && last.width() + 1 + ran.len() <= width
             {
                 last.spans.push(Span::styled(format!(" {ran}"), dim()));
             } else {
-                call_lines.push(Line::styled(format!("│ {ran}"), dim()));
+                call_lines.push(Line::styled(format!("  {ran}"), dim()));
             }
             lines.extend(call_lines);
         }
         if let Some((command, tell)) = &self.shell {
-            lines.extend(about_lines(mark(*tell), &View::code("sh", command.as_str()).shortened(LINE_CHARS), width, Style::new().fg(Color::Yellow), self.setup.shared.shows.results));
+            lines.extend(about_lines(mark(*tell), &View::code("sh", command.as_str()).shortened(LINE_CHARS), width, Style::new().fg(GOLD), self.setup.shared.shows.results));
             lines.push(Line::styled("  Running", dim()));
         }
         self.recent_at = None;
@@ -1485,7 +1508,7 @@ impl App {
                 PromptKind::Steering => "⎈",
                 PromptKind::FollowUp | PromptKind::Wake => "⏳",
             };
-            lines.extend(prompt_lines(&format!("{label} {prompt}"), width, dim(), &[Span::raw("  ")]));
+            lines.extend(prompt_lines(&format!("{label} {prompt}"), width, dim(), dim(), &[Span::raw("  ")]));
         }
         // The turn is over but a job goes on and will wake the agent: say so,
         // where the idle prompt alone would look like nothing is left to come.
@@ -1514,7 +1537,7 @@ impl App {
                 lines.push(cut(Line::styled(text, Style::new().fg(Color::Yellow)), width));
                 return lines;
             }
-            let yellow = Style::new().fg(Color::Yellow);
+            let yellow = Style::new().fg(GOLD);
             let ids: Vec<String> = self.running.iter().map(|(call, _, _)| call.id.to_string()).collect();
             let mut spans = spinners(frame, &ids, &self.setup.shared.host.held_up());
             spans.push(Span::styled(format!(" {}", duration::human(elapsed)), yellow));
@@ -1592,7 +1615,7 @@ impl App {
         let short = height < editor.len() + below.len() + 6;
         lines.extend(self.parked_lines(width, height.saturating_sub(editor.len() + below.len() + 2)));
         for (at, line) in editor.into_iter().enumerate() {
-            let mut spans = vec![Span::styled(if at == 0 { "› " } else { "  " }, Color::Cyan)];
+            let mut spans = vec![Span::styled(if at == 0 { "› " } else { "  " }, GOLD)];
             spans.extend(line.spans);
             if at == 0 && self.editor.is_empty() {
                 let hint = if self.working.is_some() { "Steer odla…" } else { "Ask odla…" };
@@ -2689,11 +2712,11 @@ fn cut(line: Line<'static>, width: usize) -> Line<'static> {
     row
 }
 
-fn prompt_lines(prompt: &str, width: usize, style: Style, hang: &[Span<'static>]) -> Vec<Line<'static>> {
+fn prompt_lines(prompt: &str, width: usize, style: Style, quoted: Style, hang: &[Span<'static>]) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     for line in clean(prompt).lines() {
         // Quotes, as from /reply, stand back behind what the user says.
-        let style = if line.starts_with('>') { dim() } else { style };
+        let style = if line.starts_with('>') { quoted } else { style };
         lines.extend(wrap(&Line::styled(line.to_owned(), style), width, hang));
     }
     lines
@@ -2715,7 +2738,7 @@ fn reply_markdown(message: &AssistantMessage) -> String {
 
 /// What the model thinks, to tell apart from what it says.
 fn thought_lines(text: &str, width: usize) -> Vec<Line<'static>> {
-    let mut lines = printed::timeline(markdown::render(text, printed::body_width(width)), width, true, false);
+    let mut lines = markdown::render_beside(text, width, printed::has_gutter(width));
     for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
         span.style = span.style.patch(dim().add_modifier(Modifier::ITALIC));
     }
@@ -2729,11 +2752,17 @@ fn mark(tell: bool) -> &'static str {
 
 /// A call: its name, and what the tool shows of it.
 fn about_lines(name: &str, about: &View, width: usize, dot: Style, results: bool) -> Vec<Line<'static>> {
-    // What follows a tool row goes on under the rail, as the reply above it does, aligned with the name.
-    let hang = [Span::styled("│ ", dim())];
+    // What follows a tool row is aligned with the name.
+    let hang = [Span::raw("  ")];
     let mut lines = Vec::new();
     let mut parts = view::parts(about, width.saturating_sub(2).max(1));
-    let mark = Span::styled(if name.starts_with('!') { "● " } else { "├ " }, dot);
+    // A failure has a mark of its own, not only a color. A call that went well is quiet.
+    let failed = dot.fg == Some(Color::Red);
+    let mark = match name.starts_with('!') {
+        true => Span::styled("› ", if failed { dot } else { dot.fg(GOLD) }),
+        false if failed => Span::styled("✗ ", dot.fg(CORAL)),
+        false => Span::styled("▸ ", if dot.fg == Some(GOLD) { dot } else { dim() }),
+    };
     // A drawing has to stay in one piece, so it goes below the name.
     let drawn = parts.iter().any(|(_, wraps)| !wraps);
     if parts.is_empty() || drawn {
@@ -2744,7 +2773,7 @@ fn about_lines(name: &str, about: &View, width: usize, dot: Style, results: bool
         if at == 0 {
             // Names stand in a column, as in the concept: padded to six, with a space after a longer one. A user's own command ("!" or "!!") is not padded.
             let field = if name.starts_with('!') || name.len() >= 6 { format!("{name} ") } else { format!("{name:<6}") };
-            let name = Span::styled(if line.spans.is_empty() { name.to_owned() } else { field }, dim());
+            let name = Span::styled(if line.spans.is_empty() { name.to_owned() } else { field }, if dot == dim() { dot } else { dot.fg(BLUE) });
             line.spans.splice(0..0, [mark.clone(), name]);
         } else {
             line.spans.insert(0, hang[0].clone());
@@ -2758,7 +2787,7 @@ fn about_lines(name: &str, about: &View, width: usize, dot: Style, results: bool
             lines.truncate(most);
             // Hidden results hide even the …: nothing stands in for what is not there.
             if results {
-                lines.push(Line::styled("│ …", dim()));
+                lines.push(Line::styled("  …", dim()));
             }
             break;
         }
