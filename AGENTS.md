@@ -62,13 +62,8 @@ has another branch: install only from the main checkout.
 Do not make release builds (`cargo build --release`, `cargo publish-local`): they
 take minutes, more when several sessions build at once. They are for `/reload`,
 and for when the user asks for a release. The debug build is enough for the
-checks: after an edit it takes seconds on a fast machine, the first in a slot
-longer. Name sections to run only those:
-
-```sh
-cargo build && scripts/check-tui.sh target/debug/odla
-scripts/check-tui.sh target/debug/odla tree         # or: separate tree
-```
+tests: after an edit it takes seconds on a fast machine, the first in a slot
+longer.
 
 If linking takes seconds on Linux, install mold and set it in `~/.cargo/config.toml` of
 that machine, not here, as builds fail where it is missing. All Rust projects there then
@@ -79,8 +74,8 @@ use it, and `RUSTFLAGS` in the environment turns it off:
 rustflags = ["-Clink-arg=-fuse-ld=mold"]
 ```
 
-When asked to reload, only reload: call `reload` at once, without running tests,
-clippy or the check scripts first. The build of the reload shows whether it compiles.
+When asked to reload, only reload: call `reload` at once, without running tests
+or clippy first. The build of the reload shows whether it compiles.
 
 While you edit, run only clippy: it compiles nothing to machine code and links
 nothing, which is what takes long on some machines. Then run these once, before
@@ -89,25 +84,12 @@ saying that a change is done:
 ```sh
 cargo clippy --all-targets --message-format=short   # no warnings
 cargo test
-cargo build                                   # `cargo test` does not build the program
-scripts/check-tui.sh target/debug/odla        # the interface, in its own tmux
-scripts/check-tui.sh target/debug/odla separate   # when tools are concerned
-scripts/check-tmux.sh target/debug/odla       # when tmux is concerned
-scripts/check-trust.sh target/debug/odla      # when AGENTS.md files, skills or approving settings are concerned
-scripts/check-agents.sh target/debug/odla     # when messages between odlas are concerned
-scripts/check-decide.sh target/debug/odla     # when `decide` is concerned
-scripts/check-session.sh target/debug/odla    # when `history`, `status`, `ask` or `compact` is concerned
-scripts/check-sleep.sh target/debug/odla      # when starting, sockets or `odla-ghost` are concerned
-scripts/check-mcp.sh target/debug/odla        # when MCP servers are concerned
-scripts/check-extensions.sh target/debug/odla # when extensions are concerned
-scripts/check-all.sh target/debug/odla      # all of them at once, when everything is concerned
 ```
 
-Only these need an optimised build, with the profile of `/reload-quick`:
+Only this needs an optimised build, with the profile of `/reload-quick`:
 
 ```sh
 cargo build --profile quick
-scripts/check-tui.sh target/quick/odla reload reload-tool   # when reloading is concerned
 scripts/measure-memory.sh target/quick/odla   # when memory may change; its limits are
                                                 # loose, so compare with the same profile
 ```
@@ -116,25 +98,20 @@ Clippy gives all warnings at once, one per line in that format. Read the whole l
 without `head` or `tail`, fix everything on it, and only then run it again. Errors can
 hide those of the crates that depend on the broken one, so then a second list may come.
 
-The scripts can run at the same time, so start those you need together once the build is
-done. Not the `cargo` commands: they wait for each other's lock. In odla:
+The tests in `crates/odla-cli/tests/checks` run the built program: each has a home, a
+terminal and a mock server of its own, and uses no quota. Name a part to run only that:
 
-```lua
-local o = {cwd = "<slot>", timeout = 600}
-for _, r in ipairs(parallel(
-  {bash, "scripts/check-tui.sh target/debug/odla", o},
-  {bash, "scripts/check-tui.sh target/debug/odla separate", o},
-  {bash, "scripts/check-mcp.sh target/debug/odla", o})) do
-  print(select(2, r.output:gsub("PASS", "")), r.output:match("FAIL.*") or "no FAIL")
-end
+```sh
+cargo test -p odla --test checks                      # all of them, in seconds
+cargo test -p odla --test checks mcp::                # or acp, agents, builds (/reload), chat (the
+                                                      # interface), extensions, once (`odla "..."`),
+                                                      # panes (tmux), sleep, trust
 ```
 
-They print PASS or FAIL for each
-check and always exit with the same status, so read their output. With a debug
-build, a stand-in for Cargo does the reload. In it, wait for what should
-appear (`ok`, `await`, `idle`) rather than sleep. The scripts use a mock server
-and no quota. Do not send prompts to a real model from a test or script without
-asking.
+One that fails shows what its terminal had. In a new one, wait for what should appear
+(`shows`, `until`, `idle`) rather than sleep, and have the mock wait (`release`) for what
+is to happen during a reply. `agents` and `panes` need tmux. Do not send prompts to a real
+model from a test or script without asking.
 
 `bash` in `odla "..."` stops after 120 seconds unless it is given a longer `timeout`;
 the first build in a new worktree may need one.

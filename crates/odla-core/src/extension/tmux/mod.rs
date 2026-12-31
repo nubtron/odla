@@ -210,6 +210,8 @@ fn is_id(pane: &str) -> bool {
 }
 
 fn read_pane(line: &str) -> Option<Pane> {
+    // Some versions of tmux, 3.5 for one, write control characters as octal numbers.
+    let line = line.replace("\\037", "\x1f");
     let fields: Vec<_> = line.splitn(11, '\x1f').collect();
     let [id, group, owner, seen, visible, dead, pid, status, result, label, topic] = fields[..] else { return None };
     let result = match result.split_once(' ') {
@@ -388,6 +390,16 @@ mod tests {
         assert_eq!(jobs_name("odla/jobs"), "odla/jobs");
         assert_eq!(window_named("@1 main\n@2 main/jobs\n@3 other", "main/jobs"), Some("@2"));
         assert_eq!(window_named("@1 main\n@3 other", "main/jobs"), None);
+    }
+
+    #[test]
+    fn a_pane_is_read_however_tmux_writes_its_separators() {
+        for separator in ["\x1f", "\\037"] {
+            let line = ["%3", "$0", "%0", "17", "1", "0", "42", "ready", "done /a b", "agent x", "a topic"].join(separator);
+            let pane = read_pane(&line).unwrap();
+            assert_eq!((pane.id.as_str(), pane.owner.as_deref(), pane.pid, pane.topic.as_deref()), ("%3", Some("%0"), Some(42), Some("a topic")));
+            assert!(pane.running && matches!(pane.result, Some(PaneResult::Done(_))));
+        }
     }
 
     #[test]

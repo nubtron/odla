@@ -34,11 +34,12 @@
   - `acp`: the Agent Client Protocol front end (`odla acp`), for clients such as Zed and bb
   - `bin/odla-ghost`: a program of its own that waits in the place of an idle odla, and
     becomes odla again. It uses only the standard library and libc, to stay at 1 MB
-- `scripts`: checks of the built program: the interface in tmux, and memory use
+  - `tests/checks`: tests that run the built program in a terminal, or in a tmux of
+    their own, against a server that stands in for a provider
+- `scripts`: the slots to work in, memory use, and what decision models answered
 
 ## CI
 
 GitHub Actions runs Clippy and the workspace tests on Linux for pushes to
 `main` and pull requests targeting `main`. PRs can reuse the compiled dependency
-cache from `main`; only pushes to `main` save it. The tmux checks still run
-locally against a debug build.
+cache from `main`; only pushes to `main` save it.

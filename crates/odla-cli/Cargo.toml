@@ -25,3 +25,8 @@ serde = { version = "1.0.230", features = ["derive"] }
 tokio = { version = "1.55.0", features = ["rt", "macros", "io-std", "process", "signal", "time"] }
 unicode-segmentation = "1.14.0"
 unicode-width = "0.2.3"
+
+# For the server that stands in for one to sign in to. odla-core has them already.
+[dev-dependencies]
+base64 = "0.23.1"
+sha2 = "0.10"
