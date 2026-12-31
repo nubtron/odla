@@ -165,7 +165,8 @@ checks with `ui.snapshot()` that a view is not clipped before asking, and keeps 
 anything clickable still, so a click lands where it was drawn. Whatever a panel showed, the reply
 afterwards says, as a panel is gone when its script ends.
 
-The keys you press cost no turns, and the model sees only what the script returns. While a
+The keys you press cost no turns, and the model sees what the script returns, plus one
+line about the dialog: its size, views, keys, how it ended and what was clipped. While a
 dialog is open, the script does not become a [job](usage.md#long-calls). Its first line says that
 it is from the agent's script, unlike the questions of odla itself. Ctrl+C closes it, and that
 script cannot open another. What a script opened goes when it ends or is stopped.

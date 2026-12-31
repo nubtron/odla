@@ -92,7 +92,9 @@ fn rows(chart: &Chart, width: usize, draw: fn(&Series, f64, usize) -> String) ->
     let names: Vec<String> = chart.series.iter().map(|series| name(&series.name)).collect();
     let largest = chart.series.iter().filter_map(Series::last).fold(0.0, |most: f64, value| most.max(value.abs()));
     let values: Vec<String> = chart.series.iter().map(|series| series.last().map_or_else(String::new, |value| number(value, value))).collect();
-    let before = names.iter().map(|name| columns(name)).max().unwrap_or(0).min(width / 3);
+    // Half the width at most for names, so a long one is not cut while there is
+    // still room for a bar.
+    let before = names.iter().map(|name| columns(name)).max().unwrap_or(0).min(width / 2);
     let after = values.iter().map(String::len).max().unwrap_or(0);
     let room = width.saturating_sub(before + after + 2);
     chart.series.iter().zip(names).zip(values).enumerate().map(|(at, ((series, name), value))| {
@@ -141,6 +143,12 @@ mod tests {
     fn bars_are_as_long_as_their_values() {
         let bars = chart(ChartKind::Bar, &[("core", &[8.0]), ("c\x1b[2Jli", &[1.0]), ("less", &[-4.0])]);
         assert_eq!(text(&lines(&bars, 16, 99)), ["core ████████ 8", "cli  █ 1", "less ████ -4"]);
+    }
+
+    #[test]
+    fn a_long_name_is_not_cut_while_there_is_room() {
+        let bars = chart(ChartKind::Bar, &[("a long series name", &[8.0])]);
+        assert_eq!(text(&lines(&bars, 40, 99)), [format!("a long series name {} 8", "█".repeat(19))]);
     }
 
     #[test]

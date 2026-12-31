@@ -51,6 +51,8 @@ Keep what was answered so far, and return it also when the user quits halfway.
 
 One dialog can be open at a time. There is none in `odla "..."` or for a scout.
 
+What a script using a dialog prints ends with one line about it, so you can tell what happened without opening another dialog: its size, how many views it showed, the keys and answers the user gave, how it ended, and whether the last view it drew was clipped. For example: `[dialog "Pick" 40x44, 2 views, keys: down, enter, ended: the script closed it, last view 12 lines, clipped 0 rows, 1 cols]`.
+
 ## A panel
 
 ```lua

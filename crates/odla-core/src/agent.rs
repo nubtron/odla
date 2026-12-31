@@ -1511,6 +1511,13 @@ impl Caller {
                     }
                     output.text += &note;
                 }
+                if let Some(note) = screen.lock().await.diagnostics() {
+                    if !output.text.is_empty() && !output.text.ends_with('\n') {
+                        output.text.push('\n');
+                    }
+                    output.text += &note;
+                    output.text.push('\n');
+                }
                 output
             });
             lua::joined(join_all(runs).await)

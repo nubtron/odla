@@ -155,6 +155,20 @@ mod tests {
     }
 
     #[test]
+    fn a_long_title_wraps_instead_of_being_cut() {
+        let title = odla_core::view::Line(vec![odla_core::view::Span::new(
+            "◆ a title that is much too long for a narrow dialog · from the agent's script",
+            odla_core::view::Style::STRONG,
+        )]);
+        let open = Open { view: View::from(title), ..Open::new(1, area(30, 12)) };
+        let lines: Vec<String> = open.lines().iter().map(Line::to_string).collect();
+        assert!(lines.len() >= 2, "{lines:?}");
+        assert!(lines.iter().all(|line| line.chars().count() <= 30), "{lines:?}");
+        assert_eq!(lines.concat().replace(' ', ""), "◆atitlethatismuchtoolongforanarrowdialog·fromtheagent'sscript");
+        assert_eq!(open.snapshot(&open.lines()).clipped_cols, 0);
+    }
+
+    #[test]
     fn a_snapshot_says_what_was_cut() {
         let view = View::drawing(vec!["0123456789ABCDEF".into(), "x".into(), "y".into(), "z".into(), "w".into(), "v".into()]);
         let open = Open { view, ..Open::new(1, area(10, 4)) };

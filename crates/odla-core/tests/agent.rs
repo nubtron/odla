@@ -2169,6 +2169,7 @@ async fn a_script_can_be_an_interface() {
     assert_eq!(outcome, Outcome::Done);
     let text = result(&t.saved()[2]).0;
     assert!(text.contains("space\t3\txy\t80\t19\ttimeout") && text.contains("false") && text.contains("the dialog is closed"), "{text}");
+    assert!(text.contains("[dialog \"Pick\" 80x19, 1 view, keys: space, choose 3, input, timeout, ended: the script closed it]"), "{text}");
     assert!(!text.contains("one after another"), "{text}");
     // Its steps are no calls: the script itself started before the dialog.
     assert!(!events.iter().any(|event| matches!(event, Event::ToolStart(_))));
@@ -2245,6 +2246,7 @@ async fn a_script_can_see_what_was_drawn() {
     assert_eq!(outcome, Outcome::Done);
     let text = result(&t.saved()[2]).0;
     assert!(text.contains("snap=2,1,two") && text.contains("next=q,2"), "{text}");
+    assert!(text.contains("[dialog \"See\" 80x19, 1 view, keys: q, ended: the script closed it, last view 3 lines, clipped 2 rows, 1 cols]"), "{text}");
 }
 
 #[tokio::test]
@@ -2260,6 +2262,8 @@ async fn what_a_script_shows_goes_with_it() {
     }).collect();
     // `a` may have been closed before the dialog came.
     assert_eq!(left.last(), Some(&"b"));
+    let text = result(&t.saved()[2]).0;
+    assert!(text.contains("[dialog 80x19, 1 view, ended: the script ended while the dialog was open]"), "{text}");
 }
 
 #[tokio::test]
@@ -2271,6 +2275,7 @@ async fn a_user_who_closes_a_dialog_gets_no_other() {
     assert_eq!(t.until_idle().await.1, Outcome::Done);
     let text = result(&t.saved()[2]).0;
     assert!(text.starts_with("nil") && text.matches("the user closed the dialog").count() == 2, "{text}");
+    assert!(text.contains(", ended: the user pressed Ctrl+C"), "{text}");
 }
 
 #[tokio::test]

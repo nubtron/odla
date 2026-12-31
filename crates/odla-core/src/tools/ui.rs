@@ -87,6 +87,39 @@ enum Where {
     Below,
 }
 
+/// The most keys and answers kept for the report of a dialog.
+const MOST_INPUTS: usize = 20;
+
+/// What a script's dialog did, told to the model at the end of the script, so it
+/// does not have to open another one to find out.
+#[derive(Default)]
+struct Report {
+    title: String,
+    opened: bool,
+    /// Width and rows, as `ui.width` and `ui.height` see them.
+    size: Option<(usize, usize)>,
+    views: usize,
+    /// The keys and answers the user gave, the newest kept.
+    inputs: Vec<String>,
+    inputs_total: usize,
+    /// How the dialog ended, when the script or the user ended it.
+    ended: Option<&'static str>,
+    /// What the front end last said it drew.
+    shown: Option<Shown>,
+    /// Why no dialog could be opened.
+    failed: Option<String>,
+}
+
+impl Report {
+    fn input(&mut self, what: String) {
+        self.inputs_total += 1;
+        if self.inputs.len() == MOST_INPUTS {
+            self.inputs.remove(0);
+        }
+        self.inputs.push(what);
+    }
+}
+
 /// What one script has open.
 pub(crate) struct Screen {
     host: Host,
@@ -96,13 +129,14 @@ pub(crate) struct Screen {
     /// The user closed one, and does not get another from this script.
     refused: bool,
     panels: BTreeSet<String>,
+    report: Report,
 }
 
 impl Screen {
     pub fn new(host: Host) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        Self { host, id, title: String::new(), dialog: None, refused: false, panels: BTreeSet::new() }
+        Self { host, id, title: String::new(), dialog: None, refused: false, panels: BTreeSet::new(), report: Report::default() }
     }
 
     pub async fn run(&mut self, arguments: Value) -> ToolOutput {
@@ -129,14 +163,19 @@ impl Screen {
                 self.dialog = self.host.dialog().await;
                 self.refused = self.dialog.is_none();
                 if self.refused {
-                    return Err("there is nobody to ask, or the user closed the dialog".into());
+                    let why = "there is nobody to ask, or the user closed the dialog";
+                    self.report.failed = Some(why.into());
+                    return Err(why.into());
                 }
                 self.title = title.unwrap_or_default();
+                self.report.opened = true;
+                self.report.title = self.title.clone();
                 self.data(json!({}))
             }
             Step::Show { view } => {
                 let view = self.framed(Some(&view))?;
                 self.open()?.show(view);
+                self.report.views += 1;
                 self.data(json!({}))
             }
             Step::Next { timeout: seconds } => {
@@ -148,7 +187,11 @@ impl Screen {
                             Ok(input) => input,
                             Err(_) => {
                                 let mut got = json!({"key": "timeout"});
-                                if let Some(shown) = dialog.shown() { got["shown"] = shown_json(&shown, false); }
+                                if let Some(shown) = dialog.shown() {
+                                    self.report.shown = Some(shown.clone());
+                                    got["shown"] = shown_json(&shown, false);
+                                }
+                                self.report.input("timeout".into());
                                 return self.data(got);
                             }
                         }
@@ -156,17 +199,31 @@ impl Screen {
                     None => dialog.next().await,
                 };
                 let shown = dialog.shown();
+                if let Some(shown) = &shown {
+                    self.report.shown = Some(shown.clone());
+                }
                 let mut got = match input {
-                    Input::Key(press) => json!({"key": name(press)}),
-                    Input::Paste(text) => json!({"key": "paste", "text": text}),
+                    Input::Key(press) => {
+                        let key = name(press);
+                        self.report.input(key.clone());
+                        json!({"key": key})
+                    }
+                    Input::Paste(text) => {
+                        self.report.input("paste".into());
+                        json!({"key": "paste", "text": text})
+                    }
                     // Lua counts from 1, as `choose` does.
-                    Input::Click { x, y } => json!({"key": "click", "x": x + 1, "y": y + 1}),
+                    Input::Click { x, y } => {
+                        self.report.input("click".into());
+                        json!({"key": "click", "x": x + 1, "y": y + 1})
+                    }
                     Input::Resize(_) => json!({"key": "resize"}),
                     // The host keeps these for `shown` and never delivers one;
                     // this arm is only here so the match is whole.
                     Input::Shown(_) => json!({}),
                     Input::Closed => {
                         self.refused = true;
+                        self.report.ended = Some("the user pressed Ctrl+C");
                         json!({})
                     }
                 };
@@ -183,9 +240,13 @@ impl Screen {
                 loop {
                     let shown = self.open()?.shown();
                     if let Some(drawn) = &shown && shown != before {
+                        self.report.shown = Some(drawn.clone());
                         return self.data(json!({"shown": shown_json(drawn, true)}));
                     }
                     if tokio::time::Instant::now() >= deadline {
+                        if let Some(drawn) = &shown {
+                            self.report.shown = Some(drawn.clone());
+                        }
                         return self.data(json!({"shown": shown_json(&shown.unwrap_or_default(), true)}));
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -206,10 +267,12 @@ impl Screen {
                     match dialog.next().await {
                         Input::Key(Press { key: Key::Esc, .. }) => return self.data(json!({})),
                         Input::Key(press) => if let Some(chosen) = choices.key(press) {
+                            self.report.input(format!("choose {}", chosen + 1));
                             return self.data(json!({"chosen": chosen + 1}));
                         },
                         Input::Closed => {
                             self.refused = true;
+                            self.report.ended = Some("the user pressed Ctrl+C");
                             return self.data(json!({}));
                         }
                         Input::Paste(_) | Input::Resize(_) | Input::Click { .. } | Input::Shown(_) => {}
@@ -225,13 +288,17 @@ impl Screen {
                     let dialog = self.open()?;
                     dialog.show(above.clone().and("").and(field.view(&label)));
                     match dialog.next().await {
-                        Input::Key(Press { key: Key::Enter, .. }) => return self.data(json!({"text": field.text()})),
+                        Input::Key(Press { key: Key::Enter, .. }) => {
+                            self.report.input("input".into());
+                            return self.data(json!({"text": field.text()}));
+                        }
                         Input::Key(Press { key: Key::Esc, .. }) => return self.data(json!({})),
                         Input::Key(press) => drop(field.key(press)),
                         Input::Paste(text) => field.paste(&text),
                         Input::Resize(_) | Input::Click { .. } | Input::Shown(_) => {}
                         Input::Closed => {
                             self.refused = true;
+                            self.report.ended = Some("the user pressed Ctrl+C");
                             return self.data(json!({}));
                         }
                     }
@@ -239,6 +306,7 @@ impl Screen {
             }
             Step::Close {} => {
                 self.dialog = None;
+                self.report.ended.get_or_insert("the script closed it");
                 Ok(json!({}))
             }
             Step::Panel { key, view, place } => {
@@ -267,12 +335,16 @@ impl Screen {
     }
 
     /// With the size there is, for `ui.width` and `ui.height`.
-    fn data(&self, mut data: Value) -> Result<Value, String> {
-        if let Some(dialog) = &self.dialog {
+    fn data(&mut self, mut data: Value) -> Result<Value, String> {
+        let size = self.dialog.as_ref().map(|dialog| {
             let area = dialog.area();
-            data["width"] = area.width.into();
+            (area.width, area.height.saturating_sub(1))
+        });
+        if let Some((width, height)) = size {
+            data["width"] = width.into();
             // Without the title.
-            data["height"] = area.height.saturating_sub(1).into();
+            data["height"] = height.into();
+            self.report.size = Some((width, height));
         }
         Ok(data)
     }
@@ -280,16 +352,62 @@ impl Screen {
     /// `view` below a line that says who it is from: a script must not pass for odla,
     /// such as when that asks for an approval.
     fn framed(&self, view: Option<&Value>) -> Result<View, String> {
-        let title = Line(vec![
-            Span::new("◆ ", Style::ACCENT),
-            Span::new(self.title.as_str(), Style::STRONG),
-            Span::new(if self.title.is_empty() { "From the agent's script" } else { " · from the agent's script" }, Style::DIM),
-        ]);
-        let title = View::drawing(vec![title]);
-        Ok(match view {
-            Some(view) => title.and(read(view)?),
-            None => title,
-        })
+        Ok(frame(&self.title, view.map(read).transpose()?))
+    }
+
+    /// What the dialog did, in one short line for the model, so it does not have
+    /// to open another dialog to find out what happened. `None` if no dialog was
+    /// asked for.
+    pub fn diagnostics(&self) -> Option<String> {
+        let report = &self.report;
+        if !report.opened && report.failed.is_none() {
+            return None;
+        }
+        let mut line = String::from("[dialog");
+        if !report.title.is_empty() {
+            line += &format!(" {:?}", report.title);
+        }
+        if let Some((width, height)) = report.size {
+            line += &format!(" {width}x{height}");
+        }
+        if report.views > 0 {
+            line += &format!(", {} view{}", report.views, if report.views == 1 { "" } else { "s" });
+        }
+        if !report.inputs.is_empty() {
+            let more = if report.inputs_total > report.inputs.len() { format!("{} in all, last: ", report.inputs_total) } else { String::new() };
+            line += &format!(", keys: {more}{}", report.inputs.join(", "));
+        }
+        if let Some(ended) = report.ended {
+            line += &format!(", ended: {ended}");
+        } else if self.dialog.is_some() {
+            line += ", ended: the script ended while the dialog was open";
+        }
+        if let Some(shown) = self.dialog.as_ref().and_then(Dialog::shown).or_else(|| report.shown.clone()) {
+            line += &format!(", last view {} lines", shown.lines.len());
+            if shown.clipped_rows > 0 || shown.clipped_cols > 0 {
+                line += &format!(", clipped {} rows, {} cols", shown.clipped_rows, shown.clipped_cols);
+            }
+        }
+        if let Some(failed) = &report.failed {
+            line += &format!(", could not open: {failed}");
+        }
+        line += "]";
+        Some(line)
+    }
+}
+
+/// The line above a dialog's view: who it is from, and the view below it. It
+/// wraps on a narrow pane, so "from the agent's script" is never cut off.
+fn frame(title: &str, view: Option<View>) -> View {
+    let line = Line(vec![
+        Span::new("◆ ", Style::ACCENT),
+        Span::new(title, Style::STRONG),
+        Span::new(if title.is_empty() { "From the agent's script" } else { " · from the agent's script" }, Style::DIM),
+    ]);
+    let head = View::from(line);
+    match view {
+        Some(view) => head.and(view),
+        None => head,
     }
 }
 
@@ -684,6 +802,15 @@ mod tests {
         assert_eq!(view, expected);
         assert_eq!(read(&json!({"markdown": "**x**"})).unwrap(), View::markdown("**x**"));
         assert_eq!(read(&json!({})).unwrap(), View::default());
+    }
+
+    #[test]
+    fn a_dialog_title_wraps_rather_than_being_cut() {
+        let view = frame("A title too long for a narrow pane", Some(View::from("body")));
+        let Block::Lines { lines, wraps } = &view.0[0] else { panic!("no title line") };
+        assert!(*wraps, "the title line has to wrap");
+        assert_eq!(lines.len(), 1);
+        assert!(view.plain().starts_with("◆ A title too long for a narrow pane · from the agent's script\n"));
     }
 
     #[test]
