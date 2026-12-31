@@ -3,7 +3,7 @@
 A session goes on with the model and effort of its last message, also when it is
 opened with `/resume`. `--model`, `ODLA_MODEL` and `--effort` come first. When that
 model cannot be used, such as without its key, odla says so and uses the default,
-or for `/resume` the current one.
+or for `/resume` the current one. When a session is opened, odla repaints the last 200 messages into the terminal, for scrolling back, and says how many earlier ones it left out; those stay in the session, which `/log` shows whole. `replayed_messages` in `~/.odla/init.lua` sets how many, from the next start.
 
 A session can be open in one odla at a time, as two would each go on without what the
 other adds. The lock goes with the process, so a crash leaves none behind. A session file

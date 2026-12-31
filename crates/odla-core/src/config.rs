@@ -95,7 +95,7 @@ impl<'de> Deserialize<'de> for CheckedFile {
         let file = serde_ignored::deserialize(from, |path| {
             // These sections are read by crate::settings instead.
             if !matches!(&path, FieldPath::Map { parent: FieldPath::Root, key }
-                if matches!(key.as_str(), "extensions" | "keys" | "secrets" | "reload" | "terminal_workspace"))
+                if matches!(key.as_str(), "extensions" | "keys" | "secrets" | "reload" | "terminal_workspace" | "replayed_messages"))
             {
                 unknown.push(field_name(&path));
             }

@@ -120,6 +120,9 @@
 
 --logo = "small" -- Spines without the sunset; "big" (default) includes it where it fits
 
+-- How many of the last messages odla repaints when a session is opened, to scroll back through; older ones are in /log. Two hundred by default.
+--replayed_messages = 200
+
 -- Keys -----------------------------------------------------------------------------
 
 -- What a key does in the prompt: an action of odla, or a command as you would type it.
