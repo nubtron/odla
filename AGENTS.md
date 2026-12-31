@@ -100,6 +100,7 @@ scripts/check-session.sh target/debug/odla    # when `history`, `status`, `ask` 
 scripts/check-sleep.sh target/debug/odla      # when starting, sockets or `odla-ghost` are concerned
 scripts/check-mcp.sh target/debug/odla        # when MCP servers are concerned
 scripts/check-extensions.sh target/debug/odla # when extensions are concerned
+scripts/check-all.sh target/debug/odla      # all of them at once, when everything is concerned
 ```
 
 Only these need an optimised build, with the profile of `/reload-quick`:
