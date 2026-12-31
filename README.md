@@ -13,7 +13,7 @@ can merge its updates without conflicts there.
 
 ```sh
 cargo publish-local            # build this checkout and install it as `odla`
-odla login                     # sign in to Codex with a ChatGPT account
+odla login                     # sign in to Codex with a ChatGPT account, or /login inside
 odla                           # interactive
 odla "fix the tests"           # do one thing and exit
 odla -i "fix the tests"        # interactive, starting with this

@@ -1,5 +1,7 @@
 //! The interface.
 
+use std::io::{BufRead, BufReader};
+
 use super::*;
 
 const MODEL: &str = "glm-5.3-flash 1M ";
@@ -863,4 +865,31 @@ fn the_status_fits_the_terminal() {
     term.shows(&[("now  paced", 0)]);
     term.keys("/nope\r");
     term.shows(&[("There is no command or skill /nope", 1)]);
+}
+
+/// Not the sign-in itself, which is at OpenAI: a proxy that does not answer keeps it from there.
+#[test]
+fn a_chatgpt_sign_in_can_be_cancelled_and_says_why_it_failed() {
+    let home = Home::new("");
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut command = home.interactive(&[]);
+    command.env("HTTPS_PROXY", format!("http://{}", proxy.local_addr().unwrap()));
+    let term = home.start(command, 120, 24);
+    term.keys("/login now\r");
+    term.shows(&[("Use /login alone", 1)]);
+    term.keys(&ctrl('u'));
+    term.keys("/login\r");
+    let mut asked = String::new();
+    let held = proxy.accept().unwrap().0;
+    BufReader::new(&held).read_line(&mut asked).unwrap();
+    assert!(asked.starts_with("CONNECT auth.openai.com:443 "), "{asked}");
+    term.shows(&[("Signing in to ChatGPT", 1)]);
+    term.keys(ESC);
+    term.shows(&[("Not signed in.", 1)]);
+    drop((held, proxy));
+    term.keys("/login\r");
+    term.shows(&[("Signing in to ChatGPT", 2), ("Connection refused", 1)]);
+    // It goes on as before.
+    term.keys("hello\r");
+    home.idle(&term, 1);
 }

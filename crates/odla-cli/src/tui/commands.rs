@@ -17,6 +17,7 @@ use super::answers::Answers;
 use super::approval::Approval;
 use super::picker::Picker;
 use super::printed::Item;
+use super::run::SignIn;
 use super::trust::Question;
 
 pub const NO_EFFORT: &str = "Odla sends this model no effort.";
@@ -53,7 +54,7 @@ impl App {
         let (name, argument) = command.trim().split_once(char::is_whitespace).unwrap_or((command.trim(), ""));
         let name = if name == "clear" { "new" } else { name };
         let argument = argument.trim();
-        if (self.working.is_some() || self.shell.is_some()) && matches!(name, "new" | "resume" | "tree" | "compact" | "retry" | "model" | "mcp" | "trust") {
+        if (self.working.is_some() || self.shell.is_some()) && matches!(name, "new" | "resume" | "tree" | "compact" | "retry" | "model" | "login" | "mcp" | "trust") {
             anyhow::bail!("Stop the work first, with Esc.");
         }
         match name {
@@ -104,8 +105,12 @@ impl App {
             }
             "context" => self.list_context(),
             "skills" => self.list_skills(),
+            "login" => {
+                anyhow::ensure!(argument.is_empty(), "Use /login alone, or /mcp login <server> for an MCP server.");
+                self.login = Some(SignIn::ChatGpt);
+            }
             "mcp" => match argument.split_once(char::is_whitespace) {
-                Some(("login", server)) => self.login = Some(Arc::clone(self.setup.shared.server(server.trim())?)),
+                Some(("login", server)) => self.login = Some(SignIn::Server(Arc::clone(self.setup.shared.server(server.trim())?))),
                 Some(("logout", server)) => {
                     let was = self.setup.shared.server(server.trim())?.logout()?;
                     self.note(if was { "Signed out." } else { "There was no sign-in." }, dim());

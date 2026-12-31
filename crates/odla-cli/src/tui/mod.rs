@@ -46,7 +46,6 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use odla_core::agent::{Agent, PromptKind};
 use odla_core::message::{Message, ToolCall};
-use odla_core::mcp::Server;
 use odla_core::dialog::Shown as DialogShown;
 use odla_core::session::{Session, TreeNode};
 use odla_core::settings::Settings;
@@ -157,8 +156,7 @@ struct App {
     restart: Option<(PathBuf, bool)>,
     /// The model that an extension wants, once the work is done, and who to tell.
     model: Option<(String, mpsc::UnboundedSender<anyhow::Result<()>>)>,
-    /// The MCP server to sign in to.
-    login: Option<Arc<Server>>,
+    login: Option<run::SignIn>,
     paste_image: bool,
     /// To sleep now, and whether the user asked for that.
     sleepy: Option<bool>,

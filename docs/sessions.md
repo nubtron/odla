@@ -163,10 +163,11 @@ them or to their directory, as ssh does for its own files: `chmod go-w` sets tha
 
 ## Secrets
 
-If a Codex model says ChatGPT sign-in is required, run `odla login` in a shell,
-then retry your prompt.
+If a Codex model says ChatGPT sign-in is required, use `/login`, or run `odla login` in a
+shell, then `/retry`. `/login` opens the page and shows the code to enter there; Esc cancels.
+With it you can also change to another account: this session goes on with the new one at once.
 
-`odla login` and sign-ins to MCP servers are saved encrypted. The key is in the
+The ChatGPT sign-in and those to MCP servers are saved encrypted. The key is in the
 system's keychain: the login keychain of macOS, or on Linux what `secret-tool` (of
 libsecret) uses. So a program that searches your files for tokens finds none. One that
 runs as you can still ask the keychain for the key. Sessions are not encrypted.
