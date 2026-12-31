@@ -12,7 +12,9 @@ is shown in colour, as are shell commands, and `lua` and `bash` code blocks in
 replies. Lua's standard library is there too, and `os.execute`
 and `io.popen` count as calls of `bash`; files changed through `io` and `os` are
 not shown and do not pass the extensions. All scripts of a call are parsed before any
-of them runs, so if one does not parse, none of that call has run.
+of them runs, so if one does not parse, none of that call has run. The error then says what
+Lua has instead of some common mistakes: a shell command as the script, a table like
+`{timeout: 120}`, and `]]` within `[[...]]`.
 
 In a quoted string, an escape that Lua does not have keeps its backslash instead of being an
 error: `bash("grep 'a\|b' file")` passes `\|` to the shell. Escapes that Lua has work as usual,
