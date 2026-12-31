@@ -1070,9 +1070,9 @@ impl Session {
         let new = Self::create_in(root, cwd);
         let id = Uuid::now_v7();
         let copied = || Message::user(from("fork", &format!(
-            "This session is a copy of {} up to here. That one may still be at work, also on the same files: leave what \
-             it was doing to it, unless the user says otherwise. What it started in the background and its triggers stay \
-             with it, and nothing of that is reported here.", index.id)));
+            "This session is a copy of {} up to this point. The original may still be running and editing the same files, so \
+             do not interfere with its work unless the user asks you to. Its background jobs and triggers stay with the \
+             original; they are not part of this copy and will not be reported here.", index.id)));
         let message = note.cloned().unwrap_or_else(copied);
         let starter = note.map(|_| Box::new(Starter { session: index.id, agent: None }));
         let header = Entry::Session { version: VERSION, id: new.id, cwd: new.cwd, forked: Some(id), starter };
