@@ -701,23 +701,13 @@ async fn report(host: Host, connection: Arc<Connection>) {
             continue;
         };
         for job in &jobs {
-            let about = &job.record.description.about;
-            let (kind, task) = about.split_once(' ').unwrap_or((about, ""));
-            let how = match job.end {
-                End::Runs => continue,
-                End::Code(code) => format!("ended with exit code {code}. Its output:"),
-                End::Closed => "was quit before it had a reply. It said:".into(),
-            };
+            if matches!(job.end, End::Runs) {
+                continue;
+            }
             let output = job.record.output(false).await.unwrap_or_else(|error| format!("[{error:#}]"));
-            let output = if output.is_empty() { "[No output]" } else { &output };
-            let pane = &job.record.description.pane;
-            let message = format!("The {kind} in the pane {pane} ({}) {how}\n\n{output}", cut(task));
             // A prompt asked for with when_done replaces the usual report text, once.
-            let text = match connection.waits.lock().await.remove(pane) {
-                Some(prompt) => format!("{prompt}\n\n{message}"),
-                None => message,
-            };
-            host.report(&text);
+            let prompt = connection.waits.lock().await.remove(&job.record.description.pane);
+            host.report(&completion(&job.record.description, &job.end, &output, prompt));
             job.record.remove();
         }
         if jobs.iter().any(|job| job.end == End::Runs) {
@@ -729,6 +719,24 @@ async fn report(host: Host, connection: Arc<Connection>) {
             connection.opened.notified().await;
         }
         since = Instant::now();
+    }
+}
+
+/// What a pane's end is told as, with its output: under a prompt from
+/// `when_done` instead of the usual text, when there is one. A running pane
+/// never reaches here; its caller leaves those alone.
+fn completion(description: &Description, end: &End, output: &str, prompt: Option<String>) -> String {
+    let (kind, task) = description.about.split_once(' ').unwrap_or((&description.about, ""));
+    let how = match end {
+        End::Code(code) => format!("ended with exit code {code}. Its output:"),
+        End::Closed => "was quit before it had a reply. It said:".to_owned(),
+        End::Runs => return String::new(),
+    };
+    let output = if output.is_empty() { "[No output]" } else { output };
+    let message = format!("The {kind} in the pane {} ({}) {how}\n\n{output}", description.pane, cut(task));
+    match prompt {
+        Some(prompt) => format!("{prompt}\n\n{message}"),
+        None => message,
     }
 }
 
@@ -1230,6 +1238,7 @@ mod tests {
     struct Tabs {
         panes: Mutex<Vec<Pane>>,
         popups: Mutex<Vec<(String, PathBuf, Vec<u8>)>>,
+        focused: Mutex<Vec<String>>,
         show_popup: bool,
     }
 
@@ -1281,6 +1290,11 @@ mod tests {
 
         async fn popup(&self, title: &str, cwd: &Path, command: &[u8]) -> anyhow::Result<()> {
             self.popups.lock().await.push((title.to_owned(), cwd.to_owned(), command.to_owned()));
+            Ok(())
+        }
+
+        async fn focus(&self, pane: &str) -> anyhow::Result<()> {
+            self.focused.lock().await.push(pane.to_owned());
             Ok(())
         }
     }
@@ -1362,6 +1376,66 @@ mod tests {
         let refused = panes.command("log", "", &host).await.unwrap_err();
         assert!(refused.to_string().contains("nothing in this session yet"), "{refused}");
         assert_eq!(tabs.popups.lock().await.len(), 1);
+        panes.shutdown().await;
+    }
+
+    #[test]
+    fn a_finished_pane_is_told_with_its_output() {
+        let description = |pane: &str, about: &str| Description {
+            instance: "test:tabs".into(), pane: pane.into(), about: about.into(), agent: false,
+        };
+        let command = description("%2", "command echo hi; exit 3");
+        assert_eq!(completion(&command, &End::Code(3), "it's here\n/work", None),
+            "The command in the pane %2 (echo hi; exit 3) ended with exit code 3. Its output:\n\nit's here\n/work");
+        assert_eq!(completion(&command, &End::Code(0), "", None),
+            "The command in the pane %2 (echo hi; exit 3) ended with exit code 0. Its output:\n\n[No output]");
+        let scout = description("%3", "scout look there");
+        assert_eq!(completion(&scout, &End::Closed, "bye", Some("WAKE ME NOW".into())),
+            "WAKE ME NOW\n\nThe scout in the pane %3 (look there) was quit before it had a reply. It said:\n\nbye");
+    }
+
+    #[tokio::test]
+    async fn close_agents_closes_only_the_reported_panes_of_this_session() {
+        let tabs = Tabs::default();
+        let pane = |id: &str, owner: Option<&str>, result: bool, visible: bool, status: Status| Pane {
+            id: id.into(), group: "workspace".into(), owner: owner.map(str::to_owned),
+            running: true, visible, status,
+            result: result.then(|| PaneResult::Done("session.jsonl".into())), ..Pane::default()
+        };
+        tabs.panes.lock().await.extend([
+            pane("%1", Some("main-tab"), true, false, Status::Ready),
+            pane("%2", Some("main-tab"), true, true, Status::Ready),
+            pane("%3", Some("main-tab"), true, false, Status::Working),
+            pane("%4", Some("main-tab"), false, false, Status::Ready),
+            pane("%5", Some("%other"), true, false, Status::Ready),
+        ]);
+        assert_eq!(close_reported(&tabs).await.unwrap(), "Closed 1 reported agent pane.");
+        assert_eq!(tabs.panes.lock().await.iter().map(|pane| pane.id.clone()).collect::<Vec<_>>(), ["%2", "%3", "%4", "%5"]);
+        // Once no longer looked at, %2 goes too, with a new one reported since.
+        {
+            let mut panes = tabs.panes.lock().await;
+            panes.iter_mut().find(|pane| pane.id == "%2").unwrap().visible = false;
+            panes.push(pane("%6", Some("main-tab"), true, false, Status::Ready));
+        }
+        assert_eq!(close_reported(&tabs).await.unwrap(), "Closed 2 reported agent panes.");
+        assert_eq!(tabs.panes.lock().await.iter().map(|pane| pane.id.clone()).collect::<Vec<_>>(), ["%3", "%4", "%5"]);
+        assert_eq!(close_reported(&tabs).await.unwrap(), "No reported agent pane to close.");
+        assert_eq!(tabs.panes.lock().await.iter().map(|pane| pane.id.clone()).collect::<Vec<_>>(), ["%3", "%4", "%5"]);
+    }
+
+    #[tokio::test]
+    async fn focus_agent_focuses_a_pane_of_this_session_and_no_other() {
+        let tabs = Arc::new(Tabs::default());
+        tabs.panes.lock().await.push(Pane { id: "%2".into(), group: "workspace".into(), owner: Some("main-tab".into()), ..Pane::default() });
+        let panes = Panes::new(tabs.clone(), true, false);
+        let host = Host::new(|_| None);
+        assert_eq!(panes.command("focus-agent", "%2", &host).await.unwrap(), "");
+        assert_eq!(tabs.focused.lock().await.as_slice(), ["%2".to_owned()]);
+        for (argument, why) in [("%9", "no pane %9"), ("%2 %3", "Use /focus-agent"), ("", "Use /focus-agent")] {
+            let refused = panes.command("focus-agent", argument, &host).await.unwrap_err();
+            assert!(refused.to_string().contains(why), "{argument}: {refused}");
+        }
+        assert_eq!(tabs.focused.lock().await.len(), 1);
         panes.shutdown().await;
     }
 }

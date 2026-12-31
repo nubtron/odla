@@ -303,12 +303,6 @@ wakes(){ X capture-pane -p -J -t %0 -S - | grep -cE '^● WAKE ME NOW$'; }
 say 'lua:local id = scout([[lua:print("later")]]) print(when_done(id, "WAKE ME NOW"))'
 ok "when_done wakes with its prompt" "$(until_is 25 1 wakes)" 1; until_is 5 ready status >/dev/null
 before=$(shown 'The agent you started'); say 'lua:scout([[lua:print("bye")]])'; until_is 20 $((before + 1)) shown 'The agent you started' >/dev/null
-say '/close-agents'; ok "close-agents closes reported panes" "$(until_is 10 0 owned)/$(until_is 5 1 shown 'Closed ')" 0/1
-say 'lua:local id = scout([[lua:bash("sleep 30")]]) print("focused", id)'
-fid=''; for _ in $(seq 150); do fid=$(X capture-pane -p -J -t %0 -S - | grep -oE 'focused +%[0-9]+' | tail -1 | grep -oE '%[0-9]+$'); [ -n "$fid" ] && break; sleep .1; done
-say "/focus-agent $fid"; active(){ X list-panes -a -F '#{pane_active} #{pane_id}' | grep -c "^1 $fid$"; }
-ok "focus-agent focuses the pane" "$(until_is 10 1 active)" 1
-say "lua:print(agent_stop('$fid'))"; until_is 10 0 active >/dev/null
 ;;
 progress)
 say 'lua:scout([[lua:bash("tmux wait-for first")]]) scout([[lua:bash("tmux wait-for second")]])'
