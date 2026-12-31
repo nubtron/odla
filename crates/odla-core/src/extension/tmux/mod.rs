@@ -118,7 +118,10 @@ impl TerminalWorkspace for Tmux {
     }
 
     async fn panes(&self) -> anyhow::Result<Vec<Pane>> {
-        let format = format!("#{{pane_id}}\x1f#{{session_id}}\x1f#{{{OWNER}}}\x1f#{{{SEEN}}}\x1f#{{&&:#{{window_active}},#{{session_attached}}}}\x1f#{{pane_dead}}\x1f#{{pane_pid}}\x1f#{{{STATUS}}}\x1f#{{{RESULT}}}\x1f#{{{LABEL}}}\x1f#{{{TOPIC}}}");
+        let format = [
+            "#{pane_id}", "#{session_id}", &format!("#{{{OWNER}}}"), &format!("#{{{SEEN}}}"), "#{&&:#{window_active},#{session_attached}}",
+            "#{pane_dead}", "#{pane_pid}", &format!("#{{{STATUS}}}"), &format!("#{{{RESULT}}}"), &format!("#{{{LABEL}}}"), &format!("#{{{TOPIC}}}"),
+        ].join(SEPARATOR);
         let panes = tmux(&["list-panes", "-a", "-F", &format]).await?;
         let mut panes: Vec<_> = panes.lines().filter_map(read_pane).collect();
         panes.sort_by_key(|pane| pane.id.trim_start_matches('%').parse::<u64>().unwrap_or_default());
@@ -209,10 +212,12 @@ fn is_id(pane: &str) -> bool {
     pane.strip_prefix('%').is_some_and(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+/// Between what tmux says of a pane. Not a control character: tmux writes those as `\037`
+/// since 3.4, and as `_` where the locale is not UTF-8.
+const SEPARATOR: &str = "<|>";
+
 fn read_pane(line: &str) -> Option<Pane> {
-    // Some versions of tmux, 3.5 for one, write control characters as octal numbers.
-    let line = line.replace("\\037", "\x1f");
-    let fields: Vec<_> = line.splitn(11, '\x1f').collect();
+    let fields: Vec<_> = line.splitn(11, SEPARATOR).collect();
     let [id, group, owner, seen, visible, dead, pid, status, result, label, topic] = fields[..] else { return None };
     let result = match result.split_once(' ') {
         Some(("done", path)) => Some(PaneResult::Done(path.into())),
@@ -393,13 +398,12 @@ mod tests {
     }
 
     #[test]
-    fn a_pane_is_read_however_tmux_writes_its_separators() {
-        for separator in ["\x1f", "\\037"] {
-            let line = ["%3", "$0", "%0", "17", "1", "0", "42", "ready", "done /a b", "agent x", "a topic"].join(separator);
-            let pane = read_pane(&line).unwrap();
-            assert_eq!((pane.id.as_str(), pane.owner.as_deref(), pane.pid, pane.topic.as_deref()), ("%3", Some("%0"), Some(42), Some("a topic")));
-            assert!(pane.running && matches!(pane.result, Some(PaneResult::Done(_))));
-        }
+    fn a_pane_is_read() {
+        let line = ["%3", "$0", "%0", "17", "1", "0", "42", "ready", "done /a b", "agent x", "a topic"].join(SEPARATOR);
+        assert!(line.bytes().all(|byte| (b' '..=b'~').contains(&byte)), "tmux changes others");
+        let pane = read_pane(&line).unwrap();
+        assert_eq!((pane.id.as_str(), pane.owner.as_deref(), pane.pid, pane.topic.as_deref()), ("%3", Some("%0"), Some(42), Some("a topic")));
+        assert!(pane.running && matches!(pane.result, Some(PaneResult::Done(_))));
     }
 
     #[test]
