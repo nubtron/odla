@@ -334,6 +334,14 @@ impl Agent {
         extension::show_reply(&self.extensions, reply)
     }
 
+    /// Gather now the names of `panes`, so [`show_reply`](Agent::show_reply) and the like answer from them while drawing. Callers ask only for ids a message mentions.
+    pub async fn pane_names(&self, panes: &[String]) -> std::collections::BTreeMap<String, String> {
+        match self.extensions.first() {
+            Some((_, host)) => host.pane_names(panes).await,
+            None => std::collections::BTreeMap::new(),
+        }
+    }
+
     /// What to show of a prompt from an extension or a completed background call.
     pub fn wake_preview<'a>(&self, (name, text): (&str, &'a str)) -> &'a str {
         if name == crate::extension::JOBS {
@@ -1453,6 +1461,11 @@ impl Caller {
                 return ToolOutput::error("Give a list of Lua scripts: {\"scripts\": [\"print(1)\", ...]}");
             };
             let many = codes.len() > 1;
+            // One script that does not parse must not leave the others half applied:
+            // a lone script is parsed before it runs anyway, in `Engine::start`.
+            if many && let Err(text) = lua::syntax(&codes) {
+                return ToolOutput::error(text);
+            }
             // Of the calls of all scripts: how many were made, and how many ended.
             let (made, ended) = (&AtomicUsize::new(0), &AtomicUsize::new(0));
             let runs = codes.into_iter().zip(1..).map(|(code, number)| async move {

@@ -91,7 +91,6 @@ const OUTPUT_ROWS: usize = 5;
 const SHELL_ROWS: usize = 50;
 /// Of what a tool shows of its result, such as a diff.
 const VIEW_ROWS: usize = 16;
-const REPLAYED: usize = 40;
 /// Characters kept of a line that is shown in a few rows at most.
 const LINE_CHARS: usize = 4096;
 
@@ -254,7 +253,17 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     let noted = app.done.len();
     match start {
         Start::New => {}
-        Start::Open(session, history) => app.open(App::agent_config(&app.setup)?, *session, history),
+        Start::Open(session, history) => {
+            // Names for the pane ids the replay mentions, gathered now, so showing them does not ask the workspace while drawing.
+            let mut ids = Vec::new();
+            for message in &history {
+                if let Message::Assistant(assistant) = message {
+                    ids.extend(odla_core::extension::pane_ids(&reply_markdown(assistant)));
+                }
+            }
+            app.agent.pane_names(&ids).await;
+            app.open(App::agent_config(&app.setup)?, *session, history);
+        }
         Start::Pick(asked) => app.pick(asked)?,
     }
     let resized = matches!(before, Before::Asleep(_, true));
@@ -318,7 +327,16 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                 Some(Err(_)) | None => return Ok(()),
             },
             event = app.agent.next() => match event {
-                Some(event) => app.event(event),
+                Some(event) => {
+                    // Names for the pane ids this reply mentions, gathered now, so showing it does not ask the workspace while drawing.
+                    if let Event::Reply { message, .. } = &event
+                        && let Message::Assistant(assistant) = message.as_ref()
+                    {
+                        let text = reply_markdown(assistant);
+                        app.agent.pane_names(&odla_core::extension::pane_ids(&text)).await;
+                    }
+                    app.event(event)
+                }
                 None => anyhow::bail!("the agent stopped unexpectedly"),
             },
             () = until(next) => {
@@ -657,6 +675,8 @@ struct App {
     /// Lines to print on the next draw.
     done: Vec<Line<'static>>,
     printed: Printed,
+    /// How many of the last messages to repaint when a session is opened.
+    replayed_messages: usize,
     /// The width at the last draw, and when to print everything again, for it or for
     /// what is shown of the work.
     width: u16,
@@ -751,8 +771,16 @@ fn width() -> usize {
 impl App {
     fn new(mut setup: Setup) -> anyhow::Result<Self> {
         let suggested = setup.shared.extensions.iter().flat_map(|extension| extension.keys()).copied();
-        let (keys, problems) = Keys::new(&Settings::load().keys, suggested);
+        let settings = Settings::load();
+        let (keys, problems) = Keys::new(&settings.keys, suggested);
         setup.shared.problems.extend(problems);
+        let replayed_messages = match settings.replayed_messages() {
+            Ok(replayed) => replayed,
+            Err(error) => {
+                setup.shared.problems.push(format!("{error:#}"));
+                odla_core::settings::REPLAYED_MESSAGES
+            }
+        };
         let session = setup.new_session();
         let path = session.path.clone();
         let agent = Agent::spawn(Self::agent_config(&setup)?, session, Vec::new());
@@ -789,6 +817,7 @@ impl App {
             menu: None,
             done: Vec::new(),
             printed: Printed::default(),
+            replayed_messages,
             width: terminal::size()?.0,
             reflow_at: None,
             reply: String::new(),
@@ -1194,7 +1223,7 @@ impl App {
             }).collect::<Vec<_>>(),
             _ => Vec::new(),
         }).collect();
-        let skipped = history.len().saturating_sub(REPLAYED);
+        let skipped = history.len().saturating_sub(self.replayed_messages);
         if skipped > 0 {
             self.note(&format!("{skipped} earlier messages are not shown."), dim());
         }
