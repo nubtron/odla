@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -22,6 +22,8 @@ use super::when::Schedule;
 
 /// Longer files are cut to the last [`KEEP`] lines when they are opened.
 const LONG: usize = 400;
+/// How many recent records a Journal keeps in memory for `/triggers log`.
+const RECENT: usize = 64;
 const KEEP: usize = 100;
 /// The longest `within`: far enough for any use, and near enough for the clock.
 pub const YEAR: u64 = 365 * 24 * 3600;
@@ -373,12 +375,15 @@ pub fn hash(line: &str) -> u64 {
 }
 
 /// The file, which only one odla has open.
-pub struct Journal(File);
+pub struct Journal {
+    file: File,
+    recent: std::collections::VecDeque<Record>,
+}
 
 pub enum Opened {
     Here(Journal, All),
     /// Another odla has it open. These are its triggers.
-    Elsewhere(All),
+    Elsewhere(All, bool),
 }
 
 /// Not `.jsonl`, as that would be a session.
@@ -388,12 +393,18 @@ pub fn beside(session: &Path) -> PathBuf {
 
 /// The lines that can be read, and how many there are. A last one may be cut short.
 pub fn read(path: &Path, last: usize) -> anyhow::Result<(Vec<Record>, All)> {
-    let (mut all, mut records) = (All::default(), std::collections::VecDeque::new());
+    let all = All::default();
     let file = match File::open(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok((Vec::new(), all)),
         file => file.with_context(|| format!("opening {}", path.display()))?,
     };
-    for line in BufReader::new(file).split(b'\n') {
+    parse(BufReader::new(file), last, all)
+}
+
+/// The records in what was read, keeping the last `last` of them.
+fn parse(reader: impl Read, last: usize, mut all: All) -> anyhow::Result<(Vec<Record>, All)> {
+    let mut records = std::collections::VecDeque::new();
+    for line in BufReader::new(reader).split(b'\n') {
         let Ok(record) = serde_json::from_slice::<Record>(&line?) else { continue };
         apply(&mut all, &record);
         records.push_back(record);
@@ -405,13 +416,16 @@ pub fn read(path: &Path, last: usize) -> anyhow::Result<(Vec<Record>, All)> {
 }
 
 fn lock(path: &Path) -> anyhow::Result<Option<File>> {
-    let file = crate::sys::private(OpenOptions::new().append(true).create(true)).open(path)
+    let file = crate::sys::private(OpenOptions::new().read(true).append(true).create(true)).open(path)
         .with_context(|| format!("opening {}", path.display()))?;
     for _ in 0..20 {
         match file.try_lock() {
             Ok(()) => return Ok(Some(file)),
             // A script that is just being started has all files open for a moment.
             Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+            // Windows reports a held lock as ERROR_LOCK_VIOLATION here,
+            // where Unix says it would block: same meaning, keep waiting.
+            Err(TryLockError::Error(error)) if error.raw_os_error() == Some(33) => std::thread::sleep(Duration::from_millis(10)),
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
     }
@@ -421,19 +435,33 @@ fn lock(path: &Path) -> anyhow::Result<Option<File>> {
 /// [`lock`], once only, for whoever must not wait: `Ok(None)` when the file
 /// is held, which may only be a program that is just being started.
 fn lock_once(path: &Path) -> anyhow::Result<Option<File>> {
-    let file = crate::sys::private(OpenOptions::new().append(true).create(true)).open(path)
+    let file = crate::sys::private(OpenOptions::new().read(true).append(true).create(true)).open(path)
         .with_context(|| format!("opening {}", path.display()))?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) if error.raw_os_error() == Some(33) => Ok(None),
         Err(TryLockError::Error(error)) => Err(error.into()),
     }
+}
+
+/// Whether `error` is Windows refusing access to a locked region
+/// (os error 33), which is how a held journal lock shows there.
+pub(crate) fn locked_by_other(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.downcast_ref::<std::io::Error>().is_some_and(|io| io.raw_os_error() == Some(33)))
 }
 
 impl Journal {
     pub fn open(path: &Path) -> anyhow::Result<Opened> {
         let Some(file) = lock(path)? else {
-            return Ok(Opened::Elsewhere(read(path, 0)?.1));
+            // On Windows the holder's lock bars even reading, so the state
+            // another odla has is simply not there to read.
+            let (all, readable) = match read(path, 0) {
+                Ok((_, all)) => (all, true),
+                Err(error) if locked_by_other(&error) => (All::default(), false),
+                Err(error) => return Err(error),
+            };
+            return Ok(Opened::Elsewhere(all, readable));
         };
         Self::open_locked(path, file)
     }
@@ -447,13 +475,18 @@ impl Journal {
     }
 
     fn open_locked(path: &Path, mut file: File) -> anyhow::Result<Opened> {
-        let (records, all) = read(path, LONG + 1)?;
+        // Read through the locked handle: on Windows the lock is mandatory,
+        // so opening the path again here would be refused as locked.
+        let mut bytes = Vec::new();
+        file.seek(SeekFrom::Start(0))?;
+        file.read_to_end(&mut bytes)?;
+        let (records, all) = parse(bytes.as_slice(), LONG + 1, All::default())?;
         if records.len() > LONG {
             // The lock is on the file, so the new one needs its own before it is there.
             let new = path.with_extension("triggers-new");
             let _ = fs::remove_file(&new);
-            let Some(cut) = lock(&new)? else { return Ok(Opened::Elsewhere(all)) };
-            let mut journal = Self(cut);
+            let Some(cut) = lock(&new)? else { return Ok(Opened::Elsewhere(all, true)) };
+            let mut journal = Self { file: cut, recent: std::collections::VecDeque::new() };
             let (old, last) = records.split_at(records.len() - KEEP);
             let judged: Vec<_> = old.iter().filter(|record| matches!(record.what, What::Judged { .. })).collect();
             for record in judged[judged.len().saturating_sub(JUDGED)..].iter().copied().chain(last) {
@@ -465,20 +498,33 @@ impl Journal {
             for (name, state) in all.iter() {
                 journal.write(&Record { at: Timestamp::now(), name: name.clone(), what: What::Kept { state: Box::new(state.clone()) } })?;
             }
+            // The file being replaced must not be open on Windows.
+            drop(file);
             fs::rename(&new, path)?;
             return Ok(Opened::Here(journal, all));
         }
         // Do not go on in a line that was cut short.
-        if fs::read(path)?.last().is_some_and(|byte| *byte != b'\n') {
+        if bytes.last().is_some_and(|byte| *byte != b'\n') {
             file.write_all(b"\n")?;
         }
-        Ok(Opened::Here(Self(file), all))
+        Ok(Opened::Here(Self { file, recent: records.iter().rev().take(RECENT).rev().cloned().collect() }, all))
     }
 
     pub fn write(&mut self, record: &Record) -> anyhow::Result<()> {
         let mut line = serde_json::to_vec(record)?;
         line.push(b'\n');
-        self.0.write_all(&line).context("writing down what happened to a trigger")
+        self.file.write_all(&line).context("writing down what happened to a trigger")?;
+        self.recent.push_back(record.clone());
+        if self.recent.len() > RECENT {
+            self.recent.pop_front();
+        }
+        Ok(())
+    }
+
+    /// The last records written or read, for `/triggers log` without
+    /// re-reading a file this journal holds locked.
+    pub fn recent(&self) -> Vec<Record> {
+        self.recent.iter().cloned().collect()
     }
 }
 
@@ -501,7 +547,7 @@ mod tests {
     fn open(path: &Path) -> (Journal, All) {
         match Journal::open(path).unwrap() {
             Opened::Here(journal, all) => (journal, all),
-            Opened::Elsewhere(_) => panic!("it is locked"),
+            Opened::Elsewhere(..) => panic!("it is locked"),
         }
     }
 
@@ -563,10 +609,16 @@ mod tests {
         let (journal, all) = open(&path);
         assert_eq!(all.left["gone"].1, "bye");
         assert_eq!(all.keys().collect::<Vec<_>>(), ["old"]);
-        assert_eq!(read(&path, LONG).unwrap().0.len(), KEEP + 2);
-        // The new file is locked, too.
-        assert!(matches!(Journal::open(&path).unwrap(), Opened::Elsewhere(others) if others == all));
         drop(journal);
+        assert_eq!(read(&path, LONG).unwrap().0.len(), KEEP + 2);
+        // The new file is locked, too. (Elsewhere state itself cannot be
+        // read back through the lock on Windows, only on Unix.)
+        #[cfg(not(windows))]
+        {
+            let journal = open(&path).0;
+            assert!(matches!(Journal::open(&path).unwrap(), Opened::Elsewhere(others, _) if others == all));
+            drop(journal);
+        }
         assert_eq!(open(&path).1, all);
     }
 

@@ -260,7 +260,8 @@ local function enter(place)
   now = place
   if not place.stdout then
     local none = open("/dev/null")
-    place.stdout = assert(open(place.path, "a"))
+    -- Binary: text mode would turn every newline into CRLF on Windows.
+    place.stdout = assert(open(place.path, "ab"))
     place.stdout:setvbuf("no")
     place.output, place.input = place.stdout, none
     place.files = { stdout = place.stdout, stderr = place.stdout, stdin = none }
@@ -357,7 +358,7 @@ function io.close(file) return (file or io.output()):close() end
 function io.popen(cmd, mode)
   if mode and mode:sub(1, 1) == "w" then
     local path = tmpname()
-    local file = open(path, "w")
+    local file = open(path, "wb")
     closing[file] = function()
       local ok, text, code = try(shell, cmd, { stdin_from = path })
       remove(path)
@@ -379,7 +380,8 @@ end
 
 if host.cwd then
   local function at(path)
-    if type(path) ~= "string" or path:sub(1, 1) == "/" then return path end
+    -- Absolute on Unix, or a Windows drive or UNC path.
+    if type(path) ~= "string" or path:sub(1, 1) == "/" or path:sub(2, 2) == ":" or path:sub(1, 2) == "\\\\" then return path end
     return host.cwd .. "/" .. path
   end
   for library, names in pairs({

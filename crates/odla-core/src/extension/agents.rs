@@ -1141,7 +1141,7 @@ mod tests {
     }
 
     fn pids() -> (u32, u32) {
-        (std::process::id(), std::os::unix::process::parent_id())
+        (std::process::id(), crate::sys::parent_pid(std::process::id()).unwrap_or(0))
     }
 
     fn prompt(kind: PromptKind) -> Event {
@@ -1316,9 +1316,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let _parent = one(dir.path(), pids().0, "a", None);
         let run = dir.path().join("run");
-        let command = format!("sleep .2; echo x >> {0}/n; wc -l < {0}/n", dir.path().display());
-        let excluded = format!("echo x >> {0}/excluded; wc -l < {0}/excluded", dir.path().display());
-        let mains = format!("echo x >> {0}/mains; wc -l < {0}/mains", dir.path().display());
+        let dir_s = dir.path().to_string_lossy().replace('\\', "/");
+        let command = format!("sleep .2; echo x >> {0}/n; wc -l < {0}/n", dir_s);
+        let excluded = format!("echo x >> {0}/excluded; wc -l < {0}/excluded", dir_s);
+        let mains = format!("echo x >> {0}/mains; wc -l < {0}/mains", dir_s);
         let mcp = json!({"mcpServers": {
             "allowed": {"command": "x", "env": {"K": format!("!{command}")}},
             "private": {"command": "y", "excludeAgents": ["scout"], "env": {"K": format!("!{excluded}")}},
@@ -1368,6 +1369,7 @@ mod tests {
         assert!(!dir.path().join("mains").exists());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn who_connects_while_this_is_held_waits() {
         let dir = tempfile::tempdir().unwrap();

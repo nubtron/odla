@@ -564,6 +564,7 @@ mod tests {
         format!("(while sleep 0.1; do echo tick; echo tick >> {}; done) &", file.display())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_server_goes_on_after_the_command() {
         let dir = tempfile::tempdir().unwrap();
@@ -575,6 +576,7 @@ mod tests {
         assert!(!grows(&file, Duration::from_millis(300)).await);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn output_without_end_from_the_background_is_not_waited_for() {
         let start = Instant::now();

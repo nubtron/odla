@@ -1,0 +1,6 @@
+# Embedded at compile time (include_str): line endings must not depend on
+# the checkout autocrlf, or patterns and prompts change on Windows.
+crates/odla-core/src/tools/ui.md text eol=lf
+crates/odla-core/src/tools/prelude.lua text eol=lf
+crates/odla-core/src/skills/builtin/** text eol=lf
+crates/odla-core/models.lua text eol=lf

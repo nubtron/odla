@@ -30,7 +30,7 @@ pub(crate) fn undeleted(path: PathBuf) -> PathBuf {
 }
 
 #[cfg(not(unix))]
-fn undeleted(path: PathBuf) -> PathBuf {
+pub(crate) fn undeleted(path: PathBuf) -> PathBuf {
     path
 }
 
@@ -155,6 +155,68 @@ pub fn others_can_write(data: &Metadata) -> bool {
     }
 }
 
+/// The parent of the process with this pid, where the OS says.
+pub fn parent_pid(pid: u32) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        parent_pid_unix(pid)
+    }
+    #[cfg(windows)]
+    {
+        return parent_pid_windows(pid);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        return None;
+    }
+}
+
+#[cfg(unix)]
+fn parent_pid_unix(pid: u32) -> Option<u32> {
+    if pid == std::process::id() {
+        return Some(std::os::unix::process::parent_id());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+#[cfg(windows)]
+fn parent_pid_windows(pid: u32) -> Option<u32> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
+    };
+    // SAFETY: asking for a process snapshot, closed below.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    // SAFETY: `entry` is valid and sized for the call, and `snapshot` is closed below.
+    let mut shown = unsafe { Process32FirstW(snapshot, &mut entry) };
+    let mut found = None;
+    while shown != 0 && found.is_none() {
+        if entry.th32ProcessID == pid {
+            found = Some(entry.th32ParentProcessID);
+        }
+        // SAFETY: `entry` is valid and sized for the call.
+        shown = unsafe { Process32NextW(snapshot, &mut entry) };
+    }
+    // SAFETY: `snapshot` came from CreateToolhelp32Snapshot just above.
+    unsafe { CloseHandle(snapshot) };
+    found
+}
+
 /// Whether a process with this pid is there. On Windows this still says no;
 /// `sysinfo` is what answers it there.
 pub fn is_alive(pid: u32) -> bool {
@@ -268,6 +330,8 @@ pub mod ipc {
     use std::path::Path;
     use std::pin::Pin;
     use std::task::{Context, Poll};
+    #[cfg(windows)]
+    use std::time::Duration;
 
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -281,7 +345,7 @@ pub mod ipc {
         #[cfg(unix)]
         Unix(tokio::net::UnixListener),
         #[cfg(windows)]
-        Pipe(tokio::sync::Mutex<tokio::net::windows::named_pipe::NamedPipeServer>),
+        Pipe(tokio::sync::Mutex<Option<tokio::net::windows::named_pipe::NamedPipeServer>>),
         #[cfg(not(any(unix, windows)))]
         None,
     }
@@ -324,7 +388,11 @@ pub mod ipc {
                 use tokio::net::windows::named_pipe::ServerOptions;
                 let name = pipe_name(path);
                 let server = ServerOptions::new().create(&name)?;
-                Ok(Self { kind: ListenerKind::Pipe(tokio::sync::Mutex::new(server)), name })
+                // Peers are found by listing the socket files a listener
+                // left in the run directory; a named pipe is not one, so
+                // leave the file it would have had as the marker instead.
+                let _ = std::fs::File::create(path);
+                Ok(Self { kind: ListenerKind::Pipe(tokio::sync::Mutex::new(Some(server))), name })
             }
             #[cfg(not(any(unix, windows)))]
             {
@@ -346,9 +414,18 @@ pub mod ipc {
             {
                 use tokio::net::windows::named_pipe::ServerOptions;
                 let ListenerKind::Pipe(pending) = &self.kind else { return unsupported() };
-                // The next instance is created before this one connects, so
-                // a client arriving meanwhile finds a pipe waiting.
-                let mut server = std::mem::replace(&mut *pending.lock().await, ServerOptions::new().create(&self.name)?);
+                // One instance at a time: take it, connect it, and only
+                // create the next one when the next accept asks, once this
+                // one is safely handed off. (Creating it early can both
+                // hand a client to an instance nobody is connecting and,
+                // past the instance limit, lose the connected stream.)
+                let mut server = {
+                    let mut pending = pending.lock().await;
+                    if pending.is_none() {
+                        *pending = Some(ServerOptions::new().create(&self.name)?);
+                    }
+                    pending.take().expect("just filled")
+                };
                 server.connect().await?;
                 Ok((Stream { kind: StreamKind::Server(server) }, ()))
             }
@@ -385,7 +462,18 @@ pub mod ipc {
             #[cfg(windows)]
             {
                 use tokio::net::windows::named_pipe::ClientOptions;
-                Ok(Self { kind: StreamKind::Client(ClientOptions::new().open(&pipe_name(path.as_ref()))?) })
+                // No kernel backlog queue as with sockets: the listener may
+                // be between instances, so retry briefly before failing.
+                let name = pipe_name(path.as_ref());
+                let mut last = None;
+                for _ in 0..50 {
+                    match ClientOptions::new().open(&name) {
+                        Ok(client) => return Ok(Self { kind: StreamKind::Client(client) }),
+                        Err(error) => last = Some(error),
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(last.expect("a failed open sets it"))
             }
             #[cfg(not(any(unix, windows)))]
             {

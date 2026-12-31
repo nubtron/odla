@@ -736,7 +736,7 @@ mod tests {
         assert_eq!(quotes(&all), ["the user]\ntwo", "you]\n2", "the user]\nthree", "you]\n3", "the user]\nfour", "you]\n4"]);
         let Message::User { content } = &all else { unreachable!() };
         let UserContent::Text(text) = &content[0] else { unreachable!() };
-        assert!(is_summary(&text.text) && text.text.contains("/s/x.jsonl"));
+        assert!(is_summary(&text.text) && text.text.contains(&std::path::absolute("/s/x.jsonl").unwrap().display().to_string()));
         // Those that stay anyway count.
         assert_eq!(quotes(&put(&messages, 7, 1000)), ["the user]\ntwo", "you]\n2"]);
 

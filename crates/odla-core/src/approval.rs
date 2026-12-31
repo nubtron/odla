@@ -305,6 +305,7 @@ fn plain(value: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
@@ -455,6 +456,7 @@ mod tests {
         assert!(home.changes().len() == 1 && home.settings()["reload"]["command"].is_null());
     }
 
+    #[cfg(unix)]
     #[test]
     fn files_that_others_can_write_are_refused() {
         let home = Home::new("a = 1", "");

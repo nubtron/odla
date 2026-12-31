@@ -26,7 +26,7 @@ fn a_script_chooses_which_images_are_shown() {
     };
     let shown = |text: &str, count| (text.to_owned(), count);
 
-    let code = "kept = {} for i = 0, 29 do kept[i] = read(i .. '.gif') end print(kept[3].path:match('[^/]*$'))";
+    let code = "kept = {} for i = 0, 29 do kept[i] = read(i .. '.gif') end print(kept[3].path:match('[^/\\\\]*$'))";
     assert_eq!(run(code), shown("3.gif\n[Read 30 images, but showed none: inspect(image) does]", 0));
     // Also by a later script, within a table, and each once.
     let code = "inspect('two', {a = {kept[1]}, b = kept[2]}, kept[1])";

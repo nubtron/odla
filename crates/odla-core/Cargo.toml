@@ -35,7 +35,8 @@ unicode-width = "0.2.3"
 uuid = { version = "1.30.0", features = ["v7"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+jiff = { version = "1.1", features = ["tzdb-bundle-always"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
 
 [dev-dependencies]
 # To skip the pauses between tries.

@@ -267,6 +267,7 @@ mod tests {
         assert_eq!((get("nested"), get("empty"), get("nam")), (None, None, None));
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_closest_skill_wins_and_bad_ones_are_reported() {
         let temp = tempfile::tempdir().unwrap();
@@ -297,6 +298,7 @@ mod tests {
         assert_eq!(describe(&[]), "");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_prompt_brings_its_skill_and_can_be_shown_without_it() {
         let temp = tempfile::tempdir().unwrap();
@@ -313,6 +315,8 @@ mod tests {
         }
     }
 
+    // The /dev/zero refusal at the end is Unix-only.
+    #[cfg(unix)]
     #[test]
     fn reads_only_the_start_of_a_file_and_warns_about_the_rest() {
         let temp = tempfile::tempdir().unwrap();
