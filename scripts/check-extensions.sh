@@ -239,6 +239,9 @@ key /recap Enter
 until_is 10 0 n '• first item that is also long' > /dev/null
 until_ 10 '• first item that is also long' > /dev/null
 ok "typed again it stays one panel" "$(n 'Recap')" 1
+key 'lua:bash("sleep 3")' Enter
+ok "hidden while the agent works" "$(until_is 10 0 n 'Recap')" 0
+ok "back when it idles" "$(until_ 10 '• first item that is also long')" 1
 key '/recap off' Enter
 ok "off takes it away" "$(gone 3 'Recap')" 0
 set_up 'extensions.recap = false'; open
