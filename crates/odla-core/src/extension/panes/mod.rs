@@ -1339,4 +1339,29 @@ mod tests {
         assert_eq!(tabs.popups.lock().await.len(), 1);
         panes.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn log_opens_the_session_in_a_popup() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("session.jsonl");
+        std::fs::write(&file, "x").unwrap();
+        let tabs = Arc::new(Tabs { show_popup: true, ..Default::default() });
+        let panes = Panes::new(tabs.clone(), true, false);
+        let host = Host::new(|_| None);
+        let (commands, _from_commands) = mpsc::unbounded_channel::<crate::agent::Command>();
+        let (events, _to_host) = mpsc::unbounded_channel::<Event>();
+        host.attach(&commands, &events, "session", &file, Path::new("/work/project"));
+        assert_eq!(panes.command("log", "", &host).await.unwrap(), "");
+        let mut command = quote(paths::executable().unwrap().as_os_str());
+        command.extend_from_slice(b" __log ");
+        command.extend(quote(file.as_os_str()));
+        command.extend_from_slice(b" | less -R");
+        assert_eq!(tabs.popups.lock().await.as_slice(), [(" Session ".to_owned(), PathBuf::from("/work/project"), command)]);
+        // A session file that is not there opens nothing.
+        host.attach(&commands, &events, "session", Path::new("/work/none.jsonl"), Path::new("/work/project"));
+        let refused = panes.command("log", "", &host).await.unwrap_err();
+        assert!(refused.to_string().contains("nothing in this session yet"), "{refused}");
+        assert_eq!(tabs.popups.lock().await.len(), 1);
+        panes.shutdown().await;
+    }
 }
