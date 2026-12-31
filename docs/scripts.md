@@ -131,10 +131,10 @@ A [scout](mcp.md#scouts) has only `history`.
 A script can be a small interface. `dialog(title)` takes the place of the prompt and gives
 the script all keys, so the model can build what a task needs: a queue of findings to
 accept or skip, a form, or a picker that shows what each choice looks like. Ask for it
-in plain words: "let me go through these one by one". While a dialog is open it also gets left clicks:
-`ui.next()` then returns `"click"` with the column and row, counted from 1 from the top-left of the dialog
-as drawn, its title line included. That makes buttons drawn as text clickable: hit-test the rectangle that
-was drawn there and show the next view. `ui.choose` and `ui.input` stay answered with keys. `ui.snapshot()` says what the front end last drew — the plain lines, with how many rows and right-edge lines were clipped — so a script can check a view fits and page or shrink it before it asks, and report what was seen.
+in plain words: "let me go through these one by one". While a dialog is open it also gets the mouse: `ui.next()` returns `"down"`, `"up"`, `"drag"` and `"move"` (and
+scrolls), with the button where there is one as the second value and the column and row after it, counted
+from 1 from the top-left of the dialog as drawn, its title line included. That makes buttons drawn as text
+clickable, and hover and dragging possible: hit-test the rectangle that was drawn there and show the next view. `ui.choose` and `ui.input` stay answered with keys. `ui.snapshot()` says what the front end last drew — the plain lines, with how many rows and right-edge lines were clipped — so a script can check a view fits and page or shrink it before it asks, and report what was seen.
 
 ```lua
 local ui = dialog("Test times")
@@ -162,7 +162,7 @@ keeping is a file: `dofile` it again for the next pull request or test run.
 For a single question, or facts better searched than watched, chat is still the place. A script
 that asks always leaves a way out (`q`, Esc, Ctrl+C) and returns what was answered so far. It
 checks with `ui.snapshot()` that a view is not clipped before asking, and keeps the rows above
-anything clickable still, so a click lands where it was drawn. Whatever a panel showed, the reply
+anything clickable still, so a mouse event lands where it was drawn. Whatever a panel showed, the reply
 afterwards says, as a panel is gone when its script ends.
 
 The keys you press cost no turns, and the model sees what the script returns, plus one

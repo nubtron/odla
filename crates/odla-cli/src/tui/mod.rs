@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event as Input, KeyCode, KeyEvent,
-    KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
+    KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEvent,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags, poll, read,
 };
 use crossterm::{cursor, execute, terminal};
@@ -209,7 +209,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     let mut screen = Screen::new(stdout());
     // Before the thread that reads inputs starts: it owns crossterm's reader
     // after that, and this asks the terminal itself. Where the cursor rests
-    // says where a click in a dialog falls, see `Screen::draw`.
+    // says where mouse input in a dialog falls, see `Screen::draw`.
     if let Ok((_, row)) = cursor::position() {
         screen.resume_row(usize::from(row));
     }
@@ -669,7 +669,7 @@ struct App {
     /// The one of an extension.
     dialog: Option<dialog::Open>,
     /// First row of the dialog as last drawn, and rows of it drawn: where a
-    /// click falls in it, if both are known.
+    /// mouse input falls in it, if both are known.
     dialog_top: Option<usize>,
     dialog_rows: usize,
     /// What the dialog was last drawn as, told to whoever holds it.
@@ -1335,7 +1335,7 @@ impl App {
         let live = self.live(size.0.max(1).into(), size.1.into());
         screen.mouse(self.dialog.is_some())?;
         screen.draw(size, &done, &live)?;
-        // Where the dialog starts on the terminal, for a click in it: the
+        // Where the dialog starts on the terminal, for mouse input in it: the
         // cursor rests at the last live row, and the dialog is the last of them
         // (or the last rows that fit, when what is above it takes the rest).
         let room = usize::from(size.1).saturating_sub(1).max(1);
@@ -1352,7 +1352,7 @@ impl App {
             && let Some(mut shown) = self.dialog_shown.clone()
         {
             // Rows above the dialog that took the rest of the screen are
-            // not drawn either, as with a click in it.
+            // not drawn either, as with mouse input in it.
             let hidden = shown.lines.len() - shown.lines.len().min(drawn);
             if hidden > 0 {
                 shown.lines.drain(..hidden);
@@ -1921,9 +1921,9 @@ impl App {
                 }
             }
             Input::Mouse(mouse) => {
-                if let Some(click) = self.click(mouse)
+                if let Some(event) = self.mouse(mouse)
                     && let Some(open) = &self.dialog {
-                    self.agent.send(Command::Dialog { id: open.id, input: click });
+                    self.agent.send(Command::Dialog { id: open.id, input: event });
                 }
             }
             _ => {}
@@ -1931,18 +1931,16 @@ impl App {
         Ok(())
     }
 
-    /// A left click in the dialog as last drawn, told as a [`DialogInput`] tells it.
-    fn click(&mut self, mouse: MouseEvent) -> Option<DialogInput> {
-        if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-            return None;
-        }
-        let (x, y) = dialog::click(mouse.column, mouse.row, self.dialog_top?, self.dialog_rows)?;
+    /// Mouse input in the dialog as last drawn, told as a [`DialogInput`] tells it.
+    fn mouse(&mut self, mouse: MouseEvent) -> Option<DialogInput> {
+        let kind = dialog::kind(mouse.kind)?;
+        let (x, y) = dialog::at(mouse.column, mouse.row, self.dialog_top?, self.dialog_rows)?;
         let last = self.last_key;
         let Some(open) = &mut self.dialog else { return None };
-        if !open.click(last) {
+        if !open.mouse(last) {
             return None;
         }
-        Some(DialogInput::Click { x, y })
+        Some(DialogInput::Mouse { kind, x, y })
     }
 
     fn act(&mut self, action: Action) {

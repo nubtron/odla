@@ -470,7 +470,7 @@ hook, so don't read the session file or make network calls from it.
 
 `host.ask(view, choices)` asks the user for one of some choices. For anything else,
 `host.dialog()` gives an extension the place of the prompt and all keys, until it
-drops it: it shows a `View`, waits for the next input, and shows another. `Input::Click { x, y }` is a left click, 0-based columns and
+drops it: it shows a `View`, waits for the next input, and shows another. `Input::Mouse { kind, x, y }` is mouse input (`MouseKind` says whether it is a press, release, drag, move or scroll, and with which button), 0-based columns and
 rows from the top-left of the dialog as drawn; the mouse is captured while a dialog is open, and a front end
 without one never sends it. `dialog.shown()` is what a front end last drew of it (`lines`, `clipped_rows`, `clipped_cols`), reported as `Input::Shown`, which `next()` never delivers; a front end that never reports one leaves it `None`. In
 `crates/odla-core/src/dialog.rs` are buttons, lists, a text field and a canvas for

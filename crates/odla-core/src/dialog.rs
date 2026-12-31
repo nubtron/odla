@@ -64,14 +64,38 @@ pub struct Shown {
     pub clipped_cols: usize,
 }
 
+/// A mouse button, for [`MouseKind::Down`], [`MouseKind::Up`] and [`MouseKind::Drag`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+}
+
+/// What an [`Input::Mouse`] is. `Drag` is motion with a button held, `Move`
+/// motion with none: together they give the pointer's position at every
+/// step, which is what hover and dragging are drawn from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseKind {
+    Down(MouseButton),
+    Up(MouseButton),
+    Drag(MouseButton),
+    Move,
+    ScrollUp,
+    ScrollDown,
+    ScrollLeft,
+    ScrollRight,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Input {
     Key(Press),
     Paste(String),
-    /// A left click at (`x`, `y`): 0-based columns and rows from the top-left
+    /// The mouse at (`x`, `y`): 0-based columns and rows from the top-left
     /// of the dialog as drawn, the front end's title line included where it
-    /// adds one. A front end without a mouse never sends it.
-    Click { x: usize, y: usize },
+    /// adds one. A front end without a mouse never sends it, and one that
+    /// has a mouse sends nothing for it outside the dialog as drawn.
+    Mouse { kind: MouseKind, x: usize, y: usize },
     /// What the front end last drew, see [`Shown`]. The host keeps it for
     /// [`Dialog::shown`] and never delivers it as the next input.
     Shown(Shown),
@@ -132,7 +156,7 @@ impl Dialog {
                 }
                 Input::Closed => return None,
                 // It cannot be about what is not there yet.
-                Input::Key(_) | Input::Paste(_) | Input::Click { .. } | Input::Shown(_) => {}
+                Input::Key(_) | Input::Paste(_) | Input::Mouse { .. } | Input::Shown(_) => {}
             }
         }
     }
