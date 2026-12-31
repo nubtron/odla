@@ -13,7 +13,7 @@ In the interactive prompt, where you can [change the keys](#keys):
 - **Ctrl+O** hides what tools gave and shows only the calls, or shows it again. The mark of a call that failed is red. What your own `!` commands print stays. Results start hidden, unless `show_results = true`
 in `~/.odla/init.lua`. See [What is shown](#what-is-shown).
 - **Ctrl+T** shows what the model thinks, dim and in italics, or hides it again, as at the start. See [What is shown](#what-is-shown).
-- **Ctrl+E** toggles compact view, the default: it shows the chat with only the tool calls that are running — Lua, bash and the like — and no finished calls or what they gave and no thinking, as a view kept to the conversation and the current call while a long one runs. A call that just finished stays, grey, for ten seconds after it ends, until another runs; work that was not a call of this one coming back — an agent or a command in a pane, or a call that went on in the background — stays as a report, with its head and, when it failed or results are shown, what it gave; one that failed stays, with what it gave. Notes and lists stay shown, in any colour, as they are often the only answer a command gave, as do the notes that older messages were summed up and that a big cache miss reread its tokens at full price, and settings that wait to be approved, whole, as the choices under them name their diff. It is not `/compact`, which sums up the conversation. See [What is shown](#what-is-shown).
+- **Ctrl+E** toggles compact view, the default: it shows the chat with only the tool calls that are running — Lua, bash and the like — and no finished calls or what they gave and no thinking, as a view kept to the conversation and the current call while a long one runs. A call that just finished stays, grey, for ten seconds after it ends, until another runs; work that was not a call of this one coming back — an agent or a command in a pane, or a call that went on in the background — stays as a report, with its head and, when it failed or results are shown, what it gave; one that failed stays, with what it gave; your own `!` and `!!` commands stay too, with what they gave, as you ran them to see it. Notes and lists stay shown, in any colour, as they are often the only answer a command gave, as do the notes that older messages were summed up and that a big cache miss reread its tokens at full price, and settings that wait to be approved, whole, as the choices under them name their diff. It is not `/compact`, which sums up the conversation. See [What is shown](#what-is-shown).
 - **`!git status`** runs a command and shows the model its output, with your next prompt or during the current turn. **`!!git status`** keeps it from the model. It runs at once, also while the agent works, for as long as it takes; **Esc** stops it. A prompt sent meanwhile to an idle agent waits for the output of a `!` command.
 - **`/reply`** answers the last reply part by part, also while the agent works. It shows the paragraphs and list items of that reply: type below the marked one, and go to others with ↑/↓, Tab or Page Up/Down. **Enter** sends all answers as one prompt, each below a quote of its part, and **Alt+Enter** queues them. **Esc** moves them to the prompt, to add to them there; Ctrl+C drops them.
 - **`/new`** or **`/clear`** starts a new session when idle. It leaves a separator (`── New session. ──`) in the scrollback, also
@@ -145,9 +145,10 @@ the `…` that ends a call too long to show whole is printed. The model gets the
 all the same. While Ctrl+T shows the thinking, it says `thinking shown`; else
 only its last line is next to the spinner. While Ctrl+E is on, the chat stays —
 prompts and replies, including the one being written —
-but finished calls are not shown — no call that is done, other than one that
-failed, with what it gave, and nothing tools gave — and no thinking is shown.
-Notes and lists stay, in any colour, as they are often the only answer a command
+but finished calls of the model are not shown — no call that is done, other
+than one that failed, with what it gave, and nothing the model's tools gave —
+and no thinking is shown. Your own `!` and `!!` commands stay, with what they
+gave. Notes and lists stay, in any colour, as they are often the only answer a command
 gave or the feedback on a key, as do the separator a `/new` leaves where the
 session changed, settings that wait to be approved, whole, as the choices under
 them name what changed, and the notes that older messages were summed up and

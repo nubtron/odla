@@ -86,13 +86,15 @@ impl Item {
             return false;
         }
         // In compact view only what it exists to hide is hidden: the
-        // thinking, and calls that finished without failing, with what
-        // they gave. Everything else stays -- notes of any colour, lists,
-        // settings to approve -- as it is often the answer to a command
-        // or the feedback on a key. Naming each kind that stays has meant
-        // hunting down the ones hidden by mistake, one by one.
+        // thinking, and the calls of the model that finished without
+        // failing, with what they gave. The user's own commands stay, with
+        // what they gave, as they ran them to see it. Everything else
+        // stays -- notes of any colour, lists, settings to approve -- as it
+        // is often the answer to a command or the feedback on a key. Naming
+        // each kind that stays has meant hunting down the ones hidden by
+        // mistake, one by one.
         if shows.compact {
-            return !matches!(self, Self::Thought(_) | Self::Tool { error: false, .. });
+            return !matches!(self, Self::Thought(_) | Self::Tool { error: false, by_user: false, .. });
         }
         shows.thinking || !matches!(self, Self::Thought(_))
     }
@@ -473,6 +475,26 @@ mod tests {
         assert_eq!(text(&printed.lines(40, HIDDEN)), text(&hidden));
         // They are still there.
         assert_eq!(text(&printed.lines(40, SHOWN)), ["├ bash  ls", "│ out", "● ! ls", "│ out"]);
+    }
+
+    #[test]
+    fn compact_shows_the_user_s_own_commands_and_what_they_gave() {
+        let compact = Shows { results: false, thinking: false, compact: true };
+        let item = |name: &str| Item::Tool {
+            name: name.into(),
+            about: "ls".into(),
+            dot: Style::new(),
+            output: Output::Rows(vec![Row { line: Line::from(" /tmp"), wraps: false }]),
+            by_user: true,
+            error: false,
+        };
+        let mut printed = Printed::default();
+        assert_eq!(text(&printed.add(item("!"), 40, compact)), ["● ! ls", "│ /tmp"]);
+        assert_eq!(text(&printed.add(item("!!"), 40, compact)), ["● !! ls", "│ /tmp"]);
+        // The chat stays apart from the rest, with no finished call of the
+        // model: only the user's own commands, with what they gave.
+        assert!(printed.add(tool("x"), 40, compact).is_empty());
+        assert_eq!(text(&printed.lines(40, compact)), ["● ! ls", "│ /tmp", "● !! ls", "│ /tmp"]);
     }
 
     #[test]

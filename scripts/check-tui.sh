@@ -214,7 +214,7 @@ compact(){
     if [ -n "$mode" ]; then keys -l 'call:bash {"command":"until [ -e go ]; do sleep .1; done; echo compact-over"}'; else keys -l 'lua:print(bash([[until [ -e go ]; do sleep .1; done; echo compact-over]]).output)'; fi
     keys Enter; await 'n "├ bash  until"' 1
     keys "a draft" C-e
-    ok "Ctrl+E shows the chat and only the call that is running" 'n "├ bash  until" "› a draft" "├ bash  printf" "│ usetool" LAST-LINE "│ of-the-user"' 1/1/0/2/2/0
+    ok "Ctrl+E shows the chat, the running call and the user's own command" 'n "├ bash  until" "› a draft" "├ bash  printf" "│ usetool" LAST-LINE "● ! echo of-the-user" "│ of-the-user"' 1/1/0/2/2/1/1
     # Record the output rather than polling for a frame that only lasts 150 ms.
     $X pipe-pane "cat > '$T/compact-frames'"
     touch "$T/work/go"; idle 3
@@ -224,8 +224,11 @@ compact(){
     local faint=$'\033[2;90m├ '
     ok "the finished call dims before it goes" 'grep -Fq -- "$faint" "$T/compact-frames" && echo yes' yes
     $X pipe-pane
-    # Errors are not hidden in compact view: a failed command stays, with what it gave.
+    # A user's own !! command stays in compact view, with what it gave, as ! does.
     keys C-c; await 'n "› a draft"' 0
+    keys '!!echo compact-ok' Enter; await 'n "│ compact-ok"' 1
+    ok "a user's !! command stays in compact view, with what it gave" 'n "● !! echo compact-ok" "│ compact-ok"' 1/1
+    # Errors are not hidden in compact view: a failed command stays, with what it gave.
     keys '!!echo compact-error; exit 3' Enter; await 'n "│ compact-error" "exit status: 3"' 1/1
     ok "a failed call stays in compact view, with what it gave" 'n "● !! echo compact-error"' 1
     keys "a draft"
