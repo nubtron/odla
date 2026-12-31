@@ -217,8 +217,7 @@ fn parent_pid_windows(pid: u32) -> Option<u32> {
     found
 }
 
-/// Whether a process with this pid is there. On Windows this still says no;
-/// `sysinfo` is what answers it there.
+/// Whether a process with this pid is there.
 pub fn is_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {

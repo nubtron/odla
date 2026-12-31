@@ -13,6 +13,7 @@ use anyhow::{Context, bail, ensure};
 use tokio::runtime::Handle;
 
 use crate::extension::agents;
+use crate::sys::process::{Group, configure_std};
 
 #[derive(Default)]
 struct Held {
@@ -82,8 +83,10 @@ fn run(command: &str) -> anyhow::Result<String> {
 fn run_within(command: &str, within: Duration) -> anyhow::Result<String> {
     let mut process = Command::new(crate::sys::sh());
     process.arg("-c").arg(command).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    crate::sys::process::configure_std(&mut process);
+    configure_std(&mut process);
     let mut child = process.spawn()?;
+    // What the command started goes with it, unless it ends in time.
+    let mut group = Group::of_std(&child);
     // Read on threads, so a command printing a lot cannot fill a pipe and stop.
     let stdout = reading(child.stdout.take().expect("piped"));
     let stderr = reading(child.stderr.take().expect("piped"));
@@ -93,7 +96,7 @@ fn run_within(command: &str, within: Duration) -> anyhow::Result<String> {
             break status;
         }
         if Instant::now() >= deadline {
-            kill(&child);
+            drop(group);
             let _ = child.wait();
             bail!("`{command}` printed nothing within {} s", within.as_secs());
         }
@@ -101,10 +104,10 @@ fn run_within(command: &str, within: Duration) -> anyhow::Result<String> {
     };
     // What it started may still hold a pipe after the command itself ended.
     let (Some(stdout), Some(stderr)) = (read(&stdout, deadline), read(&stderr, deadline)) else {
-        kill(&child);
-        let _ = child.wait();
+        drop(group);
         bail!("`{command}` printed nothing within {} s", within.as_secs());
     };
+    group.detach();
     // What it printed may be a key, so it is not shown.
     ensure!(status.success(), "`{command}` failed: {}", String::from_utf8_lossy(&stderr).trim());
     Ok(String::from_utf8(stdout).ok().context("a command printed something other than text")?.trim().to_owned())
@@ -123,11 +126,6 @@ fn reading(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
 
 fn read(rx: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Option<Vec<u8>> {
     rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()
-}
-
-fn kill(child: &std::process::Child) {
-    // The command is its own group, so what it started goes with it.
-    crate::sys::process::terminate(child.id());
 }
 
 #[cfg(test)]

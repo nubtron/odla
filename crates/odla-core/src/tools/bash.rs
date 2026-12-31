@@ -545,6 +545,21 @@ mod tests {
         assert!(!file.exists(), "the child outlived the timeout");
     }
 
+    /// On Unix what a command started with `&` goes on, so there is nothing like this.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn stops_also_what_lost_its_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (begun, late) = (dir.path().join("begun"), dir.path().join("late"));
+        let ctx = ToolCtx { cwd: dir.path().into(), ..ctx() };
+        let command = "bash -c '(touch begun; sleep 3; touch late) & until [ -e begun ]; do sleep .01; done'; sleep 9";
+        let args = BashArgs { command: command.into(), timeout: Some(Duration::from_secs(2)), cwd: None, check: false, background: false, stdin_from: None, stderr_to: None };
+        let out = run(&args, &ctx).await.unwrap();
+        assert!(out.is_error && begun.exists() && !late.exists(), "{}", out.text);
+        sleep(Duration::from_millis(2500)).await;
+        assert!(!late.exists(), "it outlived the timeout");
+    }
+
     /// Whether `file` gets longer within `within`, looked for every 10 ms rather than waited out.
     async fn grows(file: &std::path::Path, within: Duration) -> bool {
         let size = || std::fs::metadata(file).map_or(0, |file| file.len());

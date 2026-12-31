@@ -1,9 +1,9 @@
 //! A command, its process group, and what its pipe does after the command.
 //!
 //! On Unix the group is a process group: the shell can be stopped, its
-//! foreground jobs told from the ones it started with `&`. On Windows there
-//! is no such thing to tell apart, so stopping a command stops its whole
-//! tree (`taskkill /T`) and nothing is left running by a timeout.
+//! foreground jobs told from the ones it started with `&`. On Windows it is a
+//! job object, which has all that the command started but does not tell those
+//! apart, so nothing is left running by a timeout.
 
 #[cfg(not(target_os = "linux"))]
 use std::collections::HashMap;
@@ -22,15 +22,30 @@ pub struct Group {
 
 #[cfg(unix)]
 type Leader = rustix::process::Pid;
-#[cfg(not(unix))]
+#[cfg(windows)]
+type Leader = Job;
+#[cfg(not(any(unix, windows)))]
 type Leader = u32;
 
 impl Group {
     pub fn new(child: &tokio::process::Child) -> Self {
         #[cfg(unix)]
         let leader = child.id().and_then(|id| rustix::process::Pid::from_raw(id as i32));
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let leader = child.id().zip(child.raw_handle()).map(|(pid, process)| Job::new(pid, process));
+        #[cfg(not(any(unix, windows)))]
         let leader = child.id();
+        Self { leader }
+    }
+
+    /// The same for a `std` child.
+    pub fn of_std(child: &std::process::Child) -> Self {
+        #[cfg(unix)]
+        let leader = rustix::process::Pid::from_raw(child.id() as i32);
+        #[cfg(windows)]
+        let leader = Some(Job::new(child.id(), std::os::windows::io::AsRawHandle::as_raw_handle(child)));
+        #[cfg(not(any(unix, windows)))]
+        let leader = Some(child.id());
         Self { leader }
     }
 
@@ -40,10 +55,10 @@ impl Group {
     }
 
     /// Stops what the shell waits for, and returns the processes it started
-    /// with `&`, which go on. On Windows the whole tree stops, as there is
-    /// no way to tell the two apart there.
+    /// with `&`, which go on. On Windows all stop, as there is no way to
+    /// tell the two apart there.
     pub fn stop_foreground(&self) -> Vec<u32> {
-        match self.leader {
+        match &self.leader {
             Some(leader) => stop(leader),
             None => Vec::new(),
         }
@@ -52,7 +67,7 @@ impl Group {
 
 impl Drop for Group {
     fn drop(&mut self) {
-        if let Some(leader) = self.leader {
+        if let Some(leader) = &self.leader {
             kill(leader);
         }
     }
@@ -87,48 +102,64 @@ pub fn configure_std(command: &mut std::process::Command) {
     }
 }
 
-/// Stop the group a process leads, as [`Group`] does when dropped.
-pub fn terminate(pid: u32) {
-    #[cfg(unix)]
-    {
-        use rustix::process::{Pid, Signal, kill_process_group};
-        if let Some(pid) = Pid::from_raw(pid as i32) {
-            let _ = kill_process_group(pid, Signal::KILL);
-        }
-    }
-    #[cfg(windows)]
-    kill_tree(pid);
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = pid;
-    }
-}
-
-fn kill(leader: Leader) {
+fn kill(leader: &Leader) {
     #[cfg(unix)]
     {
         use rustix::process::{Signal, kill_process_group};
-        let _ = kill_process_group(leader, Signal::KILL);
+        let _ = kill_process_group(*leader, Signal::KILL);
     }
     #[cfg(windows)]
-    kill_tree(leader);
+    leader.kill();
     #[cfg(not(any(unix, windows)))]
     {
         let _ = leader;
     }
 }
 
+/// A process and all that it starts from now on, also what loses its parent.
+///
+/// The process already runs when it gets into the job, but it still has to load its
+/// libraries before it can start another. Closing the job stops nothing.
 #[cfg(windows)]
-fn kill_tree(pid: u32) {
-    let _ = std::process::Command::new("taskkill")
-        .args(["/F", "/T", "/PID", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+struct Job {
+    pid: u32,
+    /// None if Windows refused it.
+    handle: Option<std::os::windows::io::OwnedHandle>,
+}
+
+#[cfg(windows)]
+impl Job {
+    fn new(pid: u32, process: std::os::windows::io::RawHandle) -> Self {
+        use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+        // SAFETY: both may be null, for the default security and no name.
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        // SAFETY: it was just made, and nothing else owns it.
+        let handle = (!job.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(job) });
+        // SAFETY: the caller has the child, which keeps `process` open.
+        let handle = handle.filter(|job| unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) } != 0);
+        Self { pid, handle }
+    }
+
+    fn kill(&self) {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        if let Some(job) = &self.handle {
+            // SAFETY: the job is open as long as `self` is there.
+            unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
+            return;
+        }
+        // The next best: it misses what lost its parent.
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &self.pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 #[cfg(unix)]
-fn stop(group: rustix::process::Pid) -> Vec<u32> {
+fn stop(&group: &rustix::process::Pid) -> Vec<u32> {
     use rustix::process::{Signal, kill_process, kill_process_group};
     // So that none starts another between the look and the end.
     let _ = kill_process_group(group, Signal::STOP);
@@ -152,13 +183,13 @@ fn stop(group: rustix::process::Pid) -> Vec<u32> {
 }
 
 #[cfg(windows)]
-fn stop(leader: u32) -> Vec<u32> {
-    kill_tree(leader);
+fn stop(leader: &Job) -> Vec<u32> {
+    leader.kill();
     Vec::new()
 }
 
 #[cfg(not(any(unix, windows)))]
-fn stop(_leader: Leader) -> Vec<u32> {
+fn stop(_leader: &Leader) -> Vec<u32> {
     Vec::new()
 }
 
