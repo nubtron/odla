@@ -417,6 +417,39 @@ fn whole_lines(path: &Path) -> anyhow::Result<impl Iterator<Item = anyhow::Resul
     Ok(read_whole_lines(file))
 }
 
+/// The first line of `path`, read through the handle this process has it
+/// open with, position restored. None when it is not open here.
+fn first_line_registered(path: &Path) -> Option<Vec<u8>> {
+    let own = crate::sys::identity_at(path)?;
+    let open = OPEN.lock().unwrap();
+    let mut file = open.iter().filter_map(Weak::upgrade).find(|file| crate::sys::identity_of(file) == Some(own))?.try_clone().ok()?;
+    drop(open);
+    let at = file.stream_position().ok()?;
+    file.seek(std::io::SeekFrom::Start(0)).ok()?;
+    let mut line = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let read = loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break Ok(()),
+            Ok(read) => {
+                line.extend_from_slice(&chunk[..read]);
+                if line.contains(&b'\n') || line.len() > 65536 {
+                    break Ok(());
+                }
+            }
+            Err(error) => break Err(error),
+        }
+    };
+    file.seek(std::io::SeekFrom::Start(at)).ok()?;
+    match read {
+        Ok(()) => {
+            let first = line.iter().position(|byte| *byte == b'\n').map(|at| at + 1);
+            first.map(|at| line[..at].to_vec())
+        }
+        _ => None,
+    }
+}
+
 fn read_whole_lines(file: impl Read) -> impl Iterator<Item = anyhow::Result<(usize, Vec<u8>)>> {
     let (mut file, mut at) = (BufReader::new(file), 0);
     std::iter::from_fn(move || {
@@ -795,9 +828,25 @@ impl Session {
         }
         for directory in fs::read_dir(root)? {
             let path = directory?.path().join(format!("{id}.jsonl"));
-            let Ok(mut lines) = whole_lines(&path) else { continue };
             // A header that cannot be read hides only this file, not the others.
-            let Some(Ok((_, header))) = lines.next() else { continue };
+            // Ours, if it is open here, is read through its locked handle:
+            // opening it by path is refused on Windows while it is locked.
+            let header = match whole_lines(&path) {
+                Ok(mut lines) => match lines.next() {
+                    Some(Ok((_, header))) => Some(header),
+                    _ => None,
+                },
+                Err(_) => None,
+            };
+            // Opening can succeed where reading the locked region cannot
+            // (Windows), which is the same Err arm of the iterator.
+            let header = match header {
+                Some(header) => header,
+                None => match first_line_registered(&path) {
+                    Some(header) => header,
+                    None => continue,
+                },
+            };
             if let Ok(Entry::Session { cwd, forked, starter: Some(by), .. }) = serde_json::from_slice(&header)
                 && by.session == starter
             {
@@ -1287,6 +1336,7 @@ mod tests {
         assert_eq!(Session::started_by_in(root.path(), &one.id, &scout.id).unwrap(), Some(found));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_fork_copies_only_the_current_branch_and_leaves_the_source_alone() {
         let root = tempfile::tempdir().unwrap();
