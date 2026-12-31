@@ -233,15 +233,11 @@ set_up; "$B" 'lua:print("is", trigger)' > "$T/out" 2>&1; ok "not where nobody ca
 recap(){
 set_up 'extensions.recap = {after = 2}'; open
 key 'lua:print("hello recap")' Enter; until_ 5 LAST-LINE > /dev/null
-ok "a compact recap appears below the prompt by itself" "$(until_ 8 '▸  Recap')" 1
-ok "with its bullets" "$(n '· first item that is also long')/$(n '· second')" 1/1
-key '/recap toggle' Enter
-ok "toggle expands the same panel" "$(until_ 3 'Alt+u  collapse')/$(n 'Recap')" 1/1
-key M-u
-ok "Alt+u collapses it" "$(until_ 3 'Alt+u  expand')/$(n '▸  Recap')" 1/1
-key '/recap full' Enter
-ok "full prints the rest in the scrollback" "$(until_ 3 '```rust' > /dev/null; shot | grep -c '^LAST-LINE')/$(n '▸  Recap')" 1/1
-key /recap Enter; until_ 5 'Alt+u  collapse' > /dev/null
+ok "a recap appears below the prompt by itself, rendered as markdown" "$(until_ 8 '• first item that is also long')" 1
+ok "with its next line" "$(n '• second')" 1
+key /recap Enter
+until_is 10 0 n '• first item that is also long' > /dev/null
+until_ 10 '• first item that is also long' > /dev/null
 ok "typed again it stays one panel" "$(n 'Recap')" 1
 key '/recap off' Enter
 ok "off takes it away" "$(gone 3 'Recap')" 0
