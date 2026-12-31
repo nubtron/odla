@@ -375,7 +375,7 @@ fn servers_stay_running_until_odla_ends() {
     let mut term = all.open();
     term.keys("lua:print(mcp.open.slow().text, mcp.my_jira.slow().text, pcall(mcp.broken.x))\r");
     all.home.idle(&term, 1);
-    term.shows(&[("├ mcp   open.slow", 1)]);
+    term.shows(&[("▸ mcp   open.slow", 1)]);
     term.keys("/mcp\r");
     let dot = |line: &str| line.trim_start_matches(['→', ' ']).starts_with('●');
     term.lines("two that run", 2, |line| dot(line) && line.contains("running, 5 tools"));

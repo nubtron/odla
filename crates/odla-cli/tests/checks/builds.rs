@@ -65,7 +65,7 @@ fn a_reload_goes_on_in_the_same_session() {
     term.keys(&format!("- my draft{SHIFT_ENTER}line two{}", ctrl('s')));
     term.shows(&[("prompt stashed", 1)]);
     term.keys("/reload-quick\r");
-    term.shows(&[(RELOADED, 1), ("› - my draft", 1), ("  line two", 1), ("│ hello", 1)]);
+    term.shows(&[(RELOADED, 1), ("› - my draft", 1), ("  line two", 1), ("› hello", 1)]);
     let arguments = term.arguments();
     let session = home.sessions().pop().unwrap();
     assert!(arguments.contains(&format!("--session {}", session.display())), "{arguments}");
@@ -96,12 +96,12 @@ fn what_is_shown_stays_so_after_a_reload() {
     };
     // Without results, and with thinking.
     term.keys(&format!("{}{}", ctrl('o'), ctrl('t')));
-    term.shows(&[("│ 9", 0), ("First thought", 1)]);
+    term.shows(&[("  9", 0), ("First thought", 1)]);
     reload(1);
-    term.shows(&[(RELOADED, 1), ("│ 9", 0), ("thinking shown", 1)]);
+    term.shows(&[(RELOADED, 1), ("  9", 0), ("thinking shown", 1)]);
     term.keys("usetool\r");
     home.idle(&term, 3);
-    term.shows(&[("├ bash  printf", 2), ("│ 9", 0)]);
+    term.shows(&[("▸ bash  printf", 2), ("  9", 0)]);
     term.keys(&ctrl('t'));
     term.shows(&[("First thought", 0), ("thinking shown", 0)]);
     term.keys(&ctrl('t'));
@@ -110,9 +110,9 @@ fn what_is_shown_stays_so_after_a_reload() {
     term.keys(&ctrl('e'));
     term.shows(&[("LAST-LINE", 3)]);
     reload(2);
-    term.shows(&[("LAST-LINE", 3), ("├ bash  printf", 0), ("├ lua   print", 0)]);
+    term.shows(&[("LAST-LINE", 3), ("▸ bash  printf", 0), ("▸ lua   print", 0)]);
     term.keys(&ctrl('e'));
-    term.shows(&[("LAST-LINE", 3), ("├ lua   print", 2)]);
+    term.shows(&[("LAST-LINE", 3), ("▸ lua   print", 2)]);
 }
 
 #[test]
@@ -194,7 +194,7 @@ fn the_reload_tool_waits_for_the_turn_and_what_is_queued() {
     let home = &reloads.home;
     let term = reloads.open(&[]);
     term.keys("please reload Odla\r");
-    term.shows(&[("│ please reload Odla", 1)]);
+    term.shows(&[("› please reload Odla", 1)]);
     term.keys("unsent reload draft");
     term.shows(&[("› unsent reload draft", 1)]);
     home.mock.release("reload");
@@ -202,7 +202,7 @@ fn the_reload_tool_waits_for_the_turn_and_what_is_queued() {
     home.mock.hold("reload");
     term.keys(&ctrl('c'));
     term.keys(&format!("{SHIFT_TAB}please reload Odla\r"));
-    term.shows(&[("│ please reload Odla", 2)]);
+    term.shows(&[("› please reload Odla", 2)]);
     term.keys(&format!("queued before tool reload{ALT_ENTER}"));
     term.shows(&[("⏳ queued before tool reload", 1)]);
     home.mock.release("reload");

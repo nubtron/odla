@@ -142,7 +142,7 @@ fn a_command_ends_also_when_panes_are_kept_or_closed() {
 fn a_stop_does_not_end_a_command_in_a_pane() {
     let tmux = Tmux::new("");
     tmux.say(MAIN, "lua:pane_run(\"sleep 20\") bash(\"sleep 20\")");
-    tmux.shows(MAIN, &[("├ bash  sleep 20", 1)]);
+    tmux.shows(MAIN, &[("▸ bash  sleep 20", 1)]);
     tmux.keys(MAIN, &["Escape"]);
     tmux.status(MAIN, "ready");
     assert_eq!(tmux.of(MAIN).len(), 1);
@@ -202,7 +202,7 @@ fn a_session_is_copied_to_a_pane() {
     // The keys go there.
     let new = tmux.x(&["display-message", "-p", "-t", "main", "#{pane_id}"]);
     assert_ne!(new, MAIN);
-    tmux.shows(&new, &[("This session is a copy of", 1), ("│ remember the marmot", 1)]);
+    tmux.shows(&new, &[("This session is a copy of", 1), ("› remember the marmot", 1)]);
     let pid = tmux.x(&["display-message", "-p", "-t", &new, "#{pane_pid}"]);
     let arguments = String::from_utf8(Command::new("ps").args(["-ww", "-o", "args=", "-p", &pid]).output().unwrap().stdout).unwrap();
     assert!(arguments.contains("--effort high ") && format!("{} ", arguments.trim()).contains("--hide-results --show-thinking --compact "), "{arguments}");
@@ -269,7 +269,7 @@ fn panes_can_be_off() {
         tmux.shows(MAIN, &[("glm-5.3-flash 1M ", 1)]);
         tmux.x(&["set-option", "-p", "-t", MAIN, "@odla_session_resurrect_v1", "previous"]);
         tmux.say(MAIN, "lua:print((not pane_run and not pane_wait and not agent and agents) and bash(\"echo plain-tools-work\").output)");
-        tmux.until("the other tools are there", || tmux.text(MAIN).lines().filter(|line| line.trim_end() == "│ plain-tools-work").count() == 2);
+        tmux.until("the other tools are there", || tmux.text(MAIN).lines().filter(|line| line.trim_end() == "  plain-tools-work").count() == 2);
         tmux.shows(MAIN, &[("LAST-LINE", 1)]);
         tmux.say(MAIN, "/help");
         tmux.shows(MAIN, &[("completes a name after /", 1), ("/fork-pane", 0)]);

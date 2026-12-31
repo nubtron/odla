@@ -5,6 +5,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::code::Code;
+use super::look::{BLUE, CORAL};
 use super::screen;
 use super::text::wrap;
 
@@ -69,7 +70,13 @@ pub fn blocks(text: &str) -> Vec<(&str, bool)> {
 }
 
 pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
-    let mut out = Renderer { width, ..Renderer::default() };
+    render_beside(text, width, false)
+}
+
+/// With a `gutter`, everything stands two columns in, but the bullets of a list
+/// stand in those two, so that its text lines up with the rest.
+pub fn render_beside(text: &str, width: usize, gutter: bool) -> Vec<Line<'static>> {
+    let mut out = Renderer { width, gutter, ..Renderer::default() };
     for event in Parser::new_ext(text, options()) {
         out.event(event);
     }
@@ -90,12 +97,13 @@ pub struct Growing {
     /// Bytes of the text rendered in `lines`.
     upto: usize,
     width: usize,
+    pub gutter: bool,
     lines: Vec<Line<'static>>,
 }
 
 impl Growing {
     pub fn clear(&mut self) {
-        *self = Growing::default();
+        *self = Growing { gutter: self.gutter, ..Growing::default() };
     }
 
     pub fn render(&mut self, text: &str, width: usize, rows: usize) -> Vec<Line<'static>> {
@@ -104,7 +112,7 @@ impl Growing {
         // elsewhere render, so a text with one is rendered whole instead.
         if text.lines().any(|line| line.trim_start().starts_with('[') && line.contains("]:")) {
             self.clear();
-            let mut lines = render(text, width);
+            let mut lines = render_beside(text, width, self.gutter);
             if lines.len() > rows {
                 lines.drain(..lines.len() - rows);
             }
@@ -117,11 +125,11 @@ impl Growing {
         }
         let split = self.upto + last_block(&text[self.upto..]);
         if self.upto < split {
-            let done = render(&text[self.upto..split], width);
+            let done = render_beside(&text[self.upto..split], width, self.gutter);
             extend(&mut self.lines, done);
             self.upto = split;
         }
-        let tail = if split < text.len() { render(&text[split..], width) } else { Vec::new() };
+        let tail = if split < text.len() { render_beside(&text[split..], width, self.gutter) } else { Vec::new() };
         let seam = !tail.is_empty() && self.lines.last().is_some_and(|line| line.width() > 0);
         let keep = rows.saturating_sub(tail.len() + usize::from(seam));
         let from = self.lines.len().saturating_sub(keep);
@@ -152,6 +160,8 @@ fn extend(lines: &mut Vec<Line<'static>>, more: Vec<Line<'static>>) {
 #[derive(Default)]
 struct Renderer {
     width: usize,
+    /// See [`render_beside`].
+    gutter: bool,
     lines: Vec<Line<'static>>,
     spans: Vec<Span<'static>>,
     styles: Vec<Style>,
@@ -203,7 +213,9 @@ impl Renderer {
 
     /// What rows in the open quotes and list items start with.
     fn hang(&self) -> Vec<Span<'static>> {
-        vec![Span::styled("│ ".repeat(self.quotes), dim()), Span::raw(" ".repeat(self.indents.iter().sum()))]
+        let bullet = self.quotes == 0 && self.indents.first() == Some(&BULLET.chars().count());
+        let lead = if self.gutter && !bullet { "  " } else { "" };
+        vec![Span::styled(format!("{lead}{}", "│ ".repeat(self.quotes)), dim()), Span::raw(" ".repeat(self.indents.iter().sum()))]
     }
 
     fn flush(&mut self) {
@@ -215,7 +227,7 @@ impl Renderer {
         if let Some(marker) = self.marker.take() {
             let outer = self.indents.iter().rev().skip(1).sum();
             first[1] = Span::raw(" ".repeat(outer));
-            let color = if marker == DONE { Color::Green } else { Color::Cyan };
+            let color = if marker == DONE { Color::Green } else { CORAL };
             first.push(Span::styled(marker, Style::new().fg(color)));
         }
         first.append(&mut self.spans);
@@ -240,7 +252,7 @@ impl Renderer {
             }
             Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => self.text(&text.replace('\n', " ")),
             Event::Code(code) => {
-                let style = self.style().fg(Color::Cyan);
+                let style = self.style().fg(BLUE);
                 self.spans.push(Span::styled(code.into_string(), style));
             }
             Event::SoftBreak => self.text(" "),
@@ -248,7 +260,8 @@ impl Renderer {
             Event::Rule => {
                 self.flush();
                 self.block();
-                self.lines.push(Line::styled("─".repeat(self.width.min(40)), dim()));
+                let lead = if self.gutter { "  " } else { "" };
+                self.lines.push(Line::styled(format!("{lead}{}", "─".repeat(self.width.saturating_sub(lead.len()).min(40))), dim()));
             }
             Event::TaskListMarker(done) => {
                 let mark = if done { DONE } else { "☐ " };

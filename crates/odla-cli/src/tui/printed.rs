@@ -3,15 +3,22 @@
 //! of the work.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
+use odla_core::duration;
 use odla_core::view::View;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use super::look::{BAND, BLUE, GOLD, HAZE, SNOW};
 use super::{VIEW_ROWS, about_lines, approval, cut, dim, logo, markdown, prompt_lines, thought_lines, text::{clean, wrap}, view};
 
 /// Bytes to keep, as many sessions are open at once.
 const KEPT: usize = 256 * 1024;
+/// A longer message before calls is not a note about them, and is shown whole.
+const NOTE_CHARS: usize = 500;
+/// From this width on a step also says which tools it used.
+const TOOLS_WIDTH: usize = 70;
 
 /// A line of a tool's output.
 pub struct Row {
@@ -47,6 +54,29 @@ impl Default for Shows {
     }
 }
 
+/// The calls that followed a message of the agent.
+#[derive(Default)]
+pub struct Work {
+    /// Each tool, and how often it was used.
+    calls: Vec<(String, u32)>,
+    /// Whether calls of a script were counted since the last script: then they
+    /// say more than the script itself, which is not counted.
+    in_script: bool,
+    time: Option<Duration>,
+}
+
+impl Work {
+    fn count(&mut self, name: &str, in_script: bool) {
+        let counted = std::mem::replace(&mut self.in_script, in_script);
+        if counted && !in_script && name == "lua" {
+            return;
+        }
+        match self.calls.iter_mut().find(|(known, _)| known == name) {
+            Some((_, times)) => *times += 1,
+            None => self.calls.push((name.to_owned(), 1)),
+        }
+    }
+}
 
 pub enum Item {
     /// Drawn again each time, as it takes no room that way.
@@ -54,7 +84,9 @@ pub enum Item {
     Workspace { path: String, branch: Option<String>, counts: String },
     Prompt(String, Option<String>),
     /// Markdown, and what an extension shows instead.
-    Reply { text: String, shown: Option<String>, more: bool },
+    /// When calls follow it (`more`), it is a step: one line in compact view, with
+    /// the `work` it led to.
+    Reply { text: String, shown: Option<String>, more: bool, work: Work },
     /// Markdown that the model thought.
     Thought(String),
     /// A note of the interface.
@@ -88,6 +120,11 @@ pub enum Item {
 }
 
 impl Item {
+    /// Whether it is one line in compact view, that waits for its calls.
+    fn is_step(&self) -> bool {
+        matches!(self, Self::Reply { text, shown, more: true, .. } if headline(shown.as_ref().unwrap_or(text)).is_some())
+    }
+
     fn is_shown(&self, shows: Shows) -> bool {
         if matches!(self, Self::Reply { shown: Some(shown), .. } if shown.is_empty()) {
             return false;
@@ -112,7 +149,7 @@ impl Item {
             Self::Workspace { path, branch, counts } => {
                 let mut place = Line::from(Span::styled(path.clone(), Style::new().add_modifier(Modifier::BOLD)));
                 if let Some(branch) = branch {
-                    place.spans.push(Span::styled(format!("  {branch}"), Color::Cyan));
+                    place.spans.push(Span::styled(format!("  {branch}"), BLUE));
                 }
                 if counts.is_empty() {
                     return vec![cut(place, width)];
@@ -126,18 +163,21 @@ impl Item {
                     lines
                 }
             }
-            Self::Prompt(text, clock) => {
-                let mut lines = vec![heading("◆ You", Color::Yellow, clock.as_deref(), width)];
-                // No hanging indent of its own: the rail timeline() puts in front
-                // of every row already aligns the wrapped ones under the first.
-                let body = prompt_lines(text, body_width(width), Style::new().add_modifier(Modifier::BOLD), &[]);
-                lines.extend(timeline(body, width, true, false));
-                lines.push(heading("● Odla", Color::Cyan, clock.as_deref(), width));
+            Self::Prompt(text, clock) => prompt_band(text, clock.as_deref(), width),
+            Self::Reply { text, shown, more, work } => {
+                let text = shown.as_ref().unwrap_or(text);
+                if *more && shows.compact && let Some(note) = headline(text) {
+                    return vec![step_line(&note, work, width)];
+                }
+                let mut lines = markdown::render_beside(text, width, has_gutter(width));
+                // The mark takes the place of the gutter; a list has its bullets there.
+                if *more && let Some(span) = lines.first_mut().and_then(|line| line.spans.first_mut())
+                    && let Some(rest) = span.content.strip_prefix("  ").map(str::to_owned)
+                {
+                    span.content = rest.into();
+                    lines[0].spans.insert(0, Span::styled("· ", GOLD));
+                }
                 lines
-            }
-            Self::Reply { text, shown, more } => {
-                let body = markdown::render(shown.as_ref().unwrap_or(text), body_width(width));
-                timeline(body, width, *more, true)
             }
             Self::Thought(text) => thought_lines(text, width),
             Self::Note(text, style) => {
@@ -174,7 +214,7 @@ impl Item {
             Self::Changes(lines) => approval::wrapped(lines, width),
             Self::Report { head, dot, text, markdown, error } => {
                 let head = clean(head).replace('\n', " ");
-                let mut lines = wrap(&Line::from(vec![Span::styled("● ", *dot), Span::styled(head, Style::default())]), width, &[Span::raw("  ")]);
+                let mut lines = wrap(&Line::from(vec![Span::styled(if *error { "✗ " } else { "◌ " }, *dot), Span::styled(head, Style::default())]), width, &[Span::raw("  ")]);
                 // Hidden with the results, as a call's are; a failed report's body is the error, so it shows in compact view too.
                 if !shows.results && !(*error && shows.compact) {
                     return lines;
@@ -203,14 +243,12 @@ impl Item {
                     }
                     return lines;
                 }
-                // A call's result stays under the rail its row started with, as its about text does.
-                let rail = Span::styled("│", dim());
                 match output {
                     Output::Rows(rows) => for row in rows {
                         let mut line = row.line.clone();
-                        line.spans.insert(0, rail.clone());
+                        line.spans.insert(0, Span::raw(" "));
                         if row.wraps {
-                            lines.extend(wrap(&line, width, &[Span::styled("│ ", dim())]).into_iter().take(2));
+                            lines.extend(wrap(&line, width, &[Span::raw("  ")]).into_iter().take(2));
                         } else {
                             lines.push(cut(line, width));
                         }
@@ -218,7 +256,7 @@ impl Item {
                     Output::View(shown) => {
                         let room = width.saturating_sub(2).max(1);
                         for mut line in view::limited(view::lines(shown, room), VIEW_ROWS, room) {
-                            line.spans.insert(0, Span::styled("│ ", dim()));
+                            line.spans.insert(0, Span::raw("  "));
                             lines.push(cut(line, width));
                         }
                     }
@@ -259,6 +297,9 @@ pub struct Printed {
     items: VecDeque<Item>,
     size: usize,
     dropped: bool,
+    /// Whether the last step is not printed yet, as its calls go on: what is printed
+    /// cannot change. Until then [`Self::held_lines`] has it.
+    held: bool,
 }
 
 impl Printed {
@@ -268,6 +309,11 @@ impl Printed {
 
     /// Keep `item`, and return the lines to print for it: none if it is not shown.
     pub fn add(&mut self, item: Item, width: usize, shows: Shows) -> Vec<Line<'static>> {
+        if let Item::Tool { name, by_user: false, in_script, .. } = &item
+            && let Some(work) = self.work()
+        {
+            work.count(name, *in_script);
+        }
         // A retry of the failure just retried adds nothing: it is counted
         // on that item, and its `(and n more)` line printed when the run
         // of retries ends, before whatever comes next. The same for a call
@@ -297,6 +343,10 @@ impl Printed {
             _ => Vec::new(),
         };
         if item.is_shown(shows) {
+            lines.extend(self.release(width, shows));
+            self.held = shows.compact && item.is_step();
+        }
+        if item.is_shown(shows) && !self.held {
             lines.extend(spaced(self.items.iter().rev().find(|item| item.is_shown(shows)), &item, width, shows));
         }
         self.size += item.size();
@@ -307,6 +357,45 @@ impl Printed {
             self.size -= self.items.remove(hidden.unwrap_or(0)).map_or(0, |item| item.size());
             self.dropped |= hidden.is_none();
         }
+        lines
+    }
+
+    /// The work of the last step, unless something ended it.
+    fn work(&mut self) -> Option<&mut Work> {
+        for item in self.items.iter_mut().rev() {
+            match item {
+                Item::Reply { more: true, shown, .. } if shown.as_ref().is_some_and(String::is_empty) => {}
+                Item::Reply { more, work, .. } => return more.then_some(work),
+                Item::Prompt(..) | Item::Separator(_) | Item::Report { .. } => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// How long the calls since the last step have taken.
+    pub fn worked(&mut self, time: Duration) {
+        if let Some(work) = self.work() {
+            work.time = Some(time);
+        }
+    }
+
+    /// Where the step is that is not printed yet.
+    fn held_at(&self, shows: Shows) -> Option<usize> {
+        let held = self.held && shows.compact;
+        held.then(|| self.items.iter().rposition(|item| item.is_step() && item.is_shown(shows))).flatten()
+    }
+
+    /// The step whose calls go on, to draw below what is printed.
+    pub fn held_lines(&self, width: usize, shows: Shows) -> Vec<Line<'static>> {
+        let Some(at) = self.held_at(shows) else { return Vec::new() };
+        spaced(self.items.iter().take(at).rev().find(|item| item.is_shown(shows)), &self.items[at], width, shows)
+    }
+
+    /// The same step, to print now that nothing is added to it.
+    pub fn release(&mut self, width: usize, shows: Shows) -> Vec<Line<'static>> {
+        let lines = self.held_lines(width, shows);
+        self.held = false;
         lines
     }
 
@@ -327,7 +416,8 @@ impl Printed {
         pieces
     }
 
-    /// Everything kept, for another width or with other things shown.
+    /// Everything kept, for another width or with other things shown, but for a step
+    /// that is not printed yet.
     pub fn lines(&self, width: usize, shows: Shows) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         if self.dropped && !shows.compact {
@@ -335,7 +425,8 @@ impl Printed {
             lines.push(Line::default());
         }
         let mut before = None;
-        for item in self.items.iter().filter(|item| item.is_shown(shows)) {
+        let held = self.held_at(shows);
+        for (_, item) in self.items.iter().enumerate().filter(|(at, item)| Some(*at) != held && item.is_shown(shows)) {
             lines.extend(spaced(before, item, width, shows));
             before = Some(item);
         }
@@ -348,43 +439,97 @@ fn more_line(more: u32) -> Line<'static> {
     Line::styled(format!("  (and {more} more)"), dim())
 }
 
-fn heading(label: &'static str, color: Color, clock: Option<&str>, width: usize) -> Line<'static> {
-    let mut line = Line::styled(label, color);
-    if let Some(time) = clock.filter(|time| width > line.width() + time.len()) {
-        line.spans.push(Span::styled(format!("{time:>room$}", room = width - line.width()), dim()));
+/// What the user said, on a band across the pane, with the time at its edge.
+fn prompt_band(text: &str, clock: Option<&str>, width: usize) -> Vec<Line<'static>> {
+    let clock = clock.filter(|clock| width >= clock.len() + 15);
+    let room = width.saturating_sub(2 + clock.map_or(0, |clock| clock.len() + 1)).max(1);
+    let mut rows = prompt_lines(text, room, Style::new().fg(SNOW).add_modifier(Modifier::BOLD), Style::new().fg(HAZE), &[]);
+    if rows.is_empty() {
+        rows.push(Line::default());
+    }
+    rows.into_iter().enumerate().map(|(at, mut row)| {
+        row.spans.insert(0, Span::styled(if at == 0 { "› " } else { "  " }, GOLD));
+        if at == 0 && let Some(clock) = clock {
+            row.spans.push(Span::styled(format!("{clock:>space$}", space = width - row.width()), HAZE));
+        }
+        cut(row, width).style(Style::new().bg(BAND))
+    }).collect()
+}
+
+/// What the agent says before its calls as plain words, if it is one short paragraph:
+/// a list, code or a longer text is worth its rows.
+fn headline(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() || text.contains('\n') || text.chars().count() > NOTE_CHARS
+        || markdown::blocks(text).iter().any(|(_, item)| *item) || text.starts_with(['#', '>', '|']) || text.starts_with("```")
+    {
+        return None;
+    }
+    let lines = markdown::render(text, usize::MAX);
+    let [line] = &lines[..] else { return None };
+    let line = line.to_string();
+    Some(line.trim_end_matches([':', '.']).to_owned()).filter(|line| !line.is_empty())
+}
+
+/// As many whole sentences or clauses of `note` as fit in `room`, or its start.
+fn shortened(note: &str, room: usize) -> Line<'static> {
+    let whole = Line::raw(note.to_owned());
+    if whole.width() <= room {
+        return whole;
+    }
+    let (mut end, mut open, mut before) = (0, 0usize, ' ');
+    for (at, c) in note.char_indices() {
+        match c {
+            '(' => open += 1,
+            ')' => open = open.saturating_sub(1),
+            _ => {}
+        }
+        // Not after the second colon of a path in code.
+        let ends = [". ", "; ", ": ", ", ", " — "].iter().any(|mark| note[at..].starts_with(mark));
+        if ends && open == 0 && before != ':' {
+            if Span::raw(&note[..at]).width() > room {
+                break;
+            }
+            end = at;
+        }
+        before = c;
+    }
+    let part = Line::raw(note[..end].to_owned());
+    // Less than this says too little of a longer note.
+    if part.width() >= (room * 2 / 5).min(24) { part } else { cut(whole, room) }
+}
+
+/// A step of the agent: what it said, and at the edge the tools it used and the time.
+/// The words win where there is no room for both.
+fn step_line(note: &str, work: &Work, width: usize) -> Line<'static> {
+    let time = work.time.map(duration::human).unwrap_or_default();
+    let tools = work.calls.iter().map(|(name, times)| if *times > 1 { format!("{name} {times}") } else { name.clone() });
+    let edge = match (width >= TOOLS_WIDTH, time.is_empty()) {
+        (true, false) => format!("{}  {time:>6}", tools.collect::<Vec<_>>().join("  ")),
+        _ => time,
+    };
+    // A script can use many tools.
+    let edge = if edge.chars().count() * 2 > width { String::new() } else { edge };
+    let taken = if edge.is_empty() { 2 } else { edge.chars().count() + 4 };
+    let mut line = shortened(note, width.saturating_sub(taken).max(1));
+    line.spans.insert(0, Span::styled("· ", GOLD));
+    if !edge.is_empty() {
+        line.spans.push(Span::styled(format!("{edge:>space$}", space = width - line.width()), dim()));
     }
     cut(line, width)
 }
 
-/// Don't give up two columns in a sliver of a pane.
-pub fn body_width(width: usize) -> usize {
-    if width >= 20 { width - 2 } else { width }
+/// Whether text stands two columns in: not in a sliver of a pane.
+pub fn has_gutter(width: usize) -> bool {
+    width >= 20
 }
 
-/// The rail in front of a block. While `more` follows it, every line
-/// continues the rail; otherwise the first line ends it with `╰`. A block
-/// that `starts` one of the agent's messages begins with a `┤` notch, so
-/// two messages sent one after another are not read as one where what came
-/// between them -- a call -- is hidden.
-pub fn timeline(mut lines: Vec<Line<'static>>, width: usize, more: bool, starts: bool) -> Vec<Line<'static>> {
-    if body_width(width) < width {
-        for (i, line) in lines.iter_mut().enumerate() {
-            let rail = if more && starts && i == 0 { Span::styled("┤ ", dim()) }
-                else if more { Span::styled("│ ", dim()) }
-                else if i == 0 { Span::styled("╰ ", Color::Cyan) }
-                else { Span::raw("  ") };
-            line.spans.insert(0, rail);
-        }
-    }
-    lines
-}
-
-/// Leave a line between turns, not between steps of one turn.
+/// Leave a line between turns and before the answer, not between steps of one turn.
 fn spaced(before: Option<&Item>, item: &Item, width: usize, shows: Shows) -> Vec<Line<'static>> {
     let mut lines = item.lines(width, shows);
     let step = |item: &Item| matches!(item, Item::Prompt(..) | Item::Tool { .. } | Item::Thought(_) | Item::Reply { .. });
     if let Some(prev) = before && !matches!(prev, Item::Logo { .. })
-        && (matches!(item, Item::Prompt(..)) || !step(prev) || !step(item))
+        && (matches!(item, Item::Prompt(..) | Item::Reply { more: false, .. }) || !step(prev) || !step(item))
     {
         lines.insert(0, Line::default());
     }
@@ -405,7 +550,7 @@ mod tests {
     }
 
     fn reply(text: &str) -> Item {
-        Item::Reply { text: text.into(), shown: None, more: false }
+        Item::Reply { text: text.into(), shown: None, more: false, work: Work::default() }
     }
 
     fn tool(output: &str) -> Item {
@@ -423,28 +568,28 @@ mod tests {
         printed.add(tool("y"), 20, HIDDEN);
         printed.add(reply("done"), 20, HIDDEN);
         let lines = text(&printed.lines(20, HIDDEN));
-        assert_eq!(lines, ["◆ You          10:24", "│ hi", "● Odla         10:24", "├ bash  ls", "├ bash  ls", "╰ done"]);
-        assert_eq!(text(&printed.lines(9, HIDDEN))[0], "◆ You");
+        assert_eq!(lines, ["› hi           10:24", "▸ bash  ls", "▸ bash  ls", "", "  done"]);
+        assert_eq!(text(&printed.lines(9, HIDDEN))[0], "› hi");
     }
 
     #[test]
-    fn an_agent_message_starts_with_a_notch() {
+    fn an_agent_message_starts_with_a_mark() {
         // In compact view the call between two messages is hidden, so
-        // without the notch they would read as one message.
+        // without the mark they would read as one message.
         let compact = Shows { results: false, thinking: false, compact: true };
-        let more = |text: &str| Item::Reply { text: text.into(), shown: None, more: true };
+        let more = |text: &str| Item::Reply { text: text.into(), shown: None, more: true, work: Work::default() };
         let mut printed = Printed::default();
         printed.add(more("- one\n- still one"), 40, compact);
         printed.add(tool("x"), 40, compact);
         printed.add(more("two"), 40, compact);
         printed.add(reply("done"), 40, compact);
-        assert_eq!(text(&printed.lines(40, compact)), ["┤ • one", "│ • still one", "┤ two", "╰ done"]);
+        assert_eq!(text(&printed.lines(40, compact)), ["• one", "• still one", "· two", "", "  done"]);
     }
 
     #[test]
-    fn a_prompt_wraps_under_the_rail() {
+    fn a_prompt_wraps_under_its_mark() {
         let item = Item::Prompt("one two three four five\n> quoted words here now".into(), None);
-        assert_eq!(text(&item.lines(20, SHOWN)), ["◆ You", "│ one two three four", "│ five", "│ > quoted words", "│ here now", "● Odla"]);
+        assert_eq!(text(&item.lines(20, SHOWN)), ["› one two three four", "  five", "  > quoted words", "  here now"]);
     }
 
     #[test]
@@ -456,7 +601,7 @@ mod tests {
         assert_eq!(text(&printed.lines(40, SHOWN)), text(&wide));
         assert_eq!(
             text(&printed.lines(9, SHOWN)),
-            ["• one two", "  three", "├ bash ", "│ ls", "│ aaa bbb", "│ ccc ddd", "│ aaa bb…", "├ bash ", "│ ls", "│ x", "│ x"]
+            ["• one two", "  three", "▸ bash ", "  ls", "  aaa bbb", "  ccc ddd", "  aaa bb…", "▸ bash ", "  ls", "  x", "  x"]
         );
         assert_eq!(text(&printed.lines(40, SHOWN)), text(&wide));
     }
@@ -479,11 +624,11 @@ mod tests {
         };
         let drawing = || View::drawing(vec!["┌─────────┐".into(), "└─────────┘".into()]);
         let shown = item(View::from("to production"), Output::View(View::text("done\nin 3 s", Look::GOOD)));
-        assert_eq!(text(&shown.lines(14, SHOWN)), ["├ deploy to", "│ production", "│ done", "│ in 3 s"]);
-        assert_eq!(text(&item(drawing(), Output::View(View::default())).lines(10, SHOWN)), ["├ deploy", "│ ┌──────…", "│ └──────…"]);
-        assert_eq!(text(&item(View::default(), Output::View(drawing())).lines(20, SHOWN)), ["├ deploy", "│ ┌─────────┐", "│ └─────────┘"]);
+        assert_eq!(text(&shown.lines(14, SHOWN)), ["▸ deploy to", "  production", "  done", "  in 3 s"]);
+        assert_eq!(text(&item(drawing(), Output::View(View::default())).lines(10, SHOWN)), ["▸ deploy", "  ┌──────…", "  └──────…"]);
+        assert_eq!(text(&item(View::default(), Output::View(drawing())).lines(20, SHOWN)), ["▸ deploy", "  ┌─────────┐", "  └─────────┘"]);
         let long = Output::View(View::from("x\n".repeat(50)));
-        assert_eq!(text(&item(View::default(), long).lines(20, SHOWN)).last().unwrap(), "│ … 35 more lines");
+        assert_eq!(text(&item(View::default(), long).lines(20, SHOWN)).last().unwrap(), "  … 35 more lines");
     }
 
     #[test]
@@ -502,10 +647,10 @@ mod tests {
         };
         let mut hidden = printed.add(item("bash", false), 40, HIDDEN);
         hidden.extend(printed.add(item("!", true), 40, HIDDEN));
-        assert_eq!(text(&hidden), ["├ bash  ls", "● ! ls", "│ out"]);
+        assert_eq!(text(&hidden), ["▸ bash  ls", "› ! ls", "  out"]);
         assert_eq!(text(&printed.lines(40, HIDDEN)), text(&hidden));
         // They are still there.
-        assert_eq!(text(&printed.lines(40, SHOWN)), ["├ bash  ls", "│ out", "● ! ls", "│ out"]);
+        assert_eq!(text(&printed.lines(40, SHOWN)), ["▸ bash  ls", "  out", "› ! ls", "  out"]);
     }
 
     #[test]
@@ -523,12 +668,12 @@ mod tests {
             told: false,
         };
         let mut printed = Printed::default();
-        assert_eq!(text(&printed.add(item("!"), 40, compact)), ["● ! ls", "│ /tmp"]);
-        assert_eq!(text(&printed.add(item("!!"), 40, compact)), ["● !! ls", "│ /tmp"]);
+        assert_eq!(text(&printed.add(item("!"), 40, compact)), ["› ! ls", "  /tmp"]);
+        assert_eq!(text(&printed.add(item("!!"), 40, compact)), ["› !! ls", "  /tmp"]);
         // The chat stays apart from the rest, with no finished call of the
         // model: only the user's own commands, with what they gave.
         assert!(printed.add(tool("x"), 40, compact).is_empty());
-        assert_eq!(text(&printed.lines(40, compact)), ["● ! ls", "│ /tmp", "● !! ls", "│ /tmp"]);
+        assert_eq!(text(&printed.lines(40, compact)), ["› ! ls", "  /tmp", "› !! ls", "  /tmp"]);
     }
 
     #[test]
@@ -536,8 +681,8 @@ mod tests {
         let item = Item::Tool {
             name: "bash".into(), about: View::from("x\n".repeat(50)), dot: Style::new(), output: Output::Rows(vec![]), by_user: false, error: false, in_script: false, more: 0, told: false,
         };
-        assert_eq!(text(&item.lines(20, SHOWN)).last().unwrap(), "│ …");
-        assert_ne!(text(&item.lines(20, HIDDEN)).last().unwrap(), "│ …");
+        assert_eq!(text(&item.lines(20, SHOWN)).last().unwrap(), "  …");
+        assert_ne!(text(&item.lines(20, HIDDEN)).last().unwrap(), "  …");
     }
 
     #[test]
@@ -545,19 +690,19 @@ mod tests {
         let compact = Shows { compact: true, ..SHOWN };
         let mut printed = Printed::default();
         // The chat is shown, as it streams and finished.
-        assert_eq!(text(&printed.add(reply("done"), 40, compact)), ["╰ done"]);
-        assert_eq!(text(&printed.add(Item::Prompt("hi".into(), None), 40, compact)), ["", "◆ You", "│ hi", "● Odla"]);
+        assert_eq!(text(&printed.add(reply("done"), 40, compact)), ["  done"]);
+        assert_eq!(text(&printed.add(Item::Prompt("hi".into(), None), 40, compact)), ["", "› hi"]);
         assert!(printed.add(tool("x"), 40, compact).is_empty());
         assert!(printed.add(Item::Thought("soon".into()), 40, compact).is_empty());
         // A note stays, in any colour: it may be the only answer a command gave.
         assert_eq!(text(&printed.add(Item::Note("noted".into(), Style::new()), 40, compact)), ["", "noted"]);
         // Not even the note that earlier output is gone.
         printed.dropped = true;
-        assert_eq!(text(&printed.lines(40, compact)), ["╰ done", "", "◆ You", "│ hi", "● Odla", "", "noted"]);
+        assert_eq!(text(&printed.lines(40, compact)), ["  done", "", "› hi", "", "noted"]);
         // The rest is still there, once compact is off.
         let lines = text(&printed.lines(40, SHOWN));
         assert!(lines[0].starts_with("Earlier output"));
-        assert_eq!(lines[2..], ["╰ done", "", "◆ You", "│ hi", "● Odla", "├ bash  ls", "│ x", "│ x", "", "noted"]);
+        assert_eq!(lines[2..], ["  done", "", "› hi", "▸ bash  ls", "  x", "  x", "", "noted"]);
     }
 
     #[test]
@@ -577,7 +722,7 @@ mod tests {
         };
         let mut printed = Printed::default();
         // What a failed call gave is the error, so it is shown there too.
-        assert_eq!(text(&printed.add(failed("exit status: 1"), 40, compact)), ["├ bash  false", "│ exit status: 1"]);
+        assert_eq!(text(&printed.add(failed("exit status: 1"), 40, compact)), ["▸ bash  false", "  exit status: 1"]);
         // Notes stay whatever their colour: colour is not importance, and a
         // dim or plain one may be the only sign-in page or answer shown.
         assert_eq!(text(&printed.add(Item::Note("could not sum up".into(), Style::new().fg(Color::Red)), 40, compact)), ["", "could not sum up"]);
@@ -592,7 +737,7 @@ mod tests {
         // A call that did not fail stays hidden, with what it gave.
         assert!(printed.add(tool("x"), 40, compact).is_empty());
         let lines = text(&printed.lines(40, compact));
-        assert!(lines.contains(&"├ bash  false".to_string()) && lines.contains(&"│ exit status: 1".to_string()));
+        assert!(lines.contains(&"▸ bash  false".to_string()) && lines.contains(&"  exit status: 1".to_string()));
         assert!(lines.contains(&"could not sum up".to_string()) && lines.contains(&"summed up".to_string()) && lines.contains(&"/try-me".to_string()) && lines.contains(&"  + new".to_string()));
     }
 
@@ -611,8 +756,8 @@ mod tests {
         assert_eq!(text(&printed.add(retry(1, busy), 80, compact)), [first]);
         assert!(printed.add(retry(2, busy), 80, compact).is_empty());
         assert!(printed.add(retry(3, busy), 80, compact).is_empty());
-        assert_eq!(text(&printed.add(reply("back"), 80, compact)), ["  (and 2 more)", "", "╰ back"]);
-        assert_eq!(text(&printed.lines(80, compact)), [first, "  (and 2 more)", "", "╰ back"]);
+        assert_eq!(text(&printed.add(reply("back"), 80, compact)), ["  (and 2 more)", "", "  back"]);
+        assert_eq!(text(&printed.lines(80, compact)), [first, "  (and 2 more)", "", "  back"]);
         let mut printed = Printed::default();
         printed.add(retry(1, busy), 80, compact);
         printed.add(retry(2, busy), 80, compact);
@@ -637,14 +782,14 @@ mod tests {
             told: false,
         };
         let mut printed = Printed::default();
-        assert_eq!(text(&printed.add(poll("poll", "1"), 40, HIDDEN)), ["├ bash  poll"]);
+        assert_eq!(text(&printed.add(poll("poll", "1"), 40, HIDDEN)), ["▸ bash  poll"]);
         assert!(printed.add(poll("poll", "2"), 40, HIDDEN).is_empty());
         assert!(printed.add(poll("poll", "3"), 40, HIDDEN).is_empty());
-        assert_eq!(text(&printed.lines(40, HIDDEN)), ["├ bash  poll", "  (and 2 more)"]);
-        assert_eq!(text(&printed.lines(40, SHOWN)), ["├ bash  poll", "│ 1", "  (and 2 more)"]);
+        assert_eq!(text(&printed.lines(40, HIDDEN)), ["▸ bash  poll", "  (and 2 more)"]);
+        assert_eq!(text(&printed.lines(40, SHOWN)), ["▸ bash  poll", "  1", "  (and 2 more)"]);
         // A different call ends the run, and the count is printed before it.
-        assert_eq!(text(&printed.add(poll("other", "9"), 40, HIDDEN)), ["  (and 2 more)", "├ bash  other"]);
-        assert_eq!(text(&printed.lines(40, HIDDEN)), ["├ bash  poll", "  (and 2 more)", "├ bash  other"]);
+        assert_eq!(text(&printed.add(poll("other", "9"), 40, HIDDEN)), ["  (and 2 more)", "▸ bash  other"]);
+        assert_eq!(text(&printed.lines(40, HIDDEN)), ["▸ bash  poll", "  (and 2 more)", "▸ bash  other"]);
     }
 
     #[test]
@@ -654,7 +799,7 @@ mod tests {
         printed.add(reply("before"), 40, compact);
         // Shown in compact view, across the width there is.
         assert_eq!(text(&printed.add(Item::Separator("New session.".into()), 24, compact)), ["", "───── New session. ─────"]);
-        assert_eq!(text(&printed.lines(20, compact)), ["╰ before", "", "─── New session. ───"]);
+        assert_eq!(text(&printed.lines(20, compact)), ["  before", "", "─── New session. ───"]);
         // Too narrow for the rule: the words alone, cut off.
         assert_eq!(text(&printed.lines(10, compact)).last().unwrap(), "New sessi…");
         // The reply before it is not the last reply of the new session.
@@ -669,15 +814,15 @@ mod tests {
         printed.add(tool("x"), 40, SHOWN);
         assert!(printed.add(thought("so **then**"), 40, SHOWN).is_empty());
         // Calls stay together, as if there was nothing between them.
-        assert_eq!(text(&printed.add(tool("y"), 40, SHOWN))[0], "├ bash  ls");
+        assert_eq!(text(&printed.add(tool("y"), 40, SHOWN))[0], "▸ bash  ls");
         assert_eq!(text(&printed.lines(40, SHOWN)).len(), 6);
         let lines = text(&printed.lines(40, all));
-        assert_eq!(lines[2..5], ["│ x", "│ so then", "├ bash  ls"]);
+        assert_eq!(lines[2..5], ["  x", "  so then", "▸ bash  ls"]);
         // It goes before anything that can be seen.
         printed.add(thought(&"x".repeat(KEPT)), 40, SHOWN);
         printed.add(reply("end"), 40, SHOWN);
         assert!(!printed.dropped && printed.size < KEPT);
-        assert_eq!(text(&printed.lines(40, all)).len(), 7);
+        assert_eq!(text(&printed.lines(40, all)).len(), 8);
     }
 
     #[test]
@@ -687,7 +832,7 @@ mod tests {
         for item in [
             reply("old"),
             tool("x"),
-            Item::Reply { text: "one".into(), shown: Some("ONE".into()), more: true },
+            Item::Reply { text: "one".into(), shown: Some("ONE".into()), more: true, work: Work::default() },
             Item::Note("note".into(), Style::new()),
             reply("two"),
             tool("x"),
@@ -697,13 +842,13 @@ mod tests {
         }
         assert_eq!(printed.last_reply(), ["one", "two"]);
         let lines = text(&printed.lines(40, SHOWN));
-        assert!(lines.contains(&"┤ ONE".into()) && !lines.contains(&"one".into()));
+        assert!(lines.contains(&"· ONE".into()) && !lines.contains(&"one".into()));
     }
 
     #[test]
     fn a_hidden_reply_can_still_be_quoted() {
         let mut printed = Printed::default();
-        let item = Item::Reply { text: "original".into(), shown: Some(String::new()), more: false };
+        let item = Item::Reply { text: "original".into(), shown: Some(String::new()), more: false, work: Work::default() };
         assert!(printed.add(item, 40, SHOWN).is_empty());
         assert!(printed.lines(40, SHOWN).is_empty());
         assert_eq!(printed.last_reply(), ["original"]);
@@ -715,7 +860,7 @@ mod tests {
             head: "The scout in the pane %3 (look) ended with exit code 0.".into(),
             dot: Style::new(), text: text.into(), markdown, error,
         };
-        let head = "\u{25cf} The scout in the pane %3 (look) ended";
+        let head = "\u{25cc} The scout in the pane %3 (look) ended";
         // Without the results only the head shows, wrapped as a note's is.
         assert_eq!(text(&report("one\ntwo", false, false).lines(40, HIDDEN)), [head, "  with exit code 0."]);
         assert_eq!(text(&report("one\ntwo", false, false).lines(40, SHOWN)), [head, "  with exit code 0.", "  one", "  two"]);
@@ -743,5 +888,78 @@ mod tests {
         // One that is larger than that is still kept.
         printed.add(Item::Prompt("x".repeat(2 * KEPT), None), 80, SHOWN);
         assert_eq!(printed.items.len(), 1);
+    }
+
+    const COMPACT: Shows = Shows { results: false, thinking: false, compact: true };
+
+    fn step(text: &str) -> Item {
+        Item::Reply { text: text.into(), shown: None, more: true, work: Work::default() }
+    }
+
+    #[test]
+    fn a_step_waits_for_its_calls() {
+        let mut printed = Printed::default();
+        assert!(printed.add(step("Looking at `x`:"), 80, COMPACT).is_empty());
+        assert_eq!(text(&printed.held_lines(80, COMPACT)), ["· Looking at x"]);
+        printed.worked(Duration::from_secs(65));
+        assert!(printed.add(tool("x"), 80, COMPACT).is_empty());
+        assert!(printed.add(tool("y"), 80, COMPACT).is_empty());
+        let line = format!("· Looking at x{:>66}", "bash 2  1m 05s");
+        assert_eq!(text(&printed.held_lines(80, COMPACT)), [line.as_str()]);
+        // It is not among what is printed until something follows it.
+        assert!(printed.lines(80, COMPACT).is_empty());
+        assert!(printed.add(step("Then this."), 80, COMPACT)[0].to_string() == line);
+        assert_eq!(text(&printed.release(80, COMPACT)), ["· Then this"]);
+        assert!(printed.held_lines(80, COMPACT).is_empty() && printed.release(80, COMPACT).is_empty());
+        assert_eq!(text(&printed.lines(80, COMPACT)), [line.as_str(), "· Then this"]);
+        // The time stays longer than the tools, and the words longer than both.
+        assert_eq!(text(&printed.lines(28, COMPACT))[0], "· Looking at x        1m 05s");
+        // Everything is there in the other views, where nothing waits.
+        assert_eq!(text(&printed.lines(40, HIDDEN)), ["· Looking at x:", "▸ bash  ls", "▸ bash  ls", "· Then this."]);
+        assert_eq!(text(&printed.add(step("More."), 40, HIDDEN)), ["· More."]);
+    }
+
+    #[test]
+    fn a_failed_call_ends_the_wait_of_its_step() {
+        let mut printed = Printed::default();
+        printed.add(step("Trying"), 40, COMPACT);
+        let Item::Tool { name, about, output, .. } = tool("no") else { unreachable!() };
+        let failed = Item::Tool { name, about, output, dot: Style::new().fg(Color::Red), by_user: false, error: true, in_script: false, more: 0, told: false };
+        assert_eq!(text(&printed.add(failed, 40, COMPACT)), ["· Trying", "✗ bash  ls", "  no", "  no"]);
+        assert!(printed.held_lines(40, COMPACT).is_empty());
+    }
+
+    #[test]
+    fn changing_the_view_neither_loses_nor_repeats_a_step() {
+        let mut printed = Printed::default();
+        printed.add(step("Working"), 40, COMPACT);
+        assert!(printed.held_lines(40, HIDDEN).is_empty());
+        assert_eq!(text(&printed.lines(40, HIDDEN)), ["· Working"]);
+        // Printed by that, so what follows does not bring it again.
+        assert_eq!(text(&printed.add(reply("done"), 40, HIDDEN)), ["", "  done"]);
+        assert_eq!(text(&printed.lines(40, COMPACT)), ["· Working", "", "  done"]);
+    }
+
+    #[test]
+    fn the_calls_of_a_script_count_instead_of_it() {
+        let mut work = Work::default();
+        for (name, in_script) in [("read", true), ("bash", true), ("bash", true), ("lua", false), ("lua", false)] {
+            work.count(name, in_script);
+        }
+        assert_eq!(work.calls, [("read".into(), 1), ("bash".into(), 2), ("lua".into(), 1)]);
+    }
+
+    #[test]
+    fn a_long_note_ends_at_a_clause() {
+        let short = |note, room| shortened(note, room).to_string();
+        assert_eq!(short("It passes alone (a, b) — so it is a flake", 30), "It passes alone (a, b)");
+        assert_eq!(short("3 of 4 pass; the sleep:: one fails even alone", 26), "3 of 4 pass");
+        assert_eq!(short("Well, this is one long clause without an end", 20), "Well, this is one l…");
+        assert_eq!(short("It fits", 7), "It fits");
+        assert_eq!(headline("`quick` runs **well**.").as_deref(), Some("quick runs well"));
+        // What is more than a note keeps its rows.
+        for text in ["- one\n- two", "- one", "# Title", "one\n\ntwo", "```\nx\n```", &"x".repeat(NOTE_CHARS + 1)] {
+            assert_eq!(headline(text), None, "{text}");
+        }
     }
 }
