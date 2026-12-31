@@ -315,6 +315,8 @@ mod tests {
         }
     }
 
+    // The /dev/zero refusal at the end is Unix-only.
+    #[cfg(unix)]
     #[test]
     fn reads_only_the_start_of_a_file_and_warns_about_the_rest() {
         let temp = tempfile::tempdir().unwrap();
