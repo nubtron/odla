@@ -1351,8 +1351,8 @@ async fn only_what_is_allowed_reaches_the_agent() {
     let text = one.turn().await;
     assert!(text.contains("3 times in a row") && text.contains(WITHHELD) && !text.contains("secret"), "{text}");
     assert!(!one.command("").await.contains("secret"));
-    let journal = fs::read_to_string(dir.path().join("s.triggers")).unwrap();
-    assert!(!journal.contains("secret"), "{journal}");
+    let journal = one.triggers.0.now.lock().unwrap().journal.as_ref().unwrap().text();
+    assert!(journal.contains("slack") && !journal.contains("secret"), "{journal}");
 }
 
 #[tokio::test]

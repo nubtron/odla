@@ -557,6 +557,15 @@ impl Journal {
     pub fn recent(&self) -> Vec<Record> {
         self.recent.iter().cloned().collect()
     }
+
+    /// All that is in the file, through the handle that has it locked.
+    #[cfg(test)]
+    pub fn text(&self) -> String {
+        let mut text = String::new();
+        (&self.file).seek(SeekFrom::Start(0)).unwrap();
+        (&self.file).read_to_string(&mut text).unwrap();
+        text
+    }
 }
 
 #[cfg(test)]

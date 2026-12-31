@@ -559,9 +559,31 @@ mod tests {
         size() > before
     }
 
-    /// Prints, and then writes to a file, so a print that fails is noticed.
+    /// Processes in the background, killed also when an assertion fails before the end.
+    #[cfg(unix)]
+    struct Background(Vec<rustix::process::Pid>);
+
+    #[cfg(unix)]
+    impl Background {
+        fn new<'a>(pids: impl IntoIterator<Item = &'a str>) -> Self {
+            Self(pids.into_iter().map(|pid| rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap()).collect())
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Background {
+        fn drop(&mut self) {
+            for &pid in &self.0 {
+                // It may have ended by itself.
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+        }
+    }
+
+    /// Prints, and then writes to a file, so a print that fails is noticed. It ends by itself,
+    /// as it is in a session of its own and would outlive tests that are interrupted.
     fn server(file: &std::path::Path) -> String {
-        format!("(while sleep 0.1; do echo tick; echo tick >> {}; done) &", file.display())
+        format!("(while ((SECONDS < 20)) && sleep 0.1; do echo tick; echo tick >> {}; done) &", file.display())
     }
 
     #[cfg(unix)]
@@ -570,9 +592,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("ticks");
         let out = bash(&format!("{} echo $!", server(&file))).await;
-        let pid: i32 = out.text.lines().next().unwrap().parse().unwrap();
+        let server = Background::new(out.text.lines().next());
         assert!(!out.is_error && grows(&file, Duration::from_secs(2)).await, "{}", out.text);
-        rustix::process::kill_process(rustix::process::Pid::from_raw(pid).unwrap(), rustix::process::Signal::KILL).unwrap();
+        drop(server);
         assert!(!grows(&file, Duration::from_millis(300)).await);
     }
 
@@ -580,10 +602,11 @@ mod tests {
     #[tokio::test]
     async fn output_without_end_from_the_background_is_not_waited_for() {
         let start = Instant::now();
-        let out = bash("(while :; do echo tick; done) & echo $!").await;
-        assert!(start.elapsed() < Duration::from_secs(4) && !out.is_error);
-        let pid = out.text.lines().find_map(|line| line.parse().ok()).unwrap();
-        rustix::process::kill_process(rustix::process::Pid::from_raw(pid).unwrap(), rustix::process::Signal::KILL).unwrap();
+        // Without end as far as the test goes, but not when the test is interrupted.
+        let out = bash("(while ((SECONDS < 20)); do echo tick; done) & echo $!").await;
+        let elapsed = start.elapsed();
+        let _printing = Background::new(out.text.lines().find(|line| line.parse::<i32>().is_ok()));
+        assert!(elapsed < Duration::from_secs(4) && !out.is_error, "{elapsed:?}");
         if let Some(path) = out.text.lines().find_map(|line| line.split_once("All of it is in ")) {
             std::fs::remove_file(path.1.trim_end_matches(']')).unwrap();
         }
@@ -601,11 +624,9 @@ mod tests {
         let command = format!("{} (trap : INT; sleep 0.5; touch {}); true", server(&server_file), late.display());
         let out = timed(&command, Duration::from_millis(100)).await;
         let (_, pids) = out.text.split_once("go on in the background: ").expect(&out.text);
+        let server = Background::new(pids.trim_end_matches(']').split(", "));
         assert!(out.is_error && grows(&server_file, Duration::from_secs(2)).await, "{}", out.text);
-        for pid in pids.trim_end_matches(']').split(", ") {
-            // Its `sleep` may have ended by itself.
-            let _ = rustix::process::kill_process(rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap(), rustix::process::Signal::KILL);
-        }
+        drop(server);
         // Past when the stopped part would have touched it, it has not.
         while started.elapsed() < Duration::from_millis(550) {
             assert!(!late.exists(), "the stopped part went on");
