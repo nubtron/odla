@@ -165,6 +165,10 @@ kept as usual. All three stay that way
 after `/new`, `/reload` and sleeping. Each new odla starts without results and
 without thinking, unless `show_results = true` is set, but with compact on.
 
+A call a script makes again and again in a row — a script watching for progress, say —
+is shown once, with `(and n more)` under it when other things follow, rather than once
+per time. The model's own calls, and your `!` commands, are shown each time.
+
 There is one spinner for each call that runs at that moment, so `◐◐◐ 12s` means three at
 the same time. Of more than eight, the rest is a number, as in `◐◐◐◐◐◐◐◐ +4 12s`. A script
 that waits for its calls does not count, and there is one while the model writes. One that

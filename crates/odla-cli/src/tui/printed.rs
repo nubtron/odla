@@ -75,7 +75,14 @@ pub enum Item {
     /// compact view, as the choices under it refer to this diff.
     Changes(Vec<Line<'static>>),
     /// Whether what it gave is an error: shown also in compact view.
-    Tool { name: String, about: View, dot: Style, output: Output, by_user: bool, error: bool },
+    /// `in_script` is a call a script made, told by its id (`<script>/<number>`).
+    /// Consecutive ones alike are one item: `more` counts the hidden ones,
+    /// shown as `(and n more)`, and `told` whether that line was printed live
+    /// already. A script polling for progress (say a dialog refreshed by
+    /// `ui.next(timeout)`) would otherwise leave a row per poll behind it.
+    Tool {
+        name: String, about: View, dot: Style, output: Output, by_user: bool, error: bool, in_script: bool, more: u32, told: bool,
+    },
     /// Work that was not a call of this agent coming back: an agent or a command in a pane, or a call in the background. Its head is the sentence it was told with, and what it gave goes under it as a call's result is shown: hidden with the results, and shown in compact view when it failed. It stays in compact view otherwise, with its head: it is often the answer this turn was waiting for, and its body is in the session it came from.
     Report { head: String, dot: Style, text: String, markdown: bool, error: bool },
 }
@@ -185,12 +192,15 @@ impl Item {
                 }
                 lines
             }
-            Self::Tool { name, about, dot, output, by_user, error } => {
+            Self::Tool { name, about, dot, output, by_user, error, more, .. } => {
                 let mut lines = about_lines(name, about, width, *dot, shows.results);
                 // The user ran a command to see what it says. A failed call
                 // shows what it gave in compact view, where results are hidden:
                 // what it gave is the error.
                 if !shows.results && !by_user && !(*error && shows.compact) {
+                    if *more > 0 {
+                        lines.push(more_line(*more));
+                    }
                     return lines;
                 }
                 // A call's result stays under the rail its row started with, as its about text does.
@@ -212,6 +222,9 @@ impl Item {
                             lines.push(cut(line, width));
                         }
                     }
+                }
+                if *more > 0 {
+                    lines.push(more_line(*more));
                 }
                 lines
             }
@@ -257,7 +270,9 @@ impl Printed {
     pub fn add(&mut self, item: Item, width: usize, shows: Shows) -> Vec<Line<'static>> {
         // A retry of the failure just retried adds nothing: it is counted
         // on that item, and its `(and n more)` line printed when the run
-        // of retries ends, before whatever comes next.
+        // of retries ends, before whatever comes next. The same for a call
+        // a script makes again and again in a row, alike: a script polling
+        // for progress would otherwise leave a row per poll.
         if let Item::Retry { error, .. } = &item
             && let Some(Item::Retry { error: last, more, .. }) = self.items.back_mut()
             && *last == *error
@@ -265,8 +280,17 @@ impl Printed {
             *more += 1;
             return Vec::new();
         }
+        if let Item::Tool { name, about, error, by_user: false, in_script: true, .. } = &item
+            && let Some(Item::Tool {
+                name: last_name, about: last_about, error: last_error, by_user: false, in_script: true, more, ..
+            }) = self.items.back_mut()
+            && *last_name == *name && *last_about == *about && *last_error == *error
+        {
+            *more += 1;
+            return Vec::new();
+        }
         let mut lines = match self.items.back_mut() {
-            Some(Item::Retry { more, told, .. }) if *more > 0 && !*told => {
+            Some(Item::Retry { more, told, .. } | Item::Tool { more, told, .. }) if *more > 0 && !*told => {
                 *told = true;
                 vec![more_line(*more)]
             }
@@ -386,7 +410,9 @@ mod tests {
 
     fn tool(output: &str) -> Item {
         let row = |wraps| Row { line: Line::from(format!(" {output}")), wraps };
-        Item::Tool { name: "bash".into(), about: "ls".into(), dot: Style::new(), output: Output::Rows(vec![row(true), row(false)]), by_user: false, error: false }
+        Item::Tool {
+            name: "bash".into(), about: "ls".into(), dot: Style::new(), output: Output::Rows(vec![row(true), row(false)]), by_user: false, error: false, in_script: false, more: 0, told: false,
+        }
     }
 
     #[test]
@@ -448,7 +474,9 @@ mod tests {
     #[test]
     fn a_tool_can_show_a_call_and_its_result_in_its_own_way() {
         use odla_core::view::Style as Look;
-        let item = |about: View, output| Item::Tool { name: "deploy".into(), about, dot: Style::new(), output, by_user: false, error: false };
+        let item = |about: View, output| Item::Tool {
+            name: "deploy".into(), about, dot: Style::new(), output, by_user: false, error: false, in_script: false, more: 0, told: false,
+        };
         let drawing = || View::drawing(vec!["┌─────────┐".into(), "└─────────┘".into()]);
         let shown = item(View::from("to production"), Output::View(View::text("done\nin 3 s", Look::GOOD)));
         assert_eq!(text(&shown.lines(14, SHOWN)), ["├ deploy to", "│ production", "│ done", "│ in 3 s"]);
@@ -468,6 +496,9 @@ mod tests {
             output: Output::View(View::from("out")),
             by_user,
             error: false,
+            in_script: false,
+            more: 0,
+            told: false,
         };
         let mut hidden = printed.add(item("bash", false), 40, HIDDEN);
         hidden.extend(printed.add(item("!", true), 40, HIDDEN));
@@ -487,6 +518,9 @@ mod tests {
             output: Output::Rows(vec![Row { line: Line::from(" /tmp"), wraps: false }]),
             by_user: true,
             error: false,
+            in_script: false,
+            more: 0,
+            told: false,
         };
         let mut printed = Printed::default();
         assert_eq!(text(&printed.add(item("!"), 40, compact)), ["● ! ls", "│ /tmp"]);
@@ -499,7 +533,9 @@ mod tests {
 
     #[test]
     fn a_hidden_result_hides_even_the_ellipsis_of_a_long_call() {
-        let item = Item::Tool { name: "bash".into(), about: View::from("x\n".repeat(50)), dot: Style::new(), output: Output::Rows(vec![]), by_user: false, error: false };
+        let item = Item::Tool {
+            name: "bash".into(), about: View::from("x\n".repeat(50)), dot: Style::new(), output: Output::Rows(vec![]), by_user: false, error: false, in_script: false, more: 0, told: false,
+        };
         assert_eq!(text(&item.lines(20, SHOWN)).last().unwrap(), "│ …");
         assert_ne!(text(&item.lines(20, HIDDEN)).last().unwrap(), "│ …");
     }
@@ -535,6 +571,9 @@ mod tests {
             output: Output::Rows(vec![Row { line: Line::from(format!(" {output}")), wraps: false }]),
             by_user: false,
             error: true,
+            in_script: false,
+            more: 0,
+            told: false,
         };
         let mut printed = Printed::default();
         // What a failed call gave is the error, so it is shown there too.
@@ -580,6 +619,32 @@ mod tests {
         let other = "↻ Trying again in 2 s (1): 503 Service Unavailable";
         assert_eq!(text(&printed.add(retry(1, "503 Service Unavailable"), 80, compact)), ["  (and 1 more)", "", other]);
         assert_eq!(text(&printed.lines(80, compact)), [first, "  (and 1 more)", "", other]);
+    }
+
+    #[test]
+    fn repeated_calls_in_a_script_are_counted_not_repeated() {
+        // A script polling for progress: the same call in a row, over and
+        // over, is one row with a count, not a row per poll.
+        let poll = |about: &str, output: &str| Item::Tool {
+            name: "bash".into(),
+            about: about.into(),
+            dot: Style::new(),
+            output: Output::Rows(vec![Row { line: Line::from(format!(" {output}")), wraps: false }]),
+            by_user: false,
+            error: false,
+            in_script: true,
+            more: 0,
+            told: false,
+        };
+        let mut printed = Printed::default();
+        assert_eq!(text(&printed.add(poll("poll", "1"), 40, HIDDEN)), ["├ bash  poll"]);
+        assert!(printed.add(poll("poll", "2"), 40, HIDDEN).is_empty());
+        assert!(printed.add(poll("poll", "3"), 40, HIDDEN).is_empty());
+        assert_eq!(text(&printed.lines(40, HIDDEN)), ["├ bash  poll", "  (and 2 more)"]);
+        assert_eq!(text(&printed.lines(40, SHOWN)), ["├ bash  poll", "│ 1", "  (and 2 more)"]);
+        // A different call ends the run, and the count is printed before it.
+        assert_eq!(text(&printed.add(poll("other", "9"), 40, HIDDEN)), ["  (and 2 more)", "├ bash  other"]);
+        assert_eq!(text(&printed.lines(40, HIDDEN)), ["├ bash  poll", "  (and 2 more)", "├ bash  other"]);
     }
 
     #[test]

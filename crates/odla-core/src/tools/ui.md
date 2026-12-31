@@ -159,7 +159,9 @@ end
 - The same drawing in a panel is for showing: buttons there answer nothing, as the mouse is captured only
   in a dialog, and at the prompt the user is typing. There, say what happened in words.
 - For something that moves, `ui.next(seconds)` is the clock. Keep each frame the same size, move things in
-  several small steps, and let the user pause and step through it.
+  several small steps, and let the user pause and step through it. Calls a script makes alike in a
+  row — polling a helper for fresh numbers, say — are shown once, with `(and n more)`, not once per
+  poll; reading a file kept up to date, in Lua, needs no call at all.
 - Label the parts in the drawing, and don't say the same again below it.
 
 ## Charts
