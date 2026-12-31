@@ -45,6 +45,10 @@ const FIRST_LOOK: Duration = Duration::from_millis(50);
 const LAST_LOOK: Duration = Duration::from_secs(1);
 /// Between two looks at what runs for long.
 const RARELY: Duration = Duration::from_secs(10);
+/// How long a reported agent's pane stays after its reply was collected, so it
+/// can still be seen and asked by its pane id. The tree above the prompt lets
+/// go of it after the same while (see `tree::show`).
+const RETAIN: Duration = Duration::from_secs(30);
 
 /// An agent that this one can start, as a tool.
 #[derive(Clone)]
@@ -364,6 +368,7 @@ fn separate_env(mut env: Env) -> Env {
 }
 
 async fn updates(workspace: Arc<dyn TerminalWorkspace>, mut queue: mpsc::UnboundedReceiver<Update>) {
+    let shared = Arc::clone(&workspace);
     let workspace = &*workspace;
     let pane = workspace.current_pane();
     let child = parent_session().is_some();
@@ -396,6 +401,13 @@ async fn updates(workspace: Arc<dyn TerminalWorkspace>, mut queue: mpsc::Unbound
             Update::Idle => {
                 let _ = workspace.update(pane, PaneChange::Idle).await;
                 tidy(workspace).await;
+                // A reply collected just now is closed when its grace is over,
+                // even if nothing else happens here meanwhile.
+                let workspace = Arc::clone(&shared);
+                tokio::spawn(async move {
+                    sleep(RETAIN).await;
+                    tidy(&*workspace).await;
+                });
             }
             Update::Flush(done) => { let _ = done.send(()); }
             Update::Exit(done) => {
@@ -486,12 +498,14 @@ async fn open(
     Ok(pane)
 }
 
-/// Close panes whose result was collected and whose owner pane is gone. A
-/// finished agent's own pane is left for the user to close.
+/// Close panes whose result was collected: this one's own once the reply has
+/// been collected for RETAIN, and any whose owner pane is gone at once. A pane
+/// being looked at is left alone.
 async fn tidy(workspace: &dyn TerminalWorkspace) {
     while let Ok(panes) = workspace.panes().await {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
         let mut closed = false;
-        for pane in unneeded(&panes, workspace.current_pane()) {
+        for pane in unneeded(&panes, workspace.current_pane(), now) {
             closed |= workspace.close(pane).await.is_ok();
         }
         if !closed {
@@ -500,13 +514,27 @@ async fn tidy(workspace: &dyn TerminalWorkspace) {
     }
 }
 
-fn unneeded<'a>(panes: &'a [Pane], owner: &str) -> Vec<&'a str> {
+fn unneeded<'a>(panes: &'a [Pane], owner: &str, now: u128) -> Vec<&'a str> {
     let Some(current) = panes.iter().find(|pane| pane.id == owner) else { return Vec::new() };
     panes.iter()
         .filter(|pane| pane.group == current.group && pane.result.is_some() && pane.status != Status::Working && !pane.visible)
-        .filter(|pane| pane.owner.as_deref().is_some_and(|parent| parent != owner && !panes.iter().any(|other| other.id == parent)))
+        .filter(|pane| {
+            let Some(parent) = pane.owner.as_deref() else { return false };
+            // This one's own: only once its reply was collected a while ago.
+            // Working in it again takes the collection away (see `collected`).
+            parent == owner && collected(pane, now)
+            // Another one's, whose owner pane is gone: nobody is left to close it.
+                || parent != owner && !panes.iter().any(|other| other.id == parent)
+        })
         .map(|pane| pane.id.as_str())
         .collect()
+}
+
+/// Whether `pane`'s reply was collected at least RETAIN ago. `seen` is set
+/// when the reply reaches the odla that started it, and taken away when that
+/// pane works again, as when the user wrote to it: then it is theirs.
+fn collected(pane: &Pane, now: u128) -> bool {
+    pane.seen.is_some_and(|seen| now.saturating_sub(seen) >= RETAIN.as_millis())
 }
 
 /// Close this session's reported agent panes that are not being looked at, for `/close-agents`.
@@ -936,7 +964,7 @@ impl Tool for Agent {
                 if self.opener.interactive {
                     "After its reply, agent_send asks it more about its work, also when its pane was closed."
                 } else {
-                    "The user can close its pane after its reply."
+                    "pane_wait closes its pane after its reply."
                 }
             ),
             parameters: json!({"type": "object", "properties": properties, "required": ["task"]}),
@@ -1039,7 +1067,7 @@ impl Tool for Wait {
         ToolSpec {
             name: "pane_wait".into(),
             description: "Wait until the command in a pane from pane_run ends, and return its output and exit code. \
-                          For a pane with an agent, wait until it is done and return its reply. In Lua, returns a table like bash, \
+                          For a pane with an agent, wait until it is done, close its pane and return its reply. In Lua, returns a table like bash, \
                           with the reply or command output in output. A timeout raises an error and leaves the pane running."
                 .into(),
             parameters: json!({
@@ -1107,8 +1135,17 @@ async fn wait(workspace: &dyn TerminalWorkspace, session: &str, pane: &str, seco
         State::Ended(code) => (record.output(ctx.whole).await?, code),
         State::Working => unreachable!("the loop goes on"),
     };
+    let agent = record.description.agent;
     record.remove();
     set_seen(workspace, pane).await;
+    // The reply is collected, so this odla closes the agent's pane itself,
+    // unless it is being looked at, as `tidy` leaves those alone too. Its
+    // session can be opened again when asked more.
+    if agent
+        && workspace.panes().await.is_ok_and(|panes| panes.iter().find(|item| item.id == pane).is_some_and(|item| !item.visible))
+    {
+        let _ = workspace.close(pane).await;
+    }
     Ok(match code {
         _ if ctx.whole => ToolOutput { text, data: None, is_error: code != 0, exit_code: Some(code), timed_out: false, output_path: None, images: Vec::new(), view: None },
         0 if text.is_empty() => ToolOutput::ok("[No output]"),
@@ -1167,6 +1204,24 @@ mod tests {
         assert!(named.strip_prefix("agent ").is_some_and(|task| task.chars().count() <= ABOUT) && named.ends_with("audit…"), "{named}");
         assert_eq!(cut("one two three"), "one two three");
         assert!(cut(&"word ".repeat(30)).ends_with("word…"));
+    }
+
+    #[test]
+    fn a_parent_closes_its_collected_panes_after_their_grace() {
+        let now = RETAIN.as_millis() + 1000;
+        let done = PaneResult::Done("session.jsonl".into());
+        let pane = |id: &str, owner: Option<&str>| Pane {
+            id: id.into(), group: "ws".into(), owner: owner.map(str::to_owned), running: true, result: Some(done.clone()), ..Pane::default()
+        };
+        let mut old = pane("%1", Some("%0")); old.seen = Some(1000);
+        let mut fresh = pane("%2", Some("%0")); fresh.seen = Some(now);
+        let unseen = pane("%3", Some("%0"));
+        let mut working = pane("%4", Some("%0")); working.seen = Some(1000); working.status = Status::Working;
+        let mut visible = pane("%5", Some("%0")); visible.seen = Some(1000); visible.visible = true;
+        let orphan = pane("%6", Some("%gone"));
+        let mut other = pane("%7", Some("%0")); other.group = "elsewhere".into(); other.seen = Some(1000);
+        let panes = vec![pane("%0", None), old, fresh, unseen, working, visible, orphan, other];
+        assert_eq!(unneeded(&panes, "%0", now), ["%1", "%6"]);
     }
 
     #[derive(Default)]
@@ -1243,7 +1298,10 @@ mod tests {
         assert_eq!(opened, "other-tab");
         terminal.update(&opened, PaneChange::Result(&PaneResult::Done("session.jsonl".into()))).await.unwrap();
         assert!(!panes.pending_children().await);
-        // A reported agent's pane is left open for the user to close.
+        // Collected just now, it stays until its grace is over, so it can still
+        // be asked by its pane id. The grace itself is tested above.
+        set_seen(&*terminal, &opened).await;
+        tidy(&*terminal).await;
         assert!(panes.runs(&opened).await);
         panes.shutdown().await;
         assert!(panes.runs(&opened).await);

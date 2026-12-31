@@ -23,11 +23,14 @@ and your own [types of agents](agents.md).
   code, until the model is told. If the session is never opened again, that is removed
   after 30 days, once that tmux is gone. A program that draws on the whole screen
   leaves little of use there.
-- Agents that reported stay in their panes until you close them, unless the
-  odla that started them is gone. If you close one, it is opened again when
+- An agent's pane is closed by the odla that started it, half a minute after
+  its reply was collected, the same while it stays in the tree below, unless
+  you are looking at it or wrote to the agent yourself since; once that odla
+  is gone, its pane is closed anyway. If you close one, it is opened again when
   the model [asks it more](extensions.md). `/close-agents` closes this odla's
-  reported agent panes that you are not looking at. `/focus-agent %7` focuses
-  one agent's pane, by the id its launch returned.
+  reported agent panes at once, those you are not looking at. `/focus-agent %7`
+  focuses one agent's pane, by the id its launch returned. Agents go in the
+  same `<this window>/jobs` window as commands.
 - `agent` gives a task to another odla in a pane, where you can follow and steer it. Its
   last reply reaches its parent [by itself](extensions.md), once the agents that it started are done.
   If something else that it started still runs, the reply says so, and another follows.
