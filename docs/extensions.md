@@ -9,6 +9,7 @@ extensions.triggers = {every = 60, sure_no = 0.25, judging = 30, judged = 100}
 extensions.agents = {limit = 50}   -- messages; see below
 -- extensions.tmux = false       -- turn off the tmux integration
 extensions["pr-guard"] = {allowed = {"me/my-project"}} -- off unless set; see below
+extensions["worktree-guard"] = true -- off unless set; see below
 extensions["provider-colors"] = {openrouter = "#a277d6"} -- colour of a provider's models; see below
 -- extensions["pane-names"] = false     -- bare pane ids, as before; see below
 extensions.recap = {after = 300, role = "flash"} -- seconds until a summary below the prompt; see below
@@ -237,6 +238,15 @@ with `host.spawn` is not held to this: a panic there ends only that work.
   fork, are refused. With a mistake in its settings, or in `init.lua` as a whole, it
   refuses all pull requests. It goes by the text of a call, against accidents: a
   command put together from pieces, or in a file that is run, gets past it. What you run with `!` is up to you.
+
+- `worktree-guard` is for sessions that start in one checkout and work in another
+  [worktree](https://git-scm.com/docs/git-worktree) of it. It is off unless set:
+  `extensions["worktree-guard"] = true`. Once the model has changed a file in another
+  worktree of the same repository, `write` and `edit` with a relative path in the session's
+  own checkout are refused, as they are mostly a `write` that should have been that of
+  `workspace(dir)`. The model is told so, and can still change its own checkout with an
+  absolute path. It sees only `write` and `edit`, not what `bash` or Lua's `io` change, and
+  starts anew when the session is opened again, as after `/reload`.
 
 - `provider-colors` colours each provider's models alike in the status bar and
   in `/model`, so that the same model from two providers can be told apart:

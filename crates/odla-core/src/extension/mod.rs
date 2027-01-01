@@ -23,6 +23,7 @@ pub mod terminal;
 mod tmux;
 mod topic;
 pub mod triggers;
+mod worktree_guard;
 
 use std::any::Any;
 use std::cell::RefCell;
@@ -342,6 +343,7 @@ const BUILT_IN: &[(&str, Load)] = &[
     (topic::NAME, topic::load),
     (recap::NAME, recap::load),
     (pr_guard::NAME, pr_guard::load),
+    (worktree_guard::NAME, worktree_guard::load),
     (provider_colors::NAME, provider_colors::load),
     (redact::NAME, redact::load),
     (pane_names::NAME, pane_names::load),
