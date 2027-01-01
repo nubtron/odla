@@ -146,7 +146,8 @@ accept or skip, a form, or a picker that shows what each choice looks like. Ask 
 in plain words: "let me go through these one by one". While a dialog is open it also gets the mouse: `ui.next()` returns `"press"`, `"release"`, `"drag"` and `"move"` (and
 scrolls), with the button where there is one as the second value and the column and row after it, counted
 from 1 from the top-left of the script's view, below the title. That makes buttons drawn as text
-clickable, and hover and dragging possible: hit-test the rectangle that was drawn there and show the next view. `ui.choose` and `ui.input` stay answered with keys. `ui.snapshot()` says what the front end last drew — the plain lines, with how many rows and right-edge lines were clipped — so a script can check a view fits and page or shrink it before it asks, and report what was seen.
+clickable, and hover and dragging possible: hit-test the rectangle that was drawn there and show the next view. `ui.choose` and `ui.input` stay answered with keys. `ui.snapshot()` says what the front end last drew — the plain lines, with how many rows and right-edge lines were clipped — so a script can check a view fits and page or shrink it before it asks, and report what was seen. With `{image = true}` it
+also has a picture, so that a model that sees images can judge the colors of what it drew.
 
 ```lua
 local ui = dialog("Test times")

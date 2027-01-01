@@ -15,7 +15,7 @@ use futures::future::BoxFuture;
 use rmcp::model::Tool as McpTool;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -85,6 +85,8 @@ struct OpenDialog {
     inputs: UnboundedSender<Input>,
     /// The last [`Input::Shown`] a front end reported of this dialog.
     shown: watch::Sender<Option<Shown>>,
+    /// Who waits for an [`Input::Picture`].
+    picture: Option<oneshot::Sender<Vec<u8>>>,
     waiting: Option<WaitReason>,
     /// `None` while it is parked.
     turn: Option<InFront>,
@@ -754,7 +756,7 @@ impl Host {
                     return Some(chosen);
                 },
                 Input::Closed => return None,
-                Input::Paste(_) | Input::Resize(_) | Input::Mouse { .. } | Input::Shown(_) => {}
+                Input::Paste(_) | Input::Resize(_) | Input::Mouse { .. } | Input::Shown(_) | Input::Picture(_) => {}
             }
         }
     }
@@ -774,11 +776,19 @@ impl Host {
             let mut dialogs = self.shared.dialogs.lock().unwrap();
             dialogs.last += 1;
             let id = dialogs.last;
-            dialogs.open.push(OpenDialog { id, inputs: tx, shown, waiting: None, turn: Some(turn), call });
+            dialogs.open.push(OpenDialog { id, inputs: tx, shown, picture: None, waiting: None, turn: Some(turn), call });
             id
         };
         self.step(id, Step::Open);
         (id, inputs, last_shown)
+    }
+
+    /// Ask the front end for a picture of a dialog.
+    pub(crate) fn dialog_picture(&self, id: u64) -> Option<oneshot::Receiver<Vec<u8>>> {
+        let (tx, picture) = oneshot::channel();
+        self.shared.dialogs.lock().unwrap().get(id)?.picture = Some(tx);
+        self.step(id, Step::Picture);
+        Some(picture)
     }
 
     pub(crate) fn dialog_ready(&self, id: u64, reason: WaitReason) {
@@ -839,6 +849,12 @@ impl Host {
         if let Input::Shown(shown) = input {
             if let Some(open) = dialogs.get(id) {
                 let _ = open.shown.send(Some(shown));
+            }
+            return;
+        }
+        if let Input::Picture(picture) = input {
+            if let Some(asked) = dialogs.get(id).and_then(|open| open.picture.take()) {
+                let _ = asked.send(picture);
             }
             return;
         }
