@@ -19,6 +19,8 @@
   - `tools`: read, write, edit, glob, bash, `decide`, `ask`, `mcp`, dialogs of scripts (`ui`),
     those about the session, and `run_parallel` to call them from scripts
   - `extension`: compiled-in extensions, shared pane workflows, and the terminal adapter interface
+    - `triggers`: `state` sets and shows them, `tend` is the task of one, `look` runs its
+      script, `describe` puts it in words, and `tools` are those of the model
   - `settings`: the rest of `init.lua`
   - `secrets`: encrypting sign-ins, with a key in the system's keychain
   - `session`: conversations as JSON lines
