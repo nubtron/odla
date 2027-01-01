@@ -298,6 +298,16 @@ async fn build(app: &mut App, reload: Reload, screen: &mut Screen<Stdout>, input
     Ok(Waited::Cancelled)
 }
 
+/// `argument` as it can be pasted into a shell command: quoted when it has a space or similar,
+/// which the text of `--append-system-prompt` may.
+fn word(argument: &str) -> String {
+    if argument.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&byte)) {
+        argument.to_owned()
+    } else {
+        String::from_utf8_lossy(&odla_core::tools::shell_quote(std::ffi::OsStr::new(argument))).into_owned()
+    }
+}
+
 fn say_how_to_resume(app: &App) {
     // A session without a prompt has no file.
     if app.session.exists() {
@@ -308,7 +318,7 @@ fn say_how_to_resume(app: &App) {
         } else {
             name.display().to_string()
         };
-        let more: String = app.setup.shared.arguments().map(|argument| format!(" {argument}")).collect();
+        let more: String = app.setup.shared.arguments().map(|argument| format!(" {}", word(&argument))).collect();
         // On a line of its own, a triple click selects the command.
         println!("\x1b[2mTo resume this session:\x1b[0m\n{}{more} --session {name}", env!("CARGO_PKG_NAME"));
     }
@@ -527,5 +537,12 @@ mod tests {
         let mut release = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         release.kind = KeyEventKind::Release;
         assert!(!cancels(&release));
+    }
+
+    #[test]
+    fn words_that_need_quoting_get_it() {
+        assert_eq!(word("--agent=scout"), "--agent=scout");
+        assert_eq!(word("--append-system-prompt=You review."), "'--append-system-prompt=You review.'");
+        assert_eq!(word("--append-system-prompt=it's"), "'--append-system-prompt=it'\\''s'");
     }
 }

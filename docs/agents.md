@@ -49,6 +49,16 @@ What you set for `scout` goes over what is built in, field by field.
 MCP servers go to every type, unless one says otherwise with
 [`excludeAgents`](mcp.md#which-agents-get-a-server).
 
+## Appending to the system prompt
+
+`odla --append-system-prompt @role.md "..."` appends text to the system prompt, after the
+project's instructions and skills, with or without a type of agent. `@FILE` takes the text
+from that file; without `@` it is the text itself (`@@` for a text that starts with `@`).
+Give the flag more than once to append more than one text, in the order given. It is text
+the caller passed, so leaving out the project's instructions with `--no-approve` leaves
+this in. It is kept across `/reload` and a fork of the session. Agents that this odla
+starts do not get it: they get their type's `prompt`, or their task as their first prompt.
+
 ## Leaving out tools
 
 `odla --exclude-tools write,edit,bash` starts an odla without these tools, whatever its

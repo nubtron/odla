@@ -231,7 +231,7 @@ mod tests {
 
     /// A `Setup` with only what `launch_arguments` reads varied, and nothing
     /// loaded from the user's own settings or MCP servers being started.
-    fn setup(shows: crate::tui::Shows, trust: Option<bool>, agent: Option<String>, exclude_tools: Vec<String>) -> Setup {
+    fn setup(shows: crate::tui::Shows, trust: Option<bool>, agent: Option<String>, exclude_tools: Vec<String>, append_system_prompt: Option<String>) -> Setup {
         let cwd = std::env::temp_dir();
         let mcp = Arc::new(Servers::load(&cwd, None));
         let host = Host::with_mcp(crate::model_info, Arc::clone(&mcp));
@@ -252,6 +252,7 @@ mod tests {
                 types: Arc::new(BTreeMap::new()),
                 agent,
                 exclude_tools,
+                append_system_prompt,
                 extensions: Vec::new(),
                 panes: None,
                 host,
@@ -281,8 +282,8 @@ mod tests {
         for bits in 0..8 {
             let shows = crate::tui::Shows { results: bits & 1 != 0, thinking: bits & 2 != 0, compact: bits & 4 != 0 };
             for trust in [None, Some(true), Some(false)] {
-                for (agent, exclude) in [(None, Vec::new()), (Some("scout".to_string()), vec!["bash".to_string(), "read".to_string()])] {
-                    let setup = setup(shows, trust, agent.clone(), exclude.clone());
+                for (agent, exclude, append) in [(None, Vec::new(), None), (Some("scout".to_string()), vec!["bash".to_string(), "read".to_string()], Some("@review carefully.".to_string()))] {
+                    let setup = setup(shows, trust, agent.clone(), exclude.clone(), append.clone());
                     let mut args = arguments(&setup, session);
                     args.push("--draft-fd=7".into());
                     args.push("--reloaded".into());
@@ -293,6 +294,8 @@ mod tests {
                     assert_eq!(cli.session.as_deref(), Some(session), "{args:?}");
                     assert_eq!(cli.agent.as_deref(), agent.as_deref(), "{args:?}");
                     assert_eq!(cli.exclude_tools, exclude, "{args:?}");
+                    // A text starting with `@` goes out as `@@`, so it is not read as a file.
+                    assert_eq!(cli.append_system_prompt, append.map(|text| format!("@{text}")).into_iter().collect::<Vec<_>>(), "{args:?}");
                     assert_eq!((cli.approve, cli.no_approve), match trust {
                         Some(true) => (true, false),
                         Some(false) => (false, true),
@@ -313,7 +316,7 @@ mod tests {
     /// session, and a woken sleeper, whose arguments `sleep` and the ghost add.
     #[test]
     fn launch_arguments_without_a_session_and_woken_still_parse() {
-        let setup = setup(crate::tui::Shows::default(), Some(true), Some("scout".into()), Vec::new());
+        let setup = setup(crate::tui::Shows::default(), Some(true), Some("scout".into()), Vec::new(), None);
         let cli = parse(&setup.launch_arguments(None));
         assert_eq!(cli.session, None);
         assert_eq!(cli.agent.as_deref(), Some("scout"));
