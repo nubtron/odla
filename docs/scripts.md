@@ -156,9 +156,8 @@ fields, banners, drawings, and charts: `line`, `scatter`, `bar` and `spark`. For
 a [trigger](extensions.md) has a panel of its own, with the same Lua and tools as the script. The model reads all about
 them in `odla://ui.md` ([here](../crates/odla-core/src/tools/ui.md)) when it needs that.
 
-Reach for one when the work calls for it, not only when asked: several things to judge one by one,
-a choice that needs a preview of each option, a form, or a confirmation before a batch of changes
-or deletions. A script can filter and sort first — with `decide` scoring, say — and show only the
+The model is told to reach for one also without being asked, when you would rather see, explore, compare
+or change something directly than read and write about it. What it looks like is up to the model. A script can filter and sort first — with `decide` scoring, say — and show only the
 borderline cases. A dialog that refreshes itself with `ui.next(0.5)` is a small dashboard: poll
 with `bash` or an MCP server, redraw a chart, pause with space, `q` to leave. A script worth
 keeping is a file: `dofile` it again for the next pull request or test run.

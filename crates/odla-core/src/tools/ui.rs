@@ -38,9 +38,9 @@ impl Tool for Ui {
             name: NAME.into(),
             description: format!(
                 "- dialog(title): a full terminal UI that you build, in place of the user's prompt, with keys, lists, text fields and charts. \
-                 Use it when the user asks for one, or the work itself calls for it: several things to go through one by one \
-                 (findings, failures, hunks), a choice that needs a preview of each option, a form, or a confirmation before \
-                 a batch of changes, progress worth watching, or something that moves or can be explored. The loop runs in \
+                 Use it when the user asks for one, or when they would rather see, explore, compare or change something \
+                 directly than read and write about it. What it looks like and how it works is yours to design for the \
+                 task: text, drawings, charts and movement, with the keys and the mouse. The loop runs in \
                  the script, so keys and clicks cost no turns and only what it returns reaches you. Ask a single question \
                  in chat, and draw a still diagram there instead of opening one for a snapshot of facts. \
                  Returns ui with ui.show(view), ui.next() for a key, ui.choose(view, options), ui.input(view), ui.snapshot() and ui.close().\n\
