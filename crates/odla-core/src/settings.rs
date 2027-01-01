@@ -192,6 +192,10 @@ mod tests {
             let (found, problems) = loaded(set);
             assert_eq!((found.contains(&"worktree-guard"), problems), (on, vec![]), "{set}");
         }
+        let (found, problems) = loaded("extensions['worktree-guard'] = {protect = {'~/a', '/b'}, instead = 'Ask.'}");
+        assert!(found.contains(&"worktree-guard") && problems.is_empty(), "{problems:?}");
+        let (found, problems) = loaded("extensions['worktree-guard'] = {protect = {'a'}}");
+        assert!(!found.contains(&"worktree-guard") && problems[0].contains("has to start with / or ~/"), "{problems:?}");
     }
 
     #[test]

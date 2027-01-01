@@ -171,10 +171,15 @@ pub(crate) const MAX_WHOLE: usize = 16 * 1024 * 1024;
 impl ToolCtx {
     /// `path` against the working directory, with a leading `~/` expanded.
     pub fn resolve(&self, path: &str) -> PathBuf {
-        match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
-            (Some(rest), Some(home)) => Path::new(&home).join(rest),
-            _ => self.cwd.join(path),
-        }
+        resolve(&self.cwd, path)
+    }
+}
+
+/// `path` as the tools take it: against `cwd`, with a leading `~/` expanded.
+pub(crate) fn resolve(cwd: &Path, path: &str) -> PathBuf {
+    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => Path::new(&home).join(rest),
+        _ => cwd.join(path),
     }
 }
 

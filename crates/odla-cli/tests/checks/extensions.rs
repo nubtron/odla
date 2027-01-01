@@ -568,6 +568,43 @@ fn a_relative_path_does_not_change_the_checkout_left_for_a_worktree() {
     }
 }
 
+#[test]
+fn a_protected_checkout_is_not_worked_in() {
+    let home = Home::new("show_results = true extensions['worktree-guard'] = {protect = {'~/main'}, instead = 'Take a slot.'}");
+    let (main, slot) = (home.path("user/main"), home.path("slot"));
+    let git = |args: &[&str]| {
+        let mut git = std::process::Command::new("git");
+        git.arg("-C").arg(&main).args(["-c", "user.name=a", "-c", "user.email=a@b.c"]).args(args);
+        let output = git.output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    std::fs::create_dir_all(&main).unwrap();
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "start"]);
+    git(&["branch", "other"]);
+    git(&["worktree", "add", "-q", "-b", "slot", slot.to_str().unwrap()]);
+    let term = open(&home, &[]);
+
+    term.keys("lua:m = workspace('../user/main') print(pcall(m.write, 'a', 'x')) print(pcall(write, '~/main/new/a', 'x'))\r");
+    home.idle(&term, 1);
+    assert_eq!(home.logged("wants no work done in"), 1);
+    assert!(!main.join("a").exists() && !main.join("new").exists());
+
+    term.keys("lua:print(pcall(m.bash, 'git switch other')) print(pcall(bash, 'cd ../user/main && git checkout -b x'))\r");
+    home.idle(&term, 2);
+    assert_eq!(home.logged("to stay on its default branch. Take a slot."), 1);
+    assert_eq!(git(&["branch", "--show-current"]), "main");
+
+    // The worktree is free to use, and so is the way back.
+    git(&["switch", "-q", "other"]);
+    term.keys("lua:s = workspace('../slot') s.write('a', 'x') s.bash('git switch -c y') m.bash('git switch main')\r");
+    home.idle(&term, 3);
+    assert!(slot.join("a").exists());
+    assert_eq!(git(&["branch", "--show-current"]), "main");
+    assert!(git(&["branch", "--list", "y"]).contains('y'));
+}
+
 /// A home with a `gh` that only notes what it is asked.
 struct Guarded(Home);
 

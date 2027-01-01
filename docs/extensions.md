@@ -248,6 +248,25 @@ with `host.spawn` is not held to this: a panic there ends only that work.
   absolute path. It sees only `write` and `edit`, not what `bash` or Lua's `io` change, and
   starts anew when the session is opened again, as after `/reload`.
 
+  To keep a checkout for merging and building, and have all work done in other worktrees of
+  it, name it in `protect`:
+
+  ```lua
+  extensions["worktree-guard"] = {
+    protect = {"~/repos/my-project"},
+    instead = "Take a slot with `scripts/slot.sh take <branch>`, and use `workspace(dir)`.",
+  }
+  ```
+
+  Any `write` and `edit` there is then refused, by absolute path too, and so are commands that
+  leave its default branch, such as `git switch feat/x`, `git checkout -b x` or
+  `gh pr checkout 5`. The default is the branch of `origin/HEAD`, or else `main` and `master`.
+  The model is told `instead`; without it, to use `git worktree add`. Going back to the
+  default branch, `git merge`, `git pull` and `git checkout -- <file>` are allowed, and so is
+  all work in the other worktrees. This goes by the text of a command, against accidents: it
+  does not see other changes of files by `bash`, as with `sed -i`, nor what a script or Lua's
+  `os.execute` does. What you run with `!` is up to you.
+
 - `provider-colors` colours each provider's models alike in the status bar and
   in `/model`, so that the same model from two providers can be told apart:
   Ember from OpenRouter is not Ember from OpenCode Go. Codex, OpenAI,
