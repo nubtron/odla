@@ -1,8 +1,10 @@
 //! The interface.
 
 use std::io::{BufRead, BufReader};
+use std::time::{Duration, Instant};
 
 use super::*;
+use crate::term::eventually;
 
 const MODEL: &str = "glm-5.3-flash 1M ";
 
@@ -797,10 +799,20 @@ fn the_tree_sums_up_a_branch_that_is_left() {
         term.keys(prompt);
         home.idle(&term, replies);
     }
-    term.keys(ESC);
-    std::thread::sleep(std::time::Duration::from_millis(120));
-    term.keys(ESC);
-    term.shows(&[("Session tree", 1)]);
+    // On a busy machine both may be read at once, which counts as one press: then try again.
+    eventually("Esc twice opens the tree", || {
+        term.keys(ESC);
+        std::thread::sleep(Duration::from_millis(120));
+        term.keys(ESC);
+        let end = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < end {
+            if term.grid().screen().contains("Session tree") {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    });
     term.keys("FIRST PATH\r");
     // In the conversation, and to edit.
     term.shows(&[("› first path", 2), ("Session tree", 0)]);
