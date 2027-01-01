@@ -55,80 +55,15 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     let (mut inputs, reader) = read_inputs();
     let mut problem = None;
     if asks {
-        let cwd = setup.cwd.clone();
-        let session = match &start { Start::Open(session, _) => Some(session.id.as_str()), _ => None };
-        let pane = setup.shared.panes.as_ref().map(|panes| panes.workspace().current_pane().to_owned());
-        let answered = startup_wait(&cwd, session, pane.as_deref(), WaitReason::Trust, async {
-            tokio::select! {
-                answered = ask(&mut setup, &mut screen, &mut inputs) => answered,
-                _ = &mut signals.hangup => Ok(false),
-                _ = &mut signals.terminate => Ok(false),
-            }
-        }).await;
-        match answered {
+        match ask_first(&mut setup, &start, &mut screen, &mut inputs, &mut signals).await {
             Ok(true) => {}
             Ok(false) => return Ok(()),
             Err(error) => problem = Some(error),
         }
     }
-    let mut app = App::new(setup)?;
-    if let Some(error) = problem {
-        app.note(&format!("{error:#}"), Style::new().fg(Color::Red));
-    }
-    // After a reload the terminal still has it, and an agent that another one started
-    // has nobody to greet.
-    if matches!((&start, &before), (Start::New, Before::Nothing)) && !is_child() {
-        app.logo(prompt.is_none() && draft.is_none());
-    }
-    let by_other = matches!(before, Before::Reload(true));
-    app.show_context(!matches!(before, Before::Asleep(..)), !by_other);
-    // What is noted above is not the replay's. A process that replaces this one
-    // in the same terminal, as a reload does, drops the replay and keeps these:
-    // the terminal still has the history, printed by the process before it.
-    let noted = app.done.len();
-    match start {
-        Start::New => {}
-        Start::Open(session, history) => {
-            // Names for the pane ids the replay mentions, gathered now, so showing them does not ask the workspace while drawing.
-            let mut ids = Vec::new();
-            for message in &history {
-                if let Message::Assistant(assistant) = message {
-                    ids.extend(odla_core::extension::pane_ids(&reply_markdown(assistant)));
-                }
-            }
-            app.agent.pane_names(&ids).await;
-            app.open(App::agent_config(&app.setup)?, *session, history);
-        }
-        Start::Pick(asked) => app.pick(asked)?,
-    }
     let resized = matches!(before, Before::Asleep(_, true));
-    match before {
-        Before::Nothing => {}
-        Before::Reload(by_other) => {
-            app.done.drain(noted..);
-            if !by_other {
-                app.note("Reloaded Odla.", dim());
-            }
-            #[cfg(unix)]
-            if let Some((build, quick)) = reload::without_ghost(&app.setup.cwd) {
-                app.reload = Some(Reload { build, quick, all: false, force: false, by_model: false, only_ghost: true });
-            }
-        }
-        Before::Asleep(Seen { width, live }, _) => {
-            // All of it is there, unless it has to be wrapped again for another width.
-            app.take_done();
-            app.width = width;
-            screen.resume(live);
-            // What is wrong since sleeping is not on the terminal yet.
-            if !app.setup.shared.problems.is_empty() {
-                let problems = app.setup.shared.problems.join("\n");
-                app.note(&problems, Style::new().fg(Color::Yellow));
-            }
-            if let Some(waiting) = approval::waiting() {
-                app.add(Item::Changes(waiting));
-            }
-        }
-    }
+    let welcome = prompt.is_none() && draft.is_none();
+    let mut app = begin(setup, start, before, welcome, problem, &mut screen).await?;
     if let Some(prompt) = prompt {
         app.send(PromptKind::Steering, prompt);
     }
@@ -137,19 +72,7 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     }
     app.draw(&mut screen)?;
     if resized {
-        // Woken only to wrap again for the new size. Once that is drawn, sleep again,
-        // unless a key or a message arrived meanwhile, which sleep() does instead.
-        if app.reflow_at.is_some() {
-            until(app.reflow_at).await;
-            app.draw(&mut screen)?;
-        }
-        // sleep() stays awake if a key or an event arrived meanwhile; one of those may
-        // be from starting, so try again while it is still free to sleep.
-        for _ in 0..3 {
-            if !app.can_sleep() || app.sleep(&raw, &mut screen, &mut inputs).await.is_err() {
-                break;
-            }
-        }
+        sleep_again(&mut app, &raw, &mut screen, &mut inputs).await?;
     }
     let mut drawn = Instant::now();
     let mut dirty = false;
@@ -202,35 +125,14 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
             _ = &mut signals.hangup => return Ok(()),
             _ = &mut signals.terminate => break,
         }
-        if let Some(Reload { build, quick, all, force, only_ghost, .. }) = app.build.take() {
-            app.building = Some(Instant::now());
-            app.draw(&mut screen)?;
-            let installed = wait_install(&mut app, &mut screen, &mut inputs, &mut signals, &build, quick).await?;
-            app.building = None;
-            match installed {
+        if let Some(reload) = app.build.take() {
+            match build(&mut app, reload, &mut screen, &mut inputs, &mut signals).await? {
                 Waited::Gone => return Ok(()),
-                Waited::Cancelled => app.note("Reload cancelled.", dim()),
-                Waited::Done(Ok(_)) if only_ghost => {}
-                Waited::Done(Ok(binary)) => {
-                    if all {
-                        let (told, missed) = restart_others(&binary).await;
-                        app.note(&format!("{told} other sessions reload once they are free."), dim());
-                        if missed > 0 {
-                            app.note(&format!("{missed} did not answer; use /reload there."), Style::new().fg(Color::Yellow));
-                        }
-                    }
-                    if force {
-                        match restart(raw, &mut app, &mut screen, &binary, true).await? {
-                            Some(still) => raw = still,
-                            None => return handed_over(inputs, reader),
-                        }
-                    } else {
-                        // What came in during the build, such as a trigger,
-                        // may have started a turn.
-                        app.restart = Some((binary, true));
-                    }
-                }
-                Waited::Done(Err(error)) => app.note(&format!("{error:#}"), Style::new().fg(Color::Red)),
+                Waited::Cancelled => {}
+                Waited::Done(binary) => match restart(raw, &mut app, &mut screen, &binary, true).await? {
+                    Some(still) => raw = still,
+                    None => return handed_over(inputs, reader),
+                },
             }
         }
         if let Some(asked) = app.sleepy.take()
@@ -259,6 +161,144 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
     let done = app.take_done();
     screen.draw(terminal::size()?, &done, &[])?;
     drop(raw);
+    say_how_to_resume(&app);
+    Ok(())
+}
+
+/// Ask whether to trust the project before the session starts. `false` is to exit instead.
+async fn ask_first(setup: &mut Setup, start: &Start, screen: &mut Screen<Stdout>, inputs: &mut Inputs, signals: &mut Signals) -> anyhow::Result<bool> {
+    let cwd = setup.cwd.clone();
+    let session = match start { Start::Open(session, _) => Some(session.id.as_str()), _ => None };
+    let pane = setup.shared.panes.as_ref().map(|panes| panes.workspace().current_pane().to_owned());
+    startup_wait(&cwd, session, pane.as_deref(), WaitReason::Trust, async {
+        tokio::select! {
+            answered = ask(setup, screen, inputs) => answered,
+            _ = &mut signals.hangup => Ok(false),
+            _ = &mut signals.terminate => Ok(false),
+        }
+    }).await
+}
+
+/// The interface with the session of `start`, going on from what was `before`. Without that,
+/// a new session greets the user, in full with `welcome`.
+async fn begin(
+    setup: Setup,
+    start: Start,
+    before: Before,
+    welcome: bool,
+    problem: Option<anyhow::Error>,
+    screen: &mut Screen<Stdout>,
+) -> anyhow::Result<App> {
+    let mut app = App::new(setup)?;
+    if let Some(error) = problem {
+        app.note(&format!("{error:#}"), Style::new().fg(Color::Red));
+    }
+    // After a reload the terminal still has it, and an agent that another one started
+    // has nobody to greet.
+    if matches!((&start, &before), (Start::New, Before::Nothing)) && !is_child() {
+        app.logo(welcome);
+    }
+    let by_other = matches!(before, Before::Reload(true));
+    app.show_context(!matches!(before, Before::Asleep(..)), !by_other);
+    // What is noted above is not the replay's. A process that replaces this one
+    // in the same terminal, as a reload does, drops the replay and keeps these:
+    // the terminal still has the history, printed by the process before it.
+    let noted = app.done.len();
+    match start {
+        Start::New => {}
+        Start::Open(session, history) => {
+            // Names for the pane ids the replay mentions, gathered now, so showing them does not ask the workspace while drawing.
+            let mut ids = Vec::new();
+            for message in &history {
+                if let Message::Assistant(assistant) = message {
+                    ids.extend(odla_core::extension::pane_ids(&reply_markdown(assistant)));
+                }
+            }
+            app.agent.pane_names(&ids).await;
+            app.open(App::agent_config(&app.setup)?, *session, history);
+        }
+        Start::Pick(asked) => app.pick(asked)?,
+    }
+    match before {
+        Before::Nothing => {}
+        Before::Reload(by_other) => {
+            app.done.drain(noted..);
+            if !by_other {
+                app.note("Reloaded Odla.", dim());
+            }
+            #[cfg(unix)]
+            if let Some((build, quick)) = reload::without_ghost(&app.setup.cwd) {
+                app.reload = Some(Reload { build, quick, all: false, force: false, by_model: false, only_ghost: true });
+            }
+        }
+        Before::Asleep(Seen { width, live }, _) => {
+            // All of it is there, unless it has to be wrapped again for another width.
+            app.take_done();
+            app.width = width;
+            screen.resume(live);
+            // What is wrong since sleeping is not on the terminal yet.
+            if !app.setup.shared.problems.is_empty() {
+                let problems = app.setup.shared.problems.join("\n");
+                app.note(&problems, Style::new().fg(Color::Yellow));
+            }
+            if let Some(waiting) = approval::waiting() {
+                app.add(Item::Changes(waiting));
+            }
+        }
+    }
+    Ok(app)
+}
+
+/// Woken only to wrap again for the new size. Once that is drawn, sleep again,
+/// unless a key or a message arrived meanwhile, which `sleep` does instead.
+async fn sleep_again(app: &mut App, raw: &RawMode, screen: &mut Screen<Stdout>, inputs: &mut Inputs) -> anyhow::Result<()> {
+    if app.reflow_at.is_some() {
+        until(app.reflow_at).await;
+        app.draw(screen)?;
+    }
+    // sleep() stays awake if a key or an event arrived meanwhile; one of those may
+    // be from starting, so try again while it is still free to sleep.
+    for _ in 0..3 {
+        if !app.can_sleep() || app.sleep(raw, screen, inputs).await.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Build a reload and say how that went. Gives what to restart into now, if it is
+/// not to wait, and `Cancelled` when this odla goes on.
+async fn build(app: &mut App, reload: Reload, screen: &mut Screen<Stdout>, inputs: &mut Inputs, signals: &mut Signals) -> anyhow::Result<Waited<PathBuf>> {
+    let Reload { build, quick, all, force, only_ghost, .. } = reload;
+    app.building = Some(Instant::now());
+    app.draw(screen)?;
+    let installed = wait_install(app, screen, inputs, signals, &build, quick).await?;
+    app.building = None;
+    match installed {
+        Waited::Gone => return Ok(Waited::Gone),
+        Waited::Cancelled => app.note("Reload cancelled.", dim()),
+        Waited::Done(Ok(_)) if only_ghost => {}
+        Waited::Done(Ok(binary)) => {
+            if all {
+                let (told, missed) = restart_others(&binary).await;
+                app.note(&format!("{told} other sessions reload once they are free."), dim());
+                if missed > 0 {
+                    app.note(&format!("{missed} did not answer; use /reload there."), Style::new().fg(Color::Yellow));
+                }
+            }
+            if force {
+                return Ok(Waited::Done(binary));
+            }
+            // What came in during the build, such as a trigger,
+            // may have started a turn.
+            app.restart = Some((binary, true));
+        }
+        Waited::Done(Err(error)) => app.note(&format!("{error:#}"), Style::new().fg(Color::Red)),
+    }
+    Ok(Waited::Cancelled)
+}
+
+fn say_how_to_resume(app: &App) {
     // A session without a prompt has no file.
     if app.session.exists() {
         let name = Session::name(&app.setup.cwd, &app.session);
@@ -272,7 +312,6 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
         // On a line of its own, a triple click selects the command.
         println!("\x1b[2mTo resume this session:\x1b[0m\n{}{more} --session {name}", env!("CARGO_PKG_NAME"));
     }
-    Ok(())
 }
 
 /// Build and install a reload, drawn while it runs, until it is done or the

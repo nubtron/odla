@@ -456,6 +456,100 @@ fn start(tools: Vec<ToolSpec>, cwd: PathBuf) -> std::io::Result<Engine> {
     Ok(engine)
 }
 
+/// What came of a script, besides what it printed.
+#[derive(Default)]
+struct Ran {
+    /// What has been changed, for a script that fails halfway.
+    done: Vec<String>,
+    /// What goes with the images, in their order.
+    shown: Vec<String>,
+    reads_files: bool,
+    /// Images that the script got, and may show itself.
+    got: usize,
+    /// That the globals are gone, and why.
+    lost: Option<&'static str>,
+    /// Those to show, with their names in the text.
+    images: Vec<(String, String)>,
+    exit_code: Option<i32>,
+    returned: Option<Value>,
+    failure: Option<String>,
+}
+
+impl Ran {
+    /// Add the results of calls: what each is called, whether it only reads, and whether
+    /// it is the tool `read`.
+    fn add(&mut self, labels: Vec<String>, reads: &[bool], own: &[bool], results: &[ToolOutput], images: &Images) {
+        for ((label, read), result) in labels.into_iter().zip(reads.iter().copied()).zip(results) {
+            if !read && (!result.is_error || result.exit_code.is_some() || result.timed_out) {
+                self.done.push(label);
+            }
+        }
+        self.reads_files |= results.iter().zip(own).any(|(result, own)| *own && result.images.is_empty());
+        for (result, own) in results.iter().zip(own.iter().copied()).filter(|(result, _)| !result.images.is_empty()) {
+            if own {
+                self.got += 1;
+                continue;
+            }
+            self.shown.push(result.text.clone());
+            for name in &result.images {
+                if !add_image(images, name.clone(), result.text.clone()) {
+                    self.shown.push(format!("[No more than {MAX_IMAGES} images are shown]"));
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Files are read to be seen, where the middle of what a command prints seldom matters.
+    fn max(&self, whole: bool) -> usize {
+        if whole { MAX_WHOLE } else if self.reads_files { MAX_BYTES } else { MAX_PRINTED }
+    }
+
+    /// The result of the script, which printed `text`, of `max` bytes at most.
+    fn output(self, mut text: String, max: usize, whole: bool) -> ToolOutput {
+        let Self { mut done, mut shown, got, lost, images, failure, exit_code, returned, reads_files: _ } = self;
+        if let Some(lost) = lost.filter(|_| !whole) {
+            if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
+            text += lost;
+        }
+        let (images, names): (Vec<String>, Vec<String>) = images.into_iter().unzip();
+        // Else it could not tell which is which.
+        if names.iter().any(|name| !text.contains(name) && !shown.contains(name)) {
+            shown.push(format!("[The images, in order: {}]", names.join(", ")));
+        }
+        if got > 0 && images.is_empty() && !whole {
+            shown.push(format!("[Read {got} image{}, but showed none: inspect(image) does]", if got == 1 { "" } else { "s" }));
+        }
+        if failure.is_none() && text.is_empty() && shown.is_empty() && !whole {
+            return ToolOutput::ok("[The script printed nothing]");
+        }
+        if (failure.is_some() || !shown.is_empty()) && !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        // In the order of the images, whatever the script printed.
+        text += &shown.join("\n");
+        let Some(failure) = failure else {
+            return ToolOutput { images, data: returned.map(Arc::new), ..ToolOutput::ok(text) };
+        };
+        if !shown.is_empty() {
+            text.push('\n');
+        }
+        text += &format!("[{failure}]");
+        if !done.is_empty() && !whole {
+            let hidden = done.len().saturating_sub(20);
+            done.drain(..hidden);
+            let more = if hidden > 0 { format!("{hidden} earlier calls, ") } else { String::new() };
+            text += &format!("\n[Already done, and not undone: {more}{}]", done.join(", "));
+        }
+        if !whole {
+            // The failure, and what came after the printed output, are not in `printed`'s cap.
+            text = capped(text, max);
+        }
+        // As a bash command: `os.exit(2)` is exit code 2, not only a failure.
+        ToolOutput { images, data: returned.map(Arc::new), exit_code, ..ToolOutput::error(text) }
+    }
+}
+
 /// Run the script in `arguments`. `call` runs tools, together, and returns
 /// their results in the same order. With `whole`, what it printed is not for the
 /// model: all of it, without notes, but for the error if there is one.
@@ -497,16 +591,8 @@ where
         return ToolOutput::error("Lua thread stopped; globals reset");
     }
 
-    // What has been changed, for a script that fails halfway.
-    let mut done = Vec::new();
-    let mut shown = Vec::new();
-    let mut reads_files = false;
-    // Images that the script got, and may show itself.
-    let mut got = 0;
-    let mut reset = runtime.lost.swap(false, Ordering::Relaxed).then_some("[Lua started anew: globals of scripts before this one are gone]\n");
-    let mut exit_code = None;
-    let mut returned = None;
-    let failure = loop {
+    let mut ran = Ran { lost: runtime.lost.swap(false, Ordering::Relaxed).then_some("[Lua started anew: globals of scripts before this one are gone]\n"), ..Ran::default() };
+    ran.failure = loop {
         tokio::select! {
             biased;
             () = cancel.cancelled() => break Some("Cancelled".to_owned()),
@@ -514,14 +600,14 @@ where
                 let Some(calls) = calls else {
                     break match (&mut end).await {
                         Ok((result, full, code, value)) => {
-                            exit_code = code;
-                            returned = value;
-                            reset = full.then_some("[Lua globals reset: retained memory exceeded 8 MiB]\n").or(reset);
+                            ran.exit_code = code;
+                            ran.returned = value;
+                            ran.lost = full.then_some("[Lua globals reset: retained memory exceeded 8 MiB]\n").or(ran.lost);
                             result.err()
                         }
                         Err(_) => {
                             runtime.forget(&engine);
-                            reset = Some("[Lua globals reset]\n");
+                            ran.lost = Some("[Lua globals reset]\n");
                             Some("The script's thread crashed".into())
                         }
                     };
@@ -530,25 +616,7 @@ where
                 let reads: Vec<bool> = calls.iter().map(|call| tools.iter().any(|tool| tool.spec().name == call.name && tool.read_only())).collect();
                 let own: Vec<bool> = calls.iter().map(|call| call.name == "read").collect();
                 let results = call(calls).await;
-                for ((label, read), result) in labels.into_iter().zip(reads).zip(&results) {
-                    if !read && (!result.is_error || result.exit_code.is_some() || result.timed_out) {
-                        done.push(label);
-                    }
-                }
-                reads_files |= results.iter().zip(&own).any(|(result, own)| *own && result.images.is_empty());
-                for (result, own) in results.iter().zip(own).filter(|(result, _)| !result.images.is_empty()) {
-                    if own {
-                        got += 1;
-                        continue;
-                    }
-                    shown.push(result.text.clone());
-                    for name in &result.images {
-                        if !add_image(&images, name.clone(), result.text.clone()) {
-                            shown.push(format!("[No more than {MAX_IMAGES} images are shown]"));
-                            break;
-                        }
-                    }
-                }
+                ran.add(labels, &reads, &own, &results, &images);
                 let _ = engine.messages.send(Message::Results(id, results));
             }
             () = sleep(LOOK) => {
@@ -560,56 +628,18 @@ where
     };
     drop(stop);
     // Not when it ended by itself, as `end` was read then.
-    if failure.is_some() && !end.is_terminated() {
+    if ran.failure.is_some() && !end.is_terminated() {
         // Another script may keep the thread busy, and then this one stops later.
         // But a thread stuck inside a library function is left behind.
         if timeout(STOPPING, &mut end).await.is_err() && engine.computes(id).is_some() {
             runtime.forget(&engine);
-            reset = Some("[Lua globals reset]\n");
+            ran.lost = Some("[Lua globals reset]\n");
         }
     }
-    // Files are read to be seen, where the middle of what a command prints seldom matters.
-    let max = if whole { MAX_WHOLE } else if reads_files { MAX_BYTES } else { MAX_PRINTED };
-    let mut text = printed(output.path(), max).unwrap_or_else(|error| format!("[Could not get the output: {error}]"));
-    if let Some(reset) = reset.filter(|_| !whole) {
-        if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
-        text += reset;
-    }
-    let (images, names): (Vec<String>, Vec<String>) = std::mem::take(&mut *images.lock().unwrap()).into_iter().unzip();
-    // Else it could not tell which is which.
-    if names.iter().any(|name| !text.contains(name) && !shown.contains(name)) {
-        shown.push(format!("[The images, in order: {}]", names.join(", ")));
-    }
-    if got > 0 && images.is_empty() && !whole {
-        shown.push(format!("[Read {got} image{}, but showed none: inspect(image) does]", if got == 1 { "" } else { "s" }));
-    }
-    if failure.is_none() && text.is_empty() && shown.is_empty() && !whole {
-        return ToolOutput::ok("[The script printed nothing]");
-    }
-    if (failure.is_some() || !shown.is_empty()) && !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    // In the order of the images, whatever the script printed.
-    text += &shown.join("\n");
-    let Some(failure) = failure else {
-        return ToolOutput { images, data: returned.map(Arc::new), ..ToolOutput::ok(text) };
-    };
-    if !shown.is_empty() {
-        text.push('\n');
-    }
-    text += &format!("[{failure}]");
-    if !done.is_empty() && !whole {
-        let hidden = done.len().saturating_sub(20);
-        done.drain(..hidden);
-        let more = if hidden > 0 { format!("{hidden} earlier calls, ") } else { String::new() };
-        text += &format!("\n[Already done, and not undone: {more}{}]", done.join(", "));
-    }
-    if !whole {
-        // The failure, and what came after the printed output, are not in `printed`'s cap.
-        text = capped(text, max);
-    }
-    // As a bash command: `os.exit(2)` is exit code 2, not only a failure.
-    ToolOutput { images, data: returned.map(Arc::new), exit_code, ..ToolOutput::error(text) }
+    let max = ran.max(whole);
+    let text = printed(output.path(), max).unwrap_or_else(|error| format!("[Could not get the output: {error}]"));
+    ran.images = std::mem::take(&mut *images.lock().unwrap());
+    ran.output(text, max, whole)
 }
 
 /// `text` cut to `max` like the output of a command, as [`printed`] cuts a file.
@@ -1792,5 +1822,24 @@ mod tests {
         };
         assert_eq!(describe(&tool), "- search(query, {count=}): Search the web.\n  count: How many");
         assert_eq!(arguments(&tool, vec![json!("q"), json!({"count": 2})]).unwrap(), json!({"query": "q", "count": 2}));
+    }
+
+    #[test]
+    fn the_output_of_a_script_says_what_else_came_of_it() {
+        let of = |ran: Ran, text: &str| ran.output(text.into(), MAX_PRINTED, false);
+        assert_eq!(of(Ran::default(), "").text, "[The script printed nothing]");
+        assert_eq!(of(Ran { lost: Some("[gone]\n"), ..Ran::default() }, "a").text, "a\n[gone]\n");
+        assert_eq!(of(Ran { got: 2, ..Ran::default() }, "a").text, "a\n[Read 2 images, but showed none: inspect(image) does]");
+
+        let images = vec![("1.png".to_owned(), "one".to_owned()), ("2.png".to_owned(), "two".to_owned())];
+        let output = of(Ran { images, got: 2, ..Ran::default() }, "one");
+        assert_eq!((output.text.as_str(), output.images.len()), ("one\n[The images, in order: one, two]", 2));
+
+        let failed = || Ran { failure: Some("bad".into()), exit_code: Some(2), done: (1..=22).map(|n| n.to_string()).collect(), ..Ran::default() };
+        let output = of(failed(), "a");
+        assert!(output.is_error && output.exit_code == Some(2));
+        assert!(output.text.starts_with("a\n[bad]\n[Already done, and not undone: 2 earlier calls, 3, 4, "), "{}", output.text);
+        // For a program, only what was printed and the error.
+        assert_eq!(failed().output("a".into(), MAX_WHOLE, true).text, "a\n[bad]");
     }
 }

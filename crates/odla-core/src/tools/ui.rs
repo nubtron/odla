@@ -160,209 +160,233 @@ impl Screen {
 
     async fn step(&mut self, step: Step) -> Result<Value, String> {
         match step {
-            Step::Open { title } => {
-                if self.refused {
-                    return Err(CLOSED.into());
-                }
-                if self.dialog.is_some() {
-                    // It would wait for the first one for ever.
-                    return Err("this script has a dialog open already. Close it first".into());
-                }
-                self.dialog = self.host.dialog().await;
-                self.refused = self.dialog.is_none();
-                if self.refused {
-                    let why = "there is nobody to ask, or the user closed the dialog";
-                    self.report.failed = Some(why.into());
-                    return Err(why.into());
-                }
-                if let Some(dialog) = &self.dialog {
-                    dialog.let_park();
-                }
-                self.title = title.unwrap_or_default();
-                self.report.opened = true;
-                self.report.title = self.title.clone();
-                self.data(json!({}))
-            }
+            Step::Open { title } => self.open_dialog(title).await,
             Step::Show { view } => {
                 let view = self.framed(Some(&view))?;
                 self.open()?.show(view);
                 self.report.views += 1;
                 self.data(json!({}))
             }
-            Step::Next { timeout: seconds } => {
-                let dialog = self.open()?;
-                let input = match seconds {
-                    Some(seconds) => {
-                        let seconds = Duration::try_from_secs_f64(seconds).map_err(|_| "timeout is not a number of seconds")?;
-                        match timeout(seconds, dialog.next()).await {
-                            Ok(input) => input,
-                            Err(_) => {
-                                let mut got = json!({"key": "timeout"});
-                                if let Some(shown) = below_title(dialog) {
-                                    self.report.shown = Some(shown.clone());
-                                    got["shown"] = shown_json(&shown, false);
-                                }
-                                self.report.input("timeout".into());
-                                return self.data(got);
-                            }
-                        }
-                    }
-                    None => dialog.next().await,
-                };
-                let title = title_rows(dialog);
-                let shown = below_title(dialog);
-                if let Some(shown) = &shown {
-                    self.report.shown = Some(shown.clone());
-                }
-                let mut got = match input {
-                    Input::Key(press) => {
-                        let key = name(press);
-                        self.report.input(key.clone());
-                        json!({"key": key})
-                    }
-                    Input::Paste(text) => {
-                        self.report.input("paste".into());
-                        json!({"key": "paste", "text": text})
-                    }
-                    // Lua counts from 1, as `choose` does, and from the first row of
-                    // its own view: 0 is the title. The button, where
-                    // there is one, takes the place of a paste's text: the
-                    // second value ui.next returns.
-                    Input::Mouse { kind, x, y } => {
-                        let (key, button) = mouse(kind);
-                        // Motion is a position, not an answer: counting it
-                        // would drown the keys in the report.
-                        if !matches!(kind, MouseKind::Move | MouseKind::Drag(_)) {
-                            self.report.input(key.into());
-                        }
-                        let mut got = json!({"key": key, "x": x + 1, "y": (y + 1).saturating_sub(title)});
-                        if let Some(button) = button {
-                            got["text"] = button.into();
-                        }
-                        got
-                    }
-                    Input::Resize(_) => json!({"key": "resize"}),
-                    // The host keeps these for `shown` and never delivers one;
-                    // this arm is only here so the match is whole.
-                    Input::Shown(_) => json!({}),
-                    Input::Closed => {
-                        self.refused = true;
-                        self.report.ended = Some("the user pressed Ctrl+C");
-                        json!({})
-                    }
-                };
-                if let Some(shown) = shown { got["shown"] = shown_json(&shown, false); }
-                self.data(got)
-            }
-            Step::Snapshot => {
-                // The front end draws after `show`, on its own loop: wait
-                // briefly for it to say what it drew, rather than report
-                // the view before it. A front end that draws no dialog
-                // never reports, and the last one (or none) is returned.
-                let before = below_title(self.open()?);
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-                loop {
-                    let shown = below_title(self.open()?);
-                    if let Some(drawn) = &shown && shown != before {
-                        self.report.shown = Some(drawn.clone());
-                        return self.data(json!({"shown": shown_json(drawn, true)}));
-                    }
-                    if tokio::time::Instant::now() >= deadline {
-                        if let Some(drawn) = &shown {
-                            self.report.shown = Some(drawn.clone());
-                        }
-                        return self.data(json!({"shown": shown_json(&shown.unwrap_or_default(), true)}));
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            }
-            Step::Choose { view, options, at, keys, row } => {
-                if options.is_empty() {
-                    return Err("options is empty".into());
-                }
-                let above = self.framed(view.as_ref())?;
-                let choices = if row { Choices::buttons(options) } else { Choices::list(options) };
-                let mut choices = choices.keys(&keys.unwrap_or_default()).at(at.unwrap_or(1).saturating_sub(1));
-                loop {
-                    let dialog = self.open()?;
-                    // Half is for what they are about.
-                    let rows = (dialog.area().height / 2).max(3);
-                    dialog.show(above.clone().and("").and(choices.view_within(rows)));
-                    match dialog.next().await {
-                        Input::Key(Press { key: Key::Esc, .. }) => return self.data(json!({})),
-                        Input::Key(press) => if let Some(chosen) = choices.key(press) {
-                            self.report.input(format!("choose {}", chosen + 1));
-                            return self.data(json!({"chosen": chosen + 1}));
-                        },
-                        Input::Closed => {
-                            self.refused = true;
-                            self.report.ended = Some("the user pressed Ctrl+C");
-                            return self.data(json!({}));
-                        }
-                        Input::Paste(_) | Input::Resize(_) | Input::Mouse { .. } | Input::Shown(_) => {}
-                    }
-                }
-            }
-            Step::Input { view, label, text } => {
-                let above = self.framed(view.as_ref())?;
-                let label = label.unwrap_or_else(|| "> ".into());
-                let mut field = TextField::default();
-                field.paste(&text.unwrap_or_default());
-                loop {
-                    let dialog = self.open()?;
-                    dialog.show(above.clone().and("").and(field.view(&label)));
-                    match dialog.next().await {
-                        Input::Key(Press { key: Key::Enter, .. }) => {
-                            self.report.input("input".into());
-                            return self.data(json!({"text": field.text()}));
-                        }
-                        Input::Key(Press { key: Key::Esc, .. }) => return self.data(json!({})),
-                        Input::Key(press) => drop(field.key(press)),
-                        Input::Paste(text) => field.paste(&text),
-                        Input::Resize(_) | Input::Mouse { .. } | Input::Shown(_) => {}
-                        Input::Closed => {
-                            self.refused = true;
-                            self.report.ended = Some("the user pressed Ctrl+C");
-                            return self.data(json!({}));
-                        }
-                    }
-                }
-            }
+            Step::Next { timeout } => self.next(timeout).await,
+            Step::Snapshot => self.snapshot().await,
+            Step::Choose { view, options, at, keys, row } => self.choose(view, options, at, keys, row).await,
+            Step::Input { view, label, text } => self.ask(view, label, text).await,
             Step::Close {} => {
                 self.dialog = None;
                 self.report.ended.get_or_insert("the script closed it");
                 Ok(json!({}))
             }
-            Step::Panel { key, view, place, keep } => {
-                // Scripts that run together must not close each other's.
-                let own = format!("{}/{key}", self.id);
-                let kept = self.host.keeps_panel(&key);
-                match view {
-                    Some(view) if keep || kept => {
-                        let view = read(&view)?;
-                        // It was this script's own until now.
-                        if self.panels.remove(&own) {
-                            self.host.close_panel(own);
+            Step::Panel { key, view, place, keep } => self.panel(key, view, place, keep),
+        }
+    }
+
+    async fn open_dialog(&mut self, title: Option<String>) -> Result<Value, String> {
+        if self.refused {
+            return Err(CLOSED.into());
+        }
+        if self.dialog.is_some() {
+            // It would wait for the first one for ever.
+            return Err("this script has a dialog open already. Close it first".into());
+        }
+        self.dialog = self.host.dialog().await;
+        self.refused = self.dialog.is_none();
+        if self.refused {
+            let why = "there is nobody to ask, or the user closed the dialog";
+            self.report.failed = Some(why.into());
+            return Err(why.into());
+        }
+        if let Some(dialog) = &self.dialog {
+            dialog.let_park();
+        }
+        self.title = title.unwrap_or_default();
+        self.report.opened = true;
+        self.report.title = self.title.clone();
+        self.data(json!({}))
+    }
+
+    /// What the user does next, or that `seconds` went by.
+    async fn next(&mut self, seconds: Option<f64>) -> Result<Value, String> {
+        let dialog = self.open()?;
+        let input = match seconds {
+            Some(seconds) => {
+                let seconds = Duration::try_from_secs_f64(seconds).map_err(|_| "timeout is not a number of seconds")?;
+                match timeout(seconds, dialog.next()).await {
+                    Ok(input) => input,
+                    Err(_) => {
+                        let mut got = json!({"key": "timeout"});
+                        if let Some(shown) = below_title(dialog) {
+                            self.report.shown = Some(shown.clone());
+                            got["shown"] = shown_json(&shown, false);
                         }
-                        let place = place.map(|place| match place {
-                            Where::Above => Place::Above,
-                            Where::Below => Place::Below,
-                        });
-                        self.host.keep_panel(key, place, view);
+                        self.report.input("timeout".into());
+                        return self.data(got);
                     }
-                    None if kept => self.host.drop_panel(&key),
-                    Some(view) => {
-                        let place = if matches!(place, Some(Where::Below)) { Place::Below } else { Place::Above };
-                        self.host.panel(&own, place, read(&view)?);
-                        self.panels.insert(own);
-                    }
-                    None => if self.panels.remove(&own) {
-                        self.host.close_panel(own);
-                    },
                 }
-                Ok(json!({}))
+            }
+            None => dialog.next().await,
+        };
+        let title = title_rows(dialog);
+        let shown = below_title(dialog);
+        if let Some(shown) = &shown {
+            self.report.shown = Some(shown.clone());
+        }
+        let mut got = self.told(input, title);
+        if let Some(shown) = shown { got["shown"] = shown_json(&shown, false); }
+        self.data(got)
+    }
+
+    /// An input as the script gets it. The title takes `title` rows.
+    fn told(&mut self, input: Input, title: usize) -> Value {
+        match input {
+            Input::Key(press) => {
+                let key = name(press);
+                self.report.input(key.clone());
+                json!({"key": key})
+            }
+            Input::Paste(text) => {
+                self.report.input("paste".into());
+                json!({"key": "paste", "text": text})
+            }
+            // Lua counts from 1, as `choose` does, and from the first row of
+            // its own view: 0 is the title. The button, where
+            // there is one, takes the place of a paste's text: the
+            // second value ui.next returns.
+            Input::Mouse { kind, x, y } => {
+                let (key, button) = mouse(kind);
+                // Motion is a position, not an answer: counting it
+                // would drown the keys in the report.
+                if !matches!(kind, MouseKind::Move | MouseKind::Drag(_)) {
+                    self.report.input(key.into());
+                }
+                let mut got = json!({"key": key, "x": x + 1, "y": (y + 1).saturating_sub(title)});
+                if let Some(button) = button {
+                    got["text"] = button.into();
+                }
+                got
+            }
+            Input::Resize(_) => json!({"key": "resize"}),
+            // The host keeps these for `shown` and never delivers one;
+            // this arm is only here so the match is whole.
+            Input::Shown(_) => json!({}),
+            Input::Closed => {
+                self.closed();
+                json!({})
             }
         }
+    }
+
+    /// The user closed the dialog.
+    fn closed(&mut self) {
+        self.refused = true;
+        self.report.ended = Some("the user pressed Ctrl+C");
+    }
+
+    /// What the front end drew of the last view.
+    async fn snapshot(&mut self) -> Result<Value, String> {
+        // The front end draws after `show`, on its own loop: wait
+        // briefly for it to say what it drew, rather than report
+        // the view before it. A front end that draws no dialog
+        // never reports, and the last one (or none) is returned.
+        let before = below_title(self.open()?);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            let shown = below_title(self.open()?);
+            if let Some(drawn) = &shown && shown != before {
+                self.report.shown = Some(drawn.clone());
+                return self.data(json!({"shown": shown_json(drawn, true)}));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                if let Some(drawn) = &shown {
+                    self.report.shown = Some(drawn.clone());
+                }
+                return self.data(json!({"shown": shown_json(&shown.unwrap_or_default(), true)}));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Let the user choose one of `options`, below `view`.
+    async fn choose(&mut self, view: Option<Value>, options: Vec<String>, at: Option<usize>, keys: Option<String>, row: bool) -> Result<Value, String> {
+        if options.is_empty() {
+            return Err("options is empty".into());
+        }
+        let above = self.framed(view.as_ref())?;
+        let choices = if row { Choices::buttons(options) } else { Choices::list(options) };
+        let mut choices = choices.keys(&keys.unwrap_or_default()).at(at.unwrap_or(1).saturating_sub(1));
+        loop {
+            let dialog = self.open()?;
+            // Half is for what they are about.
+            let rows = (dialog.area().height / 2).max(3);
+            dialog.show(above.clone().and("").and(choices.view_within(rows)));
+            match dialog.next().await {
+                Input::Key(Press { key: Key::Esc, .. }) => return self.data(json!({})),
+                Input::Key(press) => if let Some(chosen) = choices.key(press) {
+                    self.report.input(format!("choose {}", chosen + 1));
+                    return self.data(json!({"chosen": chosen + 1}));
+                },
+                Input::Closed => {
+                    self.closed();
+                    return self.data(json!({}));
+                }
+                Input::Paste(_) | Input::Resize(_) | Input::Mouse { .. } | Input::Shown(_) => {}
+            }
+        }
+    }
+
+    /// Let the user write a line, below `view`.
+    async fn ask(&mut self, view: Option<Value>, label: Option<String>, text: Option<String>) -> Result<Value, String> {
+        let above = self.framed(view.as_ref())?;
+        let label = label.unwrap_or_else(|| "> ".into());
+        let mut field = TextField::default();
+        field.paste(&text.unwrap_or_default());
+        loop {
+            let dialog = self.open()?;
+            dialog.show(above.clone().and("").and(field.view(&label)));
+            match dialog.next().await {
+                Input::Key(Press { key: Key::Enter, .. }) => {
+                    self.report.input("input".into());
+                    return self.data(json!({"text": field.text()}));
+                }
+                Input::Key(Press { key: Key::Esc, .. }) => return self.data(json!({})),
+                Input::Key(press) => drop(field.key(press)),
+                Input::Paste(text) => field.paste(&text),
+                Input::Resize(_) | Input::Mouse { .. } | Input::Shown(_) => {}
+                Input::Closed => {
+                    self.closed();
+                    return self.data(json!({}));
+                }
+            }
+        }
+    }
+
+    fn panel(&mut self, key: String, view: Option<Value>, place: Option<Where>, keep: bool) -> Result<Value, String> {
+        // Scripts that run together must not close each other's.
+        let own = format!("{}/{key}", self.id);
+        let kept = self.host.keeps_panel(&key);
+        match view {
+            Some(view) if keep || kept => {
+                let view = read(&view)?;
+                // It was this script's own until now.
+                if self.panels.remove(&own) {
+                    self.host.close_panel(own);
+                }
+                let place = place.map(|place| match place {
+                    Where::Above => Place::Above,
+                    Where::Below => Place::Below,
+                });
+                self.host.keep_panel(key, place, view);
+            }
+            None if kept => self.host.drop_panel(&key),
+            Some(view) => {
+                let place = if matches!(place, Some(Where::Below)) { Place::Below } else { Place::Above };
+                self.host.panel(&own, place, read(&view)?);
+                self.panels.insert(own);
+            }
+            None => if self.panels.remove(&own) {
+                self.host.close_panel(own);
+            },
+        }
+        Ok(json!({}))
     }
 
     fn open(&mut self) -> Result<&mut Dialog, String> {

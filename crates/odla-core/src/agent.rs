@@ -43,6 +43,51 @@ const STUCK: u32 = 20;
 /// A call that takes so long is taken to wait for something, and does not count.
 const WAITS: Duration = Duration::from_secs(10);
 
+/// What the model does over and over in a turn, and is told about.
+#[derive(Default)]
+struct Habits {
+    /// The calls of the last reply, by name and arguments.
+    last: Vec<(String, String)>,
+    /// How often they came in a row.
+    times: u32,
+    /// How many replies in a row made only one quick call.
+    single: u32,
+}
+
+impl Habits {
+    /// With a new prompt, the same call may make sense again.
+    fn prompted(&mut self) {
+        self.times = 0;
+    }
+
+    /// Count the calls of a reply. Whether they came too often to run them again.
+    fn stuck(&mut self, calls: &[ToolCall]) -> bool {
+        let same = calls.iter().map(|call| (call.function.name.to_string(), call.function.arguments_json().to_string())).collect();
+        self.times = if self.last == same { self.times + 1 } else { 1 };
+        self.last = same;
+        self.times >= STUCK
+    }
+
+    /// What to tell the model after its calls, which took so long and `made` these of their own.
+    fn ran(&mut self, calls: &[ToolCall], made: &[String], took: Duration) -> String {
+        let mut note = String::new();
+        if took >= WAITS {
+            self.times -= 1;
+        } else if self.times >= REPEATED {
+            note += &format!("\n[You made this same call {} times in a row. Do something else, or say what \
+                is in the way. If you wait for something, wait longer in one call.]", self.times);
+        }
+        let looked = matches!(made, [one] if !one.starts_with("write ") && !one.starts_with("edit "));
+        let is_single = matches!(calls, [call] if lua::is_single(&call.function.arguments));
+        self.single = if looked && is_single && took < WAITS { self.single + 1 } else { 0 };
+        if self.single > 0 && self.single.is_multiple_of(SINGLE) {
+            note += &format!("\n[Your last {} replies made one call each, and every reply takes time. If you \
+                can tell what else you will need, do it all in the next call, each thing in a script of its own.]", self.single);
+        }
+        note
+    }
+}
+
 /// The result of a call when odla was killed or crashed during it.
 const CUT_OFF: &str = "[Odla ended while this ran, so its result is lost. It may have done all, a part or none of its \
 work. Check how things stand before you do it again.]";
@@ -1103,10 +1148,7 @@ impl Worker {
         let mut needs_reply = retry;
         // For the log: whether the provider still knew the conversation.
         let mut idle = self.replied.map(since);
-        // The calls of the last reply, and how often they came in a row.
-        let (mut last_calls, mut times) = (Vec::new(), 0);
-        // How many replies in a row made only one quick call.
-        let mut single = 0;
+        let mut habits = Habits::default();
         let (mut settle_prompt, mut used_tools) = (None, false);
         loop {
             if self.cancel.is_cancelled() {
@@ -1122,27 +1164,11 @@ impl Worker {
             if prompt.is_none() && !needs_reply {
                 return Ok(Outcome::Done);
             }
-            while let Some(Waiting { kind, text, images, calls, .. }) = prompt {
-                times = 0;
-                let expanded = skills::expand(&self.config.cwd, self.config.trusted, &text).unwrap_or_else(|error| {
-                    self.emit(Event::Warning(format!("Could not use the skill: {error:#}")));
-                    None
-                });
-                if let Err(error) = self.push_with(Waiting::message(expanded.unwrap_or_else(|| text.clone()), &images), calls) {
-                    self.emit(Event::PromptsCancelled(vec![(kind, text)]));
-                    return Err(error);
-                }
-                let typed = (kind != PromptKind::Wake).then(|| text.clone());
-                if typed.is_some() {
-                    self.config.host.prompted();
+            while let Some(waiting) = prompt {
+                habits.prompted();
+                if let Some(typed) = self.take_up(waiting, starting).await? {
                     used_tools = false;
-                }
-                self.emit(Event::Prompt { kind, text });
-                if starting {
-                    self.use_early(typed.as_deref()).await?;
-                }
-                if typed.is_some() {
-                    settle_prompt = typed;
+                    settle_prompt = Some(typed);
                 }
                 if starting {
                     break;
@@ -1198,10 +1224,7 @@ impl Worker {
                 continue;
             }
             used_tools = true;
-            let same = calls.iter().map(|call| (call.function.name.to_string(), call.function.arguments_json().to_string())).collect();
-            times = if last_calls == same { times + 1 } else { 1 };
-            last_calls = same;
-            if times >= STUCK {
+            if habits.stuck(&calls) {
                 let content = calls.iter().map(|call| {
                     let mut result = call.result(vec![ToolResultContent::text("[Not run: the same call was made too often in a row]")]);
                     result.is_error = true;
@@ -1214,19 +1237,10 @@ impl Worker {
             // Every call gets a result, even when aborted: providers reject a
             // history with an unanswered call.
             let mut results = self.run_tools(&calls, turn.truncated).await;
-            if started.elapsed() >= WAITS {
-                times -= 1;
-            } else if times >= REPEATED && let Some(last) = results.last_mut() {
-                last.text.push_str(&format!("\n[You made this same call {times} times in a row. Do something else, or say what \
-                    is in the way. If you wait for something, wait longer in one call.]"));
-            }
             let made = std::mem::take(&mut *self.made.lock().unwrap());
-            let looked = matches!(&made[..], [one] if !one.starts_with("write ") && !one.starts_with("edit "));
-            let is_single = matches!(&calls[..], [call] if lua::is_single(&call.function.arguments));
-            single = if looked && is_single && started.elapsed() < WAITS { single + 1 } else { 0 };
-            if single > 0 && single % SINGLE == 0 && let Some(last) = results.last_mut() {
-                last.text.push_str(&format!("\n[Your last {single} replies made one call each, and every reply takes time. If you \
-                    can tell what else you will need, do it all in the next call, each thing in a script of its own.]"));
+            let note = habits.ran(&calls, &made, started.elapsed());
+            if let Some(last) = results.last_mut() {
+                last.text.push_str(&note);
             }
             let shown: Vec<String> = results.iter().flat_map(|output| output.images.iter().cloned()).collect();
             let mut content: Vec<UserContent> = calls
@@ -1254,6 +1268,28 @@ impl Worker {
                 return Ok(Outcome::Aborted);
             }
         }
+    }
+
+    /// Add a prompt to the conversation, as the first of a turn if it is `starting`.
+    /// Gives its text if the user typed it.
+    async fn take_up(&mut self, Waiting { kind, text, images, calls, .. }: Waiting, starting: bool) -> anyhow::Result<Option<String>> {
+        let expanded = skills::expand(&self.config.cwd, self.config.trusted, &text).unwrap_or_else(|error| {
+            self.emit(Event::Warning(format!("Could not use the skill: {error:#}")));
+            None
+        });
+        if let Err(error) = self.push_with(Waiting::message(expanded.unwrap_or_else(|| text.clone()), &images), calls) {
+            self.emit(Event::PromptsCancelled(vec![(kind, text)]));
+            return Err(error);
+        }
+        let typed = (kind != PromptKind::Wake).then(|| text.clone());
+        if typed.is_some() {
+            self.config.host.prompted();
+        }
+        self.emit(Event::Prompt { kind, text });
+        if starting {
+            self.use_early(typed.as_deref()).await?;
+        }
+        Ok(typed)
     }
 
     async fn before_settle(&self, prompt: &str, reply: &Message, reply_id: Uuid, used_tools: bool) {
@@ -1569,5 +1605,56 @@ mod tests {
         assert_eq!(cut_point(&messages, 1000), 0);
         // A prompt still to be answered stays, whatever its size.
         assert_eq!(cut_point(&messages[..1], 0), 0);
+    }
+
+    fn lua_call(script: &str) -> Vec<ToolCall> {
+        let arguments = json!({"scripts": [script]});
+        vec![ToolCall::from_wire("1", ToolFunction::new(lua::NAME.try_into().unwrap(), arguments))]
+    }
+
+    #[test]
+    fn the_model_is_told_of_a_repeated_call_until_it_is_stuck() {
+        let (mut habits, calls) = (Habits::default(), lua_call("bash('a; b')"));
+        for time in 1..STUCK {
+            assert!(!habits.stuck(&calls));
+            let note = habits.ran(&calls, &[], Duration::ZERO);
+            assert_eq!(note.contains(&format!("same call {time} times")), time >= REPEATED, "{time}: {note}");
+        }
+        assert!(habits.stuck(&calls));
+        assert!(!habits.stuck(&lua_call("bash('c; d')")));
+        assert!(!habits.stuck(&calls));
+        habits.prompted();
+        assert!(!habits.stuck(&calls));
+        assert_eq!(habits.times, 1);
+    }
+
+    #[test]
+    fn a_call_that_waits_does_not_count_as_repeated() {
+        let (mut habits, calls) = (Habits::default(), lua_call("bash('a; b')"));
+        for _ in 0..STUCK * 2 {
+            assert!(!habits.stuck(&calls));
+            assert_eq!(habits.ran(&calls, &[], WAITS), "");
+        }
+    }
+
+    #[test]
+    fn single_quick_calls_in_a_row_bring_a_note_each_few_times() {
+        let mut habits = Habits::default();
+        let mut next = |made: &str, took| {
+            let calls = lua_call("print(read('a'))");
+            habits.prompted();
+            habits.stuck(&calls);
+            habits.ran(&calls, &[made.to_owned()], took)
+        };
+        for reply in 1..=SINGLE * 2 {
+            assert_eq!(next("read a", Duration::ZERO).contains("one call each"), reply % SINGLE == 0);
+        }
+        // A change, or a long one, starts the count anew.
+        for (made, took) in [("write a", Duration::ZERO), ("edit a", Duration::ZERO), ("read a", WAITS)] {
+            for _ in 1..SINGLE {
+                assert_eq!(next("read a", Duration::ZERO), "");
+            }
+            assert_eq!(next(made, took), "");
+        }
     }
 }
