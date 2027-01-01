@@ -345,7 +345,8 @@ None is set at first, because what it judges is sent to its provider. Odla also
 asks it where to [sum up](sessions.md#summing-up) the conversation, and what a
 [trigger](extensions.md) with `only_if` should leave out. The
 [continuations extension](extensions.md) also uses it to suggest triggers for
-pending work, unless turned off.
+pending work, unless turned off. The `agents` extension asks it whether two sessions
+have claimed the same task.
 
 Probabilities belong to the build that produced them: a threshold probed on
 one decision model or build does not carry to another. Odla's own cutoffs

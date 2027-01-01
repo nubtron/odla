@@ -126,6 +126,7 @@ pub fn describe(spec: &Spec, cutoff: Option<f64>) -> String {
     };
     let when = spec.allow.as_ref().map_or(when.clone(), |allow| format!("{when} · allows only: `{allow}`"));
     let when = spec.only_if.as_ref().map_or(when.clone(), |filter| format!("{when} · only if: {}", filter.describe(cutoff)));
+    let when = spec.claim.as_ref().map_or(when.clone(), |claim| format!("{when} · claims: {claim}"));
     match (&spec.run, &spec.prompt) {
         (Some(run), _) => format!("{when} · runs `{run}`"),
         (_, Some(prompt)) => format!("{when} · {prompt}"),

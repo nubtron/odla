@@ -231,6 +231,20 @@ with `host.spawn` is not held to this: a panic there ends only that work.
   an odla is waiting for its user. It shows the kind of prompt, not its contents.
   During startup trust or settings approval it can be listed, but cannot take messages yet.
 
+  With `claim`, the model says what it is about to work on, so that no other open session
+  does the same. It is told when one has claimed it already, in whatever words: the
+  [decision model](models.md#a-decision-model) compares the new claim with those of the other
+  sessions, which sends them and their directories to its provider. Without one, or if it
+  does not answer, the claims of the others are shown to the model, which compares them
+  itself. Only the same text is refused without asking either. A `trigger` can have a `claim`
+  too, for what it looks after: it is not set if another session has that, and its claim
+  ends with it. A session has one claim besides those of its triggers. It goes when the
+  model releases it, when another replaces it, or with `/claim release`; `/claim` shows it, and
+  `/agents` those of the others. A session that is closed claims nothing, and has its claims
+  again once it is opened. Claims are an agreement, not a lock: nothing stops a model that
+  does not ask, and you can have it go on `anyway`. Agents that odla started cannot `claim`,
+  as they work on what their parent has claimed.
+
 - `pr-guard` keeps pull requests to the repositories in `allowed`. The model opens them
   with `create_pull_request`, which runs `gh`. For any other repository, a dialog shows
   what would be opened where, and you allow it once or deny it, with a reason if you

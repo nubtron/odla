@@ -37,7 +37,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-pub use agents::{Activity, Agents, Delivery, Peer, forked_from, is_child, parent_session, restart_others, started_by_another, startup_wait};
+pub use agents::{Activity, Agents, Asking, Claim, Claimed, Delivery, Peer, forked_from, is_child, parent_session, restart_others, started_by_another, startup_wait};
 pub(crate) use host::{Held, hold};
 pub use host::{Host, JOBS, ModelCall, RoleModel, RunningCall, State as SessionState, Waiting, woken};
 pub use provider_colors::ProviderColors;
