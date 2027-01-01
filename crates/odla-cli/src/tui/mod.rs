@@ -1448,6 +1448,7 @@ impl App {
             let hidden = shown.lines.len() - shown.lines.len().min(drawn);
             if hidden > 0 {
                 shown.lines.drain(..hidden);
+                shown.head = shown.head.saturating_sub(hidden);
                 shown.clipped_rows += hidden;
             }
             self.agent.send(Command::Dialog { id: open.id, input: DialogInput::Shown(shown) });

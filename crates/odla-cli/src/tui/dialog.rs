@@ -73,7 +73,8 @@ impl Open {
         let total = view::lines(&self.view, width).len();
         let clipped_cols = view::parts(&self.view, width).into_iter().filter(|(line, wraps)| !wraps && line.width() > width).count();
         let clipped_rows = total.saturating_sub(texts.len() - usize::from(marker));
-        Shown { lines: texts, clipped_rows, clipped_cols }
+        let head = self.view.0.first().map_or(0, |first| view::lines(&View(vec![first.clone()]), width).len());
+        Shown { lines: texts, head, clipped_rows, clipped_cols }
     }
 }
 
@@ -202,6 +203,9 @@ mod tests {
         assert!(lines.iter().all(|line| line.chars().count() <= 30), "{lines:?}");
         assert_eq!(lines.concat().replace(' ', ""), "◆atitlethatismuchtoolongforanarrowdialog·fromtheagent'sscript");
         assert_eq!(open.snapshot(&open.lines()).clipped_cols, 0);
+        // What is below it is not counted as the title.
+        let open = Open { view: open.view.and("body"), ..Open::new(1, area(30, 12)) };
+        assert_eq!(open.snapshot(&open.lines()).head, lines.len());
     }
 
     #[test]
