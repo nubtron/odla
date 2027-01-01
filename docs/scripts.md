@@ -20,6 +20,12 @@ In a quoted string, an escape that Lua does not have keeps its backslash instead
 error: `bash("grep 'a\|b' file")` passes `\|` to the shell. Escapes that Lua has work as usual,
 so `\b` is still a backspace; in `[=[...]=]` every backslash stays.
 
+`edit` replaces exact text. When that is not in the file, it looks for whole lines that differ
+only in whitespace at their end, then also at their start, then in the kind of dashes, quotes
+and spaces, as codex does. Either way there must be just one such place. Lines at the start and
+end that the edit does not change stay as they are in the file; the others are put in as the
+model wrote them, with its indentation. A failed edit repeats the lines that it looked for.
+
 The result reminds the model when it could do more at once: after every third reply in
 a row that made only one quick call, and when slow calls in a script ran one after another
 with no change of a file between them, and running them together could save 10 seconds or more.
