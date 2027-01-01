@@ -539,6 +539,35 @@ fn the_exit_tool_closes_odla() {
     term.lines("no exit", 1, |line| line.starts_with("  is ") && line.trim_end().ends_with(" nil"));
 }
 
+#[test]
+fn a_relative_path_does_not_change_the_checkout_left_for_a_worktree() {
+    for (settings, guarded) in [("", false), ("extensions['worktree-guard'] = true", true)] {
+        let home = Home::new(&format!("show_results = true {settings}"));
+        // What Git makes for a worktree, and another repository.
+        let (work, slot, apart) = (home.path("work"), home.path("slot"), home.path("apart"));
+        std::fs::create_dir_all(work.join(".git/worktrees/slot")).unwrap();
+        std::fs::create_dir_all(apart.join(".git")).unwrap();
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::write(slot.join(".git"), format!("gitdir: {}\n", work.join(".git/worktrees/slot").display())).unwrap();
+        let term = open(&home, &[]);
+        let read = |path: &str| std::fs::read_to_string(work.join(path)).unwrap_or_default();
+
+        term.keys("lua:workspace('../apart').write('a', 'x') write('a', 'one')\r");
+        home.idle(&term, 1);
+        assert_eq!(read("a"), "one", "work in another repository does not count");
+
+        term.keys("lua:ws = workspace('../slot') ws.write('new/a', 'two') print(pcall(write, 'a', 'two'))\r");
+        home.idle(&term, 2);
+        assert_eq!(std::fs::read_to_string(slot.join("new/a")).unwrap(), "two");
+        assert_eq!(read("a"), if guarded { "one" } else { "two" });
+        assert_eq!(home.logged("Nothing was changed. The relative path") > 0, guarded);
+
+        term.keys(&format!("lua:write('{}', 'three') ws.write('a', 'three')\r", work.join("a").display()));
+        home.idle(&term, 3);
+        assert_eq!((read("a").as_str(), std::fs::read_to_string(slot.join("a")).unwrap().as_str()), ("three", "three"));
+    }
+}
+
 /// A home with a `gh` that only notes what it is asked.
 struct Guarded(Home);
 
