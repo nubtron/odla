@@ -141,6 +141,23 @@ end
 }
 
 #[test]
+fn a_script_takes_a_picture_of_its_dialog() {
+    let (home, term) = with("");
+    file(&home, "picture.lua", r##"
+local ui = dialog("Picture")
+ui.show{{draw = {{rect = {x = 1, y = 1, w = 4, h = 2, style = "#ff8800"}}}}}
+local image = ui.snapshot({image = true}).image
+ui.close()
+local file = io.open(image.path, "rb")
+print("SAID " .. file:read(8):sub(2, 4) .. " " .. tostring(#file:read("a") > 100))
+inspect(image)
+"##);
+    term.keys("lua:dofile(\"picture.lua\")\r");
+// The model is sent it too.
+    has(&term, &["SAID PNG true", "[Picture of the dialog \"Picture\"]", "SAW "]);
+}
+
+#[test]
 fn ctrl_c_closes_a_dialog_for_good() {
     let (home, term) = with("");
     term.keys("lua:local ui = dialog(\"Loop\") ui.show{{text = \"x\"}} ui.next() dialog(\"Again\").show{{text = \"y\"}}\r");

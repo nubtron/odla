@@ -262,7 +262,7 @@ impl App {
             Some(Front::Dialog) => {
                 // It goes at once, whatever the extension does.
                 if let Some(open) = self.dialog.take() {
-                    self.agent.send(Command::Dialog { id: open.id, input: DialogInput::Closed });
+                    self.agent.send(Command::Dialog { id: open.id, input: DialogInput::Cancelled });
                 }
             }
             Some(Front::Picker) => drop(self.picker.take()),

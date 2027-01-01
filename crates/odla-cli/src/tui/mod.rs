@@ -24,6 +24,7 @@ mod markdown;
 mod menu;
 mod open;
 mod picker;
+mod picture;
 mod printed;
 mod raw;
 mod reload;

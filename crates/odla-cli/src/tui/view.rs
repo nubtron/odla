@@ -202,7 +202,10 @@ fn span(span: &view::Span, now: SystemTime) -> Span<'static> {
             let time = now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
             SPINNER[(time.as_millis() / SPIN.as_millis()) as usize % SPINNER.len()].into()
         }
-        Content::Since(start) => duration::human(now.duration_since(*start).unwrap_or_default()),
+        Content::Since { at, coarse } => {
+            let elapsed = now.duration_since(*at).unwrap_or_default();
+            if *coarse { duration::human_coarse(elapsed) } else { duration::human(elapsed) }
+        }
     };
     let style = style(span.style);
     Span::styled(text, span.link.as_deref().map_or(style, |page| screen::link(style, page)))
@@ -274,7 +277,7 @@ pub fn turns(content: &Content) -> Option<Duration> {
     match content {
         Content::Text(_) => None,
         Content::Spinner => Some(SPIN),
-        Content::Since(_) => Some(Duration::from_secs(1)),
+        Content::Since { .. } => Some(Duration::from_secs(1)),
     }
 }
 
@@ -388,6 +391,17 @@ mod tests {
         assert_eq!(text(&panels.lines(Place::Below, 20, 9)), ["1", "2", "… 3 more lines"]);
         panels.set("ci", "a".into(), None);
         assert_eq!(text(&panels.lines(Place::Above, 20, 30)), ["new"]);
+    }
+
+    #[test]
+    fn a_coarse_since_shows_seconds_only_under_a_minute() {
+        let at = |seconds| SystemTime::now() - Duration::from_secs(seconds);
+        let coarse = View::from(view::Line(vec![view::Span::since_coarse(at(65), view::Style::DIM)]));
+        assert_eq!(text(&lines(&coarse, 20)), ["1m"]);
+        let coarse = View::from(view::Line(vec![view::Span::since_coarse(at(45), view::Style::DIM)]));
+        assert_eq!(text(&lines(&coarse, 20)), ["45s"]);
+        let precise = View::from(view::Line(vec![view::Span::since(at(65), view::Style::DIM)]));
+        assert_eq!(text(&lines(&precise, 20)), ["1m 05s"]);
     }
 
     #[test]

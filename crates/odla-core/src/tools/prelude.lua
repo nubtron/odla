@@ -87,6 +87,12 @@ local function value(name, result)
     image_of[found] = { name = result.image, text = result.text }
     return found
   end
+  if name == "ui" and result.image then
+    local found = setmetatable(result.data.shown.image, image)
+    found.image = result.image
+    image_of[found] = { name = result.image, text = result.text }
+    return result.data
+  end
   if name == "mcp" then return setmetatable({ text = result.text, data = result.data }, answer) end
   if result.data ~= nil then return result.data end
   if result.code == nil then return result.text end
@@ -173,7 +179,7 @@ if name_of[ui] then
         local got = step({ step = "next", timeout = timeout })
         return got.key, got.text, got.x, got.y, got.shown
       end,
-      snapshot = function() return step({ step = "snapshot" }).shown end,
+      snapshot = function(options) return step({ step = "snapshot" }, options).shown end,
       choose = function(view, options, more) return step({ step = "choose", view = view, options = options }, more).chosen end,
       input = function(view, more) return step({ step = "input", view = view }, more).text end,
       close = function() step({ step = "close" }) end,

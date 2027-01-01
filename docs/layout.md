@@ -39,6 +39,7 @@
   - `tui/raw`: the modes of the terminal, and reading what is typed
   - `tui/logo`: the logo at the start of a new session
   - `tui/look`: the colors of the conversation
+  - `tui/picture`: a PNG of a dialog, for the model to see its colors
   - `acp`: the Agent Client Protocol front end (`odla acp`), for clients such as Zed and bb
   - `bin/odla-ghost`: a program of its own that waits in the place of an idle odla, and
     becomes odla again. It uses only the standard library and libc, to stay at 1 MB

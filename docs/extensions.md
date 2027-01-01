@@ -214,7 +214,7 @@ with `host.spawn` is not held to this: a panic there ends only that work.
   sent to that model. Turning it off may leave a stale label until the session
   is left. Set `extensions.topic = false` in `init.lua` to turn it off.
 
-- `recap` shows a summary of this session below the prompt: what was asked for, what is done or in progress, and what is left. It is made by the `flash` role's model (set `role` to another) when its timer runs out — five minutes (`after`, in seconds) after the session opens or a prompt is typed, and again after a later prompt once that timer has fired — or at once with `/recap`, for which `alt+r` is suggested as a key. The cost is the session's. The timer stops when the session sleeps and starts again when it wakes. The panel shows its age and the summary in Markdown as written: the model is asked for at most 300 characters in all, counting spaces and markup, so the whole summary fits the panel and is shown whole. While the agent is working the panel is taken away; it comes back when the agent is idle. `/recap off` takes the panel away, and a timer that finds the session unchanged since the panel was made makes nothing. The summary is made from the conversation on its current branch, with tool results cut down. `after = 0` means only `/recap` makes one, and `extensions.recap = false` turns the extension off.
+- `recap` shows a summary of this session below the prompt: what was asked for, what is done or in progress, and what is left. It is made by the `flash` role's model (set `role` to another) when its timer runs out — five minutes (`after`, in seconds) after the session opens or a prompt is typed, and again after a later prompt once that timer has fired — or at once with `/recap`, for which `alt+r` is suggested as a key. The cost is the session's. The timer stops when the session sleeps and starts again when it wakes. The panel shows its age — in seconds while it is under a minute old, and without seconds after that — and the summary in Markdown as written: the model is asked for at most 300 characters in all, counting spaces and markup, so the whole summary fits the panel and is shown whole. While the agent is working the panel is taken away; it comes back when the agent is idle. `/recap off` takes the panel away, and a timer that finds the session unchanged since the panel was made makes nothing. The summary is made from the conversation on its current branch, with tool results cut down. `after = 0` means only `/recap` makes one, and `extensions.recap = false` turns the extension off.
 
 - `agents` lets open odlas send each other messages in any terminal. `agents` and
   `/agents` list them, and `agent_send` writes to one by its session ID, its pane if available, or
@@ -475,7 +475,11 @@ rows from the top-left of the dialog as drawn; the mouse is captured while a dia
 without one never sends it. `dialog.shown()` is what a front end last drew of it (`lines`, `clipped_rows`, `clipped_cols`), reported as `Input::Shown`, which `next()` never delivers; a front end that never reports one leaves it `None`. In
 `crates/odla-core/src/dialog.rs` are buttons, lists, a text field and a canvas for
 diagrams to use there. Ctrl+C always closes a dialog, and `odla "..."` has nobody to
-ask, so an extension must know what to do without an answer. Use `host.dialog_for(reason)`
+ask, so an extension must know what to do without an answer. `Input::Cancelled` is
+the user closing one with Ctrl+C, `Input::Closed` there being nobody to ask (or the
+front end being gone): `host.dialog()` is `None` only for the second, and a dialog
+closed before it was drawn is `Some` but already ended, which `closed_by_user()`
+and `next()` say. Where it matters, tell the model which it was. Use `host.dialog_for(reason)`
 to report a more specific reason to other odlas, such as `WaitReason::Approval`. Keys count only after a
 short pause in typing, so that what is meant for the prompt does not answer.
 

@@ -2,6 +2,8 @@
 //! as long as it holds a [`Dialog`]. The parts below are for what many need; they
 //! are ordinary values, and an extension can have others of its own.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{OwnedMutexGuard, watch};
@@ -101,10 +103,15 @@ pub enum Input {
     /// What the front end last drew, see [`Shown`]. The host keeps it for
     /// [`Dialog::shown`] and never delivers it as the next input.
     Shown(Shown),
+    /// A PNG of the dialog as it is now, for [`Step::Picture`]. Not delivered as the
+    /// next input either.
+    Picture(Vec<u8>),
     /// There is another [`Dialog::area`] now, so show another view if that matters.
     Resize(Area),
-    /// The user closed it with Ctrl+C, or there is nobody to ask. Nothing follows.
+    /// There is nobody to ask, or the front end is gone. Nothing follows.
     Closed,
+    /// The user closed it with Ctrl+C, without answering. Nothing follows.
+    Cancelled,
 }
 
 /// Why a human needs to answer. Only the kind, never the text, is shared with peers.
@@ -122,9 +129,12 @@ pub enum WaitReason {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
     /// Say how large it can be, with [`Input::Resize`], or that it is
-    /// [`Input::Closed`] where there is nobody to ask.
+    /// [`Input::Closed`] where there is nobody to ask, or [`Input::Cancelled`]
+    /// where the user closed it with Ctrl+C.
     Open,
     Show(View),
+    /// Send an [`Input::Picture`], from a front end that can.
+    Picture,
     /// The user may put this one aside, with `Command::ParkDialog`, and go on
     /// at the prompt meanwhile.
     Parkable,
@@ -141,17 +151,21 @@ pub struct Dialog {
     inputs: UnboundedReceiver<Input>,
     /// The last [`Input::Shown`] a front end reported, kept by the host.
     last_shown: watch::Receiver<Option<Shown>>,
-    closed: bool,
+    /// How the front end ended it: [`Input::Closed`] or [`Input::Cancelled`].
+    ended: Option<Input>,
     _held: Held,
 }
 
 impl Dialog {
-    /// `None` when there is nobody to ask.
+    /// `None` when there is nobody to ask. A dialog the user closed with
+    /// Ctrl+C before it was drawn is returned already ended, so that the
+    /// two are told apart: [`Self::closed_by_user`] is then true and
+    /// [`Self::next`] is [`Input::Cancelled`].
     pub(crate) async fn open(host: &Host, reason: WaitReason) -> Option<Self> {
         let held = hold();
         let turn = InFront::wait(host).await;
         let (id, inputs, last_shown) = host.open_dialog(turn, held.call());
-        let mut dialog = Self { host: host.clone(), id, area: Area::default(), inputs, last_shown, closed: false, _held: held };
+        let mut dialog = Self { host: host.clone(), id, area: Area::default(), inputs, last_shown, ended: None, _held: held };
         loop {
             match dialog.next().await {
                 Input::Resize(_) => {
@@ -159,8 +173,9 @@ impl Dialog {
                     return Some(dialog);
                 }
                 Input::Closed => return None,
+                Input::Cancelled => return Some(dialog),
                 // It cannot be about what is not there yet.
-                Input::Key(_) | Input::Paste(_) | Input::Mouse { .. } | Input::Shown(_) => {}
+                Input::Key(_) | Input::Paste(_) | Input::Mouse { .. } | Input::Shown(_) | Input::Picture(_) => {}
             }
         }
     }
@@ -169,11 +184,25 @@ impl Dialog {
         self.area
     }
 
+    /// Whether the user closed this dialog with Ctrl+C, before or after it
+    /// was drawn, as [`Input::Cancelled`] tells [`Self::next`]. False where
+    /// there is nobody to ask, or while it is still open.
+    pub fn closed_by_user(&self) -> bool {
+        self.ended == Some(Input::Cancelled)
+    }
+
     /// What a front end last drew of this dialog, as it was drawn. `None`
     /// until a front end has reported one: a front end that draws no
     /// dialog may never do so.
     pub fn shown(&self) -> Option<Shown> {
         self.last_shown.borrow().clone()
+    }
+
+    /// A PNG of this dialog as it is now, title included. `None` where the front end
+    /// makes none.
+    pub async fn picture(&self) -> Option<Vec<u8>> {
+        let picture = self.host.dialog_picture(self.id)?;
+        tokio::time::timeout(Duration::from_secs(2), picture).await.ok()?.ok()
     }
 
     /// Let the user put this aside and write to the model meanwhile. The call then
@@ -184,21 +213,22 @@ impl Dialog {
 
     /// Show this instead of what was there.
     pub fn show(&self, view: impl Into<View>) {
-        if !self.closed {
+        if self.ended.is_none() {
             self.host.step(self.id, Step::Show(view.into()));
         }
     }
 
     /// What the user does next. This can be one branch of a `select!`, so that a
-    /// dialog also changes with something else.
+    /// dialog also changes with something else. Once the front end ends it,
+    /// this stays [`Input::Closed`] or [`Input::Cancelled`], as it ended.
     pub async fn next(&mut self) -> Input {
-        if self.closed {
-            return Input::Closed;
+        if let Some(ended) = &self.ended {
+            return ended.clone();
         }
         let input = self.inputs.recv().await.unwrap_or(Input::Closed);
-        match input {
-            Input::Resize(area) => self.area = area,
-            Input::Closed => self.closed = true,
+        match &input {
+            Input::Resize(area) => self.area = *area,
+            Input::Closed | Input::Cancelled => self.ended = Some(input.clone()),
             _ => {}
         }
         input

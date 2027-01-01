@@ -167,3 +167,49 @@ fn peek(caller: &UnixStream, most: usize) -> Option<Vec<u8>> {
     said.truncate(usize::try_from(length).ok().filter(|length| *length > 0)?);
     Some(said)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    fn pair(wait: Duration) -> (UnixStream, UnixStream) {
+        let (said, heard) = UnixStream::pair().unwrap();
+        heard.set_read_timeout(Some(wait)).unwrap();
+        (said, heard)
+    }
+
+    #[test]
+    fn peek_sees_what_was_said_without_taking_it() {
+        let (mut said, mut heard) = pair(Duration::from_secs(2));
+        said.write_all(b"who is there?").unwrap();
+        assert_eq!(peek(&heard, 14).unwrap(), b"who is there?");
+        // It stays for whoever is woken by it, as `wait` passes its connection on.
+        let mut taken = vec![0; 13];
+        heard.read_exact(&mut taken).unwrap();
+        assert_eq!(taken, b"who is there?");
+    }
+
+    #[test]
+    fn peek_stops_at_what_fits() {
+        let (mut said, mut heard) = pair(Duration::from_secs(2));
+        said.write_all(b"0123456789").unwrap();
+        assert_eq!(peek(&heard, 4).unwrap(), b"0123");
+        let mut taken = vec![0; 10];
+        heard.read_exact(&mut taken).unwrap();
+        assert_eq!(taken, b"0123456789");
+    }
+
+    #[test]
+    fn peek_is_none_when_nothing_was_said() {
+        let (_said, heard) = pair(Duration::from_millis(20));
+        assert_eq!(peek(&heard, 8), None);
+    }
+
+    #[test]
+    fn peek_is_none_when_the_caller_has_gone() {
+        let (said, heard) = pair(Duration::from_secs(2));
+        drop(said);
+        assert_eq!(peek(&heard, 8), None);
+    }
+}

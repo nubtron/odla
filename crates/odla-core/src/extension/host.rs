@@ -15,7 +15,7 @@ use futures::future::BoxFuture;
 use rmcp::model::Tool as McpTool;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -85,6 +85,8 @@ struct OpenDialog {
     inputs: UnboundedSender<Input>,
     /// The last [`Input::Shown`] a front end reported of this dialog.
     shown: watch::Sender<Option<Shown>>,
+    /// Who waits for an [`Input::Picture`].
+    picture: Option<oneshot::Sender<Vec<u8>>>,
     waiting: Option<WaitReason>,
     /// `None` while it is parked.
     turn: Option<InFront>,
@@ -724,9 +726,12 @@ impl Host {
     }
 
     /// Open a dialog in place of the prompt, once no other is open. `None` when there
-    /// is nobody to ask, as in `odla "..."`: then do what is safe. A call does not
-    /// go on in the background while the user is asked. Do not open a second one
-    /// while you hold the first: it would wait for that.
+    /// is nobody to ask, as in `odla "..."`: then do what is safe. A dialog the user
+    /// closed with Ctrl+C before it was drawn is still `Some`, already ended, so
+    /// that the two are told apart: its [`Dialog::closed_by_user`] is true and its
+    /// `next()` is [`Input::Cancelled`]. A call does not go on in the background
+    /// while the user is asked. Do not open a second one while you hold the first:
+    /// it would wait for that.
     pub async fn dialog(&self) -> Option<Dialog> {
         self.dialog_for(WaitReason::Dialog).await
     }
@@ -753,8 +758,8 @@ impl Host {
                 Input::Key(press) => if let Some(chosen) = choices.key(press) {
                     return Some(chosen);
                 },
-                Input::Closed => return None,
-                Input::Paste(_) | Input::Resize(_) | Input::Mouse { .. } | Input::Shown(_) => {}
+                Input::Closed | Input::Cancelled => return None,
+                Input::Paste(_) | Input::Resize(_) | Input::Mouse { .. } | Input::Shown(_) | Input::Picture(_) => {}
             }
         }
     }
@@ -774,11 +779,19 @@ impl Host {
             let mut dialogs = self.shared.dialogs.lock().unwrap();
             dialogs.last += 1;
             let id = dialogs.last;
-            dialogs.open.push(OpenDialog { id, inputs: tx, shown, waiting: None, turn: Some(turn), call });
+            dialogs.open.push(OpenDialog { id, inputs: tx, shown, picture: None, waiting: None, turn: Some(turn), call });
             id
         };
         self.step(id, Step::Open);
         (id, inputs, last_shown)
+    }
+
+    /// Ask the front end for a picture of a dialog.
+    pub(crate) fn dialog_picture(&self, id: u64) -> Option<oneshot::Receiver<Vec<u8>>> {
+        let (tx, picture) = oneshot::channel();
+        self.shared.dialogs.lock().unwrap().get(id)?.picture = Some(tx);
+        self.step(id, Step::Picture);
+        Some(picture)
     }
 
     pub(crate) fn dialog_ready(&self, id: u64, reason: WaitReason) {
@@ -842,7 +855,13 @@ impl Host {
             }
             return;
         }
-        if input == Input::Closed {
+        if let Input::Picture(picture) = input {
+            if let Some(asked) = dialogs.get(id).and_then(|open| open.picture.take()) {
+                let _ = asked.send(picture);
+            }
+            return;
+        }
+        if matches!(input, Input::Closed | Input::Cancelled) {
             // No longer shown, even if the extension still holds it.
             if let Some(open) = dialogs.take(id) {
                 let _ = open.inputs.send(input);

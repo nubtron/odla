@@ -187,6 +187,10 @@ impl App {
                 match step {
                     Step::Show(view) => open.view = view,
                     Step::Parkable => open.parks = true,
+                    Step::Picture => {
+                        let picture = super::picture::png(&open.lines(), open.area.width);
+                        self.agent.send(Command::Dialog { id, input: DialogInput::Picture(picture) });
+                    }
                     // Done when the key was pressed.
                     Step::Open | Step::Parked(_) | Step::Close => {}
                 }

@@ -34,7 +34,7 @@ mod term;
 mod tmux;
 mod trust;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use mock::Mock;
@@ -110,7 +110,11 @@ impl Home {
 
     /// Nothing of the environment that would make it behave as for whoever runs the tests.
     fn command(&self, arguments: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_odla"));
+        self.command_at(Path::new(env!("CARGO_BIN_EXE_odla")), arguments)
+    }
+
+    fn command_at(&self, program: &Path, arguments: &[&str]) -> Command {
+        let mut command = Command::new(program);
         command.args(arguments).current_dir(self.path("work")).env_clear();
         command.env("LANG", std::env::var_os("LANG").unwrap_or_else(|| "C.UTF-8".into()));
         command.env("PATH", self.programs());
@@ -166,7 +170,13 @@ impl Home {
     }
 
     fn interactive(&self, arguments: &[&str]) -> Command {
-        self.command(&[&["-m", "openrouter/z-ai/glm-5.3-flash", "--hide-compact"], arguments].concat())
+        self.interactive_at(Path::new(env!("CARGO_BIN_EXE_odla")), arguments)
+    }
+
+    /// As [`Self::interactive`], for the program at `program`: a copy of odla,
+    /// whose neighbours can then be arranged as the one by it cannot.
+    fn interactive_at(&self, program: &Path, arguments: &[&str]) -> Command {
+        self.command_at(program, &[&["-m", "openrouter/z-ai/glm-5.3-flash", "--hide-compact"], arguments].concat())
     }
 
     fn start(&self, command: Command, width: u16, height: u16) -> Term {

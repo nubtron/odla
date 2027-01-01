@@ -41,15 +41,19 @@ impl Tool for AskUser {
         tokio::select! {
             () = ctx.cancel.cancelled() => ToolOutput::error("The question was cancelled."),
             answer = ask(&self.0, question) => match answer {
-                Some(answer) => ToolOutput::ok(answer),
-                None => ToolOutput::error("There was no answer. The user dismissed the question or is not there to ask."),
+                Ok(answer) => ToolOutput::ok(answer),
+                Err(why) => ToolOutput::error(why),
             },
         }
     }
 }
 
-async fn ask(host: &Host, question: &str) -> Option<String> {
-    let mut dialog = host.dialog_for(WaitReason::Question).await?;
+/// The answer, or why there is none, in words for the model: a user who
+/// dismissed or closed the question is not one who is not there to ask.
+async fn ask(host: &Host, question: &str) -> Result<String, &'static str> {
+    let Some(mut dialog) = host.dialog_for(WaitReason::Question).await else {
+        return Err("There was no answer, as there is nobody to ask here.");
+    };
     let mut field = TextField::default();
     loop {
         dialog.show(View::from(question).and("").and(field.view("Answer: "))
@@ -58,13 +62,15 @@ async fn ask(host: &Host, question: &str) -> Option<String> {
             Input::Key(Press { key: Key::Enter, ctrl: false, alt: false, .. }) => {
                 let answer = field.text();
                 if !answer.trim().is_empty() {
-                    return Some(answer);
+                    return Ok(answer);
                 }
             }
-            Input::Key(Press { key: Key::Esc, .. }) | Input::Closed => return None,
+            Input::Key(Press { key: Key::Esc, .. }) => return Err("The user dismissed the question without answering."),
+            Input::Cancelled => return Err("The user closed the question with Ctrl+C without answering."),
+            Input::Closed => return Err("There was no answer, as there is nobody to ask here."),
             Input::Key(press) => { field.key(press); }
             Input::Paste(text) => field.paste(&text),
-            Input::Resize(_) | Input::Mouse { .. } | Input::Shown(_) => {}
+            Input::Resize(_) | Input::Mouse { .. } | Input::Shown(_) | Input::Picture(_) => {}
         }
     }
 }

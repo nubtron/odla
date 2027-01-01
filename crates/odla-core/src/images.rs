@@ -82,7 +82,12 @@ pub(crate) async fn keep(path: &Path) -> io::Result<String> {
             return Err(io::Error::other("the image is too large, also when made smaller"));
         }
     }
-    let ending = match kind(&bytes) {
+    store(&bytes)
+}
+
+/// Keep an image that is small enough already, and return its name.
+pub(crate) fn store(bytes: &[u8]) -> io::Result<String> {
+    let ending = match kind(bytes) {
         Some(ImageMediaType::PNG) => "png",
         Some(ImageMediaType::JPEG) => "jpg",
         Some(ImageMediaType::GIF) => "gif",
@@ -97,7 +102,7 @@ pub(crate) async fn keep(path: &Path) -> io::Result<String> {
         std::fs::create_dir_all(&directory)?;
         // Only its owner can read it, and it is there whole or not at all.
         let mut file = tempfile::NamedTempFile::new_in(&directory)?;
-        io::Write::write_all(&mut file, &bytes)?;
+        io::Write::write_all(&mut file, bytes)?;
         file.persist(directory.join(&name))?;
     }
     Ok(name)
