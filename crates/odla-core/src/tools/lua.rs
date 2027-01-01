@@ -793,6 +793,31 @@ pub(crate) fn message(error: &mlua::Error) -> String {
     text.split("\nstack traceback:").next().unwrap_or_default().trim().to_owned()
 }
 
+/// The error with its place, also where Lua gives none: when a C function or one of
+/// ours raised it, such as `ipairs(nil)` or `json.decode("{")`.
+fn placed(error: &mlua::Error) -> String {
+    let text = message(error);
+    let stack = match error {
+        mlua::Error::CallbackError { traceback, .. } => traceback,
+        mlua::Error::RuntimeError(text) => text,
+        _ => return text,
+    };
+    let Some((_, stack)) = stack.split_once("stack traceback:\n") else { return text };
+    // `error` puts the place there itself, unless it was told not to.
+    if stack.trim_start().starts_with("[C]: in function 'error'") {
+        return text;
+    }
+    let place = stack.lines().map(str::trim_start).filter(|frame| !frame.starts_with("[C]:") && !frame.starts_with("odla:")).find_map(|frame| {
+        let (place, _) = frame.split_once(": in ")?;
+        let (_, line) = place.rsplit_once(':')?;
+        line.parse::<usize>().is_ok().then_some(place)
+    });
+    match place {
+        Some(place) if !text.starts_with(&format!("{place}:")) => format!("{place}: {text}"),
+        _ => text,
+    }
+}
+
 pub(crate) fn decode(lua: &Lua, value: &Value) -> mlua::Result<LuaValue> {
     // JSON's null becomes nil, so `if x.y then` works.
     lua.to_value_with(value, mlua::serde::SerializeOptions::new().serialize_none_to_null(false).serialize_unit_to_null(false))
@@ -1053,7 +1078,7 @@ impl State {
                 return false;
             }
             (None, Ok(false)) => Ok(()),
-            (None, Err(error)) => Err(message(&error)),
+            (None, Err(error)) => Err(placed(&error)),
         };
         self.end(script, result)
     }
@@ -1509,6 +1534,14 @@ mod tests {
         assert!(error(dir.path(), "read('x', 1, 2)").await.contains("it takes path, then a table with limit, offset"));
         assert!(error(dir.path(), "parallel('x')").await.contains("job 1"));
         assert_eq!(ok(dir.path(), "local good, e = pcall(read, 'none') print(good, type(e))").await, "false\tstring\n");
+        // Also where C or odla raised it, in the script or in a file that it runs.
+        assert_eq!(error(dir.path(), "\nfor _ in ipairs(nil) do end").await, "[script:2: attempt to index a nil value]");
+        assert!(error(dir.path(), "\ntable.sort({1, {}})").await.starts_with("[script:2: attempt to compare"));
+        assert!(error(dir.path(), "\njson.decode('{')").await.starts_with("[script:2: json.decode: "));
+        std::fs::write(dir.path().join("rows.lua"), "return function(rows)\n  for _ in ipairs(rows) do end\nend").unwrap();
+        let text = error(dir.path(), "dofile('rows.lua')(nil)").await;
+        assert!(text.contains("rows.lua:2: attempt to index"), "{text}");
+        assert_eq!(error(dir.path(), "error('mine', 0)").await, "[mine]");
         // A failure itself is cut like what was printed, not appended whole after it.
         let text = error(dir.path(), "error('begin' .. string.rep('x', 200000) .. 'end', 0)").await;
         assert!(text.starts_with("[begin") && text.ends_with("end]") && text.contains("were cut here") && text.len() < MAX_PRINTED + 300, "{} {}", text.len(), text);
