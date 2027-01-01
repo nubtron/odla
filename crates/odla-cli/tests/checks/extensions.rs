@@ -116,6 +116,30 @@ print("SAID drawn " .. tostring(key))
     has(&term, &["SAID drawn enter"]);
 }
 
+/// As the guide says to: from the part at the top on, without counting rows.
+#[test]
+fn a_script_scrolls_by_parts_that_wrap() {
+    let (home, term) = with("");
+    file(&home, "scroll.lua", r#"
+local ui, top = dialog("Scroll"), 1
+while true do
+  local view = {}
+  for i = top, 40 do view[#view + 1] = "part " .. i .. " starts " .. ("word "):rep(30) .. "ends " .. i .. "." end
+  view[#view + 1] = "q quits"
+  ui.show(view)
+  local key = ui.next()
+  if key == "down" then top = top + 1 else break end
+end
+"#);
+    term.keys("lua:dofile(\"scroll.lua\")\r");
+    term.shows(&[("part 1 starts", 1), ("ends 1.", 1), ("more lines", 1), ("q quits", 1)]);
+    settle();
+    term.keys("\x1b[B");
+    term.shows(&[("part 1 starts", 0), ("part 2 starts", 1), ("ends 2.", 1), ("more lines", 1), ("q quits", 1)]);
+    term.keys("q");
+    home.idle(&term, 1);
+}
+
 #[test]
 fn ctrl_c_closes_a_dialog_for_good() {
     let (home, term) = with("");

@@ -2259,7 +2259,7 @@ async fn the_drawing_in_the_guide_lines_up() {
             assert!("┌│└ ".contains(left) && "┐│┘ ".contains(right) && (left == ' ') == (right == ' '), "{frame}");
         }
     }
-    assert!(frames[0] != frames[1] && frames[3].contains("piston"));
+    assert!(frames[0] != frames[1] && frames[3].contains("inner"));
 }
 
 #[tokio::test]

@@ -3,23 +3,19 @@
 ## A dialog
 
 ```lua
-local ui = dialog("Review findings")
-local verdict, i = {}, 1
-while findings[i] do
-  local f = findings[i]
-  ui.show{
-    {fields = {{"File", f.file}, {"Risk", {text = f.risk, style = "warn"}}}, title = f.title},
-    {code = f.patch, language = "diff"},
-    {text = "a accept · s skip · n note · q quit", style = "dim"},
-  }
-  local key = ui.next()
+local ui = dialog("Title")
+local state = {}
+while true do
+  ui.show(view(state, ui.width, ui.height))  -- a function of yours that returns a view, see Views
+  local key, button, x, y = ui.next()
   if not key or key == "q" then break end
-  if key == "a" or key == "s" then verdict[i], i = key, i + 1 end
-  if key == "n" then verdict[i] = ui.input(f.title, {label = "Note: "}) i = i + 1 end
+  update(state, key, button, x, y)           -- and one that changes what it shows
 end
 ui.close()
-return verdict
+return state
 ```
+
+That is only the loop. What is shown, where, and what the keys and the mouse do is yours to design.
 
 It takes the place of the prompt and gets all keys and mouse input. The script is the loop: show a view, wait for a
 key, show the next one. That takes no turns of yours, so do all the user may want in one script,
@@ -38,14 +34,16 @@ and return only what you need to know.
   it, so the terminal's own selection and links wait until it closes; mouse input outside what is drawn does
   not reach it. In `choose` and `input` the mouse does nothing. `ui.next(0.5)`
   returns `"timeout"` after so many seconds.
-- `ui.snapshot()` waits a moment for the front end to draw what `ui.show` last showed, then returns `{lines, clipped_rows, clipped_cols}`: the plain lines of your view as drawn, without the title, how many rows were left out, and how many lines were cut at the right edge. Check those before asking the user, and page or shrink a view that clips. A front end that draws no dialog never reports one, and the lines are then empty. `ui.next()` also returns those counts, without the lines, as a fifth value.
+- `ui.snapshot()` waits a moment for the front end to draw what `ui.show` last showed, then returns `{lines, clipped_rows, clipped_cols}`: the plain lines of your view as drawn, without the title, how many rows were left out, and how many lines were cut at the right edge. Check those before asking the user, and scroll a view with rows left out, and let lines that were cut wrap. A front end that draws no dialog never reports one, and the lines are then empty. `ui.next()` also returns those counts, without the lines, as a fifth value.
 - `ui.choose(view, options, {at=, keys=, row=})` has the user pick one of a list of texts, with the arrows
   and Enter. Returns its number, or nil after Esc. `at` is the one selected first, `keys = "yn"`
   gives each a letter, and `row = true` puts them next to each other.
 - `ui.input(view, {label=, text=})` asks for a line of text. Returns it, or nil after Esc.
 - `ui.width` and `ui.height` are the columns and rows for a view. Of one that is too long, the start
-  and the last part are shown, so put the keys to press in a last part of their own. Page through
-  long text yourself.
+  and the last part are shown, so put the keys to press in a last part of their own.
+- To scroll, show the parts from the one at the top on, then the keys, and move which part is at the top. What does
+  not fit is left out above the keys, with a line that says how many more there are. So you need not know how
+  many rows a part takes, nor make each fit in one.
 - `ui.close()` gives the prompt back. The end of the script does so too.
 
 Ctrl+C always closes it: `ui.next()` then returns nil once, and anything after that raises an error,
@@ -62,9 +60,9 @@ What a script using a dialog prints ends with one line about it, so you can tell
 ## A panel
 
 ```lua
-for i, crate in ipairs(crates) do
-  panel("build", {chart = "bar", series = {{"done", i - 1}, {"left", #crates - i + 1}}})
-  bash("cargo build -p " .. crate)
+for i, item in ipairs(items) do
+  panel("progress", {chart = "bar", series = {{"done", i - 1}, {"left", #items - i + 1}}})
+  work(item)
 end
 ```
 
@@ -115,12 +113,14 @@ A text, a part, or a list of parts below each other:
 
 - `"text"` or `{text=, style=, back=, link=, wrap=}`: `style` is `dim`, `good`, `warn`, `bad`, `accent`, `strong`,
   `selected` or a color like `"#a277d6"`; `back` is a color. `wrap = false` cuts long lines, for drawings and tables.
+  Everything else wraps to the width by itself, as do Markdown, code and the values of fields. So give sentences
+  whole: do not shorten them or end them in `..`, as the user cannot get at the rest. In a narrow pane say fewer things.
 - `{line = {"a ", {text = "b", style = "good"}}}`: one line of texts in several styles.
 - `{markdown = "..."}`
 - `{code = "...", language = "rust"}`: also `diff`.
 - `{fields = {{"Label", "value"}, ...}, title=, back=}`: values beside their labels.
 - `{chart=, series=, x=, y=, height=}`
-- `{banner = "good", title = "CI passed", text = "5 checks"}`: how something ended, on a colored background with a
+- `{banner = "good", title = "Title", text = "details"}`: how something ended, on a colored background with a
   big sign (in a wide pane, where the text fits beside it), and a small one before the title where there is no room for it: `good` is green with a tick, `bad` red with an exclamation mark, `warn` yellow, `accent` blue. A fixed template: for anything composed of your own, `draw` it instead.
 - `{draw = {...}}`: a free-form grid of text, boxes, rects and buttons at x, y, in any colour. See Drawings.
 
@@ -142,8 +142,8 @@ local function view(depth)
   return {{draw = {
     {box = {x = 10, y = 1, w = 14, h = 8 - depth, style = "accent"}},
     {box = {x = 11, y = 2 + depth, w = 12, h = 3, style = "good"}},
-    {text = {x = 14, y = 3 + depth, text = "piston"}},
-    {text = {x = 1, y = 3, text = "fuel ──►", style = "good"}},
+    {text = {x = 14, y = 3 + depth, text = "inner"}},
+    {text = {x = 1, y = 3, text = "in ──►", style = "good"}},
     {rect = {x = 1, y = 6, w = 8, h = 1, char = "▓", style = "#ff8800"}},
     {button = {x = 2, y = 9, label = "quit"}},
   }}}
@@ -174,11 +174,14 @@ end
 or a list of `{x, y}`.
 
 ```lua
-{chart = "line", series = {{"release", {8.1, 8.4, 7.9}}, {"quick", {{1, 11}, {3, 12}}}}, x = "commit", y = "MB"}
-{chart = "scatter", series = {{"runs", points}}}
-{chart = "bar", series = {{"odla-core", 12.5}, {"odla-cli", 5}}}
-{chart = "spark", series = {{"tests", times}, {"build", builds}}}
+{chart = "line", series = {{"a", {3, 5, 4}}, {"b", {{1, 2}, {3, 6}}}}, x = "time", y = "value"}  -- how values change
+{chart = "scatter", series = {{"a", {{1, 4}, {2, 3}}}, {"b", {{2, 8}, {5, 7}}}}, x = "one", y = "other"}  -- how two relate
+{chart = "bar", series = {{"a", 12.5}, {"b", 5}}}                       -- amounts next to each other
+{chart = "spark", series = {{"a", {3, 5, 4}}, {"b", {2, 2, 6}}}}        -- many trends, a row for each
 ```
+
+A chart is a part like any other: put it above, below or between other parts, also in a dialog, where a key can
+change what it shows and `ui.next(seconds)` can add new values.
 
 `line` and `scatter` have axes, 12 rows (`height`) and up to 8 series. `bar` and `spark` take a row for each of up
 to 50 series: a bar for its last value, or a small line of all of them with the last value.
