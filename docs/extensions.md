@@ -475,7 +475,11 @@ rows from the top-left of the dialog as drawn; the mouse is captured while a dia
 without one never sends it. `dialog.shown()` is what a front end last drew of it (`lines`, `clipped_rows`, `clipped_cols`), reported as `Input::Shown`, which `next()` never delivers; a front end that never reports one leaves it `None`. In
 `crates/odla-core/src/dialog.rs` are buttons, lists, a text field and a canvas for
 diagrams to use there. Ctrl+C always closes a dialog, and `odla "..."` has nobody to
-ask, so an extension must know what to do without an answer. Use `host.dialog_for(reason)`
+ask, so an extension must know what to do without an answer. `Input::Cancelled` is
+the user closing one with Ctrl+C, `Input::Closed` there being nobody to ask (or the
+front end being gone): `host.dialog()` is `None` only for the second, and a dialog
+closed before it was drawn is `Some` but already ended, which `closed_by_user()`
+and `next()` say. Where it matters, tell the model which it was. Use `host.dialog_for(reason)`
 to report a more specific reason to other odlas, such as `WaitReason::Approval`. Keys count only after a
 short pause in typing, so that what is meant for the prompt does not answer.
 

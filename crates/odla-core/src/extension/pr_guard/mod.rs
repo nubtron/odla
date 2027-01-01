@@ -97,15 +97,30 @@ impl Extension for Guard {
         let arguments = &call.function.arguments;
         let arguments = arguments.get("arguments").and_then(Value::as_object).unwrap_or(arguments);
         match ask(dialog, &to, arguments).await {
-            None => Decision::Allow,
-            Some(why) if why.trim().is_empty() => Decision::Block(format!("The user refused this pull request to {to}. Do not try another way.")),
-            Some(why) => Decision::Block(format!("The user refused this pull request to {to}: {}", why.trim())),
+            Outcome::Allow => Decision::Allow,
+            Outcome::Refused(why) if why.trim().is_empty() => Decision::Block(format!("The user refused this pull request to {to}. Do not try another way.")),
+            Outcome::Refused(why) => Decision::Block(format!("The user refused this pull request to {to}: {}", why.trim())),
+            // Closed without answering is not a refusal: the user may not
+            // have seen it, and may still allow it when asked again.
+            Outcome::Cancelled => Decision::Block(format!("The user closed the ask about a pull request to {to} with Ctrl+C, without allowing it, so it is not opened.")),
+            Outcome::Closed => Decision::Block(format!("The user allows no pull requests to {to}, and is not there to ask.")),
         }
     }
 }
 
-/// Show what would be opened where. `None` allows it; else this is why not.
-async fn ask(mut dialog: Dialog, to: &str, arguments: &Map<String, Value>) -> Option<String> {
+/// What asking about a pull request came to.
+enum Outcome {
+    Allow,
+    /// Why not, empty where the user gave none.
+    Refused(String),
+    /// The user closed the ask with Ctrl+C, without answering.
+    Cancelled,
+    /// The front end is gone, so there was nobody to ask.
+    Closed,
+}
+
+/// Show what would be opened where.
+async fn ask(mut dialog: Dialog, to: &str, arguments: &Map<String, Value>) -> Outcome {
     let text = |key: &str| arguments.get(key).and_then(Value::as_str).unwrap_or_default();
     let mut buttons = Choices::buttons(["Deny", "Deny and say why", "Allow once"]).keys("nwy");
     let mut why: Option<TextField> = None;
@@ -136,20 +151,21 @@ async fn ask(mut dialog: Dialog, to: &str, arguments: &Map<String, Value>) -> Op
                 continue;
             }
             Input::Resize(_) | Input::Mouse { .. } | Input::Shown(_) | Input::Picture(_) => continue,
-            Input::Closed => return Some(String::new()),
+            Input::Cancelled => return Outcome::Cancelled,
+            Input::Closed => return Outcome::Closed,
         };
         match press.key {
             Key::PageUp => first = first.saturating_sub(room),
             Key::PageDown => first += room,
             Key::Esc if why.take().is_some() => {}
-            Key::Esc => return Some(String::new()),
+            Key::Esc => return Outcome::Refused(String::new()),
             _ => match &mut why {
-                Some(field) if press.key == Key::Enter => return Some(field.text()),
+                Some(field) if press.key == Key::Enter => return Outcome::Refused(field.text()),
                 Some(field) => drop(field.key(press)),
                 None => match buttons.key(press) {
-                    Some(0) => return Some(String::new()),
+                    Some(0) => return Outcome::Refused(String::new()),
                     Some(1) => why = Some(TextField::default()),
-                    Some(_) => return None,
+                    Some(_) => return Outcome::Allow,
                     None => {}
                 },
             },
