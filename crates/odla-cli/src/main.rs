@@ -78,6 +78,11 @@ struct Cli {
     /// The same as `--agent scout`, for an odla from before there were other types
     #[arg(long, hide = true, conflicts_with = "agent")]
     scout: bool,
+    /// Append this text to the system prompt, after the project's instructions
+    /// and skills. `@FILE` takes the text from that file; `@@` is a literal `@`.
+    /// May be given more than once
+    #[arg(long, value_name = "TEXT|@FILE")]
+    append_system_prompt: Vec<String>,
     /// Do not offer these tools, separated by commas. Without `bash`, there is no
     /// other way to run commands either, and no Lua scripts
     #[arg(long, value_name = "TOOLS", value_delimiter = ',')]
@@ -187,6 +192,8 @@ struct Shared {
     agent: Option<String>,
     /// As on the command line, besides those of its type.
     exclude_tools: Vec<String>,
+    /// Text given at launch to append to the system prompt, already read.
+    append_system_prompt: Option<String>,
     extensions: Vec<Arc<dyn Extension>>,
     panes: Option<Panes>,
     host: Host,
@@ -206,7 +213,7 @@ impl Shared {
         let problems = mcp.problems.iter().cloned().chain(more).collect();
         let (mcp, types) = (Arc::new(mcp), Arc::new(types));
         let host = Host::with_mcp(model_info, Arc::clone(&mcp));
-        let shared = Self { mcp, other_mcp, interactive, types, agent, exclude_tools, extensions, panes, host, problems, shows: tui::Shows::default() };
+        let shared = Self { mcp, other_mcp, interactive, types, agent, exclude_tools, append_system_prompt: None, extensions, panes, host, problems, shows: tui::Shows::default() };
         shared.check_excluded()?;
         Ok(shared)
     }
@@ -233,7 +240,9 @@ impl Shared {
     fn arguments(&self) -> impl Iterator<Item = String> {
         let agent = self.agent.iter().map(|name| format!("--agent={name}"));
         let excluded = (!self.exclude_tools.is_empty()).then(|| format!("--exclude-tools={}", self.exclude_tools.join(",")));
-        agent.chain(excluded)
+        // A text starting with `@` would be read as a file again; `@@` is a literal `@`.
+        let appended = self.append_system_prompt.iter().map(|text| format!("--append-system-prompt={}", if text.starts_with('@') { format!("@{text}") } else { text.clone() }));
+        agent.chain(excluded).chain(appended)
     }
 
     /// The server called `name`, of those here or of the others.
@@ -384,17 +393,19 @@ impl Setup {
         for file in context::load(&self.cwd, self.trusted()) {
             system += &format!("\n\n# Instructions from {}\n\n{}", file.path.display(), file.text.trim());
         }
-        if agent.is_some_and(|agent| agent.skills == Some(false)) {
-            return system;
+        if !agent.is_some_and(|agent| agent.skills == Some(false)) {
+            if self.unanswered() && is_child() {
+                system += "\n\nThis project has its own instructions or skills, which you were not given because the user has \
+                           not said whether to trust it. Say so in your final reply, and that /trust in an odla opened in \
+                           this directory changes it.";
+            }
+            let skills = skills::describe(&skills::load(&self.cwd, self.trusted()).found);
+            if !skills.is_empty() {
+                system += &format!("\n\n{skills}");
+            }
         }
-        if self.unanswered() && is_child() {
-            system += "\n\nThis project has its own instructions or skills, which you were not given because the user has \
-                       not said whether to trust it. Say so in your final reply, and that /trust in an odla opened in \
-                       this directory changes it.";
-        }
-        let skills = skills::describe(&skills::load(&self.cwd, self.trusted()).found);
-        if !skills.is_empty() {
-            system += &format!("\n\n{skills}");
+        if let Some(appended) = &self.shared.append_system_prompt {
+            system += &format!("\n\n{appended}");
         }
         system
     }
@@ -528,6 +539,26 @@ impl Setup {
     }
 }
 
+/// The text `--append-system-prompt` adds, read once at launch: `@FILE` from that
+/// file, `@@` for a literal `@`. Whitespace at the ends goes, as with instruction files.
+fn appended(texts: &[String]) -> anyhow::Result<Option<String>> {
+    let mut parts = Vec::new();
+    for text in texts {
+        let text = match text.strip_prefix('@') {
+            Some(file) if !file.starts_with('@') => {
+                anyhow::ensure!(!file.is_empty(), "--append-system-prompt @ needs a file");
+                std::fs::read_to_string(file).with_context(|| format!("reading `{file}` for --append-system-prompt"))?
+            }
+            _ => text.strip_prefix('@').map_or_else(|| text.clone(), |text| text.to_owned()),
+        };
+        let text = text.trim();
+        if !text.is_empty() {
+            parts.push(text.to_owned());
+        }
+    }
+    Ok((!parts.is_empty()).then(|| parts.join("\n\n")))
+}
+
 fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     memory::spare();
@@ -555,7 +586,7 @@ async fn odla() -> anyhow::Result<()> {
             return Ok(());
         }
         Some(Action::Mcp { action }) => return mcp(action).await,
-        Some(Action::Acp) => return acp::run(Asked { model: cli.model, effort: cli.effort, type_model: None }, cli.exclude_tools).await,
+        Some(Action::Acp) => return acp::run(Asked { model: cli.model, effort: cli.effort, type_model: None }, cli.exclude_tools, appended(&cli.append_system_prompt)?).await,
         Some(Action::Log { session }) => return log(&session),
         Some(Action::McpBroker { socket, exe, config, cwd, idle_secs }) => {
             return odla_core::mcp::broker::run(odla_core::mcp::broker::Args { socket, exe, config, cwd, idle_secs }).await;
@@ -649,7 +680,9 @@ async fn odla() -> anyhow::Result<()> {
             None
         }),
     };
+    let append_system_prompt = appended(&cli.append_system_prompt)?;
     let mut shared = Shared::new(&cwd, interactive, types, config.mcp_idle_after(), agent, cli.exclude_tools, panes.clone())?;
+    shared.append_system_prompt = append_system_prompt;
     shared.problems.extend(warnings);
     shared.problems.extend(workspace_warning);
     shared.shows = tui::Shows { results: cli.show_results || (!cli.hide_results && config.show_results()), thinking: cli.show_thinking, compact: cli.compact || !cli.hide_compact };
@@ -877,3 +910,27 @@ async fn run(agent: &mut Agent, prompt: String) -> anyhow::Result<Outcome> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::appended;
+
+    fn texts(given: &[&str]) -> Vec<String> {
+        given.iter().map(|text| (*text).to_owned()).collect()
+    }
+
+    #[test]
+    fn appended_reads_files_and_joins_texts() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("role.md");
+        std::fs::write(&file, "  From the file.\n").unwrap();
+        let given = texts(&[&format!("@{}", file.display()), "Plain.", "@@at"]);
+        assert_eq!(appended(&given).unwrap().as_deref(), Some("From the file.\n\nPlain.\n\n@at"));
+        assert_eq!(appended(&texts(&["", "  \n"])).unwrap(), None);
+        let missing = texts(&[&format!("@{}", dir.path().join("nope.md").display())]);
+        let error = appended(&missing).unwrap_err();
+        assert!(format!("{error:#}").contains("nope.md"), "{error:#}");
+        assert!(appended(&texts(&["@"])).is_err());
+    }
+}
+

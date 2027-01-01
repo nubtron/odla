@@ -55,6 +55,53 @@ fn decide_is_a_tool_of_its_own_or_not_there() {
     assert_eq!(Home::new("").say("lua:print(decide)"), "nil");
 }
 
+#[test]
+fn appended_text_reaches_the_system_prompt_last() {
+    let home = Home::new("");
+    std::fs::write(home.path("work/AGENTS.md"), "Be kind.\n").unwrap();
+    home.skill("theirs", "SKILL-ABOUT", "SKILL-BODY");
+    std::fs::write(home.path("work/role.md"), "You review changes.\n").unwrap();
+    let last_system = || {
+        let asked = home.mock.requests();
+        asked.last().unwrap()["messages"][0]["content"].to_string()
+    };
+    let run = |arguments: &[&str]| {
+        let output = home.run(arguments);
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("SYSTEM-YES"), "{output:?}");
+    };
+    run(&["--append-system-prompt", "@role.md", "--append-system-prompt", "PLAIN-APPENDED", "system:You review changes."]);
+    let system = last_system();
+    let (kind, about, appended) = (system.find("Be kind.").unwrap(), system.find("SKILL-ABOUT").unwrap(), system.find("You review changes.").unwrap());
+    assert!(kind < about && about < appended, "{system}");
+    assert!(system.find("PLAIN-APPENDED").unwrap() > appended, "{system}");
+    // The project's own texts stay out without trust; the caller's does not.
+    run(&["--no-approve", "--append-system-prompt", "@role.md", "system:You review changes."]);
+    let system = last_system();
+    assert!(!system.contains("Be kind.") && !system.contains("SKILL-ABOUT") && system.contains("You review changes."), "{system}");
+}
+
+#[test]
+fn appended_text_reaches_an_agent_type_without_skills() {
+    let home = Home::new("agents.reviewer = {about = 'Reviews a change.', prompt = 'You review.', skills = false}");
+    home.skill("theirs", "SKILL-ABOUT", "SKILL-BODY");
+    let output = home.run(&["--agent", "reviewer", "--append-system-prompt", "STILL-APPENDED", "system:STILL-APPENDED"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("SYSTEM-YES"), "{output:?}");
+    let asked = home.mock.requests();
+    let system = asked.last().unwrap()["messages"][0]["content"].to_string();
+    assert!(system.contains("You review.") && system.contains("STILL-APPENDED") && !system.contains("SKILL-ABOUT"), "{system}");
+}
+
+#[test]
+fn a_missing_appended_file_stops_before_the_model() {
+    let home = Home::new("");
+    let output = home.run(&["--append-system-prompt", "@nope.md", "hello"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("nope.md"), "{output:?}");
+    assert!(home.mock.requests().is_empty());
+}
+
 const ASKING: &str = "roles.flash = 'openrouter/odla-ask-test' ";
 const SMALL: &str = "providers.openrouter = {models = {['z-ai/glm-5.3-flash'] = {context_window = 60000}}}";
 
