@@ -655,6 +655,7 @@ impl Worker {
                 }
             };
             let done = outcome == Outcome::Done;
+            self.hooks.host.drop_panels();
             self.emit(Event::Idle(outcome));
             // Another agent has the session's file now.
             if !connected || (leaves && done) {

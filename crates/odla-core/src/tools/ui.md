@@ -73,6 +73,9 @@ end
 on typing. The same key replaces it, and `panel(key)` closes it. It has at most 10 rows and a third of
 the screen, and is gone when the script ends: say the outcome in your reply.
 
+For work that takes several scripts, `panel(key, view, {keep = true})` leaves it there between them. Any
+later script changes it with `panel(key, view)` or closes it with `panel(key)`. It closes by itself when your turn ends.
+
 ## The panel of a trigger
 
 A trigger has a `panel` of its own, that goes on without a script and without turns of yours. It is

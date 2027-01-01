@@ -2,7 +2,8 @@
 //!
 //! Its steps are no calls of tools, although they come the same way: one for each key
 //! pressed would fill the interface and the history. They only draw, so no extension is
-//! asked about them either. All that a script opened closes when it ends.
+//! asked about them either. All that a script opened closes when it ends, except a panel
+//! that it asks to keep: that closes when the turn ends.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,7 +46,7 @@ impl Tool for Ui {
                  Returns ui with ui.show(view), ui.next() for a key, ui.choose(view, options), ui.input(view), ui.snapshot() and ui.close().\n\
                  - panel(key, view): show something near the prompt while the script runs, such as progress (a bar of what is done, \
                  a spark of a metric); without a view, close it. The user goes on typing while it is up, and it is gone when \
-                 the script ends, so say in your reply what it showed.\n  \
+                 the script ends, or with {{keep=true}} when your turn does, so say in your reply what it showed.\n  \
                  A view is text, or a list of parts such as {{markdown=}}, {{code=, language=}} , {{draw=}} or {{chart=\"line\", series=}}. \
                  Read {GUIDE_PATH} before you first use either: it also has how to draw and animate."
             ),
@@ -77,7 +78,14 @@ enum Step {
     },
     Input { view: Option<Value>, label: Option<String>, text: Option<String> },
     Close {},
-    Panel { key: String, view: Option<Value>, place: Option<Where> },
+    Panel {
+        key: String,
+        view: Option<Value>,
+        place: Option<Where>,
+        /// Stay until the turn ends, for other scripts to change, not just this one.
+        #[serde(default)]
+        keep: bool,
+    },
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -323,10 +331,24 @@ impl Screen {
                 self.report.ended.get_or_insert("the script closed it");
                 Ok(json!({}))
             }
-            Step::Panel { key, view, place } => {
+            Step::Panel { key, view, place, keep } => {
                 // Scripts that run together must not close each other's.
                 let own = format!("{}/{key}", self.id);
+                let kept = self.host.keeps_panel(&key);
                 match view {
+                    Some(view) if keep || kept => {
+                        let view = read(&view)?;
+                        // It was this script's own until now.
+                        if self.panels.remove(&own) {
+                            self.host.close_panel(own);
+                        }
+                        let place = place.map(|place| match place {
+                            Where::Above => Place::Above,
+                            Where::Below => Place::Below,
+                        });
+                        self.host.keep_panel(key, place, view);
+                    }
+                    None if kept => self.host.drop_panel(&key),
                     Some(view) => {
                         let place = if matches!(place, Some(Where::Below)) { Place::Below } else { Place::Above };
                         self.host.panel(&own, place, read(&view)?);
