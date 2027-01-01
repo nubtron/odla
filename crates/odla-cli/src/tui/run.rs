@@ -75,12 +75,13 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
         sleep_again(&mut app, &raw, &mut screen, &mut inputs).await?;
     }
     let mut drawn = Instant::now();
+    // When something last happened, or was going on.
+    let mut active = drawn;
     let mut dirty = false;
     while !app.quit {
         let wait = if dirty { Some(FRAME) } else { app.working.map(|_| SPIN).or_else(|| app.moves()) };
         let next = wait.map(|wait| drawn + wait).into_iter().chain(app.reflow_at).chain(app.recent_at).chain(app.jobs_at).min();
-        // All that happens is drawn.
-        let sleep = app.setup.sleep_after.filter(|_| !dirty && app.can_sleep()).map(|after| drawn + after);
+        let sleep = app.setup.sleep_after.filter(|_| !dirty && app.can_sleep()).map(|after| active + after);
         tokio::select! {
             input = inputs.recv() => match input {
                 Some(Ok(input)) => app.input(input)?,
@@ -103,6 +104,10 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
             () = until(next) => {
                 app.draw(&mut screen)?;
                 drawn = Instant::now();
+                // All that happens is drawn, but so is an age that only gets older.
+                if dirty || !app.can_sleep() {
+                    active = drawn;
+                }
                 dirty = false;
                 continue;
             }

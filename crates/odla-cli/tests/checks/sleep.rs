@@ -143,6 +143,14 @@ fn it_sleeps_by_itself_also_with_a_draft() {
 }
 
 #[test]
+fn it_sleeps_by_itself_also_with_a_recap() {
+    // Its age is drawn again every second, which is nothing happening.
+    let (_home, term) = talked("roles.flash = 'openrouter/z-ai/small' extensions.recap = {after = 1} sleep_after = 0.05");
+    term.shows(&[("Recap", 1), (" ago", 1)]);
+    eventually("it sleeps", || is_ghost(&term));
+}
+
+#[test]
 fn an_empty_session_does_not_sleep_by_itself() {
     let home = Home::new("sleep_after = 0.01");
     let term = home.open(&[]);

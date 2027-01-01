@@ -277,8 +277,17 @@ pub fn turns(content: &Content) -> Option<Duration> {
     match content {
         Content::Text(_) => None,
         Content::Spinner => Some(SPIN),
-        Content::Since { .. } => Some(Duration::from_secs(1)),
+        Content::Since { at, coarse } => Some(ages(SystemTime::now().duration_since(*at).unwrap_or_default(), *coarse)),
     }
+}
+
+/// How soon an age that is now `elapsed` is written differently.
+fn ages(elapsed: Duration, coarse: bool) -> Duration {
+    const MINUTE: Duration = Duration::from_secs(60);
+    if coarse && elapsed >= MINUTE {
+        return MINUTE - Duration::new(elapsed.as_secs() % 60, elapsed.subsec_nanos());
+    }
+    Duration::from_secs(1)
 }
 
 /// The first of `lines`, at most `most` with the one that says how many are left out.
@@ -313,6 +322,13 @@ mod tests {
     fn nothing_in_a_view_reaches_the_terminal_raw() {
         let view = View::drawing(vec!["a\x1b[2Jb\nc".into()]).and(View::code("sh", "ls\x1b[H")).and(View::markdown("x\x1b[1Ay"));
         assert_eq!(text(&lines(&view, 20)), ["ab c", "ls", "xy"]);
+    }
+
+    #[test]
+    fn a_coarse_age_waits_for_the_next_minute() {
+        let secs = Duration::from_secs_f64;
+        assert_eq!([0.0, 59.5, 60.0, 90.5, 3_719.0].map(|elapsed| ages(secs(elapsed), true)), [1.0, 1.0, 60.0, 29.5, 1.0].map(secs));
+        assert_eq!(ages(secs(90.5), false), secs(1.0));
     }
 
     #[test]
