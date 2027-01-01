@@ -2,6 +2,8 @@
 //! as long as it holds a [`Dialog`]. The parts below are for what many need; they
 //! are ordinary values, and an extension can have others of its own.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{OwnedMutexGuard, watch};
@@ -101,6 +103,9 @@ pub enum Input {
     /// What the front end last drew, see [`Shown`]. The host keeps it for
     /// [`Dialog::shown`] and never delivers it as the next input.
     Shown(Shown),
+    /// A PNG of the dialog as it is now, for [`Step::Picture`]. Not delivered as the
+    /// next input either.
+    Picture(Vec<u8>),
     /// There is another [`Dialog::area`] now, so show another view if that matters.
     Resize(Area),
     /// The user closed it with Ctrl+C, or there is nobody to ask. Nothing follows.
@@ -125,6 +130,8 @@ pub enum Step {
     /// [`Input::Closed`] where there is nobody to ask.
     Open,
     Show(View),
+    /// Send an [`Input::Picture`], from a front end that can.
+    Picture,
     /// The user may put this one aside, with `Command::ParkDialog`, and go on
     /// at the prompt meanwhile.
     Parkable,
@@ -160,7 +167,7 @@ impl Dialog {
                 }
                 Input::Closed => return None,
                 // It cannot be about what is not there yet.
-                Input::Key(_) | Input::Paste(_) | Input::Mouse { .. } | Input::Shown(_) => {}
+                Input::Key(_) | Input::Paste(_) | Input::Mouse { .. } | Input::Shown(_) | Input::Picture(_) => {}
             }
         }
     }
@@ -174,6 +181,13 @@ impl Dialog {
     /// dialog may never do so.
     pub fn shown(&self) -> Option<Shown> {
         self.last_shown.borrow().clone()
+    }
+
+    /// A PNG of this dialog as it is now, title included. `None` where the front end
+    /// makes none.
+    pub async fn picture(&self) -> Option<Vec<u8>> {
+        let picture = self.host.dialog_picture(self.id)?;
+        tokio::time::timeout(Duration::from_secs(2), picture).await.ok()?.ok()
     }
 
     /// Let the user put this aside and write to the model meanwhile. The call then

@@ -35,6 +35,11 @@ and return only what you need to know.
   not reach it. In `choose` and `input` the mouse does nothing. `ui.next(0.5)`
   returns `"timeout"` after so many seconds.
 - `ui.snapshot()` waits a moment for the front end to draw what `ui.show` last showed, then returns `{lines, clipped_rows, clipped_cols}`: the plain lines of your view as drawn, without the title, how many rows were left out, and how many lines were cut at the right edge. Check those before asking the user, and scroll a view with rows left out, and let lines that were cut wrap. A front end that draws no dialog never reports one, and the lines are then empty. `ui.next()` also returns those counts, without the lines, as a fifth value.
+- `ui.snapshot({image = true}).image` is a picture of the dialog, for what the lines do not tell: whether colors go together,
+  text stands out from what is behind it, and the whole is balanced. `inspect` it to see it once the script ends. So when
+  looks matter, have a first script show a frame, take the picture and end without waiting for a key. Then mend what you
+  see, and open it for the user. The terminal's own colors are shown as in a dark one, and a character that is no
+  letter, line, block or braille as a small square.
 - `ui.choose(view, options, {at=, keys=, row=})` has the user pick one of a list of texts, with the arrows
   and Enter. Returns its number, or nil after Esc. `at` is the one selected first, `keys = "yn"`
   gives each a letter, and `row = true` puts them next to each other.

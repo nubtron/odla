@@ -18,6 +18,7 @@ use tokio::time::timeout;
 use super::{Tool, ToolCtx, ToolOutput, ToolSpec, parse};
 use crate::dialog::{Choices, Dialog, Input, Key, MouseButton, MouseKind, Press, Shown, TextField};
 use crate::extension::{Host, parse_color};
+use crate::{images, paths};
 use crate::view::{Content, Mood, Block, Chart, ChartKind, Color, Field, Line, Place, Series, Span, Style, View};
 
 pub const NAME: &str = "ui";
@@ -65,7 +66,11 @@ enum Step {
     Open { title: Option<String> },
     Show { view: Value },
     Next { timeout: Option<f64> },
-    Snapshot,
+    Snapshot {
+        /// Also a picture of it.
+        #[serde(default)]
+        image: bool,
+    },
     Choose {
         view: Option<Value>,
         options: Vec<String>,
@@ -137,6 +142,8 @@ pub(crate) struct Screen {
     /// The user closed one, and does not get another from this script.
     refused: bool,
     panels: BTreeSet<String>,
+    /// The name of a picture that the step made, for its result.
+    picture: Option<String>,
     report: Report,
 }
 
@@ -144,7 +151,7 @@ impl Screen {
     pub fn new(host: Host) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        Self { host, id, title: String::new(), dialog: None, refused: false, panels: BTreeSet::new(), report: Report::default() }
+        Self { host, id, title: String::new(), dialog: None, refused: false, panels: BTreeSet::new(), picture: None, report: Report::default() }
     }
 
     pub async fn run(&mut self, arguments: Value) -> ToolOutput {
@@ -153,7 +160,11 @@ impl Screen {
             Err(output) => return output,
         };
         match self.step(step).await {
-            Ok(data) => ToolOutput { data: Some(data.into()), ..ToolOutput::ok("") },
+            Ok(data) => {
+                let picture = self.picture.take();
+                let text = if picture.is_some() { format!("[Picture of the dialog {:?}]", self.title) } else { String::new() };
+                ToolOutput { data: Some(data.into()), images: picture.into_iter().collect(), ..ToolOutput::ok(text) }
+            }
             Err(why) => ToolOutput::error(why),
         }
     }
@@ -168,7 +179,7 @@ impl Screen {
                 self.data(json!({}))
             }
             Step::Next { timeout } => self.next(timeout).await,
-            Step::Snapshot => self.snapshot().await,
+            Step::Snapshot { image } => self.snapshot(image).await,
             Step::Choose { view, options, at, keys, row } => self.choose(view, options, at, keys, row).await,
             Step::Input { view, label, text } => self.ask(view, label, text).await,
             Step::Close {} => {
@@ -267,7 +278,7 @@ impl Screen {
             Input::Resize(_) => json!({"key": "resize"}),
             // The host keeps these for `shown` and never delivers one;
             // this arm is only here so the match is whole.
-            Input::Shown(_) => json!({}),
+            Input::Shown(_) | Input::Picture(_) => json!({}),
             Input::Closed => {
                 self.closed();
                 json!({})
@@ -281,28 +292,32 @@ impl Screen {
         self.report.ended = Some("the user pressed Ctrl+C");
     }
 
-    /// What the front end drew of the last view.
-    async fn snapshot(&mut self) -> Result<Value, String> {
+    /// What the front end drew of the last view, and a picture if asked for.
+    async fn snapshot(&mut self, image: bool) -> Result<Value, String> {
         // The front end draws after `show`, on its own loop: wait
         // briefly for it to say what it drew, rather than report
         // the view before it. A front end that draws no dialog
         // never reports, and the last one (or none) is returned.
         let before = below_title(self.open()?);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        loop {
+        let shown = loop {
             let shown = below_title(self.open()?);
-            if let Some(drawn) = &shown && shown != before {
-                self.report.shown = Some(drawn.clone());
-                return self.data(json!({"shown": shown_json(drawn, true)}));
-            }
-            if tokio::time::Instant::now() >= deadline {
-                if let Some(drawn) = &shown {
-                    self.report.shown = Some(drawn.clone());
-                }
-                return self.data(json!({"shown": shown_json(&shown.unwrap_or_default(), true)}));
+            if (shown.is_some() && shown != before) || tokio::time::Instant::now() >= deadline {
+                break shown;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        if let Some(drawn) = &shown {
+            self.report.shown = Some(drawn.clone());
         }
+        let mut got = json!({"shown": shown_json(&shown.unwrap_or_default(), true)});
+        if image {
+            let bytes = self.open()?.picture().await.ok_or("there is no picture of the dialog here")?;
+            let name = images::store(&bytes).map_err(|error| format!("could not keep the picture: {error}"))?;
+            got["shown"]["image"] = json!({"path": paths::images().join(&name)});
+            self.picture = Some(name);
+        }
+        self.data(got)
     }
 
     /// Let the user choose one of `options`, below `view`.
@@ -328,7 +343,7 @@ impl Screen {
                     self.closed();
                     return self.data(json!({}));
                 }
-                Input::Paste(_) | Input::Resize(_) | Input::Mouse { .. } | Input::Shown(_) => {}
+                Input::Paste(_) | Input::Resize(_) | Input::Mouse { .. } | Input::Shown(_) | Input::Picture(_) => {}
             }
         }
     }
@@ -350,7 +365,7 @@ impl Screen {
                 Input::Key(Press { key: Key::Esc, .. }) => return self.data(json!({})),
                 Input::Key(press) => drop(field.key(press)),
                 Input::Paste(text) => field.paste(&text),
-                Input::Resize(_) | Input::Mouse { .. } | Input::Shown(_) => {}
+                Input::Resize(_) | Input::Mouse { .. } | Input::Shown(_) | Input::Picture(_) => {}
                 Input::Closed => {
                     self.closed();
                     return self.data(json!({}));
