@@ -69,6 +69,8 @@ struct Shared {
     crashed: Mutex<HashSet<&'static str>>,
     /// The tools of the session's scripts, for an extension that runs Lua as the model does.
     script_tools: Mutex<Vec<Arc<dyn Tool>>>,
+    /// The panels of scripts that stay until the turn ends, by key, and where.
+    kept_panels: Mutex<BTreeMap<String, Place>>,
 }
 
 #[derive(Default)]
@@ -232,7 +234,7 @@ impl Host {
     pub fn with_mcp(info: InfoSource, mcp: Arc<Servers>) -> Self {
         let servers = Arc::clone(&mcp);
         ensure_panic_hook();
-        let host = Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), pane_names: Mutex::default(), info, mcp, calls: Mutex::default(), observers: TaskTracker::new(), dialogs: Mutex::default(), dialog_turn: Arc::default(), asking: watch::Sender::new(0), crashed: Mutex::default(), script_tools: Mutex::default() }) };
+        let host = Self { name: "", shared: Arc::new(Shared { link: Mutex::default(), tasks: TaskTracker::new(), idle: TaskTracker::new(), pane_names: Mutex::default(), info, mcp, calls: Mutex::default(), observers: TaskTracker::new(), dialogs: Mutex::default(), dialog_turn: Arc::default(), asking: watch::Sender::new(0), crashed: Mutex::default(), script_tools: Mutex::default(), kept_panels: Mutex::default() }) };
         let offered = host.clone();
         servers.set_sign_in_hook(Arc::new(move |sign_in| offered.mcp_sign_in(sign_in)));
         host
@@ -695,6 +697,30 @@ impl Host {
 
     pub fn close_panel(&self, key: impl Into<String>) {
         self.emit(Event::Panel { extension: self.name, key: key.into(), panel: None });
+    }
+
+    /// Show a panel of a script until the turn ends. Without a `place` it stays where it is.
+    pub(crate) fn keep_panel(&self, key: String, place: Option<Place>, view: View) {
+        let mut kept = self.shared.kept_panels.lock().unwrap();
+        let place = place.or_else(|| kept.get(&key).copied()).unwrap_or(Place::Above);
+        self.panel(format!("kept/{key}"), place, view);
+        kept.insert(key, place);
+    }
+
+    pub(crate) fn keeps_panel(&self, key: &str) -> bool {
+        self.shared.kept_panels.lock().unwrap().contains_key(key)
+    }
+
+    pub(crate) fn drop_panel(&self, key: &str) {
+        self.shared.kept_panels.lock().unwrap().remove(key);
+        self.close_panel(format!("kept/{key}"));
+    }
+
+    /// The turn ended.
+    pub(crate) fn drop_panels(&self) {
+        for key in std::mem::take(&mut *self.shared.kept_panels.lock().unwrap()).into_keys() {
+            self.close_panel(format!("kept/{key}"));
+        }
     }
 
     /// Open a dialog in place of the prompt, once no other is open. `None` when there

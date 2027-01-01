@@ -2180,6 +2180,34 @@ async fn a_script_can_be_an_interface() {
     assert_eq!(shown.unwrap(), "◆ Pick · from the agent's script\none\ntwo");
 }
 
+#[tokio::test]
+async fn a_kept_panel_stays_until_the_turn_ends() {
+    let script = |code: &str| Step::Call("run_parallel", json!({"scripts": [code]}));
+    let steps = vec![
+        script("panel('a', 'one', {place = 'below'}) panel('a', 'two', {keep = true, place = 'below'}) panel('b', 'x', {keep = true})"),
+        script("panel('a', 'three') panel('b') panel('c', 'own')"),
+        Step::Say("ok"),
+    ];
+    let mut t = impatient_with(vec![Arc::new(Offers)], ToolMode::Lua, SHORT, steps).0;
+    t.agent.send(Command::Prompt("go".into()));
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Done);
+    let seen: Vec<String> = events.iter().filter_map(|event| match event {
+        // A script's own have its number.
+        Event::Panel { key, panel, .. } => Some(format!("{} {}", key.trim_start_matches(|c: char| c.is_ascii_digit()), match panel {
+            Some(panel) => format!("{:?} {}", panel.place, panel.view.plain()),
+            None => "closed".into(),
+        })),
+        Event::Reply { .. } => Some("reply".into()),
+        _ => None,
+    }).collect();
+    assert_eq!(seen, [
+        "reply", "/a Below one", "/a closed", "kept/a Below two", "kept/b Above x",
+        "reply", "kept/a Below three", "kept/b closed", "/c Above own", "/c closed",
+        "reply", "kept/a closed",
+    ]);
+}
+
 /// What the guide says to copy has to work.
 #[tokio::test]
 async fn the_drawing_in_the_guide_lines_up() {
