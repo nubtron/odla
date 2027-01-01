@@ -669,6 +669,42 @@ fn models_are_picked_from_the_settings() {
 }
 
 #[test]
+fn a_model_chosen_while_working_goes_on_with_the_work() {
+    let home = Home::new(PICKER);
+    let term = home.open(&["-e", "low"]);
+    term.keys("preview reply\r");
+    term.shows(&[("PREVIEW-FIRST", 1), ("PREVIEW-SECOND", 1)]);
+    // The picker opens while the reply is still coming, and leaving it stops nothing.
+    term.keys("/model\r");
+    term.shows(&[("openrouter/picker-beta 1M", 1), ("PREVIEW-FIRST", 1)]);
+    term.keys(ESC);
+    term.shows(&[("openrouter/picker-beta", 0), ("PREVIEW-FIRST", 1)]);
+    term.keys("/model\r");
+    term.keys("pkrbt\r");
+    term.shows(&[("Switching to openrouter/picker-beta.", 1)]);
+    home.mock.release("preview");
+    home.idle(&term, 1);
+    term.shows(&[("picker-beta 1M H ·", 1), ("LAST-LINE", 1)]);
+    // Only the new model's reply is in the session, not the stopped one's.
+    assert_eq!(home.logged("PREVIEW-FIRST"), 1);
+    // The same by name, while working again.
+    home.mock.hold("preview");
+    let asked = home.mock.requests().len();
+    term.keys("preview reply\r");
+    term::eventually("the second reply is asked for", || home.mock.requests().len() > asked);
+    term.keys("/model openrouter/picker-alpha\r");
+    term.shows(&[("Switching to openrouter/picker-alpha.", 1)]);
+    home.mock.release("preview");
+    home.idle(&term, 2);
+    term.shows(&[("picker-alpha 257k M ·", 1)]);
+    drop(term);
+    // Without `-m`, as `open` adds one: the session goes on with its last model.
+    let term = Term::spawn(home.command(&["--hide-compact", "-c"]), 100, 24);
+    term.listens();
+    term.shows(&[("picker-alpha 257k M ·", 1)]);
+}
+
+#[test]
 fn a_session_goes_on_with_its_model() {
     let home = Home::new(PICKER);
     let bare = |arguments: &[&str]| {

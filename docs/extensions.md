@@ -326,7 +326,7 @@ support that; tmux passes it on with `set -as terminal-features ",*:hyperlinks"`
 `host.state()` gives what the session uses now: its model and effort, the size of its
 context and from where on that is summed up, what it cost, and whether the project is
 trusted. It is a copy to read: changing it changes nothing. `host.cwd()` is its working
-directory. `host.set_model(name)` changes the model like `/model`, to a `provider/model` or a
+directory. `host.set_model(name)` changes the model, to a `provider/model` or a
 [role](models.md#roles), once the work in progress is done. Wait for it with `.await` in a
 command or in `host.spawn`, not in a tool, which is part of that work. Then `host.wake`
 reaches the new model, and an error says why there is none, as always in `odla "..."`.

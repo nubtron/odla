@@ -54,7 +54,7 @@ impl App {
         let (name, argument) = command.trim().split_once(char::is_whitespace).unwrap_or((command.trim(), ""));
         let name = if name == "clear" { "new" } else { name };
         let argument = argument.trim();
-        if (self.working.is_some() || self.shell.is_some()) && matches!(name, "new" | "resume" | "tree" | "compact" | "retry" | "model" | "login" | "mcp" | "trust") {
+        if (self.working.is_some() || self.shell.is_some()) && matches!(name, "new" | "resume" | "tree" | "compact" | "retry" | "login" | "mcp" | "trust") {
             anyhow::bail!("Stop the work first, with Esc.");
         }
         match name {

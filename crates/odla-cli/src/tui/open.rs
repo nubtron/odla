@@ -17,7 +17,7 @@ use odla_core::skills;
 use crate::{Asked, Setup, context_window, model_infos, not_restored};
 
 use super::run::SignIn;
-use super::{App, Front, approval, dim, home_relative, trust};
+use super::{App, Front, ModelSwitch, approval, dim, home_relative, trust};
 use super::editor::Editor;
 use super::picker::{Picker, ServerAction, ServerRow};
 use super::printed::Item;
@@ -237,40 +237,96 @@ impl App {
         Ok(())
     }
 
+    /// Switch to `name`: at once when idle, else by stopping the work and
+    /// going on with it on the new model, as soon as that has stopped.
     pub fn switch_model(&mut self, name: &str) -> anyhow::Result<()> {
+        if self.working.is_none() && self.shell.is_none() {
+            return self.apply_model(name).map(|_| ());
+        }
+        // Say why it cannot be used now, not once the work has stopped.
+        self.model_setup(name)?;
+        let go_on = self.working.is_some();
+        self.model = Some(ModelSwitch { name: name.to_owned(), tell: None, go_on });
+        if self.shell.is_some() {
+            self.agent.send(Command::StopShell);
+        }
+        if go_on {
+            self.agent.send(Command::Abort);
+        }
+        self.note(&format!("Switching to {name}."), dim());
+        Ok(())
+    }
+
+    /// The setup and agent config for `name`, with the settings as they are now.
+    fn model_setup(&self, name: &str) -> anyhow::Result<(Setup, odla_core::agent::Config)> {
         // Read again so edits to init.lua take effect without restarting Odla.
         let config = Config::load()?;
         let model = config.model(name)?;
         let effort = config.default_effort(&model);
         let setup = self.setup_with(model, &config, effort)?;
-        let config = Self::agent_config(&setup)?;
-        self.restart(config)?;
+        let agent = Self::agent_config(&setup)?;
+        Ok((setup, agent))
+    }
+
+    /// Go on with this session in model `name`, replacing the agent. Gives
+    /// whether the conversation waits for a reply, as after a stopped turn.
+    fn apply_model(&mut self, name: &str) -> anyhow::Result<bool> {
+        let (setup, agent) = self.model_setup(name)?;
+        let awaiting = self.restart(agent)?;
         self.setup = setup;
         self.context = self.saved_context();
         self.cached = None;
         self.speed = Speed::default();
-        Ok(())
+        // A dialog of the work that stopped cannot be answered any more.
+        self.dialog = None;
+        self.parked.clear();
+        Ok(awaiting)
     }
 
-    /// Switch to the model that an extension asked for, unless there is work, which
-    /// that would stop.
+    /// Switch to the model in `self.model`, once there is no work, which that
+    /// would stop. The work stopped for a switch of the user's goes on.
     pub fn try_model(&mut self) {
-        if self.working.is_none() && self.shell.is_none() && let Some((name, done)) = self.model.take() {
-            // Without a receiver, the extension no longer waits for it.
-            if !done.is_closed() {
-                let _ = done.send(self.switch_model(&name));
+        if self.working.is_some() || self.shell.is_some() {
+            return;
+        }
+        let Some(switch) = self.model.take() else { return };
+        // Without a receiver, the extension no longer waits for it.
+        if switch.tell.as_ref().is_some_and(|tell| tell.is_closed()) {
+            return;
+        }
+        match self.apply_model(&switch.name) {
+            Ok(awaiting) => {
+                if let Some(tell) = switch.tell {
+                    let _ = tell.send(Ok(()));
+                }
+                if switch.go_on && awaiting {
+                    self.agent.send(Command::Retry);
+                    self.start_working();
+                }
             }
+            Err(error) => match switch.tell {
+                Some(tell) => {
+                    let _ = tell.send(Err(error));
+                }
+                None => self.note(&format!("{error:#}"), Style::new().fg(Color::Red)),
+            },
         }
     }
 
-    /// Go on with the same conversation in an agent with `config`.
-    pub fn restart(&mut self, config: odla_core::agent::Config) -> anyhow::Result<()> {
+    /// Go on with the same conversation in an agent with `config`. Gives
+    /// whether the conversation waits for a reply, as after a stopped turn.
+    pub fn restart(&mut self, config: odla_core::agent::Config) -> anyhow::Result<bool> {
         let (session, history) = if Session::has_header(&self.session) {
             Session::open(&self.session)?
         } else if self.session.exists() {
             (Session::fresh_at(&self.session, &self.setup.cwd), Vec::new())
         } else {
             (self.setup.new_session(), Vec::new())
+        };
+        let awaiting = match history.last() {
+            Some(Message::User { .. }) => true,
+            Some(Message::Assistant(reply)) => reply.tool_calls().next().is_some(),
+            _ => false,
         };
         self.session = session.path.clone();
         self.agent = Agent::spawn(config, session, history);
@@ -281,7 +337,7 @@ impl App {
         } {
             self.agent.send(Command::UserWait(Some(reason)));
         }
-        Ok(())
+        Ok(awaiting)
     }
 
     pub fn pick(&mut self, asked: Asked) -> anyhow::Result<()> {
@@ -326,7 +382,7 @@ impl App {
         if let Err(error) = self.go_to(node, summary.as_deref()) {
             self.note(&format!("{error:#}"), Style::new().fg(Color::Red));
             // Stay, but that takes an agent too.
-            if let Err(error) = Self::agent_config(&self.setup).and_then(|config| self.restart(config)) {
+            if let Err(error) = Self::agent_config(&self.setup).and_then(|config| self.restart(config).map(|_| ())) {
                 self.note(&format!("{error:#}"), Style::new().fg(Color::Red));
             }
         }

@@ -10,7 +10,7 @@ use odla_core::model::Delta;
 use odla_core::dialog::{Input as DialogInput, Step};
 use odla_core::extension::{ShownReply, woken};
 
-use super::{App, Reload, dialog, dim, reload, status};
+use super::{App, ModelSwitch, Reload, dialog, dim, reload, status};
 use super::conversation::{LINE_CHARS, reply_markdown, report_of, shown};
 use super::text::clean;
 
@@ -158,7 +158,7 @@ impl App {
                 self.restart = Some((binary, false));
             }
             Event::SetModel { name, done } => {
-                self.model = Some((name, done));
+                self.model = Some(ModelSwitch { name, tell: Some(done), go_on: false });
                 self.try_model();
             }
             Event::Status { extension, text: Some(text) } => drop(self.statuses.insert(extension, text)),

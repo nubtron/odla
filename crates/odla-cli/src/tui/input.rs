@@ -442,7 +442,7 @@ impl App {
             return;
         }
         // The system prompt has the instructions and skills.
-        if let Err(error) = Self::agent_config(&self.setup).and_then(|config| self.restart(config)) {
+        if let Err(error) = Self::agent_config(&self.setup).and_then(|config| self.restart(config).map(|_| ())) {
             self.setup.trust = before;
             return self.note(&format!("{error:#}"), Style::new().fg(Color::Red));
         }

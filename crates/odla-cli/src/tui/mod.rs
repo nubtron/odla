@@ -106,6 +106,15 @@ struct Reload {
     only_ghost: bool,
 }
 
+/// A model switch waiting for the work to stop.
+struct ModelSwitch {
+    name: String,
+    /// Who to tell how it went: an extension, or `None` for the user.
+    tell: Option<mpsc::UnboundedSender<anyhow::Result<()>>>,
+    /// Go on with the work stopped for it, on the new model.
+    go_on: bool,
+}
+
 /// Which of the overlays that take the prompt is in front, in the order they
 /// take the screen and the keys: an extension's dialog first, then leaving
 /// for the tree, then the pickers and questions of our own. Several can be
@@ -154,8 +163,8 @@ struct App {
     /// What was installed, to restart into once this one is free, and whether
     /// a draft goes along: not when another odla asked, unknown to the user.
     restart: Option<(PathBuf, bool)>,
-    /// The model that an extension wants, once the work is done, and who to tell.
-    model: Option<(String, mpsc::UnboundedSender<anyhow::Result<()>>)>,
+    /// A model switch waiting for the work to stop.
+    model: Option<ModelSwitch>,
     login: Option<run::SignIn>,
     paste_image: bool,
     /// To sleep now, and whether the user asked for that.
