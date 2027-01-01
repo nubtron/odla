@@ -190,7 +190,7 @@ impl Screen {
                             Ok(input) => input,
                             Err(_) => {
                                 let mut got = json!({"key": "timeout"});
-                                if let Some(shown) = dialog.shown() {
+                                if let Some(shown) = below_title(dialog) {
                                     self.report.shown = Some(shown.clone());
                                     got["shown"] = shown_json(&shown, false);
                                 }
@@ -201,7 +201,8 @@ impl Screen {
                     }
                     None => dialog.next().await,
                 };
-                let shown = dialog.shown();
+                let title = title_rows(dialog);
+                let shown = below_title(dialog);
                 if let Some(shown) = &shown {
                     self.report.shown = Some(shown.clone());
                 }
@@ -215,7 +216,8 @@ impl Screen {
                         self.report.input("paste".into());
                         json!({"key": "paste", "text": text})
                     }
-                    // Lua counts from 1, as `choose` does. The button, where
+                    // Lua counts from 1, as `choose` does, and from the first row of
+                    // its own view: 0 is the title. The button, where
                     // there is one, takes the place of a paste's text: the
                     // second value ui.next returns.
                     Input::Mouse { kind, x, y } => {
@@ -225,7 +227,7 @@ impl Screen {
                         if !matches!(kind, MouseKind::Move | MouseKind::Drag(_)) {
                             self.report.input(key.into());
                         }
-                        let mut got = json!({"key": key, "x": x + 1, "y": y + 1});
+                        let mut got = json!({"key": key, "x": x + 1, "y": (y + 1).saturating_sub(title)});
                         if let Some(button) = button {
                             got["text"] = button.into();
                         }
@@ -249,10 +251,10 @@ impl Screen {
                 // briefly for it to say what it drew, rather than report
                 // the view before it. A front end that draws no dialog
                 // never reports, and the last one (or none) is returned.
-                let before = self.open()?.shown();
+                let before = below_title(self.open()?);
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
                 loop {
-                    let shown = self.open()?.shown();
+                    let shown = below_title(self.open()?);
                     if let Some(drawn) = &shown && shown != before {
                         self.report.shown = Some(drawn.clone());
                         return self.data(json!({"shown": shown_json(drawn, true)}));
@@ -352,7 +354,7 @@ impl Screen {
     fn data(&mut self, mut data: Value) -> Result<Value, String> {
         let size = self.dialog.as_ref().map(|dialog| {
             let area = dialog.area();
-            (area.width, area.height.saturating_sub(1))
+            (area.width, area.height.saturating_sub(title_rows(dialog).max(1)))
         });
         if let Some((width, height)) = size {
             data["width"] = width.into();
@@ -396,7 +398,7 @@ impl Screen {
         } else if self.dialog.is_some() {
             line += ", ended: the script ended while the dialog was open";
         }
-        if let Some(shown) = self.dialog.as_ref().and_then(Dialog::shown).or_else(|| report.shown.clone()) {
+        if let Some(shown) = self.dialog.as_ref().and_then(below_title).or_else(|| report.shown.clone()) {
             line += &format!(", last view {} lines", shown.lines.len());
             if shown.clipped_rows > 0 || shown.clipped_cols > 0 {
                 line += &format!(", clipped {} rows, {} cols", shown.clipped_rows, shown.clipped_cols);
@@ -433,6 +435,18 @@ impl Drop for Screen {
     }
 }
 
+/// The rows of the title above a script's view. One, until the front end says that it wraps.
+fn title_rows(dialog: &Dialog) -> usize {
+    dialog.shown().map_or(1, |shown| shown.head)
+}
+
+/// What a front end last drew of the script's own view.
+fn below_title(dialog: &Dialog) -> Option<Shown> {
+    let mut shown = dialog.shown()?;
+    shown.lines.drain(..shown.head.min(shown.lines.len()));
+    Some(shown)
+}
+
 /// What a front end last drew, as counts or with its lines.
 fn shown_json(shown: &Shown, lines: bool) -> Value {
     let mut got = json!({"rows": shown.lines.len(), "clipped_rows": shown.clipped_rows, "clipped_cols": shown.clipped_cols});
@@ -440,8 +454,8 @@ fn shown_json(shown: &Shown, lines: bool) -> Value {
     got
 }
 
-/// `a`, `A`, `enter`, `ctrl+x`, `shift+tab`.
-/// What `ui.next` calls a [`MouseKind`], and its button where it has one.
+/// What `ui.next` calls a [`MouseKind`], and its button where it has one. None is also the
+/// name of a key: `down` for both had clicks move a selection.
 fn mouse(kind: MouseKind) -> (&'static str, Option<&'static str>) {
     let name_of = |button| match button {
         MouseButton::Left => "left",
@@ -449,8 +463,8 @@ fn mouse(kind: MouseKind) -> (&'static str, Option<&'static str>) {
         MouseButton::Right => "right",
     };
     match kind {
-        MouseKind::Down(button) => ("down", Some(name_of(button))),
-        MouseKind::Up(button) => ("up", Some(name_of(button))),
+        MouseKind::Down(button) => ("press", Some(name_of(button))),
+        MouseKind::Up(button) => ("release", Some(name_of(button))),
         MouseKind::Drag(button) => ("drag", Some(name_of(button))),
         MouseKind::Move => ("move", None),
         MouseKind::ScrollUp => ("scrollup", None),
@@ -460,6 +474,7 @@ fn mouse(kind: MouseKind) -> (&'static str, Option<&'static str>) {
     }
 }
 
+/// `a`, `A`, `enter`, `ctrl+x`, `shift+tab`.
 fn name(press: Press) -> String {
     let (key, shift) = match press.key {
         Key::Char(' ') => ("space".into(), press.shift),

@@ -2236,27 +2236,28 @@ async fn a_script_gets_mouse_events() {
     }
     let (_, outcome) = t.until_idle().await;
     assert_eq!(outcome, Outcome::Done);
-    // Lua counts columns and rows from 1, and the button takes the paste text's place.
+    // Lua counts columns and rows from 1, rows below the title, and the button takes the paste text's place.
     let text = result(&t.saved()[2]).0;
-    assert!(text.contains("down\tleft\t3\t4"), "{text}");
-    assert!(text.contains("move\tnil\t4\t5"), "{text}");
-    assert!(text.contains("drag\tright\t5\t6"), "{text}");
-    assert!(text.contains("up\tleft\t6\t7"), "{text}");
+    assert!(text.contains("press\tleft\t3\t3"), "{text}");
+    assert!(text.contains("move\tnil\t4\t4"), "{text}");
+    assert!(text.contains("drag\tright\t5\t5"), "{text}");
+    assert!(text.contains("release\tleft\t6\t6"), "{text}");
 }
 
 #[tokio::test]
 async fn a_script_can_see_what_was_drawn() {
-    let mut t = with_ui("local ui = dialog('See') ui.show{'one', 'two'} local s = ui.snapshot() print('snap=' .. s.clipped_rows .. ',' .. s.clipped_cols .. ',' .. s.lines[3]) local key, _, _, _, shown = ui.next() print('next=' .. key .. ',' .. shown.clipped_rows) ui.close()");
+    let mut t = with_ui("local ui = dialog('See') ui.show{'one', 'two'} local s = ui.snapshot() print('snap=' .. s.clipped_rows .. ',' .. s.clipped_cols .. ',' .. s.lines[2] .. ',' .. ui.height) local key, _, _, y = ui.next() print('y=' .. y) key, _, _, _, shown = ui.next() print('next=' .. key .. ',' .. shown.clipped_rows) ui.close()");
     t.agent.send(Command::Prompt("go".into()));
     let id = t.dialog().await;
     tokio::time::sleep(3 * SHORT).await;
-    t.agent.send(Command::Dialog { id, input: Input::Shown(Shown { lines: vec!["title".into(), "one".into(), "two".into()], clipped_rows: 2, clipped_cols: 1 }) });
+    t.agent.send(Command::Dialog { id, input: Input::Shown(Shown { lines: vec!["a title".into(), "that wraps".into(), "one".into(), "two".into()], head: 2, clipped_rows: 2, clipped_cols: 1 }) });
+    t.agent.send(Command::Dialog { id, input: Input::Mouse { kind: MouseKind::Down(MouseButton::Left), x: 0, y: 2 } });
     t.press(id, Key::Char('q'));
     let (_, outcome) = t.until_idle().await;
     assert_eq!(outcome, Outcome::Done);
     let text = result(&t.saved()[2]).0;
-    assert!(text.contains("snap=2,1,two") && text.contains("next=q,2"), "{text}");
-    assert!(text.contains("[dialog \"See\" 80x19, 1 view, keys: q, ended: the script closed it, last view 3 lines, clipped 2 rows, 1 cols]"), "{text}");
+    assert!(text.contains("snap=2,1,two,18") && text.contains("y=1\n") && text.contains("next=q,2"), "{text}");
+    assert!(text.contains("[dialog \"See\" 80x18, 1 view, keys: press, q, ended: the script closed it, last view 2 lines, clipped 2 rows, 1 cols]"), "{text}");
 }
 
 #[tokio::test]

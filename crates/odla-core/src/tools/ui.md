@@ -29,17 +29,16 @@ and return only what you need to know.
 - `ui.next()` waits for a key and returns its name: `"a"`, `"A"`, `"space"`, `"enter"`, `"esc"`, `"tab"`,
   `"shift+tab"`, `"backspace"`, `"delete"`, `"up"`, `"down"`, `"left"`, `"right"`, `"home"`, `"end"`, `"pageup"`,
   `"pagedown"`, `"f1"`, `"ctrl+x"`, `"alt+x"`. Also `"paste"`, with the text as a second value, and `"resize"`:
-  show the view again if it depends on the size. For the mouse it also returns `"down"`, `"up"` and `"drag"`,
+  show the view again if it depends on the size. For the mouse it also returns `"press"`, `"release"` and `"drag"`,
   with the button (`"left"`, `"middle"` or `"right"`) as the second value, `"move"` for motion with no button
   pressed, and `"scrollup"`, `"scrolldown"`, `"scrollleft"` and `"scrollright"`:
-  `local key, button, x, y = ui.next()`. The column and row count from 1, from the top-left of the dialog as
-  drawn, the title line included, so what is drawn on the first row of a view is at `y = 2` for a mouse
-  event. `"move"` and `"drag"` arrive cell by cell, so that is the pointer's position: for hover, and for a
-  drag while `"drag"` follows a `"down"` until the `"up"`. While a dialog is open the mouse is captured for
+  `local key, button, x, y = ui.next()`. The column and row count from 1, from the top-left of your
+  view, as in a drawing; `y = 0` is the title above it. `"move"` and `"drag"` arrive cell by cell, so that is the pointer's position: for hover, and for a
+  drag while `"drag"` follows a `"press"` until the `"release"`. While a dialog is open the mouse is captured for
   it, so the terminal's own selection and links wait until it closes; mouse input outside what is drawn does
   not reach it. In `choose` and `input` the mouse does nothing. `ui.next(0.5)`
   returns `"timeout"` after so many seconds.
-- `ui.snapshot()` waits a moment for the front end to draw what `ui.show` last showed, then returns `{lines, clipped_rows, clipped_cols}`: the plain lines as drawn (a script's title line first), how many rows were left out, and how many lines were cut at the right edge. Check those before asking the user, and page or shrink a view that clips. A front end that draws no dialog never reports one, and the lines are then empty. `ui.next()` also returns those counts, without the lines, as a fifth value.
+- `ui.snapshot()` waits a moment for the front end to draw what `ui.show` last showed, then returns `{lines, clipped_rows, clipped_cols}`: the plain lines of your view as drawn, without the title, how many rows were left out, and how many lines were cut at the right edge. Check those before asking the user, and page or shrink a view that clips. A front end that draws no dialog never reports one, and the lines are then empty. `ui.next()` also returns those counts, without the lines, as a fifth value.
 - `ui.choose(view, options, {at=, keys=, row=})` has the user pick one of a list of texts, with the arrows
   and Enter. Returns its number, or nil after Esc. `at` is the one selected first, `keys = "yn"`
   gives each a letter, and `row = true` puts them next to each other.
@@ -132,9 +131,8 @@ there is. `style` and `back` are as for text, any `"#rrggbb"` included.
 - `{box = {x=, y=, w=, h=, style=, back=}}`: a border of `─│┌┐└┘`.
 - `{rect = {x=, y=, w=, h=, char=, style=, back=}}`: filled, `char` (one column) default `█`.
 - `{button = {x=, y=, label=, style=, back=}}`: ` label `, reversed unless a style is given. In a dialog, a
-  mouse event comes back from `ui.next()` as x, y counted from 1 at the dialog's top-left, its title line
-  first, so an event on a view's row is at y, one more than the row. Test the button's columns and row
-yourself, and give it a key as well, for those who type.
+  mouse event comes back from `ui.next()` with x and y counted the same way, from the top of the view: a drawing
+  that is its first part has the same rows. Test the button's columns and row yourself, and give it a key as well, for those who type.
 
 ```lua
 local function view(depth)
@@ -152,7 +150,7 @@ local depth = 0
 while true do
   ui.show(view(depth))
   local key, button, x, y = ui.next(0.3)
-  if key == "q" or (key == "down" and button == "left" and y == 10 and x >= 2 and x <= 7) then break end
+  if key == "q" or (key == "press" and button == "left" and y == 9 and x >= 2 and x <= 7) then break end
   if key == "timeout" then depth = (depth + 1) % 4 end
 end
 ```

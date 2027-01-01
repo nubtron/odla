@@ -57,6 +57,8 @@ pub struct Area {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Shown {
     pub lines: Vec<String>,
+    /// How many of `lines` the first part of the view takes, such as a title that wraps.
+    pub head: usize,
     /// Rows of the view left out where the dialog is too short, not counting
     /// the row that says how many are left out.
     pub clipped_rows: usize,
