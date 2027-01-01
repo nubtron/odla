@@ -51,9 +51,9 @@ To keep the slots on another drive, create a folder there and, before the first 
 run `git config odla.slots <folder>`; it holds for that clone only. So does
 `git config odla.slotCount <number>`, for another number of slots than 5.
 When none is free, say so rather than add a worktree or free someone else's. To
-wait instead, set a trigger with `wait_for` = `scripts/slot.sh check`, `only_if`
-= 'always' and a prompt naming the branch to take; if that take fails because
-another agent was first, set the trigger again.
+wait instead, set a trigger with `wait_for` = `scripts/slot.sh check`, `fail_for` =
+'never: a slot is free or not', `only_if` = 'always' and a prompt naming the branch to
+take; if that take fails because another agent was first, set the trigger again.
 `/reload` builds the checkout that the running binary came from, and a slot soon
 has another branch: install only from the main checkout.
 
@@ -73,9 +73,6 @@ use it, and `RUSTFLAGS` in the environment turns it off:
 [target.x86_64-unknown-linux-gnu]   # or aarch64-
 rustflags = ["-Clink-arg=-fuse-ld=mold"]
 ```
-
-When asked to reload, only reload: call `reload` at once, without running tests
-or clippy first. The build of the reload shows whether it compiles.
 
 While you edit, run only clippy: it compiles nothing to machine code and links
 nothing, which is what takes long on some machines. Then run these once, before
