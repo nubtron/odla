@@ -64,13 +64,14 @@ struct Front {
     config: Arc<config::Config>,
     asked: Asked,
     exclude_tools: Vec<String>,
+    append_system_prompt: Option<String>,
     setups: HashMap<(PathBuf, String), Setup>,
     sessions: HashMap<String, Handle>,
     /// Prompt requests in flight, by request id: what `$/cancel_request` stops.
     active: HashMap<String, String>,
 }
 
-pub async fn run(asked: Asked, exclude_tools: Vec<String>) -> anyhow::Result<()> {
+pub async fn run(asked: Asked, exclude_tools: Vec<String>, append_system_prompt: Option<String>) -> anyhow::Result<()> {
     let (config, warnings) = config::Config::load_with_warnings()?;
     for warning in &warnings {
         eprintln!("warning: {warning}");
@@ -79,6 +80,7 @@ pub async fn run(asked: Asked, exclude_tools: Vec<String>) -> anyhow::Result<()>
         config: Arc::new(config),
         asked,
         exclude_tools,
+        append_system_prompt,
         setups: HashMap::new(),
         sessions: HashMap::new(),
         active: HashMap::new(),
@@ -208,7 +210,8 @@ impl Front {
         let key = (cwd.clone(), model.name.clone());
         if !self.setups.contains_key(&key) {
             let types = self.config.agents()?;
-            let shared = Shared::new(&cwd, false, types, self.config.mcp_idle_after(), None, self.exclude_tools.clone(), None)?;
+            let mut shared = Shared::new(&cwd, false, types, self.config.mcp_idle_after(), None, self.exclude_tools.clone(), None)?;
+            shared.append_system_prompt = self.append_system_prompt.clone();
             let waiting = approval::problem();
             for problem in shared.problems.iter().chain(waiting.iter()) {
                 eprintln!("warning: {problem}");

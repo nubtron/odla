@@ -1,5 +1,11 @@
 //! `/sleep`, `sleep_after` and `odla-ghost`.
 
+use std::io::{Read, Write};
+use std::net::Shutdown;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::Duration;
 
 use super::*;
@@ -111,6 +117,20 @@ fn the_session_stays_locked() {
 }
 
 #[test]
+fn keys_typed_while_falling_asleep_are_not_lost() {
+    let (_home, term) = talked("");
+    term.keys("/sleep\r");
+    term.shows(&[(" · asleep", 1)]);
+    // Typed while it is falling asleep and while the ghost waits: keys read
+    // there must not be lost when odla is replaced by the ghost.
+    for typed in "asleep-keys-stay".chars() {
+        term.keys(&typed.to_string());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    term.shows(&[("› asleep-keys-stay", 1)]);
+}
+
+#[test]
 fn it_sleeps_by_itself_also_with_a_draft() {
     let (_home, term) = talked("sleep_after = 0.01");
     eventually("it sleeps", || is_ghost(&term));
@@ -178,4 +198,151 @@ fn keys_of_servers_are_kept() {
     home.idle(&term, 2);
     term.lines("both answers", 2, |line| line.trim_end() == "  keyed");
     assert_eq!(runs(), 2);
+}
+
+const QUESTION: &str = "who is there?";
+const ANSWER: &str = "odla, asleep";
+
+/// The program the ghost should become, a script at `home/bin/woke`.
+fn woke_program(home: &Home, script: &str) -> String {
+    home.tool("woke", script);
+    home.path("bin/woke").display().to_string()
+}
+
+fn echo_program(home: &Home) -> String {
+    woke_program(home, "#!/bin/sh\nprintf 'woke:%s\\n' \"$*\"\n")
+}
+
+fn start_ghost(socket: &str, program: &str, more: &[&str]) -> (Child, ChildStdin) {
+    let mut ghost = Command::new(env!("CARGO_BIN_EXE_odla-ghost"))
+        .arg(socket)
+        .args([QUESTION, ANSWER])
+        .arg(program)
+        .args(more)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdin = ghost.stdin.take().unwrap();
+    (ghost, stdin)
+}
+
+/// A socket for the ghost to be asked on, by the number of its file, inheritable
+/// as `sleep` passes it. Keep the listener: dropping it would close the socket.
+fn ghost_socket(home: &Home) -> (UnixListener, String) {
+    let listener = UnixListener::bind(home.path("ghost.sock")).unwrap();
+    // SAFETY: the listener is open. Cleared, or exec into the ghost would close it.
+    assert_eq!(unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_SETFD, 0) }, 0);
+    let socket = listener.as_raw_fd().to_string();
+    (listener, socket)
+}
+
+fn ask(socket: &Path, text: &str) -> UnixStream {
+    let mut caller = UnixStream::connect(socket).unwrap();
+    caller.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    caller.write_all(text.as_bytes()).unwrap();
+    caller
+}
+
+#[test]
+fn a_key_wakes_the_ghost_into_the_program() {
+    let home = Home::new("");
+    let program = echo_program(&home);
+    let (ghost, mut stdin) = start_ghost("none", &program, &["hello"]);
+    stdin.write_all(b"x").unwrap();
+    let out = ghost.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "woke:hello\n");
+}
+
+#[test]
+fn the_ghost_says_so_when_it_cannot_become_the_program() {
+    let home = Home::new("");
+    let missing = home.path("no-program").display().to_string();
+    let (ghost, mut stdin) = start_ghost("none", &missing, &[]);
+    stdin.write_all(b"x").unwrap();
+    let out = ghost.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("odla could not wake up:"), "{stderr}");
+    assert!(stderr.contains("No such file or directory"), "{stderr}");
+}
+
+#[test]
+fn the_ghost_answers_who_is_there_itself() {
+    let home = Home::new("");
+    let (listener, socket) = ghost_socket(&home);
+    let program = echo_program(&home);
+    let (mut ghost, mut stdin) = start_ghost(&socket, &program, &[]);
+    let mut caller = ask(&home.path("ghost.sock"), QUESTION);
+    let mut answer = vec![0; ANSWER.len()];
+    caller.read_exact(&mut answer).unwrap();
+    assert_eq!(answer, ANSWER.as_bytes());
+    // It answered and stayed: the key is what wakes it.
+    assert!(ghost.try_wait().unwrap().is_none());
+    stdin.write_all(b"x").unwrap();
+    let out = ghost.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "woke:\n");
+    drop(listener);
+}
+
+#[test]
+fn a_caller_wakes_the_ghost_and_what_it_said_stays() {
+    let home = Home::new("");
+    let (listener, socket) = ghost_socket(&home);
+    let program = woke_program(&home, "#!/bin/sh\nprintf 'args:%s\\n' \"$*\"\nfor a in \"$@\"; do case $a in --caller=*) cat <&${a#--caller=};; esac; done\n");
+    let (ghost, _stdin) = start_ghost(&socket, &program, &[]);
+    let caller = ask(&home.path("ghost.sock"), "a request for odla");
+    caller.shutdown(Shutdown::Write).unwrap();
+    let out = ghost.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.starts_with("args:--caller="), "{stdout}");
+    // What the caller said was peeked at, not taken: the program reads it there.
+    assert!(stdout.contains("a request for odla"), "{stdout}");
+    drop(listener);
+}
+
+#[test]
+fn a_new_size_wakes_the_ghost_with_it_said() {
+    let home = Home::new("");
+    let (listener, socket) = ghost_socket(&home);
+    let program = echo_program(&home);
+    let (ghost, _stdin) = start_ghost(&socket, &program, &[]);
+    // Answering first shows the ghost is waiting, handler for a new size and all.
+    let mut caller = ask(&home.path("ghost.sock"), QUESTION);
+    let mut answer = vec![0; ANSWER.len()];
+    caller.read_exact(&mut answer).unwrap();
+    // SAFETY: the ghost is running, and SIGWINCH is what a new size sends it.
+    assert_eq!(unsafe { libc::kill(i32::try_from(ghost.id()).unwrap(), libc::SIGWINCH) }, 0);
+    let out = ghost.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "woke:--resized\n");
+    drop(listener);
+}
+
+#[test]
+fn a_sleep_that_cannot_start_the_ghost_goes_on() {
+    let home = Home::new("show_results = true");
+    // `sleep` looks for odla-ghost next to the odla it runs, which is this copy:
+    // a directory there is there, but cannot be run. Linked beside the built
+    // odla, on its file system and with nothing written to it.
+    let built = Path::new(env!("CARGO_BIN_EXE_odla"));
+    let dir = tempfile::Builder::new().prefix("odla-no-ghost-").tempdir_in(built.parent().unwrap()).unwrap();
+    let odla = dir.path().join("odla");
+    std::fs::hard_link(built, &odla).unwrap();
+    std::fs::create_dir(dir.path().join("odla-ghost")).unwrap();
+    let mut term = home.start(home.interactive_at(&odla, &[]), 150, 50);
+    term.keys("hello\r");
+    home.idle(&term, 1);
+    term.keys("/sleep\r");
+    term.shows(&[("Not now: ", 1), ("Permission denied", 1)]);
+    assert!(!is_ghost(&term));
+    // It goes on as it was: a prompt still gets its reply.
+    term.keys("again\r");
+    home.idle(&term, 2);
+    term.keys(&ctrl('d'));
+    assert!(term.ends().success());
 }
