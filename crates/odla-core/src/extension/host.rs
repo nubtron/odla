@@ -726,9 +726,12 @@ impl Host {
     }
 
     /// Open a dialog in place of the prompt, once no other is open. `None` when there
-    /// is nobody to ask, as in `odla "..."`: then do what is safe. A call does not
-    /// go on in the background while the user is asked. Do not open a second one
-    /// while you hold the first: it would wait for that.
+    /// is nobody to ask, as in `odla "..."`: then do what is safe. A dialog the user
+    /// closed with Ctrl+C before it was drawn is still `Some`, already ended, so
+    /// that the two are told apart: its [`Dialog::closed_by_user`] is true and its
+    /// `next()` is [`Input::Cancelled`]. A call does not go on in the background
+    /// while the user is asked. Do not open a second one while you hold the first:
+    /// it would wait for that.
     pub async fn dialog(&self) -> Option<Dialog> {
         self.dialog_for(WaitReason::Dialog).await
     }
@@ -755,7 +758,7 @@ impl Host {
                 Input::Key(press) => if let Some(chosen) = choices.key(press) {
                     return Some(chosen);
                 },
-                Input::Closed => return None,
+                Input::Closed | Input::Cancelled => return None,
                 Input::Paste(_) | Input::Resize(_) | Input::Mouse { .. } | Input::Shown(_) | Input::Picture(_) => {}
             }
         }
@@ -858,7 +861,7 @@ impl Host {
             }
             return;
         }
-        if input == Input::Closed {
+        if matches!(input, Input::Closed | Input::Cancelled) {
             // No longer shown, even if the extension still holds it.
             if let Some(open) = dialogs.take(id) {
                 let _ = open.inputs.send(input);

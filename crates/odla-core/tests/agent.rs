@@ -2079,15 +2079,61 @@ impl Extension for Asks {
     }
 }
 
+/// Opens a dialog by hand before each call with a path, and says how it ended.
+struct Opens;
+
+#[async_trait]
+impl Extension for Opens {
+    fn name(&self) -> &'static str {
+        "opens"
+    }
+
+    async fn tool_call(&self, call: &ToolCall, _: Option<&dyn tools::Tool>, host: &Host) -> Decision {
+        let Some(_about) = call.function.arguments.get("path").and_then(|path| path.as_str()) else { return Decision::Allow };
+        match host.dialog().await {
+            None => Decision::Block("nobody to ask".into()),
+            Some(dialog) if dialog.closed_by_user() => Decision::Block("the user closed it before it was shown".into()),
+            Some(mut dialog) => {
+                dialog.show("What?");
+                Decision::Block(match dialog.next().await {
+                    Input::Cancelled => "the user closed it once it was shown".into(),
+                    Input::Closed => "there is nobody to ask".into(),
+                    _ => "something else".into(),
+                })
+            }
+        }
+    }
+}
+
+/// Offers `ask_user`, so a call to it can be answered or not.
+struct AsksUser;
+
+#[async_trait]
+impl Extension for AsksUser {
+    fn name(&self) -> &'static str {
+        "asks-user"
+    }
+
+    fn tools(&self, host: &Host) -> Vec<Arc<dyn tools::Tool>> {
+        vec![Arc::new(tools::AskUser(host.clone()))]
+    }
+}
+
 impl Fixture {
-    /// Wait for the next dialog, and say that it can be shown.
-    async fn dialog(&mut self) -> u64 {
+    /// Wait for the next dialog to open, without answering it.
+    async fn opening(&mut self) -> u64 {
         loop {
             if let Event::Dialog { id, step: DialogStep::Open } = self.agent.next().await.unwrap() {
-                self.agent.send(Command::Dialog { id, input: Input::Resize(Area { width: 80, height: 20 }) });
                 return id;
             }
         }
+    }
+
+    /// Wait for the next dialog, and say that it can be shown.
+    async fn dialog(&mut self) -> u64 {
+        let id = self.opening().await;
+        self.agent.send(Command::Dialog { id, input: Input::Resize(Area { width: 80, height: 20 }) });
+        id
     }
 
     fn press(&self, id: u64, key: Key) {
@@ -2114,6 +2160,51 @@ async fn an_extension_can_ask_about_a_call() {
     let there = ["a", "b", "c", "d"].map(|name| t.dir.path().join(name).exists());
     assert_eq!(there, [true, false, false, false]);
     assert!(result(&t.saved()[4]).0.contains("answer: Some(1)"));
+}
+
+#[tokio::test]
+async fn a_user_who_closes_a_dialog_is_told_apart_from_nobody_to_ask() {
+    let write = |path| Step::Call("write", json!({"path": path, "content": "hi"}));
+    let mut t = start(vec![write("a"), write("b"), write("c"), Step::Say("ok")], vec![Arc::new(Opens)]);
+    t.agent.send(Command::Prompt("go".into()));
+    // Closed with Ctrl+C before it was drawn.
+    let first = t.opening().await;
+    t.agent.send(Command::Dialog { id: first, input: Input::Cancelled });
+    // Nobody to ask, as in `odla "..."`.
+    let second = t.opening().await;
+    t.agent.send(Command::Dialog { id: second, input: Input::Closed });
+    // Closed with Ctrl+C once drawn.
+    let third = t.dialog().await;
+    t.agent.send(Command::Dialog { id: third, input: Input::Cancelled });
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    let there = ["a", "b", "c"].map(|name| t.dir.path().join(name).exists());
+    assert_eq!(there, [false, false, false]);
+    let saved = format!("{:?}", t.saved());
+    assert!(saved.contains("the user closed it before it was shown"), "{saved}");
+    assert!(saved.contains("nobody to ask"), "{saved}");
+    assert!(saved.contains("the user closed it once it was shown"), "{saved}");
+}
+
+#[tokio::test]
+async fn ask_user_says_who_did_not_answer() {
+    let ask = || Step::Call("ask_user", json!({"question": "Which?"}));
+    let mut t = start(vec![ask(), ask(), ask(), Step::Say("ok")], vec![Arc::new(AsksUser)]);
+    t.agent.send(Command::Prompt("go".into()));
+    // The user closes it with Ctrl+C before it is drawn.
+    let first = t.opening().await;
+    t.agent.send(Command::Dialog { id: first, input: Input::Cancelled });
+    // There is nobody to ask.
+    let second = t.opening().await;
+    t.agent.send(Command::Dialog { id: second, input: Input::Closed });
+    // The user dismisses it with Esc.
+    let third = t.dialog().await;
+    t.press(third, Key::Esc);
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    let saved = format!("{:?}", t.saved());
+    assert!(saved.contains("The user closed the question with Ctrl+C without answering."), "{saved}");
+    assert!(saved.contains("There was no answer, as there is nobody to ask here."), "{saved}");
+    assert!(saved.contains("The user dismissed the question without answering."), "{saved}");
+    assert!(!saved.contains("dismissed the question or is not there to ask"), "{saved}");
 }
 
 #[tokio::test]
@@ -2364,11 +2455,51 @@ async fn a_user_who_closes_a_dialog_gets_no_other() {
     let mut t = with_ui("local ui = dialog() ui.show('x') print(ui.next()) print(pcall(ui.show, 'y')) ui.close() print(pcall(dialog))");
     t.agent.send(Command::Prompt("go".into()));
     let id = t.dialog().await;
-    t.agent.send(Command::Dialog { id, input: Input::Closed });
+    t.agent.send(Command::Dialog { id, input: Input::Cancelled });
     assert_eq!(t.until_idle().await.1, Outcome::Done);
     let text = result(&t.saved()[2]).0;
     assert!(text.starts_with("nil") && text.matches("the user closed the dialog").count() == 2, "{text}");
     assert!(text.contains(", ended: the user pressed Ctrl+C"), "{text}");
+}
+
+#[tokio::test]
+async fn a_user_who_closes_a_dialog_before_it_is_drawn_gets_no_other() {
+    let mut t = with_ui("local ok, why = pcall(dialog) print(ok, why) print(pcall(dialog))");
+    t.agent.send(Command::Prompt("go".into()));
+    let id = t.opening().await;
+    t.agent.send(Command::Dialog { id, input: Input::Cancelled });
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    let text = result(&t.saved()[2]).0;
+    assert!(text.contains("the user closed the dialog with Ctrl+C. Do not open another unless they ask"), "{text}");
+    assert!(text.contains("could not open: the user closed the dialog with Ctrl+C"), "{text}");
+    assert!(!text.contains("nobody to ask"), "{text}");
+}
+
+#[tokio::test]
+async fn a_script_gets_no_dialog_where_there_is_nobody_to_ask() {
+    let mut t = with_ui("local ok, why = pcall(dialog) print(ok, why) print(pcall(dialog))");
+    t.agent.send(Command::Prompt("go".into()));
+    let id = t.opening().await;
+    t.agent.send(Command::Dialog { id, input: Input::Closed });
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    let text = result(&t.saved()[2]).0;
+    assert!(text.contains("there is nobody to ask"), "{text}");
+    assert!(text.contains("could not open: there is nobody to ask"), "{text}");
+    assert!(!text.contains("the user closed the dialog"), "{text}");
+}
+
+#[tokio::test]
+async fn a_dialog_whose_front_end_goes_away_is_not_a_user_who_closed_it() {
+    let mut t = with_ui("local ui = dialog() ui.show('x') print(ui.next()) print(pcall(ui.show, 'y')) ui.close() print(pcall(dialog))");
+    t.agent.send(Command::Prompt("go".into()));
+    let id = t.dialog().await;
+    t.agent.send(Command::Dialog { id, input: Input::Closed });
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    let text = result(&t.saved()[2]).0;
+    assert!(text.starts_with("nil"), "{text}");
+    assert!(text.contains(", ended: there is nobody to ask"), "{text}");
+    assert!(!text.contains("the user closed the dialog"), "{text}");
+    assert!(!text.contains("the user pressed Ctrl+C"), "{text}");
 }
 
 #[tokio::test]
