@@ -782,12 +782,24 @@ impl Worker {
         self.compact_at().map_or(WORTH_IT, |limit| WORTH_IT.min(limit / 4))
     }
 
+    fn tail_tokens(&self, cut: usize) -> u64 {
+        self.messages[cut..].iter().map(|message| estimate(message)).sum()
+    }
+
     /// Whether the summary for later leaves at most one in `parts` of the context.
     fn is_fresh(&self, parts: u64) -> bool {
-        self.pending.as_ref().is_some_and(|pending| {
-            let rest: u64 = self.messages[pending.cut..].iter().map(|message| estimate(message)).sum();
-            rest * parts <= self.context()
-        })
+        self.pending.as_ref().is_some_and(|pending| self.tail_tokens(pending.cut) * parts <= self.context())
+    }
+
+    /// Whether the summary for later may be used for `why`. Asked is stricter than the
+    /// rest: it was asked for now, so it is only used when what came since it was
+    /// written still fits in the window kept aside then (`keep`). Otherwise a new
+    /// summary is written, including what came since.
+    fn usable(&self, why: Why) -> bool {
+        match why {
+            Why::Asked => self.pending.as_ref().is_some_and(|pending| self.tail_tokens(pending.cut) <= self.keep()),
+            _ => self.is_fresh(2),
+        }
     }
 
     fn job(&self, cut: usize) -> Job {
@@ -1001,9 +1013,10 @@ impl Worker {
     }
 
     /// Replace older messages with a summary: one written before, else a new one of
-    /// all but the last `keep` tokens.
+    /// all but the last `keep` tokens. One written before is used as it is when the
+    /// reason is automatic; when asked for, only if little came since it, see [`Self::usable`].
     async fn compact(&mut self, keep: u64, why: Why) -> anyhow::Result<Compaction> {
-        if self.is_fresh(2) {
+        if self.usable(why) {
             match self.use_pending(why).await? {
                 Compaction::Nothing => {}
                 // What came since may be too much.
