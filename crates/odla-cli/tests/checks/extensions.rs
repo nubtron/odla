@@ -38,10 +38,23 @@ fn runs(home: &Home, name: &str) {
 }
 
 /// Wait until the script that wrote its process to this file is gone.
+#[track_caller]
 fn stops(home: &Home, name: &str) {
     let pid = std::fs::read_to_string(home.path("work").join(name)).unwrap();
     std::fs::remove_file(home.path("work").join(name)).unwrap();
-    eventually("the script is stopped", || !Command::new("kill").args(["-0", pid.trim()]).output().unwrap().status.success());
+    let pid = pid.trim();
+    let alive = |pid: &str| Command::new("kill").args(["-0", pid]).output().unwrap().status.success();
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while alive(pid) {
+        assert!(std::time::Instant::now() < end, "the script is stopped: pid {pid} is still there\n{}", ps(pid));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// How `ps` sees `pid`, for a failure above: a zombie and an orphan tell apart why it lingers.
+fn ps(pid: &str) -> String {
+    let shown = Command::new("ps").args(["-o", "pid,ppid,pgid,sid,stat,comm,etime", "-p", pid]).output().unwrap();
+    format!("{}", String::from_utf8_lossy(&shown.stdout))
 }
 
 /// A dialog takes keys only once it has been there a little.

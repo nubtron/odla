@@ -14,8 +14,8 @@ use tokio::process::Command;
 
 /// The shell a command starts in, and everything it started.
 ///
-/// Dropped, it stops them all, unless [`Group::detach`] was called: what a
-/// command started on purpose goes on.
+/// Dropped, it stops them all and reaps their leader, unless
+/// [`Group::detach`] was called: what a command started on purpose goes on.
 pub struct Group {
     leader: Option<Leader>,
 }
@@ -69,6 +69,7 @@ impl Drop for Group {
     fn drop(&mut self) {
         if let Some(leader) = &self.leader {
             kill(leader);
+            reap(leader);
         }
     }
 }
@@ -114,6 +115,28 @@ fn kill(leader: &Leader) {
     {
         let _ = leader;
     }
+}
+
+/// Reap the leader that [`kill`] stopped, so its pid stops answering.
+///
+/// A killed child of this process is a zombie until somebody waits for it,
+/// and a dropped tokio child is only waited for when its runtime parks,
+/// which a busy one may not do for a while. Waiting here is brief: the
+/// leader has just been killed. Already reaped elsewhere ends the wait.
+#[cfg(unix)]
+fn reap(leader: &Leader) {
+    loop {
+        // SAFETY: `leader` is our child, and the status has where to put its end.
+        let waited = unsafe { libc::waitpid(leader.as_raw_nonzero().get(), std::ptr::null_mut(), 0) };
+        if waited >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            break;
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn reap(leader: &Leader) {
+    let _ = leader;
 }
 
 /// A process and all that it starts from now on, also what loses its parent.
