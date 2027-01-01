@@ -19,6 +19,8 @@
   - `tools`: read, write, edit, glob, bash, `decide`, `ask`, `mcp`, dialogs of scripts (`ui`),
     those about the session, and `run_parallel` to call them from scripts
   - `extension`: compiled-in extensions, shared pane workflows, and the terminal adapter interface
+    - `triggers`: `state` sets and shows them, `tend` is the task of one, `look` runs its
+      script, `describe` puts it in words, and `tools` are those of the model
   - `settings`: the rest of `init.lua`
   - `secrets`: encrypting sign-ins, with a key in the system's keychain
   - `session`: conversations as JSON lines
@@ -30,6 +32,11 @@
   - `memory`: on macOS, map large buffers directly so freeing them returns the
     pages to the system between turns, and start odla again at once with
     `MallocSpaceEfficient` set, which does the same for small ones
+  - `tui/run`: the loop of the interface. What it holds is `App`, in `tui/mod.rs`, whose
+    methods are in `open` (sessions, models and servers), `conversation` (what is printed
+    for good), `draw` (what is below that), `events` (what the agent does), `input` (what
+    the user types) and `commands` (those with a slash)
+  - `tui/raw`: the modes of the terminal, and reading what is typed
   - `tui/logo`: the logo at the start of a new session
   - `tui/look`: the colors of the conversation
   - `acp`: the Agent Client Protocol front end (`odla acp`), for clients such as Zed and bb
