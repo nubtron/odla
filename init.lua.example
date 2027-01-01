@@ -119,7 +119,8 @@
 --extensions["pr-guard"] = {allowed = {"me/my-project"}}
 
 -- Off unless set: once the model works in another Git worktree, a relative path no longer writes to this one.
---extensions["worktree-guard"] = true
+-- The checkouts in `protect` are not written to at all, and stay on their default branch.
+--extensions["worktree-guard"] = {protect = {"~/repos/my-project"}, instead = "Work in a worktree, made with `git worktree add`."}
 
 --logo = "small" -- Spines without the sunset; "big" (default) includes it where it fits
 
