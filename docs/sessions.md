@@ -56,7 +56,10 @@ When fewer than 16,384 tokens of the context are left, or beyond the model's
 time. The latest 20,000 tokens or so stay as they are, except when `/compact` has to
 write a new summary. The session file keeps everything, and the summary tells the model
 to look up details there with [`history`](scripts.md#the-session-itself). The model can also
-ask for a summary itself, with `compact`.
+ask for a summary itself, with `compact`. Messages that came in after a summary was
+written ahead of time, but before it is used, stay word for word after it. They are
+later than it, and where they say otherwise they supersede it, in particular its
+"in progress" and "next" steps — the summary says so.
 
 The last six messages, yours and the final replies of the agent, are also never
 reworded: those that are among the older ones are quoted after the summary, with about
@@ -76,7 +79,9 @@ used later. From 60,000 tokens on, or a quarter of the limit if that is less:
 | `summarize_after` minutes after the last reply, if you set it | in any of the other cases |
 | when the decision model finds the task done | when it finds that your next prompt starts another |
 
-`/compact` also uses one that is written. A second `/compact` in a row does nothing.
+`/compact` also uses one that is written, if no more than the window kept aside after
+its cut has come since. If more has come, `/compact` writes a new summary including
+it. A second `/compact` in a row does nothing.
 A summary that is not used costs a request for nothing. One that waits is kept beside
 the session file, in `.summary`, so it survives `/reload`. A session that is opened again after a finished reply is judged
 then, if it has no summary yet, and the time you were away goes on counting.

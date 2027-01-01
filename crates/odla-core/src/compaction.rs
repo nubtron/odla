@@ -234,9 +234,17 @@ fn shorten(text: String, most: usize) -> String {
 /// stay anyway, so they count.
 pub(crate) fn replacement(summary: &str, messages: &[Arc<Message>], cut: usize, room: u64, session: &Path) -> Message {
     let path = std::path::absolute(session).unwrap_or_else(|_| session.into());
+    // A summary written ahead of time may be used after more came in. Its "in progress"
+    // and "next" steps were true then, not later, so say that what follows supersedes it.
+    let later = if messages[cut..].is_empty() {
+        ""
+    } else {
+        "\n\n[The messages after this one came later, after this summary was written. Where they say \
+         otherwise, they supersede it, in particular its in-progress and next steps.]"
+    };
     let mut message = summary_message(&format!(
         "{summary}\n\n[All that was said and done before is in {}. If you need an exact detail that is not here, look it \
-         up with `history` instead of guessing.]", path.display()));
+         up with `history` instead of guessing.]{later}", path.display()));
     let kept = messages[cut..].iter().map(|message| said(message).len()).sum();
     let mut room = room as usize * 4;
     let most = room / 2;
@@ -746,6 +754,20 @@ mod tests {
         let again = quotes(&put(&again, 2, 1000));
         assert_eq!((again.len(), &again[0][..], &again[5][..]), (6, "you]\n2", "the user]\nfive"));
         assert_eq!(state(&[Arc::new(put(&messages, messages.len(), 1000))])["earlier_messages"], json!([]));
+    }
+
+    #[test]
+    fn messages_after_the_cut_are_said_to_supersede_the_summary() {
+        let messages: Vec<Arc<Message>> = [Message::user("one"), Message::assistant("1"), Message::user("two")]
+            .map(Arc::new)
+            .into();
+        let first = |message: &Message| {
+            let Message::User { content } = message else { panic!("{message:?}") };
+            let UserContent::Text(text) = &content[0] else { panic!("{content:?}") };
+            text.text.clone()
+        };
+        assert!(first(&put(&messages, 1, 1000)).contains("came later, after this summary was written"));
+        assert!(!first(&put(&messages, 3, 1000)).contains("came later"));
     }
 
     #[test]

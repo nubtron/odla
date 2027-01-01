@@ -833,6 +833,29 @@ async fn compacting_uses_what_is_written() {
     assert!(matches!(&t.saved()[..], [one] if sums_up(one, "S2")));
 }
 
+#[tokio::test]
+async fn compacting_rewrites_a_summary_that_later_messages_have_outgrown() {
+    let steps = vec![
+        Step::Fill("one", 440),
+        Step::Fill("two", 450),
+        // A long reply, so what came since the cut is more than the window kept
+        // aside for it (125 tokens in this fixture).
+        Step::Message(vec![AssistantContent::text("c".repeat(800))]),
+    ];
+    let (mut t, writer) = with_writer(steps, vec![Step::Say("S"), Step::Say("S2")], None, None);
+    t.turn(&"a".repeat(1600)).await;
+    t.turn("second").await;
+    t.logged(WRITTEN, 1).await;
+    t.turn("third").await;
+    t.agent.send(Command::Compact);
+    let (events, outcome) = t.until_idle().await;
+    assert_eq!(outcome, Outcome::Done);
+    assert!(events.iter().any(|e| matches!(e, Event::Compacted { why: Why::Asked, .. })), "{events:?}");
+    // Written now, of all there was, instead of the "S" written before "third".
+    assert!(matches!(&t.saved()[..], [one] if sums_up(one, "S2")));
+    assert_eq!(writer.requests.lock().unwrap().len(), 2);
+}
+
 /// The names of the tools that the model is offered.
 async fn offered(excluded: &[&str]) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
