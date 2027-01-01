@@ -106,6 +106,11 @@ change to the command, or a cached key rejected with HTTP 401 makes Odla get a
 key again. This is opt-in: after the first 1Password approval, Odla can reuse the
 key without asking 1Password again. Set the option to `false` to stop using the
 cache; delete the `odla-api-keys` entries from the system keychain to erase it.
+Asking the keychain is bounded, so a locked one that nobody can prompt does not
+block the start for ever: Odla waits 5 seconds for `secret-tool` (or `security`)
+to answer, asks once more in case it was still starting, and then gives up. For a
+provider key that is only a failed cache: Odla warns once, fetches the key with
+the command, and uses it for that session.
 
 Claude's API gets the key in `x-api-key` and Gemini's in `x-goog-api-key`. A gateway
 may want `Authorization: Bearer` for these too, which `bearer = true` sends instead:
