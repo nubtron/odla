@@ -28,9 +28,12 @@ use odla_core::sleep::Left;
 use odla_core::sleep::leave;
 use serde::{Deserialize, Serialize};
 
-use super::{App, Inputs, RawMode, Screen};
+use super::raw::{Inputs, RawMode};
 #[cfg(unix)]
-use super::{reload, until};
+use super::run::until;
+use super::{App, Screen};
+#[cfg(unix)]
+use super::reload;
 
 /// How long what came before others were held off may take to show.
 #[cfg(unix)]

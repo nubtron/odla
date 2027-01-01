@@ -11,7 +11,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::look::{BAND, BLUE, GOLD, HAZE, SNOW};
-use super::{VIEW_ROWS, about_lines, approval, cut, dim, logo, markdown, prompt_lines, thought_lines, text::{clean, wrap}, view};
+use super::conversation::{about_lines, prompt_lines, thought_lines};
+use super::{VIEW_ROWS, approval, cut, dim, logo, markdown, text::{clean, wrap}, view};
 
 /// Bytes to keep, as many sessions are open at once.
 const KEPT: usize = 256 * 1024;

@@ -5,7 +5,7 @@ use std::io::stdout;
 use std::path::Path;
 use std::time::Duration;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, poll};
+use crossterm::event::{Event as Input, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, poll, read};
 use crossterm::terminal;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -14,7 +14,8 @@ use odla_core::dialog::{Choices, WaitReason};
 use odla_core::extension::startup_wait;
 use odla_core::paths;
 
-use super::{Input, RawMode, Screen, cut, dialog, dim, home_relative, read, text, view};
+use super::raw::RawMode;
+use super::{Screen, cut, dialog, dim, home_relative, text, view};
 
 const TITLE: &str = "Some settings changed since you approved them";
 const ABOUT: &str = "These can run commands as you, get your keys, or limit what agents may do. If you did not change them, look at who did.";
