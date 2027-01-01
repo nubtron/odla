@@ -186,7 +186,7 @@ mod tests {
         let [Block::Lines { lines, wraps: false }] = &view(tree, activities, names, starts).0[..] else { panic!("not a drawing") };
         let text = |span: &Span| match &span.content {
             Content::Text(text) => text.clone(),
-            Content::Since(_) => "0s".to_owned(),
+            Content::Since { .. } => "0s".to_owned(),
             Content::Spinner => "\u{25d0}".to_owned(),
         };
         lines.iter().map(|line| line.0.iter().map(text).collect()).collect()

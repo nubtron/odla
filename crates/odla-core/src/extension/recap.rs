@@ -431,7 +431,7 @@ impl Summary {
     fn view(&self) -> View {
         let title = Line(vec![
             Span::new("Recap", Style::STRONG), "  ".into(),
-            Span::since(self.at, Style::DIM), Span::new(" ago", Style::DIM),
+            Span::since_coarse(self.at, Style::DIM), Span::new(" ago", Style::DIM),
         ]);
         View::drawing(vec![title]).and(View::markdown(self.text.clone()))
     }
@@ -598,7 +598,7 @@ mod tests {
         let view = Summary { hash: 0, text: text.clone(), at }.view();
         assert!(view.plain().starts_with("Recap"), "{}", view.plain());
         assert_eq!(view.0[1], Block::Markdown(text));
-        assert_eq!(view.moving().next(), Some(&crate::view::Content::Since(at)));
+        assert_eq!(view.moving().next(), Some(&crate::view::Content::Since { at, coarse: true }));
     }
 
     #[test]
