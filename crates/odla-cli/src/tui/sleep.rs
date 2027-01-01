@@ -104,6 +104,12 @@ fn set_cloexec(file: &File, on: bool) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether an idle session may sleep: nothing put aside, no reload or restart
+/// waiting, and a session that has a file yet to come back to.
+fn nothing_in_the_way(idle: bool, stashed: bool, reloading: bool, restarting: bool, saved: bool) -> bool {
+    idle && !stashed && !reloading && !restarting && saved
+}
+
 impl App {
     /// What this process alone knows would be lost. A draft is not: it goes along
     /// as --draft-fd, as /reload keeps it.
@@ -111,7 +117,7 @@ impl App {
         if cfg!(not(unix)) {
             return false;
         }
-        self.is_idle() && self.stash.is_none() && self.reload.is_none() && self.restart.is_none() && self.session.exists()
+        nothing_in_the_way(self.is_idle(), self.stash.is_some(), self.reload.is_some(), self.restart.is_some(), self.session.exists())
     }
 
     /// Returns only if there is something to do instead, or with why it cannot be.
@@ -204,6 +210,23 @@ mod tests {
         let woken: Woken = serde_json::from_str(r#"{"left":{"lock":35,"socket":32,"keys":36},"seen":{"width":46,"live":[34,40]}}"#).unwrap();
         assert_eq!(woken.left.socket, Some(32));
         assert_eq!(woken.seen.width, 46);
+    }
+
+    #[test]
+    fn only_nothing_in_the_way_lets_it_sleep() {
+        assert!(nothing_in_the_way(true, false, false, false, true));
+        // One thing in the way at a time: still working or in front of the
+        // session, a prompt put aside, a reload or restart waiting, or a
+        // session that has not been written yet.
+        for way in [
+            (false, false, false, false, true),
+            (true, true, false, false, true),
+            (true, false, true, false, true),
+            (true, false, false, true, true),
+            (true, false, false, false, false),
+        ] {
+            assert!(!nothing_in_the_way(way.0, way.1, way.2, way.3, way.4), "{way:?}");
+        }
     }
 
     #[cfg(unix)]
