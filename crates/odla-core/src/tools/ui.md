@@ -34,14 +34,16 @@ and return only what you need to know.
   it, so the terminal's own selection and links wait until it closes; mouse input outside what is drawn does
   not reach it. In `choose` and `input` the mouse does nothing. `ui.next(0.5)`
   returns `"timeout"` after so many seconds.
-- `ui.snapshot()` waits a moment for the front end to draw what `ui.show` last showed, then returns `{lines, clipped_rows, clipped_cols}`: the plain lines of your view as drawn, without the title, how many rows were left out, and how many lines were cut at the right edge. Check those before asking the user, and page or shrink a view that clips. A front end that draws no dialog never reports one, and the lines are then empty. `ui.next()` also returns those counts, without the lines, as a fifth value.
+- `ui.snapshot()` waits a moment for the front end to draw what `ui.show` last showed, then returns `{lines, clipped_rows, clipped_cols}`: the plain lines of your view as drawn, without the title, how many rows were left out, and how many lines were cut at the right edge. Check those before asking the user, and scroll a view with rows left out, and let lines that were cut wrap. A front end that draws no dialog never reports one, and the lines are then empty. `ui.next()` also returns those counts, without the lines, as a fifth value.
 - `ui.choose(view, options, {at=, keys=, row=})` has the user pick one of a list of texts, with the arrows
   and Enter. Returns its number, or nil after Esc. `at` is the one selected first, `keys = "yn"`
   gives each a letter, and `row = true` puts them next to each other.
 - `ui.input(view, {label=, text=})` asks for a line of text. Returns it, or nil after Esc.
 - `ui.width` and `ui.height` are the columns and rows for a view. Of one that is too long, the start
-  and the last part are shown, so put the keys to press in a last part of their own. Page through
-  long text yourself.
+  and the last part are shown, so put the keys to press in a last part of their own.
+- To scroll, show the parts from the one at the top on, then the keys, and move which part is at the top. What does
+  not fit is left out above the keys, with a line that says how many more there are. So you need not know how
+  many rows a part takes, nor make each fit in one.
 - `ui.close()` gives the prompt back. The end of the script does so too.
 
 Ctrl+C always closes it: `ui.next()` then returns nil once, and anything after that raises an error,
@@ -111,6 +113,8 @@ A text, a part, or a list of parts below each other:
 
 - `"text"` or `{text=, style=, back=, link=, wrap=}`: `style` is `dim`, `good`, `warn`, `bad`, `accent`, `strong`,
   `selected` or a color like `"#a277d6"`; `back` is a color. `wrap = false` cuts long lines, for drawings and tables.
+  Everything else wraps to the width by itself, as do Markdown, code and the values of fields. So give sentences
+  whole: do not shorten them or end them in `..`, as the user cannot get at the rest. In a narrow pane say fewer things.
 - `{line = {"a ", {text = "b", style = "good"}}}`: one line of texts in several styles.
 - `{markdown = "..."}`
 - `{code = "...", language = "rust"}`: also `diff`.
