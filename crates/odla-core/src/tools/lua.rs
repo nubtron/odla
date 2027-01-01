@@ -775,11 +775,52 @@ fn syntax_text(error: &mlua::Error, code: &str) -> String {
     if matches!(error, mlua::Error::SyntaxError { .. }) && code.contains("[[") && code.contains("]]") {
         text += "\nA [[ string ends at the first ]]. Quote text that has ]] with [=[...]=]";
     }
-    // Such as `git status`, which has nothing that a script would.
-    if matches!(error, mlua::Error::SyntaxError { .. }) && !code.contains(['(', '=', '\n']) {
-        text += "\nA script is Lua. Run a shell command with print(bash(\"...\"))";
+    if matches!(error, mlua::Error::SyntaxError { .. }) {
+        if is_shell(code) {
+            text += "\nA script is Lua. Run a shell command with print(bash([=[...]=]).output)";
+        } else if has_colon_field(&text, code) {
+            text += "\nA Lua table takes = and not a colon, such as {timeout=120}";
+        }
     }
     text
+}
+
+/// Whether code that does not parse seems to be a shell command, going by how it starts:
+/// `git status` and `hostname; pwd` are words where Lua would have a call or an assignment.
+fn is_shell(code: &str) -> bool {
+    let code = code.trim_start();
+    let end = code.find(|c: char| !c.is_alphanumeric() && !"_-./~".contains(c)).unwrap_or(code.len());
+    let (word, rest) = code.split_at(end);
+    let next = rest.trim_start_matches([' ', '\t']);
+    match word {
+        "" => false,
+        // Both have this loop, but only a shell ends the line before `do`.
+        "for" => next.lines().next().is_some_and(|line| line.contains("; do")),
+        "and" | "break" | "do" | "else" | "elseif" | "end" | "false" | "function" | "goto" | "if" | "in" | "local" | "nil" | "not" | "or"
+        | "repeat" | "return" | "then" | "true" | "until" | "while" => false,
+        // JavaScript.
+        "const" | "let" | "var" => false,
+        // Lua would take the text as an argument.
+        "echo" => true,
+        _ if word.starts_with("--") => false,
+        _ if next.is_empty() || next.starts_with([';', '\n', '|', '&']) => true,
+        // `n += 1` is a slip in Lua.
+        _ => next.len() < rest.len() && !next.starts_with(['=', ',', '.', ':', '(', '[', '{', '"', '\'']) && !["+=", "-=", "*=", "/="].iter().any(|slip| next.starts_with(slip)),
+    }
+}
+
+/// Whether Lua gave up at a field like that of `{timeout: 120}`, which it reads as a call of a method.
+fn has_colon_field(error: &str, code: &str) -> bool {
+    if !error.contains("<name> expected") && !error.contains("function arguments expected") {
+        return false;
+    }
+    let number = error.split(':').nth(1).and_then(|number| number.parse::<usize>().ok());
+    let Some(line) = number.and_then(|number| code.lines().nth(number.checked_sub(1)?)) else { return false };
+    line.match_indices(':').any(|(at, _)| {
+        let before = line[..at].trim_end();
+        let start = before.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_');
+        start.len() < before.len() && (start.trim().is_empty() || start.trim_end().ends_with(['{', ',']))
+    })
 }
 
 /// The error without mlua's own words and the stack.
@@ -1612,6 +1653,28 @@ mod tests {
         assert!(text.starts_with("[Script 2, which failed]\n[script:1:") && text.ends_with("No script of this call ran."), "{text}");
         let text = syntax(&["write('x', [[a[b[0]] = 1]])"]).unwrap_err();
         assert!(text.contains("[=[...]=]"), "{text}");
+    }
+
+    #[test]
+    fn mistakes_from_other_languages_get_a_hint() {
+        let hint = |code: &str| {
+            let text = compile(code).unwrap_err();
+            (text.contains("A script is Lua"), text.contains("takes = and not a colon"))
+        };
+        for code in [
+            "git status", "hostname; git log -3", "cd ~/a && FOO=1 make (x)", "scripts/check.sh a=b\necho done", "echo 'a'; git log",
+            "for f in $(ls); do echo \"$f\"; done",
+        ] {
+            assert_eq!(hint(code), (true, false), "{code}");
+        }
+        for code in [
+            "bash('a', {timeout:120})", "bash('a', {cwd: dir})", "bash('a', {cwd='b', timeout: 5})", "local o = {\n  cwd: 'a',\n}",
+        ] {
+            assert_eq!(hint(code), (false, true), "{code}");
+        }
+        for code in ["local x = = 1", "n += 1", "const a = 1", "print('a' 'b')", "for _, x in ipairs(a) print(x) end", "-- git status\nx = = 1", "x = a:1"] {
+            assert_eq!(hint(code), (false, false), "{code}");
+        }
     }
 
     #[tokio::test]
