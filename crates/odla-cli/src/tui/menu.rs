@@ -27,6 +27,7 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("compact", "Sum up the conversation to free context"),
     ("model", "Choose a model or type its provider/model ID"),
     ("effort", "Change how much the model thinks, such as high"),
+    ("login", "Sign in to Codex with a ChatGPT account"),
     ("mcp", "Choose an MCP server, or sign in: login <server>"),
     ("context", "Show the instruction files, skill count and MCP servers"),
     ("skills", "List the skills"),

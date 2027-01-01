@@ -7,7 +7,7 @@
 //!
 //! An AI gateway is therefore a vendor's protocol with another base URL and key.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, bail};
@@ -23,7 +23,7 @@ use rig_core::error::{ErrorKind, ErrorReport, ProviderError};
 use rig_core::http_client::{self, DynHttpClient, Exchange, HttpMiddleware};
 use rig_core::message::Message;
 use rig_core::operation::Completion;
-use rig_core::providers::auth::{AuthContext, AuthError, DeviceCodeHandler, DeviceCodePrompt, FileTokenStore};
+use rig_core::providers::auth::{AuthContext, AuthError, DeviceCodeHandler, FileTokenStore};
 use rig_core::providers::chatgpt::auth::{AuthSource, Authenticator};
 use rig_core::providers::openai::responses_api::SystemInstructionsPlacement;
 use rig_core::providers::openai::wire::{OpenAIConfig, Route};
@@ -141,7 +141,7 @@ impl Key {
 
 #[derive(Clone)]
 pub enum Auth {
-    /// The ChatGPT login made by `odla login`, refreshed as needed.
+    /// The ChatGPT login made by `/login` or `odla login`, refreshed as needed.
     ChatGpt(Authenticator),
     ApiKey(String),
     /// The key that is set for a provider, got anew when it is refused.
@@ -170,7 +170,7 @@ fn chatgpt_sign_in_error(error: AuthError) -> ModelError {
     // rig gives missing and expired sign-ins the same message, with directions
     // for an app that has a Settings screen.
     if matches!(&error, AuthError::Message(text) if text.starts_with("ChatGPT sign-in required.")) {
-        return ModelError::fatal("ChatGPT sign-in required. Run `odla login` in a shell, then retry.");
+        return ModelError::fatal("ChatGPT sign-in required. Use /login, or run `odla login` in a shell, then retry.");
     }
     let offline = is_offline(&error);
     let message = format!("Could not check your ChatGPT sign-in: {error}");
@@ -186,20 +186,29 @@ fn no_key(error: anyhow::Error) -> ModelError {
     ModelError::fatal(format!("{error:#}"))
 }
 
-fn authenticator(allow_device_flow: bool, show: impl Fn(DeviceCodePrompt) + Send + Sync + 'static) -> Authenticator {
-    Authenticator::new(
-        AuthSource::OAuth,
-        SealedStore(FileTokenStore::new(paths::auth())),
-        DeviceCodeHandler::new(show),
-        allow_device_flow,
-    )
+type Show = Box<dyn Fn(&str, &str) + Send + Sync>;
+
+/// What shows the page and the code of the sign-in that runs.
+static SHOW: Mutex<Option<Show>> = Mutex::new(None);
+
+/// The same one for all models: it remembers the token until that expires, so with
+/// one each, those in use would go on with the old account after a new sign-in.
+fn chatgpt() -> Authenticator {
+    static SHARED: OnceLock<Authenticator> = OnceLock::new();
+    let show = DeviceCodeHandler::new(|prompt| {
+        if let Some(show) = &*SHOW.lock().unwrap() {
+            show(&prompt.verification_uri, &prompt.user_code);
+        }
+    });
+    // A request does not start a sign-in by itself.
+    SHARED.get_or_init(|| Authenticator::new(AuthSource::OAuth, SealedStore(FileTokenStore::new(paths::auth())), show, false)).clone()
 }
 
 /// Sign in to ChatGPT with a code entered in any browser. `show` gets the page
-/// to open and the code.
+/// to open and the code. The models in use go on with the new sign-in.
 pub async fn login(show: impl Fn(&str, &str) + Send + Sync + 'static) -> anyhow::Result<()> {
-    let auth = authenticator(true, move |prompt| show(&prompt.verification_uri, &prompt.user_code));
-    auth.sign_in_with_device_code(&rig_reqwest::shared()).await?;
+    *SHOW.lock().unwrap() = Some(Box::new(show));
+    chatgpt().sign_in_with_device_code(&rig_reqwest::shared()).await?;
     Ok(())
 }
 
@@ -372,7 +381,7 @@ impl RigClient {
     pub fn from_config(config: &ModelConfig, info: Option<ModelInfo>) -> anyhow::Result<Self> {
         let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
         let auth = if config.provider == "codex" {
-            Auth::ChatGpt(authenticator(false, |_| {}))
+            Auth::ChatGpt(chatgpt())
         } else {
             // Now, so that a missing key is an error before the first request.
             let held = Some(config.api_key(None)?).into();
@@ -802,7 +811,7 @@ mod tests {
     async fn missing_chatgpt_sign_in_points_to_odla_login() {
         let auth = Auth::ChatGpt(Authenticator::new(AuthSource::OAuth, MemoryTokenStore::default(), DeviceCodeHandler::default(), false));
         let error = auth.resolve(&rig_reqwest::shared()).await.unwrap_err();
-        assert_eq!(error.message, "ChatGPT sign-in required. Run `odla login` in a shell, then retry.");
+        assert_eq!(error.message, "ChatGPT sign-in required. Use /login, or run `odla login` in a shell, then retry.");
         assert!(matches!(error.retry, Retry::Never));
     }
 
@@ -836,7 +845,7 @@ mod tests {
         let error = chatgpt_sign_in_error(AuthError::Http(transport));
         assert!(error.message.starts_with("Could not check your ChatGPT sign-in:"));
         assert!(error.message.contains("connection reset"));
-        assert!(!error.message.contains("odla login"));
+        assert!(!error.message.contains("login"));
         assert!(matches!(error.retry, Retry::Soon));
     }
 }

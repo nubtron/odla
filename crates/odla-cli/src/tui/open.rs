@@ -16,6 +16,7 @@ use odla_core::skills;
 
 use crate::{Asked, Setup, context_window, model_infos, not_restored};
 
+use super::run::SignIn;
 use super::{App, Front, approval, dim, home_relative, trust};
 use super::editor::Editor;
 use super::picker::{Picker, ServerAction, ServerRow};
@@ -180,7 +181,7 @@ impl App {
     pub fn server_action(&mut self, row: &ServerRow, action: ServerAction) -> anyhow::Result<()> {
         let server = Arc::clone(self.setup.shared.server(&row.name)?);
         match action {
-            ServerAction::SignIn => self.login = Some(server),
+            ServerAction::SignIn => self.login = Some(SignIn::Server(server)),
             ServerAction::SignOut => {
                 let was = server.logout()?;
                 self.note(if was { "Signed out." } else { "There was no sign-in." }, dim());

@@ -14,6 +14,7 @@ use odla_core::message::Message;
 use odla_core::mcp::Server;
 use odla_core::dialog::WaitReason;
 use odla_core::extension::{is_child, restart_others, startup_wait};
+use odla_core::provider;
 use odla_core::session::Session;
 use odla_core::sys::Signals;
 use tokio::sync::mpsc;
@@ -245,10 +246,10 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                 Err(error) => app.note(&format!("Could not get the clipboard's image: {error:#}"), Style::new().fg(Color::Red)),
             }
         }
-        if let Some(server) = app.login.take() {
-            match sign_in(&mut app, &mut screen, &mut inputs, &mut signals, &server).await? {
+        if let Some(to) = app.login.take() {
+            match sign_in(&mut app, &mut screen, &mut inputs, &mut signals, &to).await? {
                 Waited::Gone => return Ok(()),
-                Waited::Done(Ok(())) => app.note(&format!("Signed in to {}.", server.name), dim()),
+                Waited::Done(Ok(())) => app.note(&format!("Signed in to {}.", to.name()), dim()),
                 Waited::Done(Err(error)) => app.note(&format!("{error:#}"), Style::new().fg(Color::Red)),
                 Waited::Cancelled => app.note("Not signed in.", dim()),
             }
@@ -304,27 +305,54 @@ async fn wait_install(
     })
 }
 
-/// Sign in to a server, opening each page it gives and taking the address it
-/// ends at from what is pasted, until it is done or cancelled as above.
+/// What to sign in to.
+pub enum SignIn {
+    ChatGpt,
+    Server(Arc<Server>),
+}
+
+impl SignIn {
+    fn name(&self) -> &str {
+        match self {
+            Self::ChatGpt => "ChatGPT",
+            Self::Server(server) => &server.name,
+        }
+    }
+}
+
+/// Sign in, opening each page that this gives, until it is done or cancelled as
+/// above. A server takes the address that the page ends at from what is pasted.
 async fn sign_in(
     app: &mut App,
     screen: &mut Screen<Stdout>,
     inputs: &mut Inputs,
     signals: &mut Signals,
-    server: &Arc<Server>,
+    to: &SignIn,
 ) -> anyhow::Result<Waited<anyhow::Result<()>>> {
-    let (page_tx, mut page) = mpsc::unbounded_channel::<String>();
+    // With what to say about it.
+    let (page_tx, mut page) = mpsc::unbounded_channel::<(String, String)>();
     let (paste, mut pasted) = mpsc::unbounded_channel::<String>();
-    let mut show = move |page: &str| drop(page_tx.send(page.to_owned()));
-    let mut login = server.login(&mut show, Box::pin(async move { pasted.recv().await.unwrap_or_default() }));
-    app.note(&format!("Signing in to {}", server.name), dim());
+    let mut show;
+    let mut login = match to {
+        SignIn::ChatGpt => Box::pin(provider::login(move |page, code| {
+            drop(page_tx.send((page.to_owned(), format!("Open {page}\nand enter the code {code}\nEsc cancels."))));
+        })),
+        SignIn::Server(server) => {
+            show = move |page: &str| {
+                let about = format!("Sign in at this page:\n{page}\nIf the browser is on another computer, paste the address that it ends at here.");
+                drop(page_tx.send((page.to_owned(), about)));
+            };
+            server.login(&mut show, Box::pin(async move { pasted.recv().await.unwrap_or_default() }))
+        }
+    };
+    app.note(&format!("Signing in to {}", to.name()), dim());
     Ok(loop {
         app.draw(screen)?;
         tokio::select! {
             result = &mut login => break Waited::Done(result),
-            Some(page) = page.recv() => {
+            Some((page, about)) = page.recv() => {
                 open_page(&page);
-                app.note(&format!("Sign in at this page:\n{page}\nIf the browser is on another computer, paste the address that it ends at here."), Style::new());
+                app.note(&about, Style::new());
             }
             input = inputs.recv() => match input {
                 Some(Ok(Input::Key(key))) if cancels(&key) => break Waited::Cancelled,
