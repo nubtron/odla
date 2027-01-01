@@ -118,6 +118,9 @@
 -- Off unless set: asks before a pull request to any other repository.
 --extensions["pr-guard"] = {allowed = {"me/my-project"}}
 
+-- Off unless set: once the model works in another Git worktree, a relative path no longer writes to this one.
+--extensions["worktree-guard"] = true
+
 --logo = "small" -- Spines without the sunset; "big" (default) includes it where it fits
 
 -- How many of the last messages odla repaints when a session is opened, to scroll back through; older ones are in /log. Two hundred by default.

@@ -187,6 +187,14 @@ mod tests {
     }
 
     #[test]
+    fn the_worktree_guard_is_on_only_when_set() {
+        for (set, on) in [("", false), ("extensions['worktree-guard'] = false", false), ("extensions['worktree-guard'] = true", true)] {
+            let (found, problems) = loaded(set);
+            assert_eq!((found.contains(&"worktree-guard"), problems), (on, vec![]), "{set}");
+        }
+    }
+
+    #[test]
     fn a_bad_provider_colour_turns_only_it_off() {
         assert_eq!(loaded("extensions['provider-colors'] = {openrouter = '#a277d6'}"), (vec!["agents", "triggers", "continuations", "loop-guard", "topic", "recap", "provider-colors", "pane-names", "exit"], vec![]));
         let (found, problems) = loaded("extensions['provider-colors'] = {openrouter = 'red'}");
@@ -198,7 +206,7 @@ mod tests {
     fn the_example_is_valid() {
         let [unchanged, used] = init::example();
         assert_eq!(loaded(&unchanged), (vec!["agents", "triggers", "continuations", "loop-guard", "topic", "recap", "provider-colors", "pane-names", "exit"], vec![]));
-        assert_eq!(loaded(&used), (vec!["agents", "triggers", "topic", "recap", "pr-guard", "provider-colors", "redact", "pane-names"], vec![]));
+        assert_eq!(loaded(&used), (vec!["agents", "triggers", "topic", "recap", "pr-guard", "worktree-guard", "provider-colors", "redact", "pane-names"], vec![]));
     }
 
     #[tokio::test]
