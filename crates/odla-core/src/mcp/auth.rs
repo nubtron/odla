@@ -357,7 +357,14 @@ async fn answer(listener: &TcpListener, callback: &Url, state: &str) -> anyhow::
 
 async fn asked(mut stream: TcpStream, callback: &Url, state: &str) -> anyhow::Result<Option<Url>> {
     let mut line = String::new();
-    BufReader::new(&mut stream).take(16 * 1024).read_line(&mut line).await?;
+    let mut request = BufReader::new(&mut stream).take(16 * 1024);
+    request.read_line(&mut line).await?;
+    // The headers too: closing with some of it unread resets the connection, and the
+    // browser may then show an error instead of our answer.
+    let mut header = String::new();
+    while request.read_line(&mut header).await? > "\r\n".len() {
+        header.clear();
+    }
     let path = line.split(' ').nth(1).unwrap_or_default();
     let answer = callback.join(path).ok().filter(|url| {
         url.origin() == callback.origin() && url.path() == callback.path() && parameter(url, "state").as_deref() == Some(state)
@@ -382,6 +389,25 @@ mod tests {
         assert_eq!(checked_answer(&callback, "s", "/callback?code=c&state=s").unwrap(), whole);
         assert!(checked_answer(&callback, "s", "/callback?code=c&state=other").is_err());
         assert!(checked_answer(&callback, "s", "/callback?code=c").is_err());
+    }
+
+    #[tokio::test]
+    async fn the_browser_is_answered_after_all_it_sends() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let callback: Url = format!("http://{}/callback", listener.local_addr().unwrap()).parse().unwrap();
+        let mut browser = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let talk = async {
+            browser.write_all(b"GET /callback?code=c&state=s HTTP/1.1\r\n").await.unwrap();
+            let early = tokio::time::timeout(std::time::Duration::from_millis(50), browser.read_u8()).await;
+            assert!(early.is_err(), "answered before the headers: {early:?}");
+            browser.write_all(b"host: localhost\r\n\r\n").await.unwrap();
+            let mut page = String::new();
+            browser.read_to_string(&mut page).await.unwrap();
+            page
+        };
+        let (page, answer) = tokio::join!(talk, answer(&listener, &callback, "s"));
+        assert!(page.contains("You can close this page"), "{page}");
+        assert_eq!(parameter(&answer.unwrap(), "code").as_deref(), Some("c"));
     }
 
     #[test]
