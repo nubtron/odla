@@ -48,7 +48,7 @@ use ratatui::text::{Line, Span};
 use odla_core::agent::{Agent, PromptKind};
 use odla_core::message::{Message, ToolCall};
 use odla_core::dialog::Shown as DialogShown;
-use odla_core::session::{Session, TreeNode};
+use odla_core::session::{Session, Summary, TreeNode};
 use odla_core::settings::Settings;
 use odla_core::view::View;
 use tokio::sync::mpsc;
@@ -107,6 +107,28 @@ struct Reload {
     only_ghost: bool,
 }
 
+/// A model switch waiting for the work to stop.
+struct ModelSwitch {
+    name: String,
+    /// Who to tell how it went: an extension, or `None` for the user.
+    tell: Option<mpsc::UnboundedSender<anyhow::Result<()>>>,
+    /// Go on with the work stopped for it, on the new model.
+    go_on: bool,
+}
+
+/// An action waiting for the work to stop, which it replaces or follows.
+enum AfterStop {
+    Model(ModelSwitch),
+    New,
+    Resume(Summary),
+    GoTo(TreeNode),
+    Leave(TreeNode),
+    Retry,
+    /// Restart with the trust that was just changed, and go on; `before` is
+    /// what it was, to put back if the restart fails.
+    TrustRestart { before: Option<bool> },
+}
+
 /// Which of the overlays that take the prompt is in front, in the order they
 /// take the screen and the keys: an extension's dialog first, then leaving
 /// for the tree, then the pickers and questions of our own. Several can be
@@ -155,8 +177,8 @@ struct App {
     /// What was installed, to restart into once this one is free, and whether
     /// a draft goes along: not when another odla asked, unknown to the user.
     restart: Option<(PathBuf, bool)>,
-    /// The model that an extension wants, once the work is done, and who to tell.
-    model: Option<(String, mpsc::UnboundedSender<anyhow::Result<()>>)>,
+    /// An action waiting for the work to stop.
+    after_stop: Option<AfterStop>,
     login: Option<run::SignIn>,
     paste_image: bool,
     /// To sleep now, and whether the user asked for that.
@@ -280,7 +302,7 @@ impl App {
             build: None,
             building: None,
             restart: None,
-            model: None,
+            after_stop: None,
             login: None,
             paste_image: false,
             sleepy: None,
@@ -345,6 +367,11 @@ impl App {
             self.working = Some(Instant::now());
             self.branch = status::branch(&self.setup.cwd);
         }
+    }
+
+    /// Whether work or a `!` command runs, which several commands stop first.
+    fn busy(&self) -> bool {
+        self.working.is_some() || self.shell.is_some()
     }
 
     /// Whether a restart loses nothing: no work, draft or choice. A stashed

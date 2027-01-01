@@ -10,7 +10,7 @@ use odla_core::model::Delta;
 use odla_core::dialog::{Input as DialogInput, Step};
 use odla_core::extension::{ShownReply, woken};
 
-use super::{App, Reload, dialog, dim, reload, status};
+use super::{AfterStop, App, ModelSwitch, Reload, dialog, dim, reload, status};
 use super::conversation::{LINE_CHARS, reply_markdown, report_of, shown};
 use super::text::clean;
 
@@ -122,7 +122,7 @@ impl App {
                 let error = output.is_error;
                 let color = if error { Color::Red } else { Color::Green };
                 self.add_shell(&command, tell, Style::new().fg(color), &output.text, error);
-                self.try_model();
+                self.try_after_stop();
             }
             Event::Retry { attempt, wait, error } => {
                 self.tool_input = None;
@@ -134,6 +134,9 @@ impl App {
                 self.retry(wait, attempt, &error);
             }
             Event::Compacting => {
+                // Also when a compact asked for during work runs after it, with
+                // nothing else showing that it is going on.
+                self.start_working();
                 self.doing = Some(if self.leaving.is_some() { "Summing up the branch" } else { "Summing up the conversation" });
             }
             Event::Left { summary, waiting } => self.left(summary, waiting),
@@ -158,8 +161,8 @@ impl App {
                 self.restart = Some((binary, false));
             }
             Event::SetModel { name, done } => {
-                self.model = Some((name, done));
-                self.try_model();
+                self.after_stop = Some(AfterStop::Model(ModelSwitch { name, tell: Some(done), go_on: false }));
+                self.try_after_stop();
             }
             Event::Status { extension, text: Some(text) } => drop(self.statuses.insert(extension, text)),
             Event::Status { extension, text: None } => drop(self.statuses.remove(extension)),
@@ -215,7 +218,7 @@ impl App {
                     Outcome::Failed(error) => self.note(&error, Style::new().fg(Color::Red)),
                 }
                 self.working = (!self.pending.is_empty()).then(Instant::now);
-                self.try_model();
+                self.try_after_stop();
                 if self.working.is_none() {
                     self.setup.shared.host.foreground_idle();
                     // Give unused heap pages back to Linux while we wait for input.

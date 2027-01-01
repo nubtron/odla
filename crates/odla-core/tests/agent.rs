@@ -605,6 +605,21 @@ async fn compacts_when_asked_and_survives_a_failure() {
     assert_eq!(t.until_idle().await.1, Outcome::Done);
 }
 
+#[tokio::test]
+async fn a_compact_asked_for_during_a_turn_runs_after_it() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut t = start(vec![Step::Wait(release.clone()), Step::Say("SUMMARY")], vec![]);
+    t.agent.send(Command::Prompt("go".into()));
+    t.wait_for_model().await;
+    t.agent.send(Command::Compact);
+    release.notify_one();
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    // The turn is done, and the compact asked for during it runs now.
+    while !matches!(t.agent.next().await.unwrap(), Event::Compacted { .. }) {}
+    assert_eq!(t.until_idle().await.1, Outcome::Done);
+    assert!(matches!(&t.saved()[..], [one] if sums_up(one, "SUMMARY")));
+}
+
 /// As after a change to a model with a smaller context.
 #[tokio::test]
 async fn a_conversation_too_long_to_sum_up_is_made_smaller() {

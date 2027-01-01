@@ -123,13 +123,15 @@ pub enum Command {
     UserWait(Option<WaitReason>),
     /// Set the thinking level for new model requests.
     SetEffort(Effort),
-    /// Sum up the conversation to free context. Ignored during other work.
+    /// Sum up the conversation to free context. Once the work in progress is
+    /// done, if it is still going.
     Compact,
     /// Reply again to what is already there, without a new prompt: what a failed
-    /// or stopped turn still waits for. Ignored during other work.
+    /// or stopped turn still waits for. Once the work in progress is done, if
+    /// it is still going.
     Retry,
     /// Sum up what the conversation has and `TreeNode` has not, to go there with
-    /// [`Event::Left`]. Ignored during other work.
+    /// [`Event::Left`]. Once the work in progress is done, if it is still going.
     Leave(TreeNode),
     /// Stop the work in progress and drop prompts still waiting. What runs in the
     /// background goes on.
@@ -335,7 +337,7 @@ impl Agent {
                 hooks: hooks.clone(),
             }),
             news: Arc::default(),
-            inbox: Arc::new(Mutex::new(Inbox { prompts: VecDeque::new(), ran: Vec::new(), effort: config.effort })),
+            inbox: Arc::new(Mutex::new(Inbox { prompts: VecDeque::new(), ran: Vec::new(), effort: config.effort, task: None })),
             made: Mutex::default(),
             log: Log { path: config.compaction_log.clone(), session: session.id.clone() },
             pending: None,
@@ -474,6 +476,8 @@ struct Inbox {
     /// Commands the user ran, to add to the conversation where that can be done.
     ran: Vec<(Message, Vec<String>)>,
     effort: Effort,
+    /// A task asked for during other work, to run once it is done.
+    task: Option<Task>,
 }
 
 impl Inbox {
@@ -498,8 +502,11 @@ impl Inbox {
                 hooks.set_effort(effort);
             }
             Command::Abort => self.cancel(true, hooks),
+            Command::Compact => self.task = Some(Task::Compact),
+            Command::Retry => self.task = Some(Task::Retry),
+            Command::Leave(node) => self.task = Some(Task::Leave(node)),
             // These are not for the work in progress.
-            Command::Compact | Command::Retry | Command::Leave(_) | Command::Shell { .. } | Command::StopShell => {}
+            Command::Shell { .. } | Command::StopShell => {}
         }
     }
 
@@ -511,6 +518,10 @@ impl Inbox {
     }
 
     fn cancel(&mut self, all: bool, hooks: &Hooks) {
+        if all {
+            // Stopping the work drops what was asked to run after it, too.
+            self.task = None;
+        }
         let mut removed = Vec::new();
         self.prompts.retain_mut(|waiting| {
             if all && waiting.is_result {
@@ -624,6 +635,12 @@ impl Worker {
             loop {
                 if let Err(error) = self.add_ran() {
                     self.emit(Event::Warning(format!("{error:#}")));
+                }
+                // What was asked for during the work before, before new prompts:
+                // a leave carries those over, and a retry answers what is there.
+                if let Some(queued) = self.inbox.lock().unwrap().task.take() {
+                    task = queued;
+                    break;
                 }
                 let waiting = !self.inbox.lock().unwrap().prompts.is_empty();
                 // A prompt may be about the output of the command before it.

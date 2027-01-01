@@ -1,6 +1,6 @@
 //! The interface.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -671,6 +671,165 @@ fn models_are_picked_from_the_settings() {
 }
 
 #[test]
+fn a_model_chosen_while_working_goes_on_with_the_work() {
+    let home = Home::new(PICKER);
+    let term = home.open(&["-e", "low"]);
+    term.keys("preview reply\r");
+    term.shows(&[("PREVIEW-FIRST", 1), ("PREVIEW-SECOND", 1)]);
+    // The picker opens while the reply is still coming, and leaving it stops nothing.
+    term.keys("/model\r");
+    term.shows(&[("openrouter/picker-beta 1M", 1), ("PREVIEW-FIRST", 1)]);
+    term.keys(ESC);
+    term.shows(&[("openrouter/picker-beta", 0), ("PREVIEW-FIRST", 1)]);
+    term.keys("/model\r");
+    term.keys("pkrbt\r");
+    term.shows(&[("Switching to openrouter/picker-beta.", 1)]);
+    home.mock.release("preview");
+    home.idle(&term, 1);
+    term.shows(&[("picker-beta 1M H ·", 1), ("LAST-LINE", 1)]);
+    // Only the new model's reply is in the session, not the stopped one's.
+    assert_eq!(home.logged("PREVIEW-FIRST"), 1);
+    // The same by name, while working again.
+    home.mock.hold("preview");
+    let asked = home.mock.requests().len();
+    term.keys("preview reply\r");
+    term::eventually("the second reply is asked for", || home.mock.requests().len() > asked);
+    term.keys("/model openrouter/picker-alpha\r");
+    term.shows(&[("Switching to openrouter/picker-alpha.", 1)]);
+    home.mock.release("preview");
+    home.idle(&term, 2);
+    term.shows(&[("picker-alpha 257k M ·", 1)]);
+    drop(term);
+    // Without `-m`, as `open` adds one: the session goes on with its last model.
+    let term = Term::spawn(home.command(&["--hide-compact", "-c"]), 100, 24);
+    term.listens();
+    term.shows(&[("picker-alpha 257k M ·", 1)]);
+}
+
+#[test]
+fn a_new_session_can_start_while_working() {
+    let home = show_results();
+    let term = home.open(&[]);
+    term.keys("preview reply\r");
+    term.shows(&[("PREVIEW-FIRST", 1)]);
+    term.keys("/new\r");
+    term.shows(&[("New session once the work stops.", 1), ("New session.", 1)]);
+    assert_eq!(home.logged("PREVIEW-FIRST"), 0);
+    term.keys("hello\r");
+    home.idle(&term, 1);
+    assert_eq!(home.sessions().len(), 2);
+}
+
+#[test]
+fn retry_while_working_replies_again() {
+    let home = show_results();
+    let term = home.open(&[]);
+    term.keys("preview reply\r");
+    term.shows(&[("PREVIEW-FIRST", 1)]);
+    term.keys("/retry\r");
+    term.shows(&[("Stopped.", 1)]);
+    home.mock.release("preview");
+    home.idle(&term, 1);
+    term.shows(&[("LAST-LINE", 1)]);
+    // Only the retried reply is in the session.
+    assert_eq!(home.logged("PREVIEW-FIRST"), 1);
+}
+
+#[test]
+fn compact_runs_after_the_work_it_was_asked_in() {
+    let home = Home::new("show_results = true compaction_model = 'openrouter/odla-compaction-test'");
+    let term = home.open(&[]);
+    term.keys("hello\r");
+    home.idle(&term, 1);
+    term.keys("usetool\r");
+    home.idle(&term, 2);
+    term.keys("preview reply\r");
+    term.shows(&[("PREVIEW-FIRST", 1)]);
+    term.keys("/compact\r");
+    term.shows(&[("Summing up once the work stops.", 1)]);
+    home.mock.release("preview");
+    home.idle(&term, 3);
+    term.shows(&[("Summed up the conversation", 1)]);
+    assert_eq!(home.logged("MOCK-COMPACTION-SUMMARY"), 1);
+}
+
+#[test]
+fn signing_in_waits_for_the_work() {
+    let home = show_results();
+    let term = home.open(&[]);
+    term.keys("preview reply\r");
+    term.shows(&[("PREVIEW-FIRST", 1)]);
+    term.keys("/login\r");
+    term.shows(&[("Signing in to ChatGPT once the work stops.", 1), ("PREVIEW-FIRST", 1)]);
+    home.mock.release("preview");
+    home.idle(&term, 1);
+    term.shows(&[("Signing in to ChatGPT", 2)]);
+    term.keys(ESC);
+}
+
+#[test]
+fn the_tree_can_be_used_while_working() {
+    let home = show_results();
+    let term = home.open(&[]);
+    term.keys("hello\r");
+    home.idle(&term, 1);
+    term.keys("preview reply\r");
+    term.shows(&[("PREVIEW-FIRST", 1)]);
+    term.keys("/tree\r");
+    term.shows(&[("Session tree", 1), ("PREVIEW-FIRST", 1)]);
+    term.keys(&format!("{UP}{UP}{ENTER}"));
+    term.shows(&[("Continuing once the work stops.", 1)]);
+    term.until("back at hello, in the editor", |grid| grid.screen().lines().any(|line| line.trim_end() == "› hello"));
+    assert_eq!(home.logged("PREVIEW-FIRST"), 0);
+    // As well as summing up the branch that is left.
+    term.keys(&ctrl('c'));
+    let asked = home.mock.requests().len();
+    term.keys("preview reply\r");
+    term::eventually("the reply is asked for", || home.mock.requests().len() > asked);
+    term.keys("/tree\r");
+    term.shows(&[("Session tree", 1)]);
+    term.keys(&format!("{UP}{UP}{ALT_ENTER}"));
+    term.shows(&[("The branch you left was summed up.", 1)]);
+    assert_eq!(home.logged("PREVIEW-FIRST"), 0);
+    assert_eq!(home.logged("[Summary of a branch"), 1);
+}
+
+#[test]
+fn a_session_can_be_resumed_while_working() {
+    let home = show_results();
+    let term = home.open(&[]);
+    term.keys("hello\r");
+    home.idle(&term, 1);
+    term.keys("/new\r");
+    term.keys("preview reply\r");
+    term.shows(&[("PREVIEW-FIRST", 1)]);
+    term.keys("/resume\r");
+    term.shows(&[("Resume a session", 1)]);
+    term.keys(&format!("{DOWN}{ENTER}"));
+    term.shows(&[("Resuming once the work stops.", 1)]);
+    term.until("the other session is back", |grid| grid.screen().contains("LAST-LINE"));
+    assert_eq!(home.logged("PREVIEW-FIRST"), 0);
+    term.keys("again\r");
+    home.idle(&term, 2);
+}
+
+#[test]
+fn trust_can_change_while_working() {
+    let home = show_results();
+    let term = home.open(&[]);
+    term.keys("preview reply\r");
+    term.shows(&[("PREVIEW-FIRST", 1)]);
+    term.keys("/trust\r");
+    term.shows(&[("is trusted.", 1)]);
+    term.keys(&format!("{DOWN}{DOWN}{ENTER}"));
+    term.shows(&[("This project is not trusted.", 1)]);
+    home.mock.release("preview");
+    home.idle(&term, 1);
+    term.shows(&[("LAST-LINE", 1)]);
+    assert_eq!(home.logged("PREVIEW-FIRST"), 1);
+}
+
+#[test]
 fn a_session_goes_on_with_its_model() {
     let home = Home::new(PICKER);
     let bare = |arguments: &[&str]| {
@@ -898,9 +1057,15 @@ fn a_chatgpt_sign_in_can_be_cancelled_and_says_why_it_failed() {
     term.shows(&[("Signing in to ChatGPT", 1)]);
     term.keys(ESC);
     term.shows(&[("Not signed in.", 1)]);
-    drop((held, proxy));
+    drop(held);
     term.keys("/login\r");
-    term.shows(&[("Signing in to ChatGPT", 2), ("Connection refused", 1)]);
+    // It says no itself. Once closed, its port could still be open for a moment in a
+    // program that another test starts.
+    let mut refused = proxy.accept().unwrap().0;
+    BufReader::new(&refused).read_line(&mut asked).unwrap();
+    refused.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").unwrap();
+    drop(refused);
+    term.shows(&[("Signing in to ChatGPT", 2), ("unsuccessful", 1)]);
     // It goes on as before.
     term.keys("hello\r");
     home.idle(&term, 1);
