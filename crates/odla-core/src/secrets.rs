@@ -6,9 +6,10 @@
 //! size of what it can store. Provider API keys can be cached there directly.
 //! Using `security` lets the user grant access once, rather than at each build.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Output, Stdio};
-use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use std::sync::{Once, OnceLock};
 
 use anyhow::{Context, anyhow, bail, ensure};
 use aws_lc_rs::aead::{AES_256_GCM, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
@@ -24,6 +25,13 @@ use crate::settings::{Secrets, Settings};
 const SEALED: &str = "sealed:";
 const SERVICE: &str = "odla";
 const ACCOUNT: &str = "sign-ins";
+
+/// How long the keychain may take to answer, and how often it is asked. It
+/// normally answers at once, and a second try covers one still starting, as a
+/// D-Bus-activated daemon at boot. Without a bound, a locked keychain that
+/// nobody can prompt - headless, over SSH - waits for ever and blocks the start.
+const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const KEYCHAIN_ATTEMPTS: usize = 2;
 
 type Key = [u8; 32];
 
@@ -156,17 +164,34 @@ impl ApiKeyCache {
     }
 
     pub(crate) fn get(&self, refused: Option<&str>, fetch: impl FnOnce() -> anyhow::Result<String>) -> anyhow::Result<String> {
-        let stored = lookup_password(Self::SERVICE, &self.0)?.and_then(|password| {
-            String::from_utf8(STANDARD.decode(password.trim_ascii()).ok()?).ok()
-        });
+        // The cache is only an optimisation: a keychain that cannot be asked or
+        // written to - locked, with nobody to prompt headless, or still starting
+        // at boot - is a miss, and the fetched key carries this session.
+        let stored = match lookup_password(Self::SERVICE, &self.0) {
+            Ok(found) => found.and_then(|password| String::from_utf8(STANDARD.decode(password.trim_ascii()).ok()?).ok()),
+            Err(error) => {
+                cache_unavailable(&error);
+                None
+            }
+        };
         cached_or_fetch(stored, refused, fetch, |key| {
             let password = STANDARD.encode(key);
-            let output = store_password(Self::SERVICE, &self.0, &password, true)?;
-            // The interactive command may echo the key in its diagnostics.
-            ensure!(output.status.success(), "the keychain did not store the API key ({})", output.status);
+            match store_password(Self::SERVICE, &self.0, &password, true) {
+                Ok(output) if output.status.success() => {}
+                // The interactive command may echo the key in its diagnostics.
+                Ok(output) => cache_unavailable(&anyhow!("the keychain did not store the API key ({})", output.status)),
+                Err(error) => cache_unavailable(&error),
+            }
             Ok(())
         })
     }
+}
+
+/// Warn once per process that the key cache is unusable. Asked at the start,
+/// before the interface draws, so plain stderr is where the user sees it.
+fn cache_unavailable(error: &anyhow::Error) {
+    static WARNED: Once = Once::new();
+    WARNED.call_once(|| eprintln!("warning: the keychain cache is unavailable ({error:#}); fetching the key instead"));
 }
 
 fn cached_or_fetch(
@@ -191,14 +216,53 @@ fn refused(output: &Output) -> anyhow::Error {
 const OTHERWISE: &str = "set `secrets = \"plain\"` in init.lua to keep sign-ins in plain text";
 
 fn run(program: &str, args: &[&str], input: &str) -> anyhow::Result<Output> {
-    let child = Command::new(program).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
-    let mut child = match child {
+    run_within(program, args, input, KEYCHAIN_TIMEOUT, KEYCHAIN_ATTEMPTS)
+}
+
+fn run_within(program: &str, args: &[&str], input: &str, within: Duration, attempts: usize) -> anyhow::Result<Output> {
+    let mut failure = None;
+    for _ in 0..attempts.max(1) {
+        match run_once(program, args, input, within) {
+            Ok(output) => return Ok(output),
+            Err(error) => failure = Some(error),
+        }
+    }
+    Err(failure.expect("at least one attempt"))
+}
+
+fn run_once(program: &str, args: &[&str], input: &str, within: Duration) -> anyhow::Result<Output> {
+    let mut command = Command::new(program);
+    command.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    crate::sys::process::configure_std(&mut command);
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => bail!("running {program}, to use the keychain: {error}"),
     };
+    // What the command started goes with it if it does not answer in time.
+    let mut group = crate::sys::process::Group::of_std(&child);
     // Why it did not read this is in what it says.
     let _ = child.stdin.take().context("no input")?.write_all(input.as_bytes());
-    Ok(child.wait_with_output()?)
+    let mut stdout = child.stdout.take().context("no output")?;
+    let mut stderr = child.stderr.take().context("no output")?;
+    let deadline = Instant::now() + within;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            drop(group);
+            let _ = child.wait();
+            bail!("{program} did not answer within {} s; the keychain may be locked", within.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // The keychain's answers are short, so nothing filled a pipe on the way.
+    let (mut stdout_bytes, mut stderr_bytes) = (Vec::new(), Vec::new());
+    stdout.read_to_end(&mut stdout_bytes)?;
+    stderr.read_to_end(&mut stderr_bytes)?;
+    // It answered in time, so what it started may go on.
+    group.detach();
+    Ok(Output { status, stdout: stdout_bytes, stderr: stderr_bytes })
 }
 
 /// rig's files, sealed.
@@ -260,6 +324,15 @@ mod tests {
         }
         assert_ne!(ApiKeyCache::new("a", "one").0, ApiKeyCache::new("a", "two").0);
         assert_ne!(ApiKeyCache::new("a", "one").0, ApiKeyCache::new("b", "one").0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_keychain_that_never_answers_is_stopped() {
+        let start = Instant::now();
+        assert!(run_within("sleep", &["5"], "", Duration::from_millis(100), 2).is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(run_within("true", &[], "", Duration::from_secs(5), 1).unwrap().status.success());
     }
 
     #[test]
