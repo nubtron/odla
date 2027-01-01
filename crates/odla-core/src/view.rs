@@ -51,8 +51,9 @@ pub enum Content {
     /// Turns for as long as it is shown. The front end does that, so that nobody
     /// has to send a view again for it.
     Spinner,
-    /// How long ago this was, kept up to date in the same way.
-    Since(SystemTime),
+    /// How long ago this was, kept up to date in the same way. `coarse`
+    /// drops the seconds from it, unless it is under a minute.
+    Since { at: SystemTime, coarse: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,7 +74,12 @@ impl Span {
     }
 
     pub fn since(time: SystemTime, style: Style) -> Self {
-        Self { content: Content::Since(time), style, link: None }
+        Self { content: Content::Since { at: time, coarse: false }, style, link: None }
+    }
+
+    /// [`Self::since`], without seconds to count up by, unless under a minute.
+    pub fn since_coarse(time: SystemTime, style: Style) -> Self {
+        Self { content: Content::Since { at: time, coarse: true }, style, link: None }
     }
 
     /// Make it a link to `page`, which starts with `https://` or `http://`.
@@ -376,7 +382,7 @@ impl View {
             line.0.iter().map(|span| match &span.content {
                 Content::Text(text) => text.clone(),
                 Content::Spinner => "\u{25d0}".to_owned(),
-                Content::Since(_) => String::new(),
+                Content::Since { .. } => String::new(),
             }).collect()
         }
         let mut lines = Vec::new();
