@@ -1,6 +1,6 @@
 //! The interface.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -1057,9 +1057,15 @@ fn a_chatgpt_sign_in_can_be_cancelled_and_says_why_it_failed() {
     term.shows(&[("Signing in to ChatGPT", 1)]);
     term.keys(ESC);
     term.shows(&[("Not signed in.", 1)]);
-    drop((held, proxy));
+    drop(held);
     term.keys("/login\r");
-    term.shows(&[("Signing in to ChatGPT", 2), ("Connection refused", 1)]);
+    // It says no itself. Once closed, its port could still be open for a moment in a
+    // program that another test starts.
+    let mut refused = proxy.accept().unwrap().0;
+    BufReader::new(&refused).read_line(&mut asked).unwrap();
+    refused.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").unwrap();
+    drop(refused);
+    term.shows(&[("Signing in to ChatGPT", 2), ("unsuccessful", 1)]);
     // It goes on as before.
     term.keys("hello\r");
     home.idle(&term, 1);
