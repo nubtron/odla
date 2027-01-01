@@ -96,6 +96,10 @@ pub struct Spec {
     /// Only the user sees what comes of it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quiet: bool,
+    /// What the trigger looks after, so that no other open session does. They see this
+    /// for as long as the trigger is there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<String>,
 }
 
 impl Spec {
@@ -577,7 +581,7 @@ mod tests {
     }
 
     fn watch() -> What {
-        What::Created { spec: Spec { when: When::Watch { script: "ls".into(), every: 5, lua: false, timeout: None, within: None }, allow: None, only_if: None, judging: None, judged: None, prompt: None, run: None, panel: None, quiet: false } }
+        What::Created { spec: Spec { when: When::Watch { script: "ls".into(), every: 5, lua: false, timeout: None, within: None }, allow: None, only_if: None, judging: None, judged: None, prompt: None, run: None, panel: None, quiet: false, claim: None } }
     }
 
     fn due() -> What {

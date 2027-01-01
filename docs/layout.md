@@ -19,6 +19,7 @@
   - `tools`: read, write, edit, glob, bash, `decide`, `ask`, `mcp`, dialogs of scripts (`ui`),
     those about the session, and `run_parallel` to call them from scripts
   - `extension`: compiled-in extensions, shared pane workflows, and the terminal adapter interface
+    - `agents`: messages between open odlas, and in `claims` what each one works on
     - `triggers`: `state` sets and shows them, `tend` is the task of one, `look` runs its
       script, `describe` puts it in words, and `tools` are those of the model
   - `settings`: the rest of `init.lua`

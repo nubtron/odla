@@ -257,6 +257,49 @@ fn one_that_sleeps_reloads_with_the_others() {
     tmux.shows(&other, &[("Reloaded Odla.", 0), ("asleep", 0), ("LAST-LINE", 1)]);
 }
 
+#[test]
+fn a_task_is_claimed_by_one() {
+    let home = Home::new("");
+    home.settings(&format!("show_results = true {}", home.decisions("the-key")));
+    let tmux = Tmux::with(home);
+    let other = two(&tmux);
+    let claim = |pane: &str, task: &str| tmux.say(pane, &format!("lua:print(pcall(claim, {{task = \"{task}\"}}))"));
+    let trigger = |pane: &str, name: &str| tmux.say(pane, &format!("lua:print(pcall(trigger, \"{name}\", {{at = \"+90m\", prompt = \"Look\", claim = \"yes, watch it\"}}))"));
+    claim(&other, "Port the parser");
+    tmux.shows(&other, &[("Claimed.", 2)]);
+    tmux.replied(&other, 1);
+
+    // The mock says that what has a "yes" is the same.
+    claim(MAIN, "yes, the parser");
+    tmux.shows(MAIN, &[("Not claimed, as another session has it:", 2), (&format!("- Port the parser: pane {other}, session "), 2)]);
+    tmux.replied(MAIN, 1);
+    trigger(MAIN, "ci");
+    tmux.shows(MAIN, &[("the trigger was not set", 2), ("• ci ", 0)]);
+    tmux.replied(MAIN, 2);
+
+    // It is kept over a sleep.
+    tmux.say(&other, "/sleep");
+    tmux.shows(&other, &[(" · asleep", 1)]);
+    tmux.say(MAIN, "/agents");
+    tmux.shows(MAIN, &[("· claimed: Port the parser", 1)]);
+    tmux.keys(&other, &["Space"]);
+    tmux.shows(&other, &[(" · asleep", 0)]);
+    tmux.keys(&other, &["BSpace"]);
+    tmux.say(&other, "/claim release");
+    tmux.shows(&other, &[("Released: Port the parser", 1)]);
+
+    trigger(MAIN, "ci");
+    tmux.shows(MAIN, &[("The trigger `ci` is set.", 2)]);
+    tmux.replied(MAIN, 3);
+    claim(&other, "another thing, yes");
+    tmux.shows(&other, &[("- yes, watch it (trigger `ci`): pane %0, session ", 2)]);
+    tmux.replied(&other, 2);
+    tmux.say(MAIN, "/triggers delete ci");
+    tmux.shows(MAIN, &[("• ci ", 0)]);
+    claim(&other, "another thing, yes");
+    tmux.shows(&other, &[("Claimed.", 4)]);
+}
+
 fn arguments(pid: &str) -> String {
     String::from_utf8_lossy(&Command::new("ps").args(["-ww", "-o", "args=", "-p", pid]).output().unwrap().stdout).into_owned()
 }

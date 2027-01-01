@@ -1033,7 +1033,7 @@ async fn a_failure_check_sees_how_long_it_has_waited() {
 }
 
 fn script(when: When, prompt: &str) -> Spec {
-    Spec { when, allow: None, only_if: None, judging: None, judged: None, prompt: Some(prompt.into()), run: None, panel: None, quiet: false }
+    Spec { when, allow: None, only_if: None, judging: None, judged: None, prompt: Some(prompt.into()), run: None, panel: None, quiet: false, claim: None }
 }
 
 #[tokio::test]

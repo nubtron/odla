@@ -122,16 +122,16 @@ impl Extension for WorktreeGuard {
     }
 }
 
-struct Worktree {
+pub(super) struct Worktree {
     root: PathBuf,
     /// The Git directory that all worktrees of a repository share.
-    repository: PathBuf,
+    pub(super) repository: PathBuf,
 }
 
 impl Worktree {
     /// The one that `path` is in, which need not exist. Reads Git's files, as this is
     /// asked before every change of a file.
-    fn of(path: &Path) -> Option<Self> {
+    pub(super) fn of(path: &Path) -> Option<Self> {
         // First without links and `..`, which can lead out of the directory they are in.
         let real = path.ancestors().find_map(|parent| parent.canonicalize().ok())?;
         let root = real.ancestors().find(|parent| parent.join(".git").exists())?.to_owned();

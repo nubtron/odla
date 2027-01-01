@@ -187,6 +187,12 @@ impl Triggers {
         self.0.delete(&name, &host.named(NAME))
     }
 
+    /// What is claimed by which trigger.
+    pub(super) fn claims(&self) -> Vec<(String, String)> {
+        let now = self.0.now.lock().unwrap();
+        now.all.iter().filter_map(|(name, trigger)| Some((name.clone(), trigger.spec.claim.clone()?))).collect()
+    }
+
     /// All of the session.
     pub fn list(&self) -> Vec<Info> {
         let now = self.0.now.lock().unwrap();

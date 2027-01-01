@@ -9,7 +9,7 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::super::Host;
+use super::super::{Agents, Claimed, Host};
 use crate::tools::{Tool, ToolCtx, ToolOutput, ToolSpec, parse, argument, ui};
 use crate::view::View;
 use super::filter::OnlyIf;
@@ -45,6 +45,7 @@ pub struct Args {
     panel: Option<String>,
     #[serde(default)]
     quiet: bool,
+    claim: Option<String>,
 }
 
 impl Args {
@@ -94,7 +95,7 @@ impl Args {
         ensure!(self.at.is_some() || self.tz.is_none(), "`tz` is for `at`");
         ensure!(self.watch.is_some() || !self.lua, "`lua` is for `watch`");
         let only_if = self.only_if.clone().filter(|filter| !matches!(filter, OnlyIf::Plain(ask) if ask.trim() == ALWAYS));
-        let spec = Spec { when, allow: self.allow.clone(), only_if, judging: self.judging, judged: self.judged, prompt: self.prompt.clone(), run: self.run.clone(), panel: self.panel.clone(), quiet: self.quiet };
+        let spec = Spec { when, allow: self.allow.clone(), only_if, judging: self.judging, judged: self.judged, prompt: self.prompt.clone(), run: self.run.clone(), panel: self.panel.clone(), quiet: self.quiet, claim: self.claim.clone() };
         spec.check()?;
         Ok(spec)
     }
@@ -116,9 +117,19 @@ impl Create {
         }
         let set = async {
             state.agree(&name, Some(&spec), host).await?;
-            state.set(&name, &spec, &ctx.cwd, host).await
+            let (_asking, note) = match (&spec.claim, host.extension::<Agents>()) {
+                (Some(task), Some(agents)) => match agents.claim(host, task).await? {
+                    Claimed::Free { asking, note } => (Some(asking), note),
+                    Claimed::Taken(by) => bail!(
+                        "the trigger was not set, as another session has claimed this:\n{by}\nTell the user who has it. If yours is \
+                         about something else after all, or the user wants both, set it without `claim`"
+                    ),
+                },
+                _ => (None, None),
+            };
+            anyhow::Ok((state.set(&name, &spec, &ctx.cwd, host).await?, note))
         };
-        let Outset { replaced, known, found, next } = tokio::select! {
+        let (Outset { replaced, known, found, next }, note) = tokio::select! {
             set = set => set?,
             () = ctx.cancel.cancelled() => bail!("cancelled"),
         };
@@ -130,13 +141,14 @@ impl Create {
         let next = next.map(|time| format!(" It fires next on {}{tz}.", time.to_zoned_datetime(zone).strftime("%a %-d %b at %H:%M")));
         let known = known.map(|known| format!(" It prints {known} line{} now, which it knows from now on.", if known == 1 { "" } else { "s" }));
         Ok(format!(
-            "The trigger `{name}` is {}.{}{}{found} {}; end your turn when there is nothing else to do.",
+            "The trigger `{name}` is {}.{}{}{found} {}; end your turn when there is nothing else to do.{}",
             if replaced { "changed" } else { "set" }, next.unwrap_or_default(), known.unwrap_or_default(),
             match &spec {
                 Spec { quiet: true, .. } => "Only the user sees what comes, you are not told",
                 Spec { run: Some(_), .. } => "You will be told only if the command fails",
                 _ => "You will be told",
-            }
+            },
+            note.map(|note| format!("\n\nAbout its claim: {note}\nIf one is the same, delete this trigger and tell the user who has it.")).unwrap_or_default()
         ))
     }
 }
@@ -266,6 +278,11 @@ impl Tool for Create {
                                         Tool calls go through the extensions' hooks as a script's do, and are not shown in the conversation", ui::GUIDE_PATH)
                     },
                     "quiet": {"type": "boolean", "description": "With `wait_for` or `watch`: only show the panel, and never tell you, for when the user just wants to see it"},
+                    "claim": {
+                        "type": "string",
+                        "description": "What you look after with this, in a sentence, such as `new comments on PR 42 of owner/repo`, if no other \
+                                        open session should do it too. The trigger is not set if one has claimed the same, and the claim ends with it"
+                    },
                     "prompt": {"type": "string", "description": "What to tell you to do then"},
                     "run": {
                         "type": "string",

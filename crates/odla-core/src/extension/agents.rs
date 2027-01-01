@@ -3,6 +3,8 @@
 //! that the message arrived. Nothing is kept in files. A terminal adapter is optional,
 //! but the id of a pane is an address.
 
+mod claims;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind};
@@ -20,7 +22,7 @@ use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OnceCell, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -35,6 +37,8 @@ use crate::tools::{MAX_BYTES, Tool, ToolCtx, ToolOutput, ToolSpec, fit, parse, a
 use crate::session::{self, Session};
 use crate::paths;
 use crate::view::View;
+use crate::decision::DecisionModel;
+pub use claims::{Asking, Claim, Claimed};
 
 pub const NAME: &str = "agents";
 
@@ -161,6 +165,9 @@ pub struct Peer {
     pub waiting: Option<WaitReason>,
     /// The start of the last prompt.
     pub about: String,
+    /// What it works on or looks after, and no other should.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub claims: Vec<Claim>,
     /// Whether it started this one.
     #[serde(skip)]
     pub parent: bool,
@@ -250,6 +257,10 @@ struct Now {
     turn: Option<bool>,
     /// The user went on in the pane of this child, so it stays open.
     by_user: bool,
+    /// The task that this session has claimed.
+    claim: Option<String>,
+    /// What it looks into claiming.
+    asking: Option<Claim>,
 }
 
 impl Now {
@@ -287,6 +298,10 @@ struct State {
     now: Mutex<Now>,
     /// Held while one is opened again, so that two messages do not open it twice.
     opening: tokio::sync::Mutex<()>,
+    /// Held while one thing is claimed.
+    claiming: Arc<tokio::sync::Mutex<()>>,
+    /// Kept, as the command that gets its key may ask the user.
+    judge: OnceCell<DecisionModel>,
 }
 
 /// For other extensions, from [`Host::extension`].
@@ -353,6 +368,8 @@ pub fn load(loader: &Loader) -> anyhow::Result<Option<Arc<dyn Extension>>> {
             mcp: paths::mcp(),
             now: Mutex::default(),
             opening: Default::default(),
+            claiming: Default::default(),
+            judge: OnceCell::new(),
         }))) as _
     }))
 }
@@ -364,14 +381,26 @@ impl Extension for Agents {
     }
 
     fn tools(&self, host: &Host) -> Vec<Arc<dyn Tool>> {
-        vec![Arc::new(List(Arc::clone(&self.0))), Arc::new(Send(Arc::clone(&self.0), host.clone()))]
+        let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(List(Arc::clone(&self.0))), Arc::new(Send(Arc::clone(&self.0), host.clone()))];
+        // Another agent works on what the one that started it has claimed. One with a copy
+        // of the conversation has the same tools, for the cache, so there the call fails.
+        if !started_by_another() {
+            tools.push(Arc::new(claims::Tell(Arc::clone(&self.0), host.clone())));
+        }
+        tools
     }
 
     fn commands(&self) -> &'static [CommandSpec] {
-        &[CommandSpec { name: "agents", about: "List the odlas that are open" }]
+        &[
+            CommandSpec { name: "agents", about: "List the odlas that are open" },
+            CommandSpec { name: "claim", about: "Show the task this session has claimed, or release it" },
+        ]
     }
 
-    async fn command(&self, _: &str, arguments: &str, _: &Host) -> anyhow::Result<String> {
+    async fn command(&self, name: &str, arguments: &str, host: &Host) -> anyhow::Result<String> {
+        if name == "claim" {
+            return self.0.claim_command(arguments, host);
+        }
         ensure!(arguments.is_empty(), "Use /agents without arguments.");
         Ok(self.0.list().await)
     }
@@ -380,6 +409,7 @@ impl Extension for Agents {
         let mut now = self.0.now.lock().unwrap();
         if now.me.session != session_id {
             let workspace = host.terminal_workspace();
+            let claim = host.session().and_then(|(_, file)| claims::saved(&file));
             let me = Peer {
                 session: session_id.into(),
                 cwd: cwd.into(),
@@ -387,7 +417,7 @@ impl Extension for Agents {
                 pane_instance: workspace.as_ref().map(|workspace| workspace.instance().into()),
                 ..Peer::default()
             };
-            *now = Now { me, listening: now.listening.take(), started: now.started, ..Now::default() };
+            *now = Now { me, listening: now.listening.take(), started: now.started, claim, ..Now::default() };
         }
         // Such as after `/reload`.
         now.started |= host.session().is_some_and(|(_, file)| file.exists());
@@ -720,7 +750,7 @@ impl State {
     }
 
     fn peer(&self, host: &Host) -> Reply {
-        Reply::Peer(Peer { waiting: host.user_wait(), model: host.state().model, ..self.me() })
+        Reply::Peer(Peer { waiting: host.user_wait(), model: host.state().model, claims: self.claims(host), ..self.me() })
     }
 
     fn is_parent(&self, peer: &Peer) -> bool {
@@ -908,8 +938,9 @@ fn listed(peers: &[Peer]) -> String {
         let parent = if peer.parent { " · your parent" } else { "" };
         let about = if peer.about.is_empty() { String::new() } else { format!(" · last asked: {}", peer.about) };
         let doing = peer.doing.as_deref().filter(|doing| !doing.is_empty()).map_or_else(String::new, |doing| format!(" · {doing}"));
+        let claims: String = peer.claims.iter().filter(|claim| claim.asking.is_none()).map(|claim| format!(" · claimed: {}", claim.describe())).collect();
         format!(
-            "{:<panes$} · {:<sessions$} · {:<state_width$} · {}{parent}{about}{doing}",
+            "{:<panes$} · {:<sessions$} · {:<state_width$} · {}{parent}{about}{doing}{claims}",
             pane(peer),
             session(peer),
             state,
@@ -979,7 +1010,7 @@ impl Tool for List {
             name: NAME.into(),
             description: "List the other agents like you that are open on this computer, a line for each: pane, \
                           session, whether it is working (and for how long, and the call it runs), idle or waiting \
-                          for the user, directory, and what its user last asked."
+                          for the user, directory, what its user last asked, and what it claimed."
                 .into(),
             parameters: json!({"type": "object", "properties": {}}),
         }
@@ -1111,6 +1142,8 @@ mod tests {
             mcp: dir.join("mcp.json"),
             now: Mutex::default(),
             opening: Default::default(),
+            claiming: Default::default(),
+            judge: OnceCell::new(),
         }));
         agents.session_start(session, dir, &host);
         One { agents, host, commands, _links: (command_tx, event_tx), events }
@@ -1290,6 +1323,62 @@ mod tests {
         child.agents.send(&child.host.named("watcher"), "parent", "news", Delivery::Steer).await.unwrap();
         let text = parent.woken().await;
         assert!(text.contains("of another agent (session b, in ") && text.contains("It needs no answer."), "{text}");
+    }
+
+    impl One {
+        async fn claim(&self, arguments: Value) -> ToolOutput {
+            let ctx = ToolCtx { cwd: "/".into(), env: Default::default(), cancel: CancellationToken::new(), whole: false, printed: Default::default() };
+            claims::Tell(Arc::clone(&self.agents.0), self.host.clone()).run(arguments, &ctx).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_claim_keeps_others_from_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (one(dir.path(), pids().0, "a", None), one(dir.path(), pids().1, "b", None));
+        assert_eq!(a.claim(json!({"task": "Fix  the parser"})).await, ToolOutput::ok("Claimed."));
+        let taken = b.claim(json!({"task": "fix the parser"})).await;
+        assert!(taken.is_error && taken.text.contains("- Fix the parser: session a, in "), "{}", taken.text);
+        assert!(b.agents.0.claims(&b.host).is_empty());
+        // Without a decision model, the model compares them.
+        let other = b.claim(json!({"task": "Write the docs"})).await;
+        assert!(!other.is_error && other.text.contains("no `decision_model`") && other.text.contains("- Fix the parser: "), "{}", other.text);
+        assert!(a.agents.0.list().await.ends_with(" · claimed: Write the docs"));
+
+        // It is there again when the session is, and not in another.
+        let c = one(&dir.path().join("c"), pids().1, "c", None);
+        b.agents.session_start("c", dir.path(), &c.host);
+        assert!(b.agents.0.claims(&b.host).is_empty());
+        b.agents.session_start("b", dir.path(), &b.host);
+        assert_eq!(b.agents.0.claims(&b.host)[0].task, "Write the docs");
+
+        assert_eq!(a.claim(json!({})).await, ToolOutput::ok("Released: Fix the parser"));
+        assert!(!dir.path().join("a.claim").exists());
+        assert!(!b.claim(json!({"task": "fix the parser"})).await.is_error);
+        assert!(!a.claim(json!({"task": "fix the parser", "anyway": true})).await.is_error);
+        assert!(a.claim(json!({"task": " "})).await.is_error);
+        let child = one(&dir.path().join("d"), pids().1, "d", Some("a"));
+        assert!(child.claim(json!({"task": "fix the parser"})).await.text.contains("without a claim of your own"));
+    }
+
+    #[tokio::test]
+    async fn of_two_that_claim_at_once_the_first_gets_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (one(dir.path(), pids().0, "a", None), one(dir.path(), pids().1, "b", None));
+        let first = a.agents.claim(&a.host, "x").await.unwrap();
+        assert!(matches!(first, Claimed::Free { note: None, .. }));
+        assert!(matches!(b.agents.claim(&b.host, "x").await.unwrap(), Claimed::Taken(_)));
+        // One that asked later does not keep the first from it.
+        drop(first);
+        let later = SystemTime::now() + Duration::from_secs(60);
+        b.agents.0.now.lock().unwrap().asking = Some(Claim { task: "x".into(), trigger: None, asking: Some(later) });
+        assert!(matches!(a.agents.claim(&a.host, "x").await.unwrap(), Claimed::Free { .. }));
+        b.agents.0.now.lock().unwrap().asking = None;
+        for _ in 0..10 {
+            let (one, two) = tokio::join!(a.agents.claim(&a.host, "y"), b.agents.claim(&b.host, "y"));
+            let free = [one, two].iter().filter(|got| matches!(got, Ok(Claimed::Free { .. }))).count();
+            assert_eq!(free, 1);
+        }
     }
 
     #[tokio::test]
