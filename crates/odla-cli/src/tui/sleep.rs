@@ -142,6 +142,12 @@ impl App {
             self.event(event.context("the agent stopped unexpectedly")?);
             return Ok(());
         }
+        // From here on nothing more may be taken from the terminal: pausing
+        // the reader hands over all it had read, so a key taken before is
+        // seen just below, and one typed after waits in the terminal for
+        // odla-ghost. The guard resumes the reader if this odla goes on
+        // instead; it is never dropped when the exec below replaces it.
+        let _paused = inputs.pause().await;
         if let Ok(input) = inputs.try_recv() {
             return self.input(input?);
         }

@@ -117,6 +117,20 @@ fn the_session_stays_locked() {
 }
 
 #[test]
+fn keys_typed_while_falling_asleep_are_not_lost() {
+    let (_home, term) = talked("");
+    term.keys("/sleep\r");
+    term.shows(&[(" · asleep", 1)]);
+    // Typed while it is falling asleep and while the ghost waits: keys read
+    // there must not be lost when odla is replaced by the ghost.
+    for typed in "asleep-keys-stay".chars() {
+        term.keys(&typed.to_string());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    term.shows(&[("› asleep-keys-stay", 1)]);
+}
+
+#[test]
 fn it_sleeps_by_itself_also_with_a_draft() {
     let (_home, term) = talked("sleep_after = 0.01");
     eventually("it sleeps", || is_ghost(&term));
