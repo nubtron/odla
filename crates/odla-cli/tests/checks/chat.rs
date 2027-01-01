@@ -705,6 +705,129 @@ fn a_model_chosen_while_working_goes_on_with_the_work() {
 }
 
 #[test]
+fn a_new_session_can_start_while_working() {
+    let home = show_results();
+    let term = home.open(&[]);
+    term.keys("preview reply\r");
+    term.shows(&[("PREVIEW-FIRST", 1)]);
+    term.keys("/new\r");
+    term.shows(&[("New session once the work stops.", 1), ("New session.", 1)]);
+    assert_eq!(home.logged("PREVIEW-FIRST"), 0);
+    term.keys("hello\r");
+    home.idle(&term, 1);
+    assert_eq!(home.sessions().len(), 2);
+}
+
+#[test]
+fn retry_while_working_replies_again() {
+    let home = show_results();
+    let term = home.open(&[]);
+    term.keys("preview reply\r");
+    term.shows(&[("PREVIEW-FIRST", 1)]);
+    term.keys("/retry\r");
+    term.shows(&[("Stopped.", 1)]);
+    home.mock.release("preview");
+    home.idle(&term, 1);
+    term.shows(&[("LAST-LINE", 1)]);
+    // Only the retried reply is in the session.
+    assert_eq!(home.logged("PREVIEW-FIRST"), 1);
+}
+
+#[test]
+fn compact_runs_after_the_work_it_was_asked_in() {
+    let home = Home::new("show_results = true compaction_model = 'openrouter/odla-compaction-test'");
+    let term = home.open(&[]);
+    term.keys("hello\r");
+    home.idle(&term, 1);
+    term.keys("usetool\r");
+    home.idle(&term, 2);
+    term.keys("preview reply\r");
+    term.shows(&[("PREVIEW-FIRST", 1)]);
+    term.keys("/compact\r");
+    term.shows(&[("Summing up once the work stops.", 1)]);
+    home.mock.release("preview");
+    home.idle(&term, 3);
+    term.shows(&[("Summed up the conversation", 1)]);
+    assert_eq!(home.logged("MOCK-COMPACTION-SUMMARY"), 1);
+}
+
+#[test]
+fn signing_in_waits_for_the_work() {
+    let home = show_results();
+    let term = home.open(&[]);
+    term.keys("preview reply\r");
+    term.shows(&[("PREVIEW-FIRST", 1)]);
+    term.keys("/login\r");
+    term.shows(&[("Signing in to ChatGPT once the work stops.", 1), ("PREVIEW-FIRST", 1)]);
+    home.mock.release("preview");
+    home.idle(&term, 1);
+    term.shows(&[("Signing in to ChatGPT", 2)]);
+    term.keys(ESC);
+}
+
+#[test]
+fn the_tree_can_be_used_while_working() {
+    let home = show_results();
+    let term = home.open(&[]);
+    term.keys("hello\r");
+    home.idle(&term, 1);
+    term.keys("preview reply\r");
+    term.shows(&[("PREVIEW-FIRST", 1)]);
+    term.keys("/tree\r");
+    term.shows(&[("Session tree", 1), ("PREVIEW-FIRST", 1)]);
+    term.keys(&format!("{UP}{UP}{ENTER}"));
+    term.shows(&[("Continuing once the work stops.", 1)]);
+    term.until("back at hello, in the editor", |grid| grid.screen().lines().any(|line| line.trim_end() == "› hello"));
+    assert_eq!(home.logged("PREVIEW-FIRST"), 0);
+    // As well as summing up the branch that is left.
+    term.keys(&ctrl('c'));
+    let asked = home.mock.requests().len();
+    term.keys("preview reply\r");
+    term::eventually("the reply is asked for", || home.mock.requests().len() > asked);
+    term.keys("/tree\r");
+    term.shows(&[("Session tree", 1)]);
+    term.keys(&format!("{UP}{UP}{ALT_ENTER}"));
+    term.shows(&[("The branch you left was summed up.", 1)]);
+    assert_eq!(home.logged("PREVIEW-FIRST"), 0);
+    assert_eq!(home.logged("[Summary of a branch"), 1);
+}
+
+#[test]
+fn a_session_can_be_resumed_while_working() {
+    let home = show_results();
+    let term = home.open(&[]);
+    term.keys("hello\r");
+    home.idle(&term, 1);
+    term.keys("/new\r");
+    term.keys("preview reply\r");
+    term.shows(&[("PREVIEW-FIRST", 1)]);
+    term.keys("/resume\r");
+    term.shows(&[("Resume a session", 1)]);
+    term.keys(&format!("{DOWN}{ENTER}"));
+    term.shows(&[("Resuming once the work stops.", 1)]);
+    term.until("the other session is back", |grid| grid.screen().contains("LAST-LINE"));
+    assert_eq!(home.logged("PREVIEW-FIRST"), 0);
+    term.keys("again\r");
+    home.idle(&term, 2);
+}
+
+#[test]
+fn trust_can_change_while_working() {
+    let home = show_results();
+    let term = home.open(&[]);
+    term.keys("preview reply\r");
+    term.shows(&[("PREVIEW-FIRST", 1)]);
+    term.keys("/trust\r");
+    term.shows(&[("is trusted.", 1)]);
+    term.keys(&format!("{DOWN}{DOWN}{ENTER}"));
+    term.shows(&[("This project is not trusted.", 1)]);
+    home.mock.release("preview");
+    home.idle(&term, 1);
+    term.shows(&[("LAST-LINE", 1)]);
+    assert_eq!(home.logged("PREVIEW-FIRST"), 1);
+}
+
+#[test]
 fn a_session_goes_on_with_its_model() {
     let home = Home::new(PICKER);
     let bare = |arguments: &[&str]| {

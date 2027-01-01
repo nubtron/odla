@@ -10,10 +10,10 @@ use ratatui::style::{Color, Style};
 use odla_core::agent::{Command, PromptKind};
 use odla_core::model::Effort;
 use odla_core::dialog::Input as DialogInput;
-use odla_core::session::{InUse, Session};
+use odla_core::session::Session;
 use odla_core::skills;
 
-use super::{App, Front, dialog, dim};
+use super::{AfterStop, App, Front, dialog, dim};
 use super::answers::Answers;
 use super::commands::NO_EFFORT;
 use super::keys::{Action, Binding};
@@ -441,6 +441,13 @@ impl App {
         if self.setup.trust == before {
             return;
         }
+        if self.busy() {
+            // Restart once the work has stopped, and go on with it there.
+            self.stop_for(AfterStop::TrustRestart { before });
+            self.note(if self.setup.trusted() { "This project is trusted." } else { "This project is not trusted." }, dim());
+            self.show_context(true, true);
+            return;
+        }
         // The system prompt has the instructions and skills.
         if let Err(error) = Self::agent_config(&self.setup).and_then(|config| self.restart(config).map(|_| ())) {
             self.setup.trust = before;
@@ -485,19 +492,29 @@ impl App {
                 let Some(choice) = picker.selected() else { return };
                 self.picker = None;
                 let result = match choice {
-                    Choice::Session(chosen) => match Session::open(&chosen.path) {
-                        Err(error) if error.is::<InUse>() => {
-                            self.picker = Some(Picker::in_use(chosen));
+                    Choice::Session(chosen) => {
+                        if self.busy() {
+                            self.stop_for(AfterStop::Resume(chosen));
+                            self.note("Resuming once the work stops.", dim());
                             Ok(())
+                        } else {
+                            self.resume_summary(chosen)
                         }
-                        opened => opened.and_then(|(session, history)| self.resume(session, history)),
-                    },
+                    }
                     Choice::Leave => Ok(()),
                     Choice::Fork(session) => Session::copy(&session.path, &self.setup.cwd)
                         .and_then(|copy| Session::open(&copy))
                         .and_then(|(session, history)| self.resume(session, history)),
                     Choice::Model { name, .. } => self.switch_model(&name),
-                    Choice::Node(node, _) => self.go_to(node, None),
+                    Choice::Node(node, _) => {
+                        if self.busy() {
+                            self.stop_for(AfterStop::GoTo(node));
+                            self.note("Continuing once the work stops.", dim());
+                            Ok(())
+                        } else {
+                            self.go_to(node, None)
+                        }
+                    }
                     Choice::Server(row) => {
                         self.picker = Some(Picker::server_actions(&row));
                         Ok(())
@@ -511,13 +528,13 @@ impl App {
             (KeyCode::Enter, KeyModifiers::ALT) => {
                 let Some(Choice::Node(node, _)) = picker.selected() else { return };
                 self.picker = None;
-                // An extension may have started it while the tree was open.
-                if self.working.is_some() {
-                    return self.note("Stop the work first, with Esc.", Style::new().fg(Color::Red));
-                }
                 self.leaving = Some(node.clone());
-                self.agent.send(Command::Leave(node));
-                self.start_working();
+                if self.busy() {
+                    self.stop_for(AfterStop::Leave(node));
+                } else {
+                    self.agent.send(Command::Leave(node));
+                    self.start_working();
+                }
             }
             _ => picker.key(key),
         }

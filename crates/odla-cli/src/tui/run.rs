@@ -148,7 +148,8 @@ pub async fn run(mut setup: Setup, start: Start, prompt: Option<String>, draft: 
                 Err(error) => app.note(&format!("Could not get the clipboard's image: {error:#}"), Style::new().fg(Color::Red)),
             }
         }
-        if let Some(to) = app.login.take() {
+        // Signing in waits until no work or `!` command runs: it takes the prompt.
+        if !app.busy() && let Some(to) = app.login.take() {
             match sign_in(&mut app, &mut screen, &mut inputs, &mut signals, &to).await? {
                 Waited::Gone => return Ok(()),
                 Waited::Done(Ok(())) => app.note(&format!("Signed in to {}.", to.name()), dim()),
@@ -351,7 +352,7 @@ pub enum SignIn {
 }
 
 impl SignIn {
-    fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         match self {
             Self::ChatGpt => "ChatGPT",
             Self::Server(server) => &server.name,

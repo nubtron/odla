@@ -11,13 +11,13 @@ use odla_core::model::Effort;
 use odla_core::config::{Config, ModelConfig};
 use odla_core::context;
 use odla_core::dialog::WaitReason;
-use odla_core::session::{Session, TreeNode, branch_message};
+use odla_core::session::{InUse, Session, Summary, TreeNode, branch_message};
 use odla_core::skills;
 
 use crate::{Asked, Setup, context_window, model_infos, not_restored};
 
 use super::run::SignIn;
-use super::{App, Front, ModelSwitch, approval, dim, home_relative, trust};
+use super::{App, AfterStop, Front, ModelSwitch, approval, dim, home_relative, trust};
 use super::editor::Editor;
 use super::picker::{Picker, ServerAction, ServerRow};
 use super::printed::Item;
@@ -27,7 +27,7 @@ use super::text::clean;
 impl App {
     pub fn open(&mut self, config: odla_core::agent::Config, session: Session, history: Vec<Message>) {
         // What extensions do belongs to the session that is left.
-        self.model = None;
+        self.after_stop = None;
         self.setup.shared.host.stop();
         self.statuses.clear();
         self.reply_shown.clear();
@@ -73,6 +73,38 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// Start a new session, leaving this one.
+    pub fn start_new(&mut self) -> anyhow::Result<()> {
+        self.open(Self::agent_config(&self.setup)?, self.setup.new_session(), Vec::new());
+        self.separator("New session.");
+        self.logo(true);
+        self.show_context(true, true);
+        Ok(())
+    }
+
+    /// Go on with the session `chosen`, or show what can be done instead when
+    /// another odla has it open.
+    pub fn resume_summary(&mut self, chosen: Summary) -> anyhow::Result<()> {
+        match Session::open(&chosen.path) {
+            Err(error) if error.is::<InUse>() => {
+                self.picker = Some(Picker::in_use(chosen));
+                Ok(())
+            }
+            opened => opened.and_then(|(session, history)| self.resume(session, history)),
+        }
+    }
+
+    /// Stop the work and a running `!` command, to do `action` once stopped.
+    pub fn stop_for(&mut self, action: AfterStop) {
+        self.after_stop = Some(action);
+        if self.shell.is_some() {
+            self.agent.send(Command::StopShell);
+        }
+        if self.working.is_some() {
+            self.agent.send(Command::Abort);
+        }
     }
 
     /// The same with another model.
@@ -181,7 +213,7 @@ impl App {
     pub fn server_action(&mut self, row: &ServerRow, action: ServerAction) -> anyhow::Result<()> {
         let server = Arc::clone(self.setup.shared.server(&row.name)?);
         match action {
-            ServerAction::SignIn => self.login = Some(SignIn::Server(server)),
+            ServerAction::SignIn => self.queue_login(SignIn::Server(server)),
             ServerAction::SignOut => {
                 let was = server.logout()?;
                 self.note(if was { "Signed out." } else { "There was no sign-in." }, dim());
@@ -240,19 +272,13 @@ impl App {
     /// Switch to `name`: at once when idle, else by stopping the work and
     /// going on with it on the new model, as soon as that has stopped.
     pub fn switch_model(&mut self, name: &str) -> anyhow::Result<()> {
-        if self.working.is_none() && self.shell.is_none() {
+        if !self.busy() {
             return self.apply_model(name).map(|_| ());
         }
         // Say why it cannot be used now, not once the work has stopped.
         self.model_setup(name)?;
         let go_on = self.working.is_some();
-        self.model = Some(ModelSwitch { name: name.to_owned(), tell: None, go_on });
-        if self.shell.is_some() {
-            self.agent.send(Command::StopShell);
-        }
-        if go_on {
-            self.agent.send(Command::Abort);
-        }
+        self.stop_for(AfterStop::Model(ModelSwitch { name: name.to_owned(), tell: None, go_on }));
         self.note(&format!("Switching to {name}."), dim());
         Ok(())
     }
@@ -277,39 +303,70 @@ impl App {
         self.context = self.saved_context();
         self.cached = None;
         self.speed = Speed::default();
-        // A dialog of the work that stopped cannot be answered any more.
-        self.dialog = None;
-        self.parked.clear();
         Ok(awaiting)
     }
 
-    /// Switch to the model in `self.model`, once there is no work, which that
-    /// would stop. The work stopped for a switch of the user's goes on.
-    pub fn try_model(&mut self) {
-        if self.working.is_some() || self.shell.is_some() {
+    /// Do the action waiting for the work to stop, once it has.
+    pub fn try_after_stop(&mut self) {
+        if self.busy() {
             return;
         }
-        let Some(switch) = self.model.take() else { return };
-        // Without a receiver, the extension no longer waits for it.
-        if switch.tell.as_ref().is_some_and(|tell| tell.is_closed()) {
-            return;
-        }
-        match self.apply_model(&switch.name) {
-            Ok(awaiting) => {
-                if let Some(tell) = switch.tell {
-                    let _ = tell.send(Ok(()));
+        let Some(action) = self.after_stop.take() else { return };
+        let result = match action {
+            AfterStop::Model(switch) => {
+                // Without a receiver, the extension no longer waits for it.
+                if switch.tell.as_ref().is_some_and(|tell| tell.is_closed()) {
+                    return;
                 }
-                if switch.go_on && awaiting {
-                    self.agent.send(Command::Retry);
-                    self.start_working();
+                match self.apply_model(&switch.name) {
+                    Ok(awaiting) => {
+                        if let Some(tell) = switch.tell {
+                            let _ = tell.send(Ok(()));
+                        }
+                        if switch.go_on && awaiting {
+                            self.agent.send(Command::Retry);
+                            self.start_working();
+                        }
+                    }
+                    Err(error) => match switch.tell {
+                        Some(tell) => {
+                            let _ = tell.send(Err(error));
+                        }
+                        None => self.note(&format!("{error:#}"), Style::new().fg(Color::Red)),
+                    },
                 }
+                Ok(())
             }
-            Err(error) => match switch.tell {
-                Some(tell) => {
-                    let _ = tell.send(Err(error));
+            AfterStop::New => self.start_new(),
+            AfterStop::Resume(summary) => self.resume_summary(summary),
+            AfterStop::GoTo(node) => self.go_to(node, None),
+            AfterStop::Leave(node) => {
+                self.leaving = Some(node.clone());
+                self.agent.send(Command::Leave(node));
+                self.start_working();
+                Ok(())
+            }
+            AfterStop::Retry => {
+                self.agent.send(Command::Retry);
+                self.start_working();
+                Ok(())
+            }
+            AfterStop::TrustRestart { before } => match Self::agent_config(&self.setup).and_then(|config| self.restart(config)) {
+                Ok(awaiting) => {
+                    if awaiting {
+                        self.agent.send(Command::Retry);
+                        self.start_working();
+                    }
+                    Ok(())
                 }
-                None => self.note(&format!("{error:#}"), Style::new().fg(Color::Red)),
+                Err(error) => {
+                    self.setup.trust = before;
+                    Err(error)
+                }
             },
+        };
+        if let Err(error) = result {
+            self.note(&format!("{error:#}"), Style::new().fg(Color::Red));
         }
     }
 
@@ -328,6 +385,9 @@ impl App {
             Some(Message::Assistant(reply)) => reply.tool_calls().next().is_some(),
             _ => false,
         };
+        // A dialog of the agent being replaced cannot be answered any more.
+        self.dialog = None;
+        self.parked.clear();
         self.session = session.path.clone();
         self.agent = Agent::spawn(config, session, history);
         if let Some(reason) = match self.front() {

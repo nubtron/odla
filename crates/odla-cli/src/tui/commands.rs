@@ -12,7 +12,7 @@ use odla_core::session::Session;
 
 use crate::Asked;
 
-use super::{App, Reload, dim, menu, reload, status};
+use super::{AfterStop, App, Reload, dim, menu, reload, status};
 use super::answers::Answers;
 use super::approval::Approval;
 use super::picker::Picker;
@@ -35,6 +35,15 @@ impl App {
         self.run_command(command)
     }
 
+    /// Sign in, at once when idle, else once the work has stopped: signing in
+    /// takes the prompt, which the work also needs.
+    pub fn queue_login(&mut self, login: SignIn) {
+        if self.busy() {
+            self.note(&format!("Signing in to {} once the work stops.", login.name()), dim());
+        }
+        self.login = Some(login);
+    }
+
     /// The token count, cache and speed of the last reply, as they were in the status bar.
     fn stats(&self) -> String {
         let mut parts = Vec::new();
@@ -54,9 +63,6 @@ impl App {
         let (name, argument) = command.trim().split_once(char::is_whitespace).unwrap_or((command.trim(), ""));
         let name = if name == "clear" { "new" } else { name };
         let argument = argument.trim();
-        if (self.working.is_some() || self.shell.is_some()) && matches!(name, "new" | "resume" | "tree" | "compact" | "retry" | "login" | "mcp" | "trust") {
-            anyhow::bail!("Stop the work first, with Esc.");
-        }
         match name {
             "help" => {
                 // Headings in cyan, what is named in bold and what it does in the
@@ -70,7 +76,7 @@ impl App {
                 let mut lines = vec![Line::styled("Keys", heading)];
                 lines.extend(self.keys.bindings().iter().map(|(key, about)| row(key, about)));
                 lines.push(row("Esc", "stops the work"));
-                lines.push(row("Esc Esc or /tree", "browses branches when idle; Alt+Enter there also sums up the one you leave"));
+                lines.push(row("Esc Esc or /tree", "browses branches; Alt+Enter there also sums up the one you leave"));
                 lines.push(Line::default());
                 lines.push(Line::styled("Typing", heading));
                 lines.push(row("!<command>", "runs a command and shows the model its output; !!<command> does not show it"));
@@ -98,19 +104,21 @@ impl App {
             }
             "quit" | "exit" => self.quit = true,
             "new" => {
-                self.open(Self::agent_config(&self.setup)?, self.setup.new_session(), Vec::new());
-                self.separator("New session.");
-                self.logo(true);
-                self.show_context(true, true);
+                if self.busy() {
+                    self.stop_for(AfterStop::New);
+                    self.note("New session once the work stops.", dim());
+                } else {
+                    self.start_new()?;
+                }
             }
             "context" => self.list_context(),
             "skills" => self.list_skills(),
             "login" => {
                 anyhow::ensure!(argument.is_empty(), "Use /login alone, or /mcp login <server> for an MCP server.");
-                self.login = Some(SignIn::ChatGpt);
+                self.queue_login(SignIn::ChatGpt);
             }
             "mcp" => match argument.split_once(char::is_whitespace) {
-                Some(("login", server)) => self.login = Some(SignIn::Server(Arc::clone(self.setup.shared.server(server.trim())?))),
+                Some(("login", server)) => self.queue_login(SignIn::Server(Arc::clone(self.setup.shared.server(server.trim())?))),
                 Some(("logout", server)) => {
                     let was = self.setup.shared.server(server.trim())?.logout()?;
                     self.note(if was { "Signed out." } else { "There was no sign-in." }, dim());
@@ -155,13 +163,20 @@ impl App {
                 _ => anyhow::bail!("Use /jobs or /jobs stop <number>."),
             },
             "compact" => {
+                if self.working.is_some() {
+                    self.note("Summing up once the work stops.", dim());
+                }
                 self.agent.send(Command::Compact);
                 self.start_working();
             }
             "retry" => {
                 anyhow::ensure!(argument.is_empty(), "Use /retry alone.");
-                self.agent.send(Command::Retry);
-                self.start_working();
+                if self.busy() {
+                    self.stop_for(AfterStop::Retry);
+                } else {
+                    self.agent.send(Command::Retry);
+                    self.start_working();
+                }
             }
             "reload" | "reload-quick" => {
                 anyhow::ensure!(matches!(argument, "" | "all" | "force"), "Use /{name}, /{name} all or /{name} force.");
