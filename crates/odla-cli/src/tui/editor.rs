@@ -11,6 +11,9 @@ use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 use super::text::{buffer_lines, clean};
 
 const MAX_ROWS: u16 = 10;
+/// How many earlier prompts browsing reaches, and the most they may take.
+const MAX_HISTORY: usize = 1000;
+const MAX_HISTORY_BYTES: usize = 1024 * 1024;
 
 pub struct Editor {
     area: TextArea<'static>,
@@ -75,6 +78,18 @@ impl Editor {
     pub fn remember(&mut self, prompt: &str) {
         if self.history.last().is_none_or(|last| last != prompt) {
             self.history.push(prompt.to_owned());
+            // Drop the oldest until both caps hold, so a long session's
+            // history stays bounded however large its prompts were. One
+            // prompt over the byte cap on its own goes too.
+            let mut bytes = self.history.iter().map(|p| p.len()).sum::<usize>();
+            let mut dropped = 0;
+            while self.history.len() > MAX_HISTORY || bytes > MAX_HISTORY_BYTES {
+                bytes -= self.history.remove(0).len();
+                dropped += 1;
+            }
+            if let Some((at, _)) = &mut self.browsing {
+                *at = at.saturating_sub(dropped);
+            }
         }
     }
 
@@ -200,5 +215,47 @@ mod tests {
             press(&mut editor, key);
             assert_eq!(editor.text(), text);
         }
+    }
+
+    #[test]
+    fn caps_history_at_the_latest_prompts() {
+        let mut editor = Editor::new();
+        for i in 0..(MAX_HISTORY + 5) {
+            editor.remember(&format!("prompt {i}"));
+        }
+        assert_eq!(editor.history.len(), MAX_HISTORY);
+        assert_eq!(editor.history[0], "prompt 5");
+        assert_eq!(editor.history.last().unwrap(), &format!("prompt {}", MAX_HISTORY + 4));
+    }
+
+    #[test]
+    fn keeps_history_within_a_byte_cap() {
+        // Each prompt is 2048 bytes, so the byte cap holds 512 of them,
+        // under the cap on how many.
+        let mut editor = Editor::new();
+        for i in 0..600 {
+            editor.remember(&format!("{i:04}{}", "x".repeat(2044)));
+        }
+        assert_eq!(editor.history.len(), MAX_HISTORY_BYTES / 2048);
+        assert!(editor.history[0].starts_with("0088"));
+        // One prompt over the cap on its own is not kept either.
+        editor.remember(&"y".repeat(MAX_HISTORY_BYTES + 1));
+        assert!(editor.history.is_empty());
+    }
+
+    #[test]
+    fn browsing_follows_its_entry_when_the_oldest_is_dropped() {
+        let mut editor = Editor::new();
+        for i in 0..MAX_HISTORY {
+            editor.remember(&format!("prompt {i}"));
+        }
+        press(&mut editor, KeyCode::Up);
+        press(&mut editor, KeyCode::Up);
+        assert_eq!(editor.text(), format!("prompt {}", MAX_HISTORY - 2));
+        editor.remember("newest");
+        press(&mut editor, KeyCode::Up);
+        assert_eq!(editor.text(), format!("prompt {}", MAX_HISTORY - 3));
+        press(&mut editor, KeyCode::Down);
+        assert_eq!(editor.text(), format!("prompt {}", MAX_HISTORY - 2));
     }
 }
