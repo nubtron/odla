@@ -199,7 +199,8 @@ scrollback. A [terminal adapter with popups](extensions.md#terminal-adapters) of
 
 An idle session can leave its place to `odla-ghost`, a program that takes about 1 MB. The
 status bar then says `asleep`, and all else stays as it is. The first key brings odla back
-in a moment and is not lost, and so does a message from another agent or `/reload all`.
+in a moment and is not lost, as are keys typed while it is falling asleep, and so does a
+message from another agent or `/reload all`.
 Meanwhile no other odla can open the session, and `/agents` still lists it. If
 `~/.odla/init.lua` has a mistake by then, waking odla goes on with the built-in
 settings and shows the problem, rather than ending.
