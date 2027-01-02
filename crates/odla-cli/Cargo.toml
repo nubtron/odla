@@ -33,4 +33,4 @@ unicode-width = "0.2.3"
 # For the server that stands in for one to sign in to. odla-core has them already.
 [dev-dependencies]
 base64 = "0.23.1"
-sha2 = "0.10"
+sha2 = "0.11"
